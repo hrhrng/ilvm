@@ -4,18 +4,18 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentTarget, Class, ClassElement, Declaration, ExportDefaultDeclarationKind,
-    Expression, MemberExpression, PropertyKey, SimpleAssignmentTarget, Statement, TSType,
+    Expression, MethodDefinitionKind, PropertyKey, Statement, TSType,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, Language, MethodFieldSummary, Severity,
-    TypeStateMatrix, is_constructor_name, is_dto_or_config_name, is_teardown_method_name,
-    is_telemetry_or_cache_field,
+    TypeStateMatrix,
 };
 
-/// Pure, zero-I/O TypeScript / JavaScript AST + intra-procedural CFG analyzer powered by `oxc_parser`.
+/// Pure, zero-I/O TypeScript / JavaScript AST + path-sensitive intra-procedural CFG + data-flow
+/// analyzer powered by `oxc_parser`. Uses zero user-identifier wordlists.
 pub fn scan_ts_file(file: &str, src: &str, report: &mut AstScanReport) {
     report.files_scanned += 1;
     report.ts_files += 1;
@@ -96,12 +96,9 @@ fn analyze_ts_class(
         return;
     };
     let class_name = id.name.as_str().to_string();
-    if is_dto_or_config_name(&class_name) {
-        return;
-    }
     let class_line = lines.line_of(class.span.start);
 
-    // 1. Collect declared state properties on the class
+    // 1. Collect declared state properties on the class (pure AST types / initializers only)
     let mut field_defs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for elem in &class.body.body {
         if let ClassElement::PropertyDefinition(prop) = elem
@@ -117,30 +114,19 @@ fn analyze_ts_class(
                         .map(infer_ts_expr_type)
                         .unwrap_or_else(|| "unknown".to_string())
                 });
-            if let Some(kind) = classify_ts_field(&prop_name, &ty_str) {
+            if let Some(kind) = classify_ts_type(&ty_str) {
                 field_defs.insert(prop_name, (ty_str, kind));
             }
         }
     }
 
-    // 2. Also pick up `this._foo = ...` fields initialized in constructor (handles plain JS / untyped TS)
+    // 2. Also pick up `this.foo = ...` / `this[kFoo] = ...` initialized anywhere in constructor (handles plain JS)
     for elem in &class.body.body {
         if let ClassElement::MethodDefinition(md) = elem
-            && property_key_name(&md.key).as_deref() == Some("constructor")
+            && md.kind == MethodDefinitionKind::Constructor
             && let Some(body) = &md.value.body
         {
-            for stmt in &body.statements {
-                if let Statement::ExpressionStatement(es) = stmt
-                    && let Expression::AssignmentExpression(ae) = &es.expression
-                    && let Some(prop_name) = extract_this_assign_prop(&ae.left)
-                    && !field_defs.contains_key(&prop_name)
-                {
-                    let ty_str = infer_ts_expr_type(&ae.right);
-                    if let Some(kind) = classify_ts_field(&prop_name, &ty_str) {
-                        field_defs.insert(prop_name, (ty_str, kind));
-                    }
-                }
-            }
+            collect_ctor_this_fields(&body.statements, &mut field_defs);
         }
     }
 
@@ -165,6 +151,7 @@ fn analyze_ts_class(
                     populated_in: BTreeSet::new(),
                     cleared_in: BTreeSet::new(),
                     read_in: BTreeSet::new(),
+                    guarded_in: BTreeSet::new(),
                 },
             )
         })
@@ -174,7 +161,7 @@ fn analyze_ts_class(
     let mut armed_local_timers_in: BTreeSet<String> = BTreeSet::new();
     let mut cleared_timers_anywhere = false;
 
-    // 3. Analyze every method with intra-procedural CFG
+    // 3. Analyze every method with path-sensitive intra-procedural CFG + guard tracking
     for elem in &class.body.body {
         let ClassElement::MethodDefinition(md) = elem else {
             continue;
@@ -187,8 +174,9 @@ fn analyze_ts_class(
         };
         let mline = lines.line_of(md.span.start);
         let is_async = md.value.r#async;
-        let is_ctor = is_constructor_name(&mname);
-        let is_teardown = is_teardown_method_name(&mname);
+        // Pure AST grammar kind: `constructor`
+        let is_ctor = md.kind == MethodDefinitionKind::Constructor;
+        let is_fluent = !is_ctor && stmts_end_with_return_this(&body.statements);
 
         let mut cfg = TsMethodCfg::new(&known_fields, lines);
         cfg.analyze_stmts(&body.statements, false);
@@ -217,21 +205,30 @@ fn analyze_ts_class(
                 sf.read_in.insert(mname.clone());
             }
         }
+        for f in &cfg.guards {
+            if let Some(sf) = field_tracks.get_mut(f) {
+                sf.guarded_in.insert(mname.clone());
+            }
+        }
 
         methods.push(MethodFieldSummary {
             method_name: mname.clone(),
             line: mline,
             is_async,
             is_constructor: is_ctor,
-            is_teardown,
+            is_teardown: false,
+            is_fluent_builder_step: is_fluent,
             reads: cfg.reads.clone(),
+            guards: cfg.guards.clone(),
             populates: cfg.populates.clone(),
             clears: cfg.clears.clone(),
+            whole_clears: cfg.whole_clears.clone(),
+            self_calls: cfg.this_calls.clone(),
             await_points: cfg.await_points,
             early_exits: cfg.early_exits,
         });
 
-        // Pass C: Early throw state tear outside try/finally
+        // Pass C: Path-sensitive early `throw` state tear outside `try/finally`
         if !cfg.early_throw_torn_fields.is_empty() && !is_ctor {
             let fields: Vec<String> = cfg.early_throw_torn_fields.iter().cloned().collect();
             report.findings.push(AstFinding {
@@ -274,20 +271,62 @@ fn analyze_ts_class(
         }
     }
 
-    // 4. Emit Pass A (Implicit Multi-Flag Class State Machine) & Pass B (Asymmetric Cleanup)
-    let relevant_fields: Vec<AstStateField> = field_tracks
+    // 4. 1-hop intra-class call-graph propagation + pure structural teardown discovery
+    let helper_clears: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = methods
+        .iter()
+        .map(|m| (m.method_name.clone(), (m.clears.clone(), m.whole_clears.clone())))
+        .collect();
+    for m in &mut methods {
+        let calls: Vec<String> = m.self_calls.iter().cloned().collect();
+        for callee in calls {
+            if let Some((c, wc)) = helper_clears.get(&callee) {
+                m.clears.extend(c.iter().cloned());
+                m.whole_clears.extend(wc.iter().cloned());
+            }
+        }
+        // Pure whole-field contraction teardown (zero method-name matching):
+        // releases ≥1 resource field as a whole (`clear()`, `abort()`, `clearInterval`, `= undefined/null/new Map()`),
+        // and populates 0 resource fields.
+        if !m.is_constructor {
+            let whole_clears_res = m.whole_clears.iter().any(|f| {
+                field_tracks.get(f).is_some_and(|sf| {
+                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                })
+            });
+            let populates_res = m.populates.iter().any(|f| {
+                field_tracks.get(f).is_some_and(|sf| {
+                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                })
+            });
+            if whole_clears_res && !populates_res {
+                m.is_teardown = true;
+            }
+        }
+    }
+
+    // Pure DTO / Fluent Builder suppression (zero class-name lists!)
+    let non_ctor_mutating: Vec<&MethodFieldSummary> = methods
+        .iter()
+        .filter(|m| !m.is_constructor && (!m.populates.is_empty() || !m.clears.is_empty()))
+        .collect();
+    if !non_ctor_mutating.is_empty()
+        && non_ctor_mutating.iter().all(|m| m.is_fluent_builder_step)
+    {
+        return;
+    }
+
+    // 5. Emit Pass A (Pure Data-Flow Implicit FSM) & Pass B (Asymmetric Cleanup)
+    let active_fields: Vec<AstStateField> = field_tracks
         .values()
-        .filter(|sf| sf.is_mutated() || is_ts_lifecycle_name(&sf.name))
+        .filter(|sf| sf.is_active_state_var())
         .cloned()
         .collect();
-    let mutated_fields: Vec<&AstStateField> =
-        relevant_fields.iter().filter(|f| f.is_mutated()).collect();
     let has_teardown = methods.iter().any(|m| m.is_teardown);
 
-    if mutated_fields.len() >= 2 {
-        let bits = mutated_fields.len().max(relevant_fields.len()).min(30) as u32;
+    if active_fields.len() >= 2 {
+        let bits = active_fields.len().min(30) as u32;
         let combo_states = 1u64 << bits;
-        let field_names: Vec<String> = relevant_fields
+        let field_names: Vec<String> = active_fields
             .iter()
             .map(|f| format!("{}:{}", f.name, f.kind))
             .collect();
@@ -303,8 +342,8 @@ fn analyze_ts_class(
             method_name: None,
             fields: field_names.clone(),
             summary: format!(
-                "class `{class_name}` [multi_flag]: ~{combo_states} implicit states across {} mutated fields [{}]",
-                mutated_fields.len(),
+                "class `{class_name}` [multi_flag]: ~{combo_states} implicit states across {} active (guarded/toggled) fields [{}]",
+                active_fields.len(),
                 field_names.join(", ")
             ),
             fix_hint: format!(
@@ -319,13 +358,13 @@ fn analyze_ts_class(
             type_name: class_name.clone(),
             suppressed_clippy_bools: false,
             has_teardown_method: has_teardown,
-            state_fields: relevant_fields.clone(),
+            state_fields: active_fields.clone(),
             methods: methods.clone(),
             combo_states,
         });
     }
 
-    // Pass B: Asymmetric Init/Teardown Cleanup
+    // Pass B: Asymmetric Init/Teardown Cleanup (tracked lifecycle resources only — zero name blacklists!)
     let teardown_methods: Vec<&MethodFieldSummary> =
         methods.iter().filter(|m| m.is_teardown).collect();
     if !teardown_methods.is_empty() {
@@ -333,17 +372,20 @@ fn analyze_ts_class(
         for tm in &teardown_methods {
             cleared_in_teardown.extend(tm.clears.iter().cloned());
         }
-        let populated_resources: Vec<String> = relevant_fields
-            .iter()
+        let tracked_resources: Vec<String> = field_tracks
+            .values()
             .filter(|f| {
                 matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
                     && !f.populated_in.is_empty()
+                    && (matches!(f.kind.as_str(), "timer" | "handle")
+                        || !f.cleared_in.is_empty()
+                        || !f.guarded_in.is_empty())
             })
             .map(|f| f.name.clone())
             .collect();
 
-        if !populated_resources.is_empty() {
-            let uncleaned: Vec<String> = populated_resources
+        if !tracked_resources.is_empty() {
+            let uncleaned: Vec<String> = tracked_resources
                 .into_iter()
                 .filter(|name| !cleared_in_teardown.contains(name))
                 .collect();
@@ -363,11 +405,11 @@ fn analyze_ts_class(
                     method_name: Some(td_names.join(",")),
                     fields: uncleaned.clone(),
                     summary: format!(
-                        "class `{class_name}` teardown [{}] does not clear populated resource(s)/map(s)/timer(s) [{}]",
+                        "class `{class_name}` teardown [{}] does not clear tracked resource(s)/map(s)/timer(s) [{}]",
                         td_names.join(", "),
                         uncleaned.join(", ")
                     ),
-                    fix_hint: "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in close()/cleanup().".to_string(),
+                    fix_hint: "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths.".to_string(),
                 });
             }
         }
@@ -392,17 +434,84 @@ fn analyze_ts_class(
     }
 }
 
+fn collect_ctor_this_fields(
+    stmts: &[Statement<'_>],
+    field_defs: &mut BTreeMap<String, (String, &'static str)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::ExpressionStatement(es) => {
+                if let Expression::AssignmentExpression(ae) = &es.expression
+                    && let Some(prop_name) = extract_this_assign_prop(&ae.left)
+                    && !field_defs.contains_key(&prop_name)
+                {
+                    let ty_str = infer_ts_expr_type(&ae.right);
+                    if let Some(kind) = classify_ts_type(&ty_str) {
+                        field_defs.insert(prop_name, (ty_str, kind));
+                    }
+                }
+            }
+            Statement::BlockStatement(b) => collect_ctor_this_fields(&b.body, field_defs),
+            Statement::IfStatement(ifs) => {
+                collect_ctor_this_fields(std::slice::from_ref(&ifs.consequent), field_defs);
+                if let Some(alt) = &ifs.alternate {
+                    collect_ctor_this_fields(std::slice::from_ref(alt), field_defs);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stmts_end_with_return_this(stmts: &[Statement<'_>]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(Statement::ReturnStatement(ret))
+            if matches!(ret.argument, Some(Expression::ThisExpression(_)))
+    )
+}
+
+fn stmts_definitely_diverge(stmts: &[Statement<'_>]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    stmt_definitely_diverges(last)
+}
+
+fn stmt_definitely_diverges(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_)
+        | Statement::ThrowStatement(_)
+        | Statement::BreakStatement(_)
+        | Statement::ContinueStatement(_) => true,
+        Statement::BlockStatement(b) => stmts_definitely_diverge(&b.body),
+        Statement::IfStatement(ifs) => {
+            stmt_definitely_diverges(&ifs.consequent)
+                && ifs
+                    .alternate
+                    .as_ref()
+                    .is_some_and(|alt| stmt_definitely_diverges(alt))
+        }
+        _ => false,
+    }
+}
+
 struct TsMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     lines: &'a LineIndex,
     reads: BTreeSet<String>,
+    guards: BTreeSet<String>,
     populates: BTreeSet<String>,
     clears: BTreeSet<String>,
+    whole_clears: BTreeSet<String>,
+    this_calls: BTreeSet<String>,
+    local_aliases: BTreeMap<String, String>,
     await_points: usize,
     early_exits: usize,
     armed_timer: bool,
     cleared_timer: bool,
 
+    in_guard: bool,
     currently_mutated: BTreeSet<String>,
     mutated_before_await: BTreeSet<String>,
     early_throw_torn_fields: BTreeSet<String>,
@@ -417,12 +526,17 @@ impl<'a> TsMethodCfg<'a> {
             known_fields,
             lines,
             reads: BTreeSet::new(),
+            guards: BTreeSet::new(),
             populates: BTreeSet::new(),
             clears: BTreeSet::new(),
+            whole_clears: BTreeSet::new(),
+            this_calls: BTreeSet::new(),
+            local_aliases: BTreeMap::new(),
             await_points: 0,
             early_exits: 0,
             armed_timer: false,
             cleared_timer: false,
+            in_guard: false,
             currently_mutated: BTreeSet::new(),
             mutated_before_await: BTreeSet::new(),
             early_throw_torn_fields: BTreeSet::new(),
@@ -445,6 +559,11 @@ impl<'a> TsMethodCfg<'a> {
             Statement::VariableDeclaration(vd) => {
                 for decl in &vd.declarations {
                     if let Some(init) = &decl.init {
+                        if let oxc_ast::ast::BindingPattern::BindingIdentifier(bi) = &decl.id
+                            && let Some(prop) = extract_this_prop(init)
+                        {
+                            self.local_aliases.insert(bi.name.as_str().to_string(), prop);
+                        }
                         self.analyze_expr(init, in_try_finally);
                     }
                 }
@@ -469,16 +588,49 @@ impl<'a> TsMethodCfg<'a> {
                 }
             }
             Statement::IfStatement(ifs) => {
+                let prev = self.in_guard;
+                self.in_guard = true;
                 self.analyze_expr(&ifs.test, in_try_finally);
+                self.in_guard = prev;
+
+                // Path-sensitive CFG join across consequent / alternate branches
+                let before = self.currently_mutated.clone();
                 self.analyze_stmt(&ifs.consequent, in_try_finally);
-                if let Some(alt) = &ifs.alternate {
+                let then_after = self.currently_mutated.clone();
+                let then_div = stmt_definitely_diverges(&ifs.consequent);
+
+                let (else_after, else_div) = if let Some(alt) = &ifs.alternate {
+                    self.currently_mutated = before.clone();
                     self.analyze_stmt(alt, in_try_finally);
-                }
+                    (
+                        self.currently_mutated.clone(),
+                        stmt_definitely_diverges(alt),
+                    )
+                } else {
+                    (before, false)
+                };
+
+                self.currently_mutated = match (then_div, else_div) {
+                    (true, true) => BTreeSet::new(),
+                    (true, false) => else_after,
+                    (false, true) => then_after,
+                    (false, false) => then_after.union(&else_after).cloned().collect(),
+                };
             }
             Statement::TryStatement(ts) => {
                 let has_finally = ts.finalizer.is_some();
+                let mut catch_clears = BTreeSet::new();
+                if let Some(handler) = &ts.handler {
+                    let mut sub = TsMethodCfg::new(self.known_fields, self.lines);
+                    sub.analyze_stmts(&handler.body.body, true);
+                    catch_clears = sub.clears;
+                }
                 self.analyze_stmts(&ts.block.body, in_try_finally || has_finally);
                 if let Some(handler) = &ts.handler {
+                    for f in &catch_clears {
+                        self.mutated_before_await.remove(f);
+                        self.currently_mutated.remove(f);
+                    }
                     self.analyze_stmts(&handler.body.body, in_try_finally || has_finally);
                 }
                 if let Some(fin) = &ts.finalizer {
@@ -487,7 +639,10 @@ impl<'a> TsMethodCfg<'a> {
             }
             Statement::ForStatement(fs) => {
                 if let Some(test) = &fs.test {
+                    let prev = self.in_guard;
+                    self.in_guard = true;
                     self.analyze_expr(test, in_try_finally);
+                    self.in_guard = prev;
                 }
                 self.analyze_stmt(&fs.body, in_try_finally);
             }
@@ -500,11 +655,17 @@ impl<'a> TsMethodCfg<'a> {
                 self.analyze_stmt(&fi.body, in_try_finally);
             }
             Statement::WhileStatement(ws) => {
+                let prev = self.in_guard;
+                self.in_guard = true;
                 self.analyze_expr(&ws.test, in_try_finally);
+                self.in_guard = prev;
                 self.analyze_stmt(&ws.body, in_try_finally);
             }
             Statement::SwitchStatement(sw) => {
+                let prev = self.in_guard;
+                self.in_guard = true;
                 self.analyze_expr(&sw.discriminant, in_try_finally);
+                self.in_guard = prev;
                 for case in &sw.cases {
                     self.analyze_stmts(&case.consequent, in_try_finally);
                 }
@@ -520,7 +681,7 @@ impl<'a> TsMethodCfg<'a> {
                 if let Some(prop) = extract_this_assign_prop(&ae.left) {
                     let line = self.lines.line_of(ae.span.start);
                     if expr_is_ts_clear(&ae.right) {
-                        self.record_clear(&prop, line, in_try_finally);
+                        self.record_clear(&prop, line, in_try_finally, true);
                     } else {
                         self.record_populate(&prop);
                     }
@@ -540,7 +701,7 @@ impl<'a> TsMethodCfg<'a> {
                 }
             }
             Expression::CallExpression(call) => {
-                // Check global `setInterval` / `setTimeout` / `clearInterval` / `clearTimeout`
+                // JS runtime timer builtins
                 if let Expression::Identifier(id) = &call.callee {
                     let name = id.name.as_str();
                     let line = self.lines.line_of(call.span.start);
@@ -552,14 +713,17 @@ impl<'a> TsMethodCfg<'a> {
                             if let Some(expr_arg) = arg.as_expression()
                                 && let Some(prop) = extract_this_prop(expr_arg)
                             {
-                                self.record_clear(&prop, line, in_try_finally);
+                                self.record_clear(&prop, line, in_try_finally, true);
                             }
                         }
                     }
                 }
 
-                // Check `this.<field>.<method>(...)` (e.g. Map.set / Map.delete / Map.clear / AbortController.abort)
+                // Direct `this.helper(...)` call for 1-hop intra-class teardown propagation
                 if let Some((obj, method)) = extract_member_call(&call.callee) {
+                    if matches!(obj, Expression::ThisExpression(_)) {
+                        self.this_calls.insert(method.clone());
+                    }
                     let line = self.lines.line_of(call.span.start);
                     if let Some(prop) = extract_this_prop(obj) {
                         for arg in &call.arguments {
@@ -570,8 +734,12 @@ impl<'a> TsMethodCfg<'a> {
                                 self.record_populate(&prop);
                                 return;
                             }
-                            "delete" | "clear" | "abort" | "close" | "cancel" | "dispose" => {
-                                self.record_clear(&prop, line, in_try_finally);
+                            "clear" | "abort" | "close" | "cancel" | "dispose" => {
+                                self.record_clear(&prop, line, in_try_finally, true);
+                                return;
+                            }
+                            "delete" => {
+                                self.record_clear(&prop, line, in_try_finally, false);
                                 return;
                             }
                             _ => {
@@ -587,18 +755,25 @@ impl<'a> TsMethodCfg<'a> {
                 }
             }
             Expression::ChainExpression(ch) => {
-                // Optional chaining like `this._timer?.unref?.()` or `this._ctrl?.abort()`
                 if let oxc_ast::ast::ChainElement::CallExpression(call) = &ch.expression {
                     let line = self.lines.line_of(call.span.start);
-                    if let Some((obj, method)) = extract_member_call(&call.callee)
-                        && let Some(prop) = extract_this_prop(obj)
-                        && matches!(
-                            method.as_str(),
-                            "delete" | "clear" | "abort" | "close" | "cancel" | "dispose"
-                        )
-                    {
-                        self.record_clear(&prop, line, in_try_finally);
-                        return;
+                    if let Some((obj, method)) = extract_member_call(&call.callee) {
+                        if matches!(obj, Expression::ThisExpression(_)) {
+                            self.this_calls.insert(method.clone());
+                        }
+                        if let Some(prop) = extract_this_prop(obj) {
+                            match method.as_str() {
+                                "clear" | "abort" | "close" | "cancel" | "dispose" => {
+                                    self.record_clear(&prop, line, in_try_finally, true);
+                                    return;
+                                }
+                                "delete" => {
+                                    self.record_clear(&prop, line, in_try_finally, false);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     self.analyze_expr(&call.callee, in_try_finally);
                     for arg in &call.arguments {
@@ -613,16 +788,37 @@ impl<'a> TsMethodCfg<'a> {
                     self.analyze_expr(&sm.object, in_try_finally);
                 }
             }
+            Expression::PrivateFieldExpression(_) | Expression::ComputedMemberExpression(_) => {
+                if let Some(prop) = extract_this_prop(expr) {
+                    self.record_read(&prop);
+                }
+            }
+            Expression::Identifier(id) => {
+                if self.in_guard
+                    && let Some(prop) = self.local_aliases.get(id.name.as_str()).cloned()
+                {
+                    self.record_read(&prop);
+                }
+            }
             Expression::LogicalExpression(le) => {
+                let prev = self.in_guard;
+                self.in_guard = true;
                 self.analyze_expr(&le.left, in_try_finally);
                 self.analyze_expr(&le.right, in_try_finally);
+                self.in_guard = prev;
             }
             Expression::BinaryExpression(be) => {
+                let prev = self.in_guard;
+                self.in_guard = true;
                 self.analyze_expr(&be.left, in_try_finally);
                 self.analyze_expr(&be.right, in_try_finally);
+                self.in_guard = prev;
             }
             Expression::ConditionalExpression(ce) => {
+                let prev = self.in_guard;
+                self.in_guard = true;
                 self.analyze_expr(&ce.test, in_try_finally);
+                self.in_guard = prev;
                 self.analyze_expr(&ce.consequent, in_try_finally);
                 self.analyze_expr(&ce.alternate, in_try_finally);
             }
@@ -659,9 +855,18 @@ impl<'a> TsMethodCfg<'a> {
         }
     }
 
-    fn record_clear(&mut self, field: &str, line: usize, in_try_finally: bool) {
+    fn record_clear(
+        &mut self,
+        field: &str,
+        line: usize,
+        in_try_finally: bool,
+        is_whole_release: bool,
+    ) {
         if self.known_fields.contains_key(field) {
             self.clears.insert(field.to_string());
+            if is_whole_release {
+                self.whole_clears.insert(field.to_string());
+            }
             self.currently_mutated.remove(field);
             if !in_try_finally && self.mutated_before_await.contains(field) {
                 self.await_cancel_torn_fields.insert(field.to_string());
@@ -675,6 +880,9 @@ impl<'a> TsMethodCfg<'a> {
     fn record_read(&mut self, field: &str) {
         if self.known_fields.contains_key(field) {
             self.reads.insert(field.to_string());
+            if self.in_guard {
+                self.guards.insert(field.to_string());
+            }
         }
     }
 }
@@ -703,6 +911,15 @@ fn extract_this_assign_prop(target: &AssignmentTarget<'_>) -> Option<String> {
                 None
             }
         }
+        AssignmentTarget::ComputedMemberExpression(cm) => {
+            if matches!(cm.object, Expression::ThisExpression(_))
+                && let Expression::Identifier(id) = &cm.expression
+            {
+                Some(format!("[{}]", id.name.as_str()))
+            } else {
+                None
+            }
+        }
         AssignmentTarget::TSAsExpression(t) => match &t.expression {
             Expression::StaticMemberExpression(sm)
                 if matches!(sm.object, Expression::ThisExpression(_)) =>
@@ -726,6 +943,15 @@ fn extract_this_prop(expr: &Expression<'_>) -> Option<String> {
             if matches!(pf.object, Expression::ThisExpression(_)) =>
         {
             Some(format!("#{}", pf.field.name.as_str()))
+        }
+        Expression::ComputedMemberExpression(cm)
+            if matches!(cm.object, Expression::ThisExpression(_)) =>
+        {
+            if let Expression::Identifier(id) = &cm.expression {
+                Some(format!("[{}]", id.name.as_str()))
+            } else {
+                None
+            }
         }
         Expression::TSNonNullExpression(t) => extract_this_prop(&t.expression),
         Expression::ParenthesizedExpression(p) => extract_this_prop(&p.expression),
@@ -753,6 +979,13 @@ fn expr_is_ts_clear(expr: &Expression<'_>) -> bool {
         Expression::BooleanLiteral(b) => !b.value,
         Expression::NullLiteral(_) => true,
         Expression::Identifier(id) => id.name.as_str() == "undefined",
+        Expression::NewExpression(ne) => {
+            if let Expression::Identifier(id) = &ne.callee {
+                matches!(id.name.as_str(), "Map" | "Set") && ne.arguments.is_empty()
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -787,35 +1020,28 @@ fn infer_ts_expr_type(expr: &Expression<'_>) -> String {
     }
 }
 
-fn classify_ts_field(name: &str, ty: &str) -> Option<&'static str> {
-    if is_telemetry_or_cache_field(name) {
-        return None;
-    }
-    let lower_name = name.to_ascii_lowercase();
+/// Pure TypeScript/JS type-constructor classifier (zero field-name inspection!).
+fn classify_ts_type(ty: &str) -> Option<&'static str> {
     let lower_ty = ty.to_ascii_lowercase();
-
-    // Ignore pure callback function fields and numeric config/duration fields
     if lower_ty.contains("=>")
         || lower_ty == "number"
+        || lower_ty == "string"
         || lower_ty == "number | undefined"
-        || lower_name.ends_with("ms")
-        || lower_name.starts_with("on")
-        || lower_name.starts_with("_on")
+        || lower_ty == "number | null"
+        || lower_ty == "string | undefined"
+        || lower_ty == "string | null"
     {
         return None;
     }
 
-    if lower_ty == "boolean" {
+    if lower_ty == "boolean" || lower_ty == "boolean | undefined" {
         return Some("bool");
     }
-    if (lower_ty.contains("setinterval")
+    if lower_ty.contains("setinterval")
         || lower_ty.contains("settimeout")
-        || lower_ty.contains("timer")
+        || lower_ty.contains("nodejs.timeout")
         || lower_ty.contains("timeout")
-        || lower_name.contains("timer")
-        || lower_name.contains("keepalive")
-        || lower_name.contains("keep_alive"))
-        && !lower_name.ends_with("interval")
+        || lower_ty.contains("timer")
     {
         return Some("timer");
     }
@@ -833,57 +1059,19 @@ fn classify_ts_field(name: &str, ty: &str) -> Option<&'static str> {
         || lower_ty.contains("socket")
         || lower_ty.contains("childprocess")
         || lower_ty.contains("transport")
+        || lower_ty.contains("watcher")
+        || lower_ty.contains("subscription")
+        || lower_ty.contains("disposable")
+        || lower_ty.contains("promise<")
     {
         return Some("handle");
     }
-    if (lower_ty.contains("undefined") || lower_ty.contains("null"))
-        && !lower_ty.starts_with("string |")
-        && !lower_ty.starts_with("number |")
-        && is_ts_lifecycle_name(name)
+    if lower_ty.contains("| undefined")
+        || lower_ty.contains("| null")
+        || lower_ty == "null"
+        || lower_ty == "undefined"
     {
         return Some("option");
     }
-    if is_ts_lifecycle_name(name) && lower_ty == "unknown" {
-        return Some("bool");
-    }
     None
 }
-
-fn is_ts_lifecycle_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const HINTS: &[&str] = &[
-        "started",
-        "initialized",
-        "closed",
-        "closing",
-        "connected",
-        "connecting",
-        "reconnecting",
-        "draining",
-        "pending",
-        "inflight",
-        "in_flight",
-        "aborted",
-        "cancelled",
-        "canceled",
-        "paused",
-        "stopped",
-        "stopping",
-        "active",
-        "disposed",
-        "destroyed",
-        "sessionid",
-        "session_id",
-        "hashandled",
-        "has_handled",
-        "abortcontroller",
-        "mapping",
-        "timer",
-        "keepalive",
-    ];
-    HINTS.iter().any(|h| lower.contains(h))
-}
-
-// Keep `MemberExpression` and `SimpleAssignmentTarget` silence-free if not needed directly
-#[allow(dead_code)]
-fn _keep_imports(_: Option<&MemberExpression<'_>>, _: Option<&SimpleAssignmentTarget<'_>>) {}

@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "ILVM — Intent-Level Virtual Machine (v0.2.1)\n\
+        "ILVM — Intent-Level Virtual Machine (v0.2.2)\n\
          \n\
          ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
@@ -1370,7 +1370,18 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             if matches!(
                 name,
-                "target" | ".git" | "tests" | "__tests__" | "benches" | "examples" | "node_modules" | "dist" | "build"
+                "target"
+                    | ".git"
+                    | "test"
+                    | "tests"
+                    | "test-utils"
+                    | "testing"
+                    | "__tests__"
+                    | "benches"
+                    | "examples"
+                    | "node_modules"
+                    | "dist"
+                    | "build"
             ) {
                 continue;
             }
@@ -1378,6 +1389,9 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if !name.ends_with(".test.ts")
             && !name.ends_with(".spec.ts")
             && !name.ends_with(".d.ts")
+            && !name.contains("test-util")
+            && !name.contains("test_util")
+            && name != "testing.rs"
             && detect_language(name).is_some()
         {
             out.push(path);

@@ -1,0 +1,325 @@
+{
+  "name": "redis/node-redis",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/redis_node-redis",
+  "files_scanned": 788,
+  "rust_files": 0,
+  "ts_files": 788,
+  "parse_errors": 0,
+  "elapsed_ms": 86.72,
+  "files_per_sec": 9087.2,
+  "total_findings": 16,
+  "high_findings": 16,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 3,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 2,
+    "IMPLICIT_FSM": 11
+  },
+  "by_pattern": {
+    "multi_flag": 11
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/authx/token-manager.ts",
+      "line": 135,
+      "type_name": "TokenManager",
+      "method_name": null,
+      "fields": [
+        "currentToken:option",
+        "listener:handle",
+        "refreshTimeout:timer"
+      ],
+      "summary": "class `TokenManager` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [currentToken:option, listener:handle, refreshTimeout:timer]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold TokenManager`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/client/cache.ts",
+      "line": 657,
+      "type_name": "BasicClientSideCache",
+      "method_name": null,
+      "fields": [
+        "#cacheKeyToEntryMap:collection",
+        "#cacheKeyToKeysMap:collection",
+        "#keyToCacheKeySetMap:collection"
+      ],
+      "summary": "class `BasicClientSideCache` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#cacheKeyToEntryMap:collection, #cacheKeyToKeysMap:collection, #keyToCacheKeySetMap:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold BasicClientSideCache`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/client/command-deadlines.ts",
+      "line": 121,
+      "type_name": "CommandDeadlines",
+      "method_name": null,
+      "fields": [
+        "#lastList:option",
+        "#lists:collection"
+      ],
+      "summary": "class `CommandDeadlines` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [#lastList:option, #lists:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold CommandDeadlines`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/client/index.ts",
+      "line": 388,
+      "type_name": "RedisClient",
+      "method_name": null,
+      "fields": [
+        "#credentialsSubscription:handle",
+        "#pingTimer:timer",
+        "#registered:bool"
+      ],
+      "summary": "class `RedisClient` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#credentialsSubscription:handle, #pingTimer:timer, #registered:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold RedisClient`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/client/pub-sub.ts",
+      "line": 61,
+      "type_name": "PubSub",
+      "method_name": null,
+      "fields": [
+        "#isActive:bool",
+        "#pendingOps:collection"
+      ],
+      "summary": "class `PubSub` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [#isActive:bool, #pendingOps:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold PubSub`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/client/socket.ts",
+      "line": 63,
+      "type_name": "RedisSocket",
+      "method_name": null,
+      "fields": [
+        "#isOpen:bool",
+        "#isReady:bool",
+        "#isSocketUnrefed:bool",
+        "#socket:handle"
+      ],
+      "summary": "class `RedisSocket` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [#isOpen:bool, #isReady:bool, #isSocketUnrefed:bool, #socket:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold RedisSocket`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/cluster/cluster-slots.ts",
+      "line": 265,
+      "type_name": "RedisClusterSlots",
+      "method_name": null,
+      "fields": [
+        "#isOpen:bool",
+        "#isReady:bool",
+        "#shutDown:bool",
+        "#topologyRefreshPromise:handle",
+        "cursorBindings:collection",
+        "nodeByAddress:collection",
+        "scanCursors:collection"
+      ],
+      "summary": "class `RedisClusterSlots` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [#isOpen:bool, #isReady:bool, #shutDown:bool, #topologyRefreshPromise:handle, cursorBindings:collection, nodeByAddress:collection, scanCursors:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold RedisClusterSlots`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/multi-db/manager.ts",
+      "line": 87,
+      "type_name": "MultiDbManager",
+      "method_name": null,
+      "fields": [
+        "#everReady:bool",
+        "#failoverInFlight:bool",
+        "#fallbackTimer:timer",
+        "#forcedSwitchInFlight:bool",
+        "#healthTimers:collection",
+        "#memberConfigs:collection",
+        "#pinnedTo:option",
+        "#probing:collection",
+        "#schedulerRunning:bool",
+        "#teardown:handle",
+        "#unavailable:option",
+        "watchDirty:bool",
+        "watchedMember:option"
+      ],
+      "summary": "class `MultiDbManager` [multi_flag]: ~8192 implicit states across 13 active (guarded/toggled) fields [#everReady:bool, #failoverInFlight:bool, #fallbackTimer:timer, #forcedSwitchInFlight:bool, #healthTimers:collection, #memberConfigs:collection, #pinnedTo:option, #probing:collection, #schedulerRunning:bool, #teardown:handle, #unavailable:option, watchDirty:bool, watchedMember:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold MultiDbManager`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/sentinel/index.ts",
+      "line": 815,
+      "type_name": "RedisSentinelInternal",
+      "method_name": null,
+      "fields": [
+        "#anotherReset:bool",
+        "#connectPromise:handle",
+        "#destroy:bool",
+        "#isOpen:bool",
+        "#isReady:bool",
+        "#scanTimer:timer",
+        "#teardownPromise:handle"
+      ],
+      "summary": "class `RedisSentinelInternal` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [#anotherReset:bool, #connectPromise:handle, #destroy:bool, #isOpen:bool, #isReady:bool, #scanTimer:timer, #teardownPromise:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold RedisSentinelInternal`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/lib/sentinel/pub-sub-proxy.ts",
+      "line": 98,
+      "type_name": "PubSubProxy",
+      "method_name": null,
+      "fields": [
+        "#pendingOps:collection",
+        "#subscriptions:handle"
+      ],
+      "summary": "class `PubSubProxy` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [#pendingOps:collection, #subscriptions:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold PubSubProxy`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/entraid/lib/entraid-credentials-provider.ts",
+      "line": 16,
+      "type_name": "EntraidCredentialsProvider",
+      "method_name": null,
+      "fields": [
+        "#isStarting:bool",
+        "#listeners:collection",
+        "#tokenManagerDisposable:handle"
+      ],
+      "summary": "class `EntraidCredentialsProvider` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#isStarting:bool, #listeners:collection, #tokenManagerDisposable:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold EntraidCredentialsProvider`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/lib/cluster/cluster-slots.ts",
+      "line": 265,
+      "type_name": "RedisClusterSlots",
+      "method_name": "#retireNodes",
+      "fields": [
+        "#runningRediscoverPromise",
+        "#topologyRefreshPromise",
+        "cursorBindings",
+        "scanCursors"
+      ],
+      "summary": "class `RedisClusterSlots` teardown [#retireNodes] does not clear tracked resource(s)/map(s)/timer(s) [#runningRediscoverPromise, #topologyRefreshPromise, cursorBindings, scanCursors]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/lib/multi-db/manager.ts",
+      "line": 87,
+      "type_name": "MultiDbManager",
+      "method_name": "#repoint,#stopFallbackTimer,releasePin,clearWatchSession,#stopTimers,connect,#failConnect,removeDatabase,replaceDatabase,close,destroy,quit",
+      "fields": [
+        "#probing"
+      ],
+      "summary": "class `MultiDbManager` teardown [#repoint, #stopFallbackTimer, releasePin, clearWatchSession, #stopTimers, connect, #failConnect, removeDatabase, replaceDatabase, close, destroy, quit] does not clear tracked resource(s)/map(s)/timer(s) [#probing]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/lib/sentinel/index.ts",
+      "line": 815,
+      "type_name": "RedisSentinelInternal",
+      "method_name": "#doClose,#doDestroy",
+      "fields": [
+        "#connectPromise"
+      ],
+      "summary": "class `RedisSentinelInternal` teardown [#doClose, #doDestroy] does not clear tracked resource(s)/map(s)/timer(s) [#connectPromise]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/lib/sentinel/index.ts",
+      "line": 1363,
+      "type_name": "RedisSentinelInternal",
+      "method_name": "#doClose",
+      "fields": [
+        "#destroy"
+      ],
+      "summary": "async `RedisSentinelInternal.#doClose()` mutates [#destroy] before `await` and clears/restores after `await` without `try/finally` \u2014 rejection or abort leaves torn/leaked state",
+      "fix_hint": "Move cleanup into a `finally` block or model pending in-flight state explicitly with idempotent cancellation."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/lib/sentinel/index.ts",
+      "line": 1460,
+      "type_name": "RedisSentinelInternal",
+      "method_name": "#doDestroy",
+      "fields": [
+        "#destroy"
+      ],
+      "summary": "async `RedisSentinelInternal.#doDestroy()` mutates [#destroy] before `await` and clears/restores after `await` without `try/finally` \u2014 rejection or abort leaves torn/leaked state",
+      "fix_hint": "Move cleanup into a `finally` block or model pending in-flight state explicitly with idempotent cancellation."
+    }
+  ]
+}

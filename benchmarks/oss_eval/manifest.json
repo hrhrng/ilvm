@@ -1,0 +1,477 @@
+{
+  "version": "0.2.1",
+  "selection_protocol": "Real merged bug-fix PRs across 12 iconic Rust and TypeScript/JS repositories targeting lifecycle state tears, async cancellation, asymmetric teardown cleanup, and atomic/mutex synchronization hazards. Ground-truth target_type/file_path extracted directly from PR git diff prior to running ilvm.",
+  "cases": [
+    {
+      "id": "quinn-2857",
+      "repo": "quinn-rs/quinn",
+      "pr": 2857,
+      "url": "https://github.com/quinn-rs/quinn/pull/2857",
+      "language": "rust",
+      "domain": "quic_transport",
+      "bug_class": "early_return_tear",
+      "base_sha": "981d88eccb36ae5e8585bcd3145debb00969a462",
+      "fix_sha": "5358e3463ab51eb8b22d283f5c497188b2d4d085",
+      "file_path": "quinn/src/connection.rs",
+      "target_type": "ConnectionDriver",
+      "target_method": "poll",
+      "expected_kinds": [
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Future::poll returned early via drive_transmit(cx)? without closing connection state"
+    },
+    {
+      "id": "quinn-2989",
+      "repo": "quinn-rs/quinn",
+      "pr": 2989,
+      "url": "https://github.com/quinn-rs/quinn/pull/2989",
+      "language": "rust",
+      "domain": "quic_transport",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "765abecf7b5e18e5eeb8aa46e30e2174c54547d7",
+      "fix_sha": "dadde9a68184c40a8f4c579bde793a4a2e26a85a",
+      "file_path": "quinn/src/connection.rs",
+      "target_type": "State",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "ConnectionDriver drop did not release sender/socket resources held in State"
+    },
+    {
+      "id": "quinn-3023",
+      "repo": "quinn-rs/quinn",
+      "pr": 3023,
+      "url": "https://github.com/quinn-rs/quinn/pull/3023",
+      "language": "rust",
+      "domain": "quic_transport",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "75d08d9800b339b54eb51d68c9be5220163a462b",
+      "fix_sha": "6e62fda99be0fd4157cbabac8b18ef65a408338d",
+      "file_path": "quinn-proto/src/connection/mod.rs",
+      "target_type": "Connection",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Connection failed to drain when closed by its very first packet"
+    },
+    {
+      "id": "tokio-8556",
+      "repo": "tokio-rs/tokio",
+      "pr": 8556,
+      "url": "https://github.com/tokio-rs/tokio/pull/8556",
+      "language": "rust",
+      "domain": "async_runtime",
+      "bug_class": "atomic_barrier_deadlock",
+      "base_sha": "86678437268b2a34cc72b3cff6ef2148c75e23af",
+      "fix_sha": "11d1ca0948874a75a75c484522c132b0f0897dc4",
+      "file_path": "tokio-util/src/sync/cancellation_token/tree_node.rs",
+      "target_type": "TreeNode",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "CancellationToken notified descendants while holding lock on TreeNode"
+    },
+    {
+      "id": "tokio-8558",
+      "repo": "tokio-rs/tokio",
+      "pr": 8558,
+      "url": "https://github.com/tokio-rs/tokio/pull/8558",
+      "language": "rust",
+      "domain": "async_runtime",
+      "bug_class": "atomic_barrier_deadlock",
+      "base_sha": "24ca4458fdf37efa54078af227889f7b5be70c53",
+      "fix_sha": "6303e1882c5ab6fdb0004c4d25408a34ca609a34",
+      "file_path": "tokio/src/sync/broadcast.rs",
+      "target_type": "Shared",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "broadcast Sender::closed woke waiters while holding mutex"
+    },
+    {
+      "id": "tokio-8529",
+      "repo": "tokio-rs/tokio",
+      "pr": 8529,
+      "url": "https://github.com/tokio-rs/tokio/pull/8529",
+      "language": "rust",
+      "domain": "async_runtime",
+      "bug_class": "atomic_barrier_deadlock",
+      "base_sha": "2598543b8a68ecf687be896406f5fb506923de96",
+      "fix_sha": "3536cd6987b6e3d417184abe797398fa076629ae",
+      "file_path": "tokio/src/sync/batch_semaphore.rs",
+      "target_type": "Semaphore",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "batch_semaphore woke waiters inside mutex on close"
+    },
+    {
+      "id": "h2-1002",
+      "repo": "hyperium/h2",
+      "pr": 1002,
+      "url": "https://github.com/hyperium/h2/pull/1002",
+      "language": "rust",
+      "domain": "http2_transport",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "8618fa898dabb3e9ca688be7a22f00f748c6aeb0",
+      "fix_sha": "59126f1be224824da480f751e9473b87b3c8cd09",
+      "file_path": "src/proto/streams/recv.rs",
+      "target_type": "Recv",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Recv flow-control credit accounting missed requeuing released credit on window shrink"
+    },
+    {
+      "id": "hyper-4275",
+      "repo": "hyperium/hyper",
+      "pr": 4275,
+      "url": "https://github.com/hyperium/hyper/pull/4275",
+      "language": "rust",
+      "domain": "http_engine",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "750620646ba0777daa45be3d82bd1704dcf470b8",
+      "fix_sha": "dea9acb5344e0e34bb9196f5493464db68edd24a",
+      "file_path": "src/proto/h2/client.rs",
+      "target_type": "ClientTask",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Parked h2 client request not failed with connection error on ClientTask close"
+    },
+    {
+      "id": "hyper-4222",
+      "repo": "hyperium/hyper",
+      "pr": 4222,
+      "url": "https://github.com/hyperium/hyper/pull/4222",
+      "language": "rust",
+      "domain": "http_engine",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "f1b0876495cb042d228e8db00740056152ac131c",
+      "fix_sha": "97fff93e53f9e6a993f2d6a25d50883b7b8752a7",
+      "file_path": "src/proto/h1/dispatch.rs",
+      "target_type": "Dispatcher",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "HTTP/1 client dispatch receiver not drained on connection shutdown"
+    },
+    {
+      "id": "hyper-4292",
+      "repo": "hyperium/hyper",
+      "pr": 4292,
+      "url": "https://github.com/hyperium/hyper/pull/4292",
+      "language": "rust",
+      "domain": "http_engine",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "55247767429fb29753f724b467869aa6203db532",
+      "fix_sha": "e70e536e58d392dc920d20e54af4f6a54ccc668d",
+      "file_path": "src/proto/h1/conn.rs",
+      "target_type": "State",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "HTTP/1 connection state failed to cancel OnUpgrade when response rejected"
+    },
+    {
+      "id": "libp2p-6714",
+      "repo": "libp2p/rust-libp2p",
+      "pr": 6714,
+      "url": "https://github.com/libp2p/rust-libp2p/pull/6714",
+      "language": "rust",
+      "domain": "p2p_gossip",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "7a9dac35d1110b90fcec24f38f0ba7b27b7c4ad4",
+      "fix_sha": "6e505f1cd98b827cf472871f77bbb0129c4e8557",
+      "file_path": "protocols/gossipsub/src/behaviour.rs",
+      "target_type": "Behaviour",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Gossipsub Behaviour leaked partial message state across peer lifecycle"
+    },
+    {
+      "id": "libp2p-6710",
+      "repo": "libp2p/rust-libp2p",
+      "pr": 6710,
+      "url": "https://github.com/libp2p/rust-libp2p/pull/6710",
+      "language": "rust",
+      "domain": "p2p_gossip",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "b68c4101dd6eae5443e1e54b48144372b38236ca",
+      "fix_sha": "4a0fe2f1fe45b3800222a0c087fede249625a952",
+      "file_path": "protocols/gossipsub/src/peer_score.rs",
+      "target_type": "PeerScore",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "PeerScore retained stale blank peer score state after peer disconnect"
+    },
+    {
+      "id": "temporal-rust-1538",
+      "repo": "temporalio/sdk-rust",
+      "pr": 1538,
+      "url": "https://github.com/temporalio/sdk-rust/pull/1538",
+      "language": "rust",
+      "domain": "distributed_workflow",
+      "bug_class": "atomic_barrier_deadlock",
+      "base_sha": "db635f0f21b0168a01f993e0f1b6c0f1983ec2bc",
+      "fix_sha": "97e55aae723ec19fc3435052054fce0f59516fe7",
+      "file_path": "crates/sdk-core/src/worker/activities.rs",
+      "target_type": "WorkerActivityTasks",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Worker shutdown raced in-flight activity completions in WorkerActivityTasks"
+    },
+    {
+      "id": "codex-64833",
+      "repo": "openai/codex",
+      "pr": 64833,
+      "url": "https://github.com/openai/codex/pull/64833",
+      "language": "rust",
+      "domain": "ai_agent_runtime",
+      "bug_class": "async_cancel_unsafe",
+      "base_sha": "6dab58d9f793687f9ec1425f0cc4362b9741ba6c",
+      "fix_sha": "51bcfc3768156c164cce901eb3b56c678dac806a",
+      "file_path": "codex-rs/core/src/unified_exec/process.rs",
+      "target_type": "UnifiedExecProcess",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ],
+      "summary": "UnifiedExecProcess leaked live process resources when startup future was canceled"
+    },
+    {
+      "id": "codex-63351",
+      "repo": "openai/codex",
+      "pr": 63351,
+      "url": "https://github.com/openai/codex/pull/63351",
+      "language": "rust",
+      "domain": "ai_agent_runtime",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "02390c8d8e39a9b72d12e04e83987d5eb6801310",
+      "fix_sha": "108730843ae4303ae79e9b6b936343f0b7c483bb",
+      "file_path": "codex-rs/app-server-remote-client/src/remote.rs",
+      "target_type": "RemoteAppServerClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "RemoteAppServerClient failed to abort background worker task when dropped"
+    },
+    {
+      "id": "mcp-ts-2547",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2547,
+      "url": "https://github.com/modelcontextprotocol/typescript-sdk/pull/2547",
+      "language": "typescript",
+      "domain": "mcp_protocol",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "bb5a718cbf90796bacbf62218b359196d210426b",
+      "fix_sha": "e3f3daa12cc2603919939b72136ce9d9e800b868",
+      "file_path": "src/server/webStandardStreamableHttp.ts",
+      "target_type": "WebStandardStreamableHTTPServerTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "SSE keep-alive timer & request-to-stream mapping leaked on transport close/error"
+    },
+    {
+      "id": "mcp-ts-2642",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2642,
+      "url": "https://github.com/modelcontextprotocol/typescript-sdk/pull/2642",
+      "language": "typescript",
+      "domain": "mcp_protocol",
+      "bug_class": "async_cancel_unsafe",
+      "base_sha": "7f7a94c22017e121a960e071bb50ec75e34450bd",
+      "fix_sha": "cfa09db614308eaf4fd575c89833da8878d4acb7",
+      "file_path": "packages/client/src/client/client.ts",
+      "target_type": "Client",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ],
+      "summary": "Client listen() rejections escaped as unhandledRejection during in-flight send"
+    },
+    {
+      "id": "mcp-ts-2494",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2494,
+      "url": "https://github.com/modelcontextprotocol/typescript-sdk/pull/2494",
+      "language": "typescript",
+      "domain": "mcp_protocol",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "c4248a935f245a86b2fb8b88b9c3d594e2bfea75",
+      "fix_sha": "6a054025e8cebaecead76fb51d92ba3974e8d091",
+      "file_path": "packages/server/src/server/stdio.ts",
+      "target_type": "StdioServerTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "StdioServerTransport did not close cleanly when stdin ended or closed"
+    },
+    {
+      "id": "temporal-ts-2543",
+      "repo": "temporalio/sdk-typescript",
+      "pr": 2543,
+      "url": "https://github.com/temporalio/sdk-typescript/pull/2543",
+      "language": "typescript",
+      "domain": "distributed_workflow",
+      "bug_class": "early_return_tear",
+      "base_sha": "8cfb3c1b50e983552251c7a2b552f9186b1d55f9",
+      "fix_sha": "9bfc9f5402d967d3d37c1681baf6010d3edbce3a",
+      "file_path": "packages/worker/src/worker.ts",
+      "target_type": "Worker",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ],
+      "summary": "Worker shutdown finalization masked original error during teardown"
+    },
+    {
+      "id": "redis-3691",
+      "repo": "redis/node-redis",
+      "pr": 3691,
+      "url": "https://github.com/redis/node-redis/pull/3691",
+      "language": "typescript",
+      "domain": "redis_client",
+      "bug_class": "implicit_fsm_race",
+      "base_sha": "61be5ca504085c8b76f00ad425131151768def05",
+      "fix_sha": "a7dad017be53e3850ca76b5b0512d305469dc7b6",
+      "file_path": "packages/client/lib/client/socket.ts",
+      "target_type": "RedisSocket",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "RedisSocket draining close() hung forever when socket dropped or errored"
+    },
+    {
+      "id": "redis-3524",
+      "repo": "redis/node-redis",
+      "pr": 3524,
+      "url": "https://github.com/redis/node-redis/pull/3524",
+      "language": "typescript",
+      "domain": "redis_client",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "b0f8898619bd6495c1df648de62caddfbf2668f2",
+      "fix_sha": "807538e11a43bc8a17c05a9e60bc0ad677ed6cb4",
+      "file_path": "packages/client/lib/client/index.ts",
+      "target_type": "RedisClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "RedisClient leaked credentials subscription on every reconnect"
+    },
+    {
+      "id": "playwright-44456",
+      "repo": "microsoft/playwright",
+      "pr": 44456,
+      "url": "https://github.com/microsoft/playwright/pull/44456",
+      "language": "typescript",
+      "domain": "browser_automation",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "c76dc5b75fa5164179c51fd05fc85aa5e0119215",
+      "fix_sha": "0c477728f26925a96443f7115b6c4014178d2e9a",
+      "file_path": "packages/playwright-core/src/server/har/harTracer.ts",
+      "target_type": "HarTracer",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "HarTracer leaked page lifecycle listeners on stop()"
+    },
+    {
+      "id": "playwright-44241",
+      "repo": "microsoft/playwright",
+      "pr": 44241,
+      "url": "https://github.com/microsoft/playwright/pull/44241",
+      "language": "typescript",
+      "domain": "browser_automation",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "6f17e38c87b4364ed154727ee5153ec43991a669",
+      "fix_sha": "b9cff8a68a090c27d29d856747265732468acff0",
+      "file_path": "packages/playwright-core/src/serverRegistry.ts",
+      "target_type": "ServerRegistry",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "ServerRegistry removed stale entries before closing active file watcher"
+    },
+    {
+      "id": "langchain-11744",
+      "repo": "langchain-ai/langchainjs",
+      "pr": 11744,
+      "url": "https://github.com/langchain-ai/langchainjs/pull/11744",
+      "language": "typescript",
+      "domain": "ai_agent_sdk",
+      "bug_class": "async_cancel_unsafe",
+      "base_sha": "ba4e7a276b11b57e1cfc21f4ab66289bdd2971f5",
+      "fix_sha": "347bc0b80fd8526af0efa147a1791c291af7497f",
+      "file_path": "libs/langchain-mcp-adapters/src/client.ts",
+      "target_type": "MultiServerMCPClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Cancelled MCP server discovery continued acquiring additional servers"
+    },
+    {
+      "id": "undici-6211",
+      "repo": "nodejs/undici",
+      "pr": 6211,
+      "url": "https://github.com/nodejs/undici/pull/6211",
+      "language": "typescript",
+      "domain": "http_client",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "7581dc44dec2f57f6a38538f21804f2928fd1eb3",
+      "fix_sha": "700fa4ff44c2b64bf634cf624eaa1347c32762d3",
+      "file_path": "lib/dispatcher/agent.js",
+      "target_type": "Agent",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Undici Agent failed to close unused pool after aborted request"
+    }
+  ]
+}

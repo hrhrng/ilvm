@@ -78,16 +78,28 @@ pub struct OuterEnumSummary {
 pub struct AstStateField {
     pub name: String,
     pub ty: String,
-    /// `"bool" | "atomic_bool" | "option" | "collection" | "timer" | "handle" | "once_lock"`
+    /// Stdlib/type category: `"bool" | "atomic_bool" | "option" | "collection" | "timer" | "handle" | "once_lock"`
     pub kind: String,
     pub populated_in: BTreeSet<String>,
     pub cleared_in: BTreeSet<String>,
     pub read_in: BTreeSet<String>,
+    /// Methods where this field (or a 1-hop local alias of it) participates in a control-flow branch guard.
+    pub guarded_in: BTreeSet<String>,
 }
 
 impl AstStateField {
     pub fn is_mutated(&self) -> bool {
         !self.populated_in.is_empty() || !self.cleared_in.is_empty()
+    }
+
+    /// Pure data-flow criterion for an active state-machine variable:
+    /// mutated AND (participates in a control-flow guard OR has a non-monotone populate+clear lifecycle).
+    /// Automatically excludes write-only telemetry/caches, teardown-only RAII handles, and static attributes
+    /// without relying on identifier-name blacklists.
+    pub fn is_active_state_var(&self) -> bool {
+        self.is_mutated()
+            && (!self.guarded_in.is_empty()
+                || (!self.populated_in.is_empty() && !self.cleared_in.is_empty()))
     }
 }
 
@@ -98,9 +110,15 @@ pub struct MethodFieldSummary {
     pub is_async: bool,
     pub is_constructor: bool,
     pub is_teardown: bool,
+    pub is_fluent_builder_step: bool,
     pub reads: BTreeSet<String>,
+    pub guards: BTreeSet<String>,
     pub populates: BTreeSet<String>,
     pub clears: BTreeSet<String>,
+    /// Fields released as a whole (`clear()`, `drain()`, `take()`, `abort()`, `= None/undefined/null/new Map()`).
+    pub whole_clears: BTreeSet<String>,
+    /// Direct intra-type helper calls (`self.helper()` / `this.helper()`) for 1-hop teardown propagation.
+    pub self_calls: BTreeSet<String>,
     pub await_points: usize,
     pub early_exits: usize,
 }
@@ -228,12 +246,13 @@ impl AstScanReport {
             ));
             for (fi, sf) in m.state_fields.iter().enumerate() {
                 out.push_str(&format!(
-                    "{{\"name\": \"{}\", \"type\": \"{}\", \"kind\": \"{}\", \"populated_in\": {}, \"cleared_in\": {}}}",
+                    "{{\"name\": \"{}\", \"type\": \"{}\", \"kind\": \"{}\", \"populated_in\": {}, \"cleared_in\": {}, \"guarded_in\": {}}}",
                     json_escape(&sf.name),
                     json_escape(&sf.ty),
                     json_escape(&sf.kind),
                     json_str_set(&sf.populated_in),
                     json_str_set(&sf.cleared_in),
+                    json_str_set(&sf.guarded_in),
                 ));
                 if fi + 1 < m.state_fields.len() {
                     out.push_str(", ");
@@ -242,13 +261,14 @@ impl AstScanReport {
             out.push_str("],\n      \"methods\": [");
             for (mi, meth) in m.methods.iter().enumerate() {
                 out.push_str(&format!(
-                    "{{\"name\": \"{}\", \"line\": {}, \"is_async\": {}, \"is_teardown\": {}, \"populates\": {}, \"clears\": {}, \"reads\": {}, \"await_points\": {}, \"early_exits\": {}}}",
+                    "{{\"name\": \"{}\", \"line\": {}, \"is_async\": {}, \"is_teardown\": {}, \"populates\": {}, \"clears\": {}, \"guards\": {}, \"reads\": {}, \"await_points\": {}, \"early_exits\": {}}}",
                     json_escape(&meth.method_name),
                     meth.line,
                     meth.is_async,
                     meth.is_teardown,
                     json_str_set(&meth.populates),
                     json_str_set(&meth.clears),
+                    json_str_set(&meth.guards),
                     json_str_set(&meth.reads),
                     meth.await_points,
                     meth.early_exits,
@@ -321,104 +341,4 @@ pub(crate) fn json_escape(s: &str) -> String {
         }
     }
     out
-}
-
-pub(crate) fn is_telemetry_or_cache_field(name: &str) -> bool {
-    let lower = name.trim_start_matches('_').to_ascii_lowercase();
-    lower.starts_with("last_")
-        || lower.starts_with("cached_")
-        || lower.starts_with("resolved_")
-        || lower.starts_with("metrics_")
-        || lower.starts_with("stats_")
-        || lower.starts_with("telemetry_")
-        || lower.ends_with("_telemetry")
-        || lower.ends_with("_metrics")
-        || lower.ends_with("_stats")
-        || lower.ends_with("_cache")
-}
-
-pub(crate) fn is_dto_or_config_name(name: &str) -> bool {
-    const IGNORE_PREFIXES: &[&str] = &["InMemory", "Mock", "Fake", "Stub", "Test"];
-    if IGNORE_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return true;
-    }
-    const IGNORE_SUFFIXES: &[&str] = &[
-        "Config",
-        "Cfg",
-        "Options",
-        "Opts",
-        "Args",
-        "Request",
-        "Response",
-        "Summary",
-        "Report",
-        "Metrics",
-        "Stats",
-        "Capabilities",
-        "Flags",
-        "Spec",
-        "Params",
-        "Header",
-        "Headers",
-        "Record",
-        "Row",
-        "Dto",
-        "Payload",
-        "Policy",
-        "Profile",
-        "Input",
-        "Output",
-        "Meta",
-        "Metadata",
-        "Snapshot",
-        "Manifest",
-        "View",
-        "Directives",
-        "Overrides",
-        "Requirements",
-        "Event",
-        "Ref",
-        "Settings",
-    ];
-    IGNORE_SUFFIXES.iter().any(|s| name.ends_with(s))
-}
-
-pub(crate) fn is_teardown_method_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "drop"
-            | "close"
-            | "cleanup"
-            | "clean_up"
-            | "shutdown"
-            | "abort"
-            | "dispose"
-            | "destroy"
-            | "terminate"
-            | "stop"
-            | "teardown"
-            | "tear_down"
-            | "reset"
-            | "cancel"
-            | "release"
-            | "abandon"
-    ) || lower.starts_with("cleanup_")
-        || lower.starts_with("close_")
-        || lower.starts_with("abort_")
-        || lower.starts_with("shutdown_")
-        || lower.starts_with("terminate_")
-        || lower.starts_with("abandon_")
-        || lower.starts_with("implicit_close")
-        || lower.ends_with("_cleanup")
-        || lower.ends_with("_teardown")
-}
-
-pub(crate) fn is_constructor_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "new" | "constructor" | "default" | "from" | "with_config" | "build"
-    ) || lower.starts_with("new_")
-        || lower.starts_with("with_")
 }

@@ -309,6 +309,12 @@ pub struct StreamSlot {
     closed: AtomicBool,
     window_notify: Notify,
 }
+impl StreamSlot {
+    pub fn consume(&self, n: u32) {
+        self.send_window.fetch_sub(n, Ordering::AcqRel);
+        self.recv_window.fetch_sub(n, Ordering::AcqRel);
+    }
+}
 
 pub struct EdgeProxyState {
     draining: AtomicBool,
@@ -460,4 +466,161 @@ pub struct PersistedNode {
         "delegated adapter enum CheckpointStatus (with as_fsm_status) must NOT fire: {:?}",
         core_rep.findings
     );
+}
+
+/// Alpha-Invariance Test (Anti-Wordlist Proof):
+/// Renaming ALL user types, fields, and methods to opaque tokens (`T1`, `f1`, `m1`, ...)
+/// MUST yield identical detection of IMPLICIT_FSM, ASYMMETRIC_CLEANUP, EARLY_RETURN_STATE_TEAR,
+/// ASYNC_AWAIT_CANCEL_UNSAFE, AND identical suppression of write-only telemetry & fluent builders!
+#[test]
+fn test_alpha_invariance_zero_wordlist_pure_dataflow() {
+    let obfuscated_rust = r#"
+use std::collections::HashMap;
+
+pub struct T1 {
+    f1: bool,
+    f2: Option<H>,
+    f3: HashMap<u64, H>,
+    f4_write_only: HashMap<u64, u32>,
+}
+
+impl T1 {
+    pub fn m1(&mut self, k: u64) -> Result<(), E> {
+        if self.f1 {
+            return Err(E);
+        }
+        self.f1 = true;
+        self.f3.insert(k, mk());
+        self.f4_write_only.insert(k, 1);
+        fallible()?;
+        Ok(())
+    }
+
+    pub async fn m2(&mut self, k: u64) {
+        self.f2 = Some(mk());
+        self.f3.insert(k, mk());
+        io_op().await;
+        self.f3.remove(&k);
+        let _ = self.f2.take();
+    }
+
+    // Pure whole-field contraction teardown (opaque name `m3`!)
+    // Releases `f2` via `.take()` and `f1` via `= false`, forgets tracked `f3`,
+    // and must NOT complain about write-only `f4_write_only`!
+    pub fn m3(&mut self) {
+        let _ = self.f2.take();
+        self.f1 = false;
+    }
+}
+
+// Fluent builder with opaque name `B1` — MUST produce 0 findings!
+pub struct B1 {
+    a: bool,
+    b: Option<H>,
+}
+impl B1 {
+    pub fn p1(mut self, v: bool) -> Self {
+        self.a = v;
+        self
+    }
+    pub fn p2(mut self, h: H) -> Self {
+        self.b = Some(h);
+        self
+    }
+}
+"#;
+
+    let obfuscated_ts = r#"
+export class C1 {
+    private x1: boolean = false;
+    private x2: Map<string, Obj> = new Map();
+    private x3: Map<string, Obj> = new Map();
+    private x4_write_only: Map<string, number> = new Map();
+
+    async k1(id: string): Promise<void> {
+        if (this.x1) {
+            return;
+        }
+        this.x1 = true;
+        this.x2.set(id, mk());
+        this.x3.set(id, mk());
+        this.x4_write_only.set(id, 42);
+        await remote();
+        this.x3.delete(id);
+        this.x1 = false;
+    }
+
+    // Opaque teardown method `k2`: whole-clears `x2`, forgets tracked `x3`, ignores write-only `x4_write_only`!
+    k2(): void {
+        this.x2.clear();
+        this.x1 = false;
+    }
+}
+
+// Opaque fluent builder `B2` — MUST produce 0 findings!
+export class B2 {
+    private a: boolean = false;
+    private b: Obj | undefined = undefined;
+    s1(v: boolean): this { this.a = v; return this; }
+    s2(o: Obj): this { this.b = o; return this; }
+}
+"#;
+
+    let rep = scan_sources([("obf.rs", obfuscated_rust), ("obf.ts", obfuscated_ts)]);
+
+    // Builders B1 & B2 suppressed purely by signature/return-this
+    assert!(
+        !rep.findings.iter().any(|f| f.type_name == "B1" || f.type_name == "B2"),
+        "opaque fluent builders B1/B2 must produce 0 findings: {:?}",
+        rep.findings
+    );
+
+    // Rust T1 caught across all 4 kinds, and f4_write_only never reported as leaked!
+    for expected in [
+        FindingKind::ImplicitFsm,
+        FindingKind::EarlyReturnStateTear,
+        FindingKind::AsyncAwaitCancelUnsafe,
+        FindingKind::AsymmetricCleanup,
+    ] {
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.type_name == "T1" && f.kind == expected),
+            "opaque Rust T1 must catch {expected:?}: {:?}",
+            rep.findings
+        );
+    }
+    let t1_asym = rep
+        .findings
+        .iter()
+        .find(|f| f.type_name == "T1" && f.kind == FindingKind::AsymmetricCleanup)
+        .unwrap();
+    assert!(t1_asym.fields.contains(&"f3".to_string()));
+    assert!(
+        !t1_asym.fields.contains(&"f4_write_only".to_string()),
+        "write-only field f4_write_only must be excluded purely by data-flow: {:?}",
+        t1_asym.fields
+    );
+
+    // TS C1 caught across ImplicitFsm, AsyncAwaitCancelUnsafe, AsymmetricCleanup (missing x3, ignoring x4_write_only)
+    for expected in [
+        FindingKind::ImplicitFsm,
+        FindingKind::AsyncAwaitCancelUnsafe,
+        FindingKind::AsymmetricCleanup,
+    ] {
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.type_name == "C1" && f.kind == expected),
+            "opaque TS C1 must catch {expected:?}: {:?}",
+            rep.findings
+        );
+    }
+    let c1_asym = rep
+        .findings
+        .iter()
+        .find(|f| f.type_name == "C1" && f.kind == FindingKind::AsymmetricCleanup)
+        .unwrap();
+    assert!(c1_asym.fields.contains(&"x3".to_string()));
+    assert!(!c1_asym.fields.contains(&"x4_write_only".to_string()));
 }
