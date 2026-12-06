@@ -45,3 +45,10 @@ python3 benchmarks/oss_eval/fetch_and_eval.py audit-repo /path/to/repo --name ow
 | `redis/node-redis` | TS | 788 | 0 | 86.7 ms | 9,087 files/s | 16 | 0.02/file |
 | `temporalio/sdk-typescript` | TS+Rust | 351 | 1 | 51.8 ms | 6,782 files/s | 12 | 0.03/file |
 | **Total** | **Rust + TS** | **2,482** | **1** | **0.65 s** | **3,842 files/s** | **169** | **0.068/file** |
+
+## 4. Detailed Audit & Comparison Reports
+
+- **[`BASELINE_COMPARISON.md`](BASELINE_COMPARISON.md)** — Apples-to-apples 25-PR comparison against `clippy::struct_excessive_bools` (8.0%), syntactic Semgrep patterns (8.0%), and `ilvm` L1 lexer ablation (12.0%) vs `ilvm v0.2.2` pure data-flow (80.0%), plus live `cargo clippy 0.1.100` timing on `hyperium/h2` (158× speedup).
+- **[`PRECISION_AUDIT.md`](PRECISION_AUDIT.md)** — Manual source-code precision audit across all 8 repositories: **79.2% (`19/24`)** stratified `IMPLICIT_FSM` precision and exhaustive 48-item CFG/Cleanup audit with FP root-cause taxonomy.
+- **[`ZERO_DAY_CANDIDATES.md`](ZERO_DAY_CANDIDATES.md)** — 5 confirmed live upstream bugs on `main` across 4 major repositories (`modelcontextprotocol/typescript-sdk` ×2, `libp2p/rust-libp2p`, `redis/node-redis`, `temporalio/sdk-typescript`).
+

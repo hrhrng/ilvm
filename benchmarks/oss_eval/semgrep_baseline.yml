@@ -1,0 +1,31 @@
+rules:
+  - id: rust-excessive-bools-attr
+    languages: [rust]
+    severity: WARNING
+    message: "Struct suppresses clippy::struct_excessive_bools (possible implicit FSM)"
+    pattern: |
+      #[allow(clippy::struct_excessive_bools)]
+      struct $NAME { ... }
+
+  - id: rust-future-poll-try
+    languages: [rust]
+    severity: WARNING
+    message: "Unguarded `?` inside Future::poll"
+    pattern: |
+      impl Future for $T {
+        ...
+        fn poll(...) -> ... {
+          ...
+          $X.$M(...)?
+          ...
+        }
+      }
+
+  - id: ts-setinterval-without-clear
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "setInterval armed in class method without matching clearInterval in same method"
+    patterns:
+      - pattern: setInterval(...)
+      - pattern-not-inside: |
+          try { ... } finally { clearInterval(...); }

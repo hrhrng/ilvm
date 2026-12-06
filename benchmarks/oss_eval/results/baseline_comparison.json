@@ -1,0 +1,437 @@
+{
+  "summary": {
+    "n": 25,
+    "n_rust": 15,
+    "n_ts": 10,
+    "clippy_struct_excessive_bools": {
+      "total": 2,
+      "pct": 8.0,
+      "rust": 2,
+      "rust_pct": 13.3,
+      "ts": 0,
+      "ts_pct": 0.0
+    },
+    "semgrep_syntactic_patterns": {
+      "total": 2,
+      "pct": 8.0,
+      "rust": 2,
+      "rust_pct": 13.3,
+      "ts": 0,
+      "ts_pct": 0.0
+    },
+    "ilvm_l1_lexer_ablation": {
+      "total": 3,
+      "pct": 12.0,
+      "rust": 3,
+      "rust_pct": 20.0,
+      "ts": 0,
+      "ts_pct": 0.0
+    },
+    "ilvm_v022_pure_dataflow": {
+      "total": 20,
+      "pct": 80.0,
+      "rust": 13,
+      "rust_pct": 86.7,
+      "ts": 7,
+      "ts_pct": 70.0
+    },
+    "avg_ilvm_ms": 3.47
+  },
+  "cases": [
+    {
+      "id": "quinn-2857",
+      "repo": "quinn-rs/quinn",
+      "pr": 2857,
+      "lang": "rust",
+      "target": "ConnectionDriver",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": true,
+      "semgrep_note": "HIT (Future::poll ?)",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "EARLY_RETURN_STATE_TEAR"
+      ]
+    },
+    {
+      "id": "quinn-2989",
+      "repo": "quinn-rs/quinn",
+      "pr": 2989,
+      "lang": "rust",
+      "target": "State",
+      "clippy_hit": false,
+      "clippy_note": "MISS (2 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": true,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "quinn-3023",
+      "repo": "quinn-rs/quinn",
+      "pr": 3023,
+      "lang": "rust",
+      "target": "Connection",
+      "clippy_hit": true,
+      "clippy_note": "HIT (10 plain bools)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "tokio-8556",
+      "repo": "tokio-rs/tokio",
+      "pr": 8556,
+      "lang": "rust",
+      "target": "TreeNode",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "tokio-8558",
+      "repo": "tokio-rs/tokio",
+      "pr": 8558,
+      "lang": "rust",
+      "target": "Shared",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "tokio-8529",
+      "repo": "tokio-rs/tokio",
+      "pr": 8529,
+      "lang": "rust",
+      "target": "Semaphore",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "h2-1002",
+      "repo": "hyperium/h2",
+      "pr": 1002,
+      "lang": "rust",
+      "target": "Recv",
+      "clippy_hit": false,
+      "clippy_note": "MISS (2 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "EARLY_RETURN_STATE_TEAR"
+      ]
+    },
+    {
+      "id": "hyper-4275",
+      "repo": "hyperium/hyper",
+      "pr": 4275,
+      "lang": "rust",
+      "target": "ClientTask",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": true,
+      "semgrep_note": "HIT (Future::poll ?)",
+      "l1_hit": false,
+      "ilvm_hit": false,
+      "ilvm_kinds": []
+    },
+    {
+      "id": "hyper-4222",
+      "repo": "hyperium/hyper",
+      "pr": 4222,
+      "lang": "rust",
+      "target": "Dispatcher",
+      "clippy_hit": false,
+      "clippy_note": "MISS (1 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "hyper-4292",
+      "repo": "hyperium/hyper",
+      "pr": 4292,
+      "lang": "rust",
+      "target": "State",
+      "clippy_hit": true,
+      "clippy_note": "HIT (9 plain bools)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": true,
+      "ilvm_hit": false,
+      "ilvm_kinds": []
+    },
+    {
+      "id": "libp2p-6714",
+      "repo": "libp2p/rust-libp2p",
+      "pr": 6714,
+      "lang": "rust",
+      "target": "Behaviour",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "libp2p-6710",
+      "repo": "libp2p/rust-libp2p",
+      "pr": 6710,
+      "lang": "rust",
+      "target": "PeerScore",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "temporal-rust-1538",
+      "repo": "temporalio/sdk-rust",
+      "pr": 1538,
+      "lang": "rust",
+      "target": "WorkerActivityTasks",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "codex-64833",
+      "repo": "openai/codex",
+      "pr": 64833,
+      "lang": "rust",
+      "target": "UnifiedExecProcess",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": true,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "codex-63351",
+      "repo": "openai/codex",
+      "pr": 63351,
+      "lang": "rust",
+      "target": "RemoteAppServerClient",
+      "clippy_hit": false,
+      "clippy_note": "MISS (0 plain bools < 4)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "ASYMMETRIC_CLEANUP"
+      ]
+    },
+    {
+      "id": "mcp-ts-2547",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2547,
+      "lang": "typescript",
+      "target": "WebStandardStreamableHTTPServerTransport",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "mcp-ts-2642",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2642,
+      "lang": "typescript",
+      "target": "Client",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "mcp-ts-2494",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2494,
+      "lang": "typescript",
+      "target": "StdioServerTransport",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "temporal-ts-2543",
+      "repo": "temporalio/sdk-typescript",
+      "pr": 2543,
+      "lang": "typescript",
+      "target": "Worker",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": false,
+      "ilvm_kinds": []
+    },
+    {
+      "id": "redis-3691",
+      "repo": "redis/node-redis",
+      "pr": 3691,
+      "lang": "typescript",
+      "target": "RedisSocket",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "redis-3524",
+      "repo": "redis/node-redis",
+      "pr": 3524,
+      "lang": "typescript",
+      "target": "RedisClient",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "playwright-44456",
+      "repo": "microsoft/playwright",
+      "pr": 44456,
+      "lang": "typescript",
+      "target": "HarTracer",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "playwright-44241",
+      "repo": "microsoft/playwright",
+      "pr": 44241,
+      "lang": "typescript",
+      "target": "ServerRegistry",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": true,
+      "ilvm_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "langchain-11744",
+      "repo": "langchain-ai/langchainjs",
+      "pr": 11744,
+      "lang": "typescript",
+      "target": "MultiServerMCPClient",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": false,
+      "ilvm_kinds": []
+    },
+    {
+      "id": "undici-6211",
+      "repo": "nodejs/undici",
+      "pr": 6211,
+      "lang": "typescript",
+      "target": "Agent",
+      "clippy_hit": false,
+      "clippy_note": "N/A (Rust-only)",
+      "semgrep_hit": false,
+      "semgrep_note": "MISS",
+      "l1_hit": false,
+      "ilvm_hit": false,
+      "ilvm_kinds": []
+    }
+  ]
+}
