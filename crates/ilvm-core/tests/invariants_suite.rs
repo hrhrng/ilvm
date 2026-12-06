@@ -5,9 +5,11 @@ use std::process::Command;
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::Target;
 use ilvm_core::emit::mermaid::emit_mermaid;
+use ilvm_core::fsm_scan::{check_rust_purity, scan_rust_files};
+use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::{
-    check_source, compile_source, diff_sources, emit_from_source, traces_from_source,
-    validate_trace_from_source,
+    check_source, compile_source, diff_sources, emit_from_source, trace_coverage_from_source,
+    traces_from_source, validate_trace_from_source,
 };
 
 fn example_src(name: &str) -> String {
@@ -527,4 +529,264 @@ fn test_zero_intrusion_trace_check_valid_and_catches_skipped_fence_and_drift() {
         .failure
         .expect("monotonic fence regression MUST fail trace-check");
     assert_eq!(mono_fail.code, "E_TRACE_MONOTONIC");
+}
+
+#[test]
+fn test_ledger_check_dogfood_and_negatives() {
+    // 1. Positive dogfood: ILVM's own spec/invariants.md passes structural & path checks
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let own_ledger = fs::read_to_string(repo_root.join("spec/invariants.md"))
+        .expect("spec/invariants.md must exist");
+    let cfg = LedgerCheckConfig {
+        required_prefixes: vec!["INV-ILVM".to_string()],
+        require_negative_case: true,
+    };
+    let rep = check_ledger_markdown(&own_ledger, &cfg);
+    assert!(
+        rep.is_ok(),
+        "own spec/invariants.md must pass ledger-check: {:?}",
+        rep.errors
+    );
+    assert!(rep.entries.len() >= 12);
+    let missing = verify_ledger_paths(&rep, |rel| repo_root.join(rel).exists());
+    assert!(
+        missing.is_empty(),
+        "own spec/invariants.md must have zero broken file refs: {missing:?}"
+    );
+
+    // 2. Anti-vacuity: sibling-dir path resolution (like `bugs/Foo_Buggy.cfg` beside `formal/tla/Foo.tla`)
+    let mabox_style = r#"
+| ID | Statement | Owner | Spec | Negative Anti-Vacuity Case |
+| :--- | :--- | :--- | :--- | :--- |
+| **INV-S1** | Fencing holds | `crates/core/fsm.rs` | `formal/tla/Fence.tla` | `bugs/Fence_Buggy.cfg` |
+"#;
+    let mrep = check_ledger_markdown(
+        mabox_style,
+        &LedgerCheckConfig {
+            required_prefixes: vec!["INV-S".to_string()],
+            require_negative_case: true,
+        },
+    );
+    assert!(mrep.is_ok(), "valid ledger must parse: {:?}", mrep.errors);
+    let resolved = verify_ledger_paths(&mrep, |p| {
+        matches!(
+            p,
+            "crates/core/fsm.rs" | "formal/tla/Fence.tla" | "formal/tla/bugs/Fence_Buggy.cfg"
+        )
+    });
+    assert!(resolved.is_empty(), "sibling bugs/ path must resolve cleanly");
+
+    // 3. Anti-vacuity: duplicate ID, missing prefix, TBD negative case, and broken path MUST fail
+    let bad_ledger = r#"
+| ID | Statement | Owner | Negative Anti-Vacuity Case |
+| :--- | :--- | :--- | :--- |
+| **INV-S1** | Fence | `crates/missing/nonexistent.rs` | TBD |
+| **INV-S1** | Dup | `crates/core/fsm.rs` | `neg_case` |
+"#;
+    let bad_rep = check_ledger_markdown(
+        bad_ledger,
+        &LedgerCheckConfig {
+            required_prefixes: vec!["INV-S".to_string(), "INV-SEC".to_string()],
+            require_negative_case: true,
+        },
+    );
+    let codes: Vec<&str> = bad_rep.errors.iter().map(|e| e.code.as_str()).collect();
+    assert!(codes.contains(&"E_LEDGER_DUP_ID"), "got {codes:?}");
+    assert!(
+        codes.contains(&"E_LEDGER_MISSING_ANTI_VACUITY"),
+        "got {codes:?}"
+    );
+    assert!(codes.contains(&"E_LEDGER_MISSING_PREFIX"), "got {codes:?}");
+
+    let broken = verify_ledger_paths(&bad_rep, |_| false);
+    assert!(
+        broken.iter().any(|d| d.code == "E_LEDGER_BROKEN_PATH"),
+        "missing path must be caught: {broken:?}"
+    );
+}
+
+#[test]
+fn test_fsm_scan_purity_and_implicit_flag_radar() {
+    // 1. Positive dogfood: every Rust file in `crates/ilvm-core/src` MUST pass Sans-I/O purity!
+    let core_src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![core_src_dir.clone()];
+    let mut loaded: Vec<(String, String)> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read src dir") {
+            let p = entry.expect("dir entry").path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = p
+                    .strip_prefix(&core_src_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                loaded.push((rel, fs::read_to_string(&p).expect("read rs")));
+            }
+        }
+    }
+    let dogfood = scan_rust_files(
+        loaded.iter().map(|(p, s)| (p.as_str(), s.as_str(), true)),
+        true,
+    );
+    assert!(
+        dogfood.purity_violations.is_empty(),
+        "INV-ILVM-1 & INV-ILVM-11: ilvm-core itself must stay 100% pure: {:?}",
+        dogfood.purity_violations
+    );
+
+    // 2. Positive: comments, raw strings, and `#[cfg(test)]` containing impure tokens MUST NOT false-positive
+    let clean_core = r####"
+#![forbid(unsafe_code)]
+// SystemTime, HashMap, Mutex, tokio::, unsafe in comments must be ignored!
+/* nested /* Instant std::fs */ block comment */
+pub enum SandboxPhase {
+    Running,
+    Migrating,
+}
+pub fn doc_snippet() -> &'static str {
+    r#"HashMap::new(); unsafe { std::fs::read("x"); } tokio::spawn()"#
+}
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    fn ok_in_tests() {
+        let _ = std::time::SystemTime::now();
+        let _m: HashMap<u8, u8> = HashMap::new();
+    }
+}
+"####;
+    assert!(
+        check_rust_purity("core/sandbox.rs", clean_core).is_empty(),
+        "clean core file with comments/raw strings/tests must produce zero purity violations"
+    );
+
+    // 3. Anti-vacuity: real impure constructs inside core + implicit multi-flag struct in shell MUST be caught!
+    let impure_core = r#"
+use std::collections::HashMap;
+pub async fn bad_step() {
+    let _now = std::time::SystemTime::now();
+    let _ = std::fs::read_to_string("a").await;
+}
+"#;
+    let shell_suspect = r#"
+pub enum WorkerLeasePhase { Idle, Leased, Expired }
+pub struct MigrationController {
+    pub is_migrating: bool,
+    pub is_fenced: bool,
+    pub draining: AtomicBool,
+}
+pub struct MigrationConfig {
+    pub is_enabled: bool,
+    pub has_tls: bool,
+}
+"#;
+    let rep = scan_rust_files(
+        [
+            ("crates/core/fsm/bad.rs", impure_core, true),
+            ("crates/node/controller.rs", shell_suspect, false),
+        ],
+        true,
+    );
+    assert!(
+        rep.purity_violations.iter().any(|v| v.token == "HashMap"),
+        "must catch HashMap: {:?}",
+        rep.purity_violations
+    );
+    assert!(
+        rep.purity_violations.iter().any(|v| v.token == "async fn"),
+        "must catch async fn: {:?}",
+        rep.purity_violations
+    );
+    assert!(
+        rep.purity_violations
+            .iter()
+            .any(|v| v.token == "SystemTime"),
+        "must catch SystemTime: {:?}",
+        rep.purity_violations
+    );
+    assert!(
+        rep.purity_violations.iter().any(|v| v.token == "std::fs"),
+        "must catch std::fs: {:?}",
+        rep.purity_violations
+    );
+    assert!(
+        rep.purity_violations.iter().any(|v| v.token == ".await"),
+        "must catch .await: {:?}",
+        rep.purity_violations
+    );
+    assert_eq!(rep.explicit_enums.len(), 1);
+    assert_eq!(rep.explicit_enums[0].name, "WorkerLeasePhase");
+    assert_eq!(rep.shell_suspect_count(), 1);
+    assert_eq!(rep.implicit_suspects[0].struct_name, "MigrationController");
+    assert_eq!(rep.implicit_suspects[0].flag_fields.len(), 3);
+}
+
+#[test]
+fn test_trace_coverage_happy_vs_fault_and_cancel_paths() {
+    let spec = example_src("sandbox_migrate_v1.ilvm");
+    let happy_log = example_src("runtime_trace_valid.jsonl");
+    let fault_log = example_src("runtime_trace_ambiguous_abort.jsonl");
+    let bad_log = example_src("runtime_trace_skipped_fence.jsonl");
+
+    // 1. Happy-path-only trace hits 100% checkpoints, but low fault/outcome coverage (exposes vacuity!)
+    let (_, happy_cov) = trace_coverage_from_source(
+        &spec,
+        &[("happy.jsonl", &happy_log)],
+        &CheckConfig::default(),
+    )
+    .expect("happy coverage computes");
+    assert!(happy_cov.is_valid());
+    assert_eq!(happy_cov.checkpoint_coverage_pct(), 100);
+    assert!(
+        happy_cov.outcome_coverage_pct() < 40,
+        "happy-only log must NOT pretend to have high fault coverage: {}%",
+        happy_cov.outcome_coverage_pct()
+    );
+    assert!(
+        happy_cov
+            .missing_outcomes
+            .contains(&("start_target".to_string(), "Ambiguous(applied=true)".to_string()))
+    );
+
+    // 2. Adding the cancel + ambiguous trace strictly increases outcome coverage!
+    let (_, combined_cov) = trace_coverage_from_source(
+        &spec,
+        &[("happy.jsonl", &happy_log), ("fault.jsonl", &fault_log)],
+        &CheckConfig::default(),
+    )
+    .expect("combined coverage computes");
+    assert!(combined_cov.is_valid());
+    assert!(
+        combined_cov.covered_outcomes.len() > happy_cov.covered_outcomes.len(),
+        "fault+cancel log must cover strictly more outcomes"
+    );
+    assert!(
+        combined_cov
+            .covered_outcomes
+            .contains(&("fence_old".to_string(), "Cancel(applied=true)".to_string())),
+        "effect_cancel(applied=true) must be tracked in covered_outcomes: {:?}",
+        combined_cov.covered_outcomes
+    );
+    assert!(
+        combined_cov
+            .covered_outcomes
+            .contains(&("start_target".to_string(), "Ambiguous(applied=true)".to_string())),
+        "effect_ambiguous(applied=true) must be tracked in covered_outcomes"
+    );
+
+    // 3. Anti-vacuity: invalid trace in batch fails coverage gate!
+    let (_, bad_cov) = trace_coverage_from_source(
+        &spec,
+        &[("happy.jsonl", &happy_log), ("bad.jsonl", &bad_log)],
+        &CheckConfig::default(),
+    )
+    .expect("bad coverage returns report");
+    assert!(
+        !bad_cov.is_valid(),
+        "INV-ILVM-12: invalid trace in batch MUST fail trace-coverage"
+    );
+    assert_eq!(bad_cov.invalid_traces.len(), 1);
+    assert_eq!(bad_cov.invalid_traces[0].0, "bad.jsonl");
 }

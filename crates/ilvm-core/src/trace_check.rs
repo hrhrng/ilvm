@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{Diagnostic, TypeExpr};
 use crate::checker::{
-    ActiveFrame, MachineState, Value, build_initial_state, check_all_invariants, eval_expr,
+    ActiveFrame, CheckConfig, MachineState, Value, build_initial_state, check_all_invariants,
+    check_module, eval_expr,
 };
 use crate::ir::{IrAction, IrModule};
 
@@ -10,6 +11,7 @@ use crate::ir::{IrAction, IrModule};
 pub struct TraceCheckReport {
     pub lines_checked: usize,
     pub checkpoints_observed: Vec<String>,
+    pub outcomes_observed: BTreeSet<(String, String)>,
     pub final_state_summary: String,
     pub failure: Option<Diagnostic>,
 }
@@ -20,6 +22,117 @@ impl TraceCheckReport {
     }
 }
 
+/// Coverage report comparing one or more validated runtime JSONL logs against the spec's
+/// BFS-reachable checkpoints and `(checkpoint, outcome)` fault branches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceCoverageReport {
+    pub total_traces: usize,
+    pub total_events: usize,
+    pub reachable_checkpoints: BTreeSet<String>,
+    pub covered_checkpoints: BTreeSet<String>,
+    pub missing_checkpoints: Vec<String>,
+    pub reachable_outcomes: BTreeSet<(String, String)>,
+    pub covered_outcomes: BTreeSet<(String, String)>,
+    pub missing_outcomes: Vec<(String, String)>,
+    pub invalid_traces: Vec<(String, Diagnostic)>,
+}
+
+impl TraceCoverageReport {
+    pub fn is_valid(&self) -> bool {
+        self.invalid_traces.is_empty()
+    }
+
+    pub fn checkpoint_coverage_pct(&self) -> usize {
+        if self.reachable_checkpoints.is_empty() {
+            100
+        } else {
+            (self.covered_checkpoints.len() * 100) / self.reachable_checkpoints.len()
+        }
+    }
+
+    pub fn outcome_coverage_pct(&self) -> usize {
+        if self.reachable_outcomes.is_empty() {
+            100
+        } else {
+            (self.covered_outcomes.len() * 100) / self.reachable_outcomes.len()
+        }
+    }
+}
+
+/// Validate a batch of runtime JSONL traces against `ir` and measure checkpoint & fault-branch
+/// coverage against the BFS-reachable universe of `ir`.
+pub fn compute_trace_coverage(
+    ir: &IrModule,
+    traces: &[(&str, &str)],
+    cfg: &CheckConfig,
+) -> Result<TraceCoverageReport, Diagnostic> {
+    let model = check_module(ir, cfg)?;
+    if let Some(cex) = model.violation {
+        return Err(Diagnostic::new(
+            None,
+            "E_COV_BROKEN_SPEC",
+            format!(
+                "cannot measure trace coverage against a spec that fails invariant [{}]: {}",
+                cex.invariant_id, cex.business_description
+            ),
+        ));
+    }
+
+    let mut total_events = 0usize;
+    let mut observed_cps: BTreeSet<String> = BTreeSet::new();
+    let mut observed_outcomes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut invalid_traces = Vec::new();
+
+    for &(label, jsonl) in traces {
+        let rep = validate_jsonl_trace(ir, jsonl)?;
+        total_events += rep.lines_checked;
+        if let Some(err) = rep.failure {
+            invalid_traces.push((label.to_string(), err));
+            continue;
+        }
+        for cp in rep.checkpoints_observed {
+            observed_cps.insert(cp);
+        }
+        for out in rep.outcomes_observed {
+            observed_outcomes.insert(out);
+        }
+    }
+
+    let covered_checkpoints: BTreeSet<String> = model
+        .reachable_checkpoints
+        .intersection(&observed_cps)
+        .cloned()
+        .collect();
+    let missing_checkpoints: Vec<String> = model
+        .reachable_checkpoints
+        .difference(&covered_checkpoints)
+        .cloned()
+        .collect();
+
+    let covered_outcomes: BTreeSet<(String, String)> = model
+        .reachable_outcomes
+        .intersection(&observed_outcomes)
+        .cloned()
+        .collect();
+    let missing_outcomes: Vec<(String, String)> = model
+        .reachable_outcomes
+        .difference(&covered_outcomes)
+        .cloned()
+        .collect();
+
+    Ok(TraceCoverageReport {
+        total_traces: traces.len(),
+        total_events,
+        reachable_checkpoints: model.reachable_checkpoints,
+        covered_checkpoints,
+        missing_checkpoints,
+        reachable_outcomes: model.reachable_outcomes,
+        covered_outcomes,
+        missing_outcomes,
+        invalid_traces,
+    })
+}
+
 /// Validate an actual runtime JSONL execution log against an `.ilvm` specification.
 /// Zero-intrusion CI gate: verifies call preconditions, exact checkpoint/effect ordering,
 /// optional state projection alignment, CALM monotonicity, and every declared invariant.
@@ -27,11 +140,13 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
     let mut state = build_initial_state(ir)?;
     let mut lines_checked = 0usize;
     let mut checkpoints_observed = Vec::new();
+    let mut outcomes_observed = BTreeSet::new();
 
     if let Some((inv_id, desc)) = check_all_invariants(ir, &state)? {
         return Ok(TraceCheckReport {
             lines_checked: 0,
             checkpoints_observed,
+            outcomes_observed,
             final_state_summary: state.format_summary(),
             failure: Some(Diagnostic::new(
                 None,
@@ -60,6 +175,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                 return Ok(TraceCheckReport {
                     lines_checked,
                     checkpoints_observed,
+                    outcomes_observed,
                     final_state_summary: state.format_summary(),
                     failure: Some(Diagnostic::new(
                         None,
@@ -76,6 +192,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                 return Ok(TraceCheckReport {
                     lines_checked,
                     checkpoints_observed,
+                    outcomes_observed,
                     final_state_summary: state.format_summary(),
                     failure: Some(Diagnostic::new(
                         None,
@@ -95,6 +212,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_BUSY",
                         format!(
@@ -107,6 +225,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_SCHEMA",
                         format!("line {line_no}: 'start' event requires string field 'flow'"),
@@ -116,6 +235,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_UNKNOWN_FLOW",
                         format!("line {line_no}: unknown flow '{flow_name}'"),
@@ -131,6 +251,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                         return Ok(fail_report(
                             lines_checked,
                             checkpoints_observed,
+                            outcomes_observed,
                             &state,
                             "E_TRACE_MISSING_ARG",
                             format!(
@@ -145,6 +266,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                             return Ok(fail_report(
                                 lines_checked,
                                 checkpoints_observed,
+                                outcomes_observed,
                                 &state,
                                 "E_TRACE_ARG_TYPE",
                                 format!("line {line_no}: arg '{}': {msg}", p.name),
@@ -159,6 +281,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                         return Ok(fail_report(
                             lines_checked,
                             checkpoints_observed,
+                            outcomes_observed,
                             &state,
                             "E_TRACE_PRECOND",
                             format!(
@@ -175,11 +298,12 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     checkpoints_observed.push(frame.checkpoint.clone());
                 }
             }
-            "effect_ok" | "effect_rejected" | "effect_ambiguous" => {
+            "effect_ok" | "effect_rejected" | "effect_ambiguous" | "effect_cancel" => {
                 let Some(frame) = state.active_frame.take() else {
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_NO_CHECKPOINT",
                         format!(
@@ -191,6 +315,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_SCHEMA",
                         format!("line {line_no}: '{kind}' requires string field 'effect'"),
@@ -200,6 +325,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_EFFECT_MISMATCH",
                         format!(
@@ -212,10 +338,12 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     Diagnostic::new(None, "E_TRACE_INTERNAL", "missing checkpoint")
                 })?;
                 let eff = &ir.effects[&frame.pending_effect];
-                let mut locals = frame.locals;
+                let cp_label = frame.checkpoint.clone();
+                let mut locals = frame.locals.clone();
 
                 match kind {
                     "effect_ok" => {
+                        outcomes_observed.insert((cp_label, "Ok".to_string()));
                         apply_effect_model(ir, eff, &frame.pending_args, &mut state.fields)?;
                         if let Some((bname, bty)) = &cp.bind {
                             let val = match obj.get("value") {
@@ -225,6 +353,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                                         return Ok(fail_report(
                                             lines_checked,
                                             checkpoints_observed,
+                                            outcomes_observed,
                                             &state,
                                             "E_TRACE_VALUE_TYPE",
                                             format!("line {line_no}: 'value': {msg}"),
@@ -236,6 +365,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                                     return Ok(fail_report(
                                         lines_checked,
                                         checkpoints_observed,
+                                        outcomes_observed,
                                         &state,
                                         "E_TRACE_MISSING_VALUE",
                                         format!(
@@ -256,6 +386,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                         )?;
                     }
                     "effect_rejected" => {
+                        outcomes_observed.insert((cp_label, "Rejected".to_string()));
                         state.active_frame = exec_trace_actions(
                             ir,
                             &frame.flow,
@@ -266,6 +397,14 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     }
                     "effect_ambiguous" => {
                         let applied = matches!(obj.get("applied"), Some(JsonVal::Bool(true)));
+                        outcomes_observed.insert((
+                            cp_label,
+                            if applied {
+                                "Ambiguous(applied=true)".to_string()
+                            } else {
+                                "Ambiguous(applied=false)".to_string()
+                            },
+                        ));
                         if applied {
                             apply_effect_model(ir, eff, &frame.pending_args, &mut state.fields)?;
                         }
@@ -277,9 +416,27 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                             &mut locals,
                         )?;
                     }
+                    "effect_cancel" => {
+                        let applied = matches!(obj.get("applied"), Some(JsonVal::Bool(true)));
+                        outcomes_observed.insert((
+                            cp_label,
+                            if applied {
+                                "Cancel(applied=true)".to_string()
+                            } else {
+                                "Cancel(applied=false)".to_string()
+                            },
+                        ));
+                        if applied {
+                            apply_effect_model(ir, eff, &frame.pending_args, &mut state.fields)?;
+                        }
+                        // Frame stays parked in the durable outbox after async cancellation / crash
+                        state.active_frame = Some(frame);
+                    }
                     _ => unreachable!(),
                 }
-                if let Some(next_f) = &state.active_frame {
+                if kind != "effect_cancel"
+                    && let Some(next_f) = &state.active_frame
+                {
                     checkpoints_observed.push(next_f.checkpoint.clone());
                 }
             }
@@ -287,10 +444,11 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                 return Ok(fail_report(
                     lines_checked,
                     checkpoints_observed,
+                    outcomes_observed,
                     &state,
                     "E_TRACE_UNKNOWN_KIND",
                     format!(
-                        "line {line_no}: unknown event kind '{other}' (expected start, effect_ok, effect_rejected, effect_ambiguous)"
+                        "line {line_no}: unknown event kind '{other}' (expected start, effect_ok, effect_rejected, effect_ambiguous, effect_cancel)"
                     ),
                 ));
             }
@@ -306,6 +464,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                 return Ok(fail_report(
                     lines_checked,
                     checkpoints_observed,
+                    outcomes_observed,
                     &state,
                     "E_TRACE_MONOTONIC",
                     format!(
@@ -321,6 +480,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
             return Ok(fail_report(
                 lines_checked,
                 checkpoints_observed,
+                outcomes_observed,
                 &state,
                 "E_TRACE_INVARIANT",
                 format!(
@@ -337,6 +497,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_UNKNOWN_FIELD",
                         format!("line {line_no}: expect_state references unknown field '{fname}'"),
@@ -348,6 +509,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                         return Ok(fail_report(
                             lines_checked,
                             checkpoints_observed,
+                            outcomes_observed,
                             &state,
                             "E_TRACE_FIELD_TYPE",
                             format!("line {line_no}: expect_state.{fname}: {msg}"),
@@ -360,6 +522,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
+                        outcomes_observed,
                         &state,
                         "E_TRACE_STATE_DRIFT",
                         format!(
@@ -374,6 +537,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
     Ok(TraceCheckReport {
         lines_checked,
         checkpoints_observed,
+        outcomes_observed,
         final_state_summary: state.format_summary(),
         failure: None,
     })
@@ -382,6 +546,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
 fn fail_report(
     lines_checked: usize,
     checkpoints_observed: Vec<String>,
+    outcomes_observed: BTreeSet<(String, String)>,
     state: &MachineState,
     code: &str,
     msg: String,
@@ -389,6 +554,7 @@ fn fail_report(
     TraceCheckReport {
         lines_checked,
         checkpoints_observed,
+        outcomes_observed,
         final_state_summary: state.format_summary(),
         failure: Some(Diagnostic::new(None, code, msg)),
     }

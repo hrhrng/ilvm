@@ -6,8 +6,11 @@ use std::process::ExitCode;
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::{Target, emit_target};
+use ilvm_core::fsm_scan::scan_rust_files;
+use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::{
-    check_source, compile_source, diff_sources, traces_from_source, validate_trace_from_source,
+    check_source, compile_source, diff_sources, trace_coverage_from_source, traces_from_source,
+    validate_trace_from_source,
 };
 
 fn main() -> ExitCode {
@@ -24,6 +27,9 @@ fn main() -> ExitCode {
         "graph" => cmd_graph(&args[1..]),
         "traces" => cmd_traces(&args[1..]),
         "trace-check" => cmd_trace_check(&args[1..]),
+        "trace-coverage" => cmd_trace_coverage(&args[1..]),
+        "ledger-check" => cmd_ledger_check(&args[1..]),
+        "fsm-scan" => cmd_fsm_scan(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'\n");
@@ -37,14 +43,19 @@ fn print_usage() {
     eprintln!(
         "ILVM — Intent-Level Virtual Machine (v0.1.0)\n\
          \n\
-         USAGE:\n\
-           ilvm check   <file.ilvm> [--max-states N]\n\
-           ilvm diff    <v1.ilvm> <v2.ilvm>\n\
-           ilvm inspect <file.ilvm>\n\
-           ilvm graph       <file.ilvm> [--out <file.mmd>]\n\
-           ilvm traces      <file.ilvm> [--out <file.json>]\n\
-           ilvm trace-check <spec.ilvm> <actual.jsonl>\n\
-           ilvm build       <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
+         ZERO-INTRUSION FVDD SMALL TOOLS (run on any repo today):\n\
+           ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
+           ilvm fsm-scan       <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N]\n\
+           ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
+           ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
+         \n\
+         MODEL CHECKING, UPGRADE LENSES & PROGRESSIVE CODEGEN:\n\
+           ilvm check          <file.ilvm> [--max-states N]\n\
+           ilvm diff           <v1.ilvm> <v2.ilvm>\n\
+           ilvm inspect        <file.ilvm>\n\
+           ilvm graph          <file.ilvm> [--out <file.mmd>]\n\
+           ilvm traces         <file.ilvm> [--out <file.json>]\n\
+           ilvm build          <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
     );
 }
 
@@ -439,6 +450,411 @@ fn cmd_traces(args: &[String]) -> ExitCode {
                 print!("{json}");
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_trace_coverage(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!(
+            "usage: ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]"
+        );
+        return ExitCode::FAILURE;
+    }
+    let spec_path = &args[0];
+    let mut trace_paths: Vec<String> = Vec::new();
+    let mut min_cp_pct: usize = 0;
+    let mut min_out_pct: usize = 0;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--min-checkpoint-pct" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    min_cp_pct = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --min-checkpoint-pct requires an integer 0..=100");
+                return ExitCode::FAILURE;
+            }
+            "--min-outcome-pct" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    min_out_pct = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --min-outcome-pct requires an integer 0..=100");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                trace_paths.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if trace_paths.is_empty() {
+        eprintln!("error: provide at least one runtime JSONL trace file");
+        return ExitCode::FAILURE;
+    }
+
+    let Ok(spec_src) = read_src(spec_path) else {
+        return ExitCode::FAILURE;
+    };
+    let mut loaded: Vec<(String, String)> = Vec::new();
+    for p in &trace_paths {
+        let Ok(content) = read_src(p) else {
+            return ExitCode::FAILURE;
+        };
+        loaded.push((p.clone(), content));
+    }
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match trace_coverage_from_source(&spec_src, &refs, &CheckConfig::default()) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok((ir, rep)) => {
+            if !rep.is_valid() {
+                eprintln!(
+                    "FAIL trace-coverage `{}` v{}: {} invalid trace(s):",
+                    ir.name,
+                    ir.version,
+                    rep.invalid_traces.len()
+                );
+                for (label, err) in &rep.invalid_traces {
+                    eprintln!("  [{label}] {err}");
+                }
+                return ExitCode::FAILURE;
+            }
+
+            let cp_pct = rep.checkpoint_coverage_pct();
+            let out_pct = rep.outcome_coverage_pct();
+            println!(
+                "trace-coverage `{}` v{}: {} trace(s), {} events",
+                ir.name, ir.version, rep.total_traces, rep.total_events
+            );
+            println!(
+                "  checkpoints: {}/{} ({cp_pct}%)",
+                rep.covered_checkpoints.len(),
+                rep.reachable_checkpoints.len()
+            );
+            println!(
+                "  outcomes:    {}/{} ({out_pct}%)",
+                rep.covered_outcomes.len(),
+                rep.reachable_outcomes.len()
+            );
+            if !rep.missing_checkpoints.is_empty() {
+                println!(
+                    "  uncovered checkpoints: @{}",
+                    rep.missing_checkpoints.join(", @")
+                );
+            }
+            if !rep.missing_outcomes.is_empty() {
+                println!("  uncovered fault/outcome branches:");
+                for (cp, out) in &rep.missing_outcomes {
+                    println!("    - @{cp} -> {out}");
+                }
+            }
+
+            if cp_pct < min_cp_pct {
+                eprintln!(
+                    "FAIL: checkpoint coverage {cp_pct}% is below --min-checkpoint-pct {min_cp_pct}%"
+                );
+                return ExitCode::FAILURE;
+            }
+            if out_pct < min_out_pct {
+                eprintln!(
+                    "FAIL: outcome coverage {out_pct}% is below --min-outcome-pct {min_out_pct}%"
+                );
+                return ExitCode::FAILURE;
+            }
+            println!("OK trace-coverage gate passed.");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_ledger_check(args: &[String]) -> ExitCode {
+    let Some(ledger_path) = args.first() else {
+        eprintln!(
+            "usage: ilvm ledger-check <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut root_dir = PathBuf::from(".");
+    let mut cfg = LedgerCheckConfig::default();
+    let mut check_paths = true;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                if let Some(p) = args.get(i + 1) {
+                    root_dir = PathBuf::from(p);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --root requires a directory path");
+                return ExitCode::FAILURE;
+            }
+            "--require-prefix" => {
+                if let Some(list) = args.get(i + 1) {
+                    for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        cfg.required_prefixes.push(item.to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --require-prefix requires a comma-separated list");
+                return ExitCode::FAILURE;
+            }
+            "--no-path-check" => {
+                check_paths = false;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Ok(markdown) = read_src(ledger_path) else {
+        return ExitCode::FAILURE;
+    };
+    let report = check_ledger_markdown(&markdown, &cfg);
+    let mut all_errors = report.errors.clone();
+    if check_paths {
+        let missing = verify_ledger_paths(&report, |rel| root_dir.join(rel).exists());
+        all_errors.extend(missing);
+    }
+
+    if !all_errors.is_empty() {
+        eprintln!(
+            "FAIL ledger-check `{ledger_path}` ({} error(s)):",
+            all_errors.len()
+        );
+        for err in &all_errors {
+            eprintln!("  {err}");
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let breakdown: Vec<String> = report
+        .prefix_counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    println!(
+        "OK ledger-check `{ledger_path}`: {} invariant(s) [{}], {} file path reference(s) verified{}.",
+        report.entries.len(),
+        breakdown.join(", "),
+        report.path_refs.len(),
+        if check_paths {
+            format!(" under {}", root_dir.display())
+        } else {
+            " (path check skipped)".to_string()
+        }
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_fsm_scan(args: &[String]) -> ExitCode {
+    let Some(target_dir_str) = args.first() else {
+        eprintln!(
+            "usage: ilvm fsm-scan <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let target_dir = PathBuf::from(target_dir_str);
+    let mut core_dir: Option<PathBuf> = None;
+    let mut purity_check = false;
+    let mut max_suspects: usize = 25;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--core" => {
+                if let Some(p) = args.get(i + 1) {
+                    core_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --core requires a directory path");
+                return ExitCode::FAILURE;
+            }
+            "--purity-check" => {
+                purity_check = true;
+                i += 1;
+            }
+            "--max-suspects" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    max_suspects = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-suspects requires an integer");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // If `--purity-check` is passed without `--core`, treat `<dir>` itself as the pure core.
+    if purity_check && core_dir.is_none() {
+        core_dir = Some(target_dir.clone());
+    }
+
+    let Ok(target_canon) = fs::canonicalize(&target_dir) else {
+        eprintln!("error: directory '{}' does not exist", target_dir.display());
+        return ExitCode::FAILURE;
+    };
+    let core_canon = match &core_dir {
+        Some(p) => match fs::canonicalize(p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("error: --core '{}' not accessible: {e}", p.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let mut rust_files: Vec<PathBuf> = Vec::new();
+    collect_rust_prod_files(&target_canon, &mut rust_files);
+    rust_files.sort();
+
+    let mut loaded: Vec<(String, String, bool)> = Vec::new();
+    for path in &rust_files {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&target_canon)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_core = core_canon
+            .as_ref()
+            .is_some_and(|cc| path.starts_with(cc));
+        loaded.push((rel, content, is_core));
+    }
+
+    let scan_input = loaded
+        .iter()
+        .map(|(p, s, c)| (p.as_str(), s.as_str(), *c));
+    let report = scan_rust_files(scan_input, purity_check);
+
+    println!(
+        "fsm-scan `{}`: {} Rust prod file(s) scanned ({} in pure core)",
+        target_dir.display(),
+        report.files_scanned,
+        report.core_files_scanned
+    );
+    println!(
+        "  explicit state-machine enums: {} total ({} in pure core, {} in shell/outer)",
+        report.explicit_enums.len(),
+        report.core_enum_count(),
+        report.shell_enum_count()
+    );
+    if !report.enums_by_group.is_empty() {
+        let mut groups: Vec<(&String, &usize)> = report.enums_by_group.iter().collect();
+        groups.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let summary: Vec<String> = groups
+            .iter()
+            .take(10)
+            .map(|(g, c)| format!("{g}={c}"))
+            .collect();
+        println!("  by group: {}", summary.join(", "));
+    }
+
+    let shell_suspects: Vec<_> = report
+        .implicit_suspects
+        .iter()
+        .filter(|s| !s.in_core)
+        .collect();
+    println!(
+        "  implicit multi-flag struct suspects outside pure core: {}",
+        shell_suspects.len()
+    );
+    for s in shell_suspects.iter().take(max_suspects) {
+        println!(
+            "    - {}:{} struct `{}` [{}]",
+            s.file,
+            s.line,
+            s.struct_name,
+            s.flag_fields.join(", ")
+        );
+    }
+    if shell_suspects.len() > max_suspects {
+        println!(
+            "    ... ({} more; pass --max-suspects {} to see all)",
+            shell_suspects.len() - max_suspects,
+            shell_suspects.len()
+        );
+    }
+
+    if purity_check {
+        if report.purity_violations.is_empty() {
+            println!(
+                "OK purity-check: 0 forbidden impure constructs across {} pure-core file(s).",
+                report.core_files_scanned
+            );
+        } else {
+            eprintln!(
+                "FAIL purity-check: {} violation(s) found inside pure core:",
+                report.purity_violations.len()
+            );
+            for v in &report.purity_violations {
+                eprintln!(
+                    "  {}:{}: forbidden {} (`{}`)",
+                    v.file, v.line, v.rule, v.token
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn collect_rust_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    children.sort();
+    for path in children {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if matches!(
+                name,
+                "target" | ".git" | "tests" | "benches" | "examples" | "node_modules"
+            ) {
+                continue;
+            }
+            collect_rust_prod_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
         }
     }
 }

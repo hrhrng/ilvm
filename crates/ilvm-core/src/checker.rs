@@ -104,6 +104,7 @@ pub struct CheckReport {
     pub states_explored: usize,
     pub edges_explored: usize,
     pub reachable_checkpoints: BTreeSet<String>,
+    pub reachable_outcomes: BTreeSet<(String, String)>,
     pub reachable_states: Vec<MachineState>,
     pub violation: Option<Counterexample>,
     pub truncated: bool,
@@ -123,6 +124,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
             states_explored: 1,
             edges_explored: 0,
             reachable_checkpoints: BTreeSet::new(),
+            reachable_outcomes: BTreeSet::new(),
             reachable_states: vec![init.clone()],
             violation: Some(Counterexample {
                 invariant_id: inv_id,
@@ -141,6 +143,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
     let mut parents: BTreeMap<MachineState, (Option<MachineState>, String)> = BTreeMap::new();
     let mut queue: VecDeque<MachineState> = VecDeque::new();
     let mut reachable_checkpoints = BTreeSet::new();
+    let mut reachable_outcomes = BTreeSet::new();
     let mut reachable_states = Vec::new();
     let mut edges_explored = 0usize;
     let mut truncated = false;
@@ -161,8 +164,11 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
         }
 
         let transitions = next_transitions(ir, &state, cfg)?;
-        for (event, next_state) in transitions {
+        for (event, outcome_tag, next_state) in transitions {
             edges_explored += 1;
+            if let (Some(frame), Some(tag)) = (&state.active_frame, outcome_tag) {
+                reachable_outcomes.insert((frame.checkpoint.clone(), tag));
+            }
 
             // Check CALM monotonic fields on every single transition
             if let Some(mono_violation) = check_monotonicity(ir, &state, &next_state) {
@@ -175,6 +181,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                     states_explored: visited.len(),
                     edges_explored,
                     reachable_checkpoints,
+                    reachable_outcomes,
                     reachable_states,
                     violation: Some(Counterexample {
                         invariant_id: "CALM_MONOTONIC".to_string(),
@@ -197,6 +204,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                     states_explored: visited.len(),
                     edges_explored,
                     reachable_checkpoints,
+                    reachable_outcomes,
                     reachable_states,
                     violation: Some(Counterexample {
                         invariant_id: inv_id,
@@ -220,6 +228,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
         states_explored: visited.len(),
         edges_explored,
         reachable_checkpoints,
+        reachable_outcomes,
         reachable_states,
         violation: None,
         truncated,
@@ -309,7 +318,7 @@ fn next_transitions(
     ir: &IrModule,
     state: &MachineState,
     cfg: &CheckConfig,
-) -> Result<Vec<(String, MachineState)>, Diagnostic> {
+) -> Result<Vec<(String, Option<String>, MachineState)>, Diagnostic> {
     let mut out = Vec::new();
 
     match &state.active_frame {
@@ -342,6 +351,7 @@ fn next_transitions(
                     }
                     out.push((
                         format!("call {}({})", flow.name, arg_strs.join(", ")),
+                        None,
                         MachineState {
                             fields,
                             active_frame: next_frame,
@@ -380,6 +390,7 @@ fn next_transitions(
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{} {} -> Ok({})", cp.label, eff.name, ret_val),
+                        Some("Ok".to_string()),
                         MachineState {
                             fields,
                             active_frame: next_frame,
@@ -402,6 +413,7 @@ fn next_transitions(
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{} {} -> Rejected", cp.label, eff.name),
+                        Some("Rejected".to_string()),
                         MachineState {
                             fields,
                             active_frame: next_frame,
@@ -424,6 +436,7 @@ fn next_transitions(
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{} {} -> Ambiguous(applied=false)", cp.label, eff.name),
+                        Some("Ambiguous(applied=false)".to_string()),
                         MachineState {
                             fields,
                             active_frame: next_frame,
@@ -447,6 +460,7 @@ fn next_transitions(
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{} {} -> Ambiguous(applied=true)", cp.label, eff.name),
+                        Some("Ambiguous(applied=true)".to_string()),
                         MachineState {
                             fields,
                             active_frame: next_frame,
@@ -462,6 +476,7 @@ fn next_transitions(
                 if fields != state.fields && !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{} {} -> Cancel(applied=true)", cp.label, eff.name),
+                        Some("Cancel(applied=true)".to_string()),
                         MachineState {
                             fields,
                             active_frame: Some(frame.clone()),

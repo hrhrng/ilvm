@@ -1,29 +1,54 @@
 # ILVM — Intent-Level Virtual Machine
 
-> **A composable, LLVM-style FVDD toolsuite.** Start with **zero-intrusion CI gates** (`check`, `trace-check`, `diff`, `graph`, `traces`) on any language today, and progressively assemble toward verified multi-target code generation (**Rust**, **TypeScript**, **Quint**, **Lean 4**).
+> **From zero-intrusion FVDD small tools to a verifiable intent language.** Start by dropping standalone, zero-dependency CI gates (`ledger-check`, `fsm-scan`, `trace-check`, `trace-coverage`) into an existing Rust/Go/TS repo today — then progressively adopt `check`, `diff`, `graph`, `traces`, and multi-target `build` (**Rust**, **TypeScript**, **Quint**, **Lean 4**) as you write new core workflows.
 
-## Composable FVDD Toolsuite
+## Adoption Ladder: Small Tools First → Full Language Later
 
-Every ILVM sub-tool works standalone in CI with **zero production code invasion** and shares the same deterministic `FlowIR`:
+Every subcommand runs standalone from a single zero-dependency Rust binary:
 
-| Tool | Role in FVDD | Zero-Intrusion? |
+### Stage 1 — Zero-Intrusion FVDD Small Tools (Use on Existing Repos Today)
+
+| Tool | What It Solves Immediately | Code Intrusion |
 | :--- | :--- | :--- |
-| **`ilvm check`** | Multi-shot BFS fault explorer (`Ok`, `Rejected`, `Ambiguous(applied=true/false)`, `Cancel`) with shortest counterexample | Yes |
-| **`ilvm trace-check`** | Validates real runtime JSONL logs from Rust/Go/TS/Python against `.ilvm` specs (catches skipped steps, state drift, monotonic regressions) | **Yes (zero code change)** |
-| **`ilvm traces`** | Emits language-agnostic JSON differential replay suites to test multiple backends/languages identically | Yes |
-| **`ilvm diff`** | Rolling-upgrade lens verifier (`v1 → v2` checkpoint compatibility & invariant preservation over all reachable `v1` states) | Yes |
-| **`ilvm graph`** | Emits Mermaid flow diagrams with red counterexample highlighting for business & engineering review | Yes |
-| **`ilvm build`** | Optional progressive codegen into zero-dependency Rust, TypeScript, Quint, Lean 4, and Mermaid | Optional codegen |
+| **`ilvm ledger-check`** | Audits Markdown invariant ledgers (`formal/invariants.md`, `spec/invariants.md`) for duplicate IDs, required prefixes, missing anti-vacuity counterexamples, and **broken file links** | **Zero** |
+| **`ilvm fsm-scan`** | Comment/raw-string-safe Rust scanner: inventories explicit `*State/*Phase/*Status` enums, surfaces **implicit multi-flag `bool` state-machine suspects** outside your pure core, and enforces the **Sans-I/O purity gate** (`--purity-check`) | **Zero** |
+| **`ilvm trace-check`** | Replays real runtime JSONL logs (`start`, `effect_ok`, `effect_rejected`, `effect_ambiguous`, `effect_cancel`) against `.ilvm` specs to catch skipped fences, state drift, and monotonic regressions | **Zero (log-only)** |
+| **`ilvm trace-coverage`** | Defeats "happy-path-only" trace validation vacuity by measuring checkpoint & `(checkpoint, outcome)` fault-branch coverage against the BFS universe and gating `--min-checkpoint-pct` / `--min-outcome-pct` | **Zero (log-only)** |
+
+### Stage 2 — Spec Verification, Upgrade Lenses & Progressive Codegen
+
+| Tool | Role in FVDD |
+| :--- | :--- |
+| **`ilvm check`** | Multi-shot BFS fault explorer (`Ok`, `Rejected`, `Ambiguous(applied=true/false)`, `Cancel`) with shortest counterexample |
+| **`ilvm diff`** | Rolling-upgrade lens verifier (`v1 → v2` checkpoint compatibility & invariant preservation over all reachable `v1` states) |
+| **`ilvm graph`** | Emits Mermaid flow diagrams with red counterexample highlighting for business & engineering review |
+| **`ilvm traces`** | Emits language-agnostic JSON differential replay suites to test multiple backends/languages identically |
+| **`ilvm build`** | Progressive fail-closed codegen into zero-dependency Rust, TypeScript, Quint, Lean 4, and Mermaid |
 
 ---
 
-## Why ILVM?
+## Drop-In Examples (e.g. Existing Rust Workspace Like `mabox`)
 
-Modern distributed systems split into two disconnected worlds:
-- **Formal tools** (TLA+, Quint, Lean 4, Verus) prove invariants, but don't give engineers ergonomic sequential flows, crash-safe durable checkpoints, or `v1 → v2` rolling-upgrade compatibility.
-- **Workflow engines** (Temporal, Restate) offer sequential durability, but cannot clone/hash suspended continuations for exhaustive BFS model checking or export mathematical proof obligations.
+```bash
+# 1. Verify your invariant ledger has zero broken paths or missing anti-vacuity cases
+ilvm ledger-check formal/invariants.md --root . --require-prefix INV-S,INV-L,INV-SEC
 
-**ILVM bridges the gap** with a restricted, pure-value **Intent-Level IR (`FlowIR`)**:
+# 2. Scan workspace for explicit + implicit multi-flag state machines & enforce pure core boundary
+ilvm fsm-scan crates --core crates/mabox-core/src/fsm --purity-check
+
+# 3. Validate live/staging runtime JSONL logs against a shadow `.ilvm` spec
+ilvm trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
+
+# 4. Measure checkpoint & fault/cancel branch coverage across multiple JSONL logs
+ilvm trace-coverage examples/sandbox_migrate_v1.ilvm \
+  examples/runtime_trace_valid.jsonl \
+  examples/runtime_trace_ambiguous_abort.jsonl \
+  --min-checkpoint-pct 100 --min-outcome-pct 30
+```
+
+---
+
+## Architecture (`FlowIR`)
 
 ```text
   Sequential .ilvm Flow (State + Monotonic Fields + Effect Whitelist + Invariants)
@@ -33,9 +58,9 @@ Modern distributed systems split into two disconnected worlds:
                         FlowIR (Zero-I/O Core)
         ┌─────────────────┬─────────┴─────────┬──────────────────┐
         ▼                 ▼                   ▼                  ▼
-  Multi-shot BFS     v1 -> v2 Lens       Multi-Language     Formal Exporters
-  (Ok/Rejected/      Rolling Upgrade     Rust & TypeScript  Quint (.qnt) &
-   Ambiguous/Cancel) Compatibility       Pure FSM Cores     Lean 4 (.lean)
+  Multi-shot BFS     v1 -> v2 Lens       Trace Validation   Multi-Target Export
+  (Ok/Rejected/      Rolling Upgrade     & Fault Coverage   Rust / TypeScript /
+   Ambiguous/Cancel) Compatibility       (JSONL CI Gate)    Quint / Lean / Mermaid
 ```
 
 ## Core Guarantees (Enforced by Construction)
@@ -46,41 +71,31 @@ Modern distributed systems split into two disconnected worlds:
 4. **Rolling-Upgrade Lenses (`ilvm diff`)**: Verifies every reachable `v1` persisted checkpoint maps cleanly to `v2` and preserves every `v2` invariant after migration.
 5. **Fail-Closed Codegen (`ilvm build`)**: Refuses to emit production code if any invariant fails model checking. Emitted Rust derives `Clone + Eq + Ord + Hash` with zero runtime dependencies.
 
-## Quickstart
+## Quickstart (In This Repo)
 
 ```bash
-# 1. Verify the safe cross-node migration flow (passes)
-cargo run -p ilvm-cli -- check examples/sandbox_migrate_v1.ilvm
-
-# 2. Verify the buggy flow missing `@fence_old` (catches INV_S1 dual-active in milliseconds!)
-cargo run -p ilvm-cli -- check examples/sandbox_migrate_v1_buggy.ilvm
-
-# 3. Verify v1 -> v2 rolling upgrade compatibility
-cargo run -p ilvm-cli -- diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm
-
-# 4. Inspect lowered versioned checkpoints
-cargo run -p ilvm-cli -- inspect examples/sandbox_migrate_v1.ilvm
-
-# 5. Export Mermaid state graph (highlights counterexample path in red on violations!)
-cargo run -p ilvm-cli -- graph examples/sandbox_migrate_v1_buggy.ilvm
-
-# 6. Zero-intrusion CI trace validation against real host logs (valid passes; skipped fence caught!)
+# Dogfood Stage-1 small tools on ILVM itself
+cargo run -p ilvm-cli -- ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+cargo run -p ilvm-cli -- fsm-scan crates/ilvm-core/src --purity-check
 cargo run -p ilvm-cli -- trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
-cargo run -p ilvm-cli -- trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_skipped_fence.jsonl
+cargo run -p ilvm-cli -- trace-coverage examples/sandbox_migrate_v1.ilvm \
+  examples/runtime_trace_valid.jsonl examples/runtime_trace_ambiguous_abort.jsonl
 
-# 7. Export language-agnostic JSON trace suite for cross-language differential replay (Rust / TS / Go / ...)
+# Stage-2 model checking, upgrade lens, visualization & codegen
+cargo run -p ilvm-cli -- check examples/sandbox_migrate_v1.ilvm
+cargo run -p ilvm-cli -- check examples/sandbox_migrate_v1_buggy.ilvm
+cargo run -p ilvm-cli -- diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm
+cargo run -p ilvm-cli -- graph examples/sandbox_migrate_v1_buggy.ilvm
 cargo run -p ilvm-cli -- traces examples/sandbox_migrate_v1.ilvm --out out/traces.json
-
-# 8. Emit Rust, TypeScript, Quint, Lean 4, and Mermaid from a single source of truth
 cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,quint,lean,mermaid --out out/
 ```
 
 ## Workspace Structure (Dogfooding FVDD)
 
-- `spec/invariants.md` — ILVM's own compiler & verifier invariants
-- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler & BFS verifier (`unsafe_code = "forbid"`)
-- `crates/ilvm-cli/` — Thin CLI shell (`check`, `diff`, `inspect`, `build`)
-- `examples/` — Canonical safe, anti-vacuity buggy, and v2 rolling-upgrade `.ilvm` flows
+- `spec/invariants.md` — ILVM's own compiler & verifier invariants (`INV-ILVM-1..12`)
+- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, BFS verifier, ledger checker, FSM scanner & trace coverage engine (`unsafe_code = "forbid"`)
+- `crates/ilvm-cli/` — Thin CLI shell (`ledger-check`, `fsm-scan`, `trace-check`, `trace-coverage`, `check`, `diff`, `inspect`, `graph`, `traces`, `build`)
+- `examples/` — Canonical safe, anti-vacuity buggy, v2 rolling-upgrade `.ilvm` flows, and runtime JSONL traces
 
 ## License
 

@@ -7,7 +7,9 @@
 pub mod ast;
 pub mod checker;
 pub mod emit;
+pub mod fsm_scan;
 pub mod ir;
+pub mod ledger;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
@@ -22,7 +24,9 @@ use crate::emit::{Target, emit_target};
 use crate::ir::IrModule;
 use crate::lower::lower_module;
 use crate::parser::parse_module;
-use crate::trace_check::{TraceCheckReport, validate_jsonl_trace};
+use crate::trace_check::{
+    TraceCheckReport, TraceCoverageReport, compute_trace_coverage, validate_jsonl_trace,
+};
 use crate::traces::{TraceSuite, format_trace_suite_json, generate_trace_suite};
 use crate::upgrade::{UpgradeReport, verify_upgrade};
 use crate::validate::validate_module;
@@ -79,5 +83,17 @@ pub fn validate_trace_from_source(
 ) -> Result<(IrModule, TraceCheckReport), Vec<Diagnostic>> {
     let ir = compile_source(spec_src)?;
     let report = validate_jsonl_trace(&ir, jsonl_log).map_err(|d| vec![d])?;
+    Ok((ir, report))
+}
+
+/// Zero-intrusion CI trace-coverage gate: validate 1..N runtime JSONL logs against a `.ilvm` spec
+/// and report checkpoint + `(checkpoint, outcome)` fault-branch coverage against the BFS universe.
+pub fn trace_coverage_from_source(
+    spec_src: &str,
+    traces: &[(&str, &str)],
+    cfg: &CheckConfig,
+) -> Result<(IrModule, TraceCoverageReport), Vec<Diagnostic>> {
+    let ir = compile_source(spec_src)?;
+    let report = compute_trace_coverage(&ir, traces, cfg).map_err(|d| vec![d])?;
     Ok((ir, report))
 }

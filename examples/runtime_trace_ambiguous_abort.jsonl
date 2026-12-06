@@ -1,0 +1,7 @@
+// Fault-injected runtime trace: async cancel after remote fence_node applied, then Ambiguous(applied=true) on start_on
+{"kind":"start","flow":"migrate","args":{"target":"NodeB"},"expect_state":{"phase":"Migrating","fence":1}}
+{"kind":"effect_ok","effect":"bump_fence","value":2,"expect_state":{"fence":2}}
+{"kind":"effect_ok","effect":"checkpoint","value":"snap-002"}
+{"kind":"effect_cancel","effect":"fence_node","applied":true}
+{"kind":"effect_ok","effect":"fence_node"}
+{"kind":"effect_ambiguous","effect":"start_on","applied":true,"expect_state":{"phase":"NeedsReconcile","fence":2}}
