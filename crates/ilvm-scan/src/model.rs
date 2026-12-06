@@ -30,23 +30,48 @@ impl Severity {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Emit `OUTER_STATEFUL_ENUM` findings for explicit enums outside `--core` that still carry
+    /// state-transition/validation logic. Disabled by default so generic third-party scans stay
+    /// focused on implicit state machines and CFG hazards.
+    pub audit_outer_enums: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FindingKind {
-    ImplicitMultiFlagStateMachine,
+    /// Structural implicit state machine (patterns: `multi_flag`, `atomic_encoded`,
+    /// `coupled_collections`, `barrier_drain`). At most one per type.
+    ImplicitFsm,
     AsymmetricCleanup,
     EarlyReturnStateTear,
     AsyncAwaitCancelUnsafe,
+    /// FVDD boundary governance finding (only emitted when `--core` / `audit_outer_enums` is set).
+    OuterStatefulEnum,
 }
 
 impl FindingKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ImplicitMultiFlagStateMachine => "IMPLICIT_MULTI_FLAG_FSM",
+            Self::ImplicitFsm => "IMPLICIT_FSM",
             Self::AsymmetricCleanup => "ASYMMETRIC_CLEANUP",
             Self::EarlyReturnStateTear => "EARLY_RETURN_STATE_TEAR",
             Self::AsyncAwaitCancelUnsafe => "ASYNC_AWAIT_CANCEL_UNSAFE",
+            Self::OuterStatefulEnum => "OUTER_STATEFUL_ENUM",
         }
     }
+}
+
+/// Classification of an explicit state-machine enum living outside `--core`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OuterEnumSummary {
+    pub file: String,
+    pub line: usize,
+    pub name: String,
+    pub variant_count: usize,
+    pub has_transition_logic: bool,
+    pub is_serde_dto: bool,
+    pub methods_or_fns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,6 +122,9 @@ pub struct TypeStateMatrix {
 pub struct AstFinding {
     pub severity: Severity,
     pub kind: FindingKind,
+    /// Sub-pattern tags for `ImplicitFsm` (e.g. `multi_flag`, `atomic_encoded`,
+    /// `coupled_collections`, `barrier_drain`); empty for other kinds.
+    pub patterns: Vec<String>,
     pub language: Language,
     pub file: String,
     pub line: usize,
@@ -131,6 +159,7 @@ pub struct AstScanReport {
     pub rust_files: usize,
     pub ts_files: usize,
     pub matrices: Vec<TypeStateMatrix>,
+    pub outer_stateful_enums: Vec<OuterEnumSummary>,
     pub findings: Vec<AstFinding>,
     pub parse_errors: Vec<String>,
 }
@@ -153,6 +182,11 @@ impl AstScanReport {
         out.push_str(&format!("  \"high_finding_count\": {},\n", self.high_count()));
         out.push_str("  \"findings\": [\n");
         for (i, f) in self.findings.iter().enumerate() {
+            let patterns_json: Vec<String> = f
+                .patterns
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
             let fields_json: Vec<String> = f
                 .fields
                 .iter()
@@ -163,9 +197,10 @@ impl AstScanReport {
                 None => "null".to_string(),
             };
             out.push_str(&format!(
-                "    {{\n      \"severity\": \"{}\",\n      \"kind\": \"{}\",\n      \"language\": \"{}\",\n      \"file\": \"{}\",\n      \"line\": {},\n      \"type_name\": \"{}\",\n      \"method_name\": {},\n      \"fields\": [{}],\n      \"summary\": \"{}\",\n      \"fix_hint\": \"{}\"\n    }}{}\n",
+                "    {{\n      \"severity\": \"{}\",\n      \"kind\": \"{}\",\n      \"patterns\": [{}],\n      \"language\": \"{}\",\n      \"file\": \"{}\",\n      \"line\": {},\n      \"type_name\": \"{}\",\n      \"method_name\": {},\n      \"fields\": [{}],\n      \"summary\": \"{}\",\n      \"fix_hint\": \"{}\"\n    }}{}\n",
                 f.severity.as_str(),
                 f.kind.as_str(),
+                patterns_json.join(", "),
                 f.language.as_str(),
                 json_escape(&f.file),
                 f.line,
@@ -228,6 +263,30 @@ impl AstScanReport {
             ));
         }
         out.push_str("  ],\n");
+        out.push_str("  \"outer_stateful_enums\": [\n");
+        for (i, e) in self.outer_stateful_enums.iter().enumerate() {
+            let fns_json: Vec<String> = e
+                .methods_or_fns
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            out.push_str(&format!(
+                "    {{\"file\": \"{}\", \"line\": {}, \"name\": \"{}\", \"variant_count\": {}, \"has_transition_logic\": {}, \"is_serde_dto\": {}, \"methods_or_fns\": [{}]}}{}\n",
+                json_escape(&e.file),
+                e.line,
+                json_escape(&e.name),
+                e.variant_count,
+                e.has_transition_logic,
+                e.is_serde_dto,
+                fns_json.join(", "),
+                if i + 1 < self.outer_stateful_enums.len() {
+                    ","
+                } else {
+                    ""
+                }
+            ));
+        }
+        out.push_str("  ],\n");
         out.push_str(&format!(
             "  \"parse_errors\": [{}]\n",
             self.parse_errors
@@ -264,7 +323,25 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
+pub(crate) fn is_telemetry_or_cache_field(name: &str) -> bool {
+    let lower = name.trim_start_matches('_').to_ascii_lowercase();
+    lower.starts_with("last_")
+        || lower.starts_with("cached_")
+        || lower.starts_with("resolved_")
+        || lower.starts_with("metrics_")
+        || lower.starts_with("stats_")
+        || lower.starts_with("telemetry_")
+        || lower.ends_with("_telemetry")
+        || lower.ends_with("_metrics")
+        || lower.ends_with("_stats")
+        || lower.ends_with("_cache")
+}
+
 pub(crate) fn is_dto_or_config_name(name: &str) -> bool {
+    const IGNORE_PREFIXES: &[&str] = &["InMemory", "Mock", "Fake", "Stub", "Test"];
+    if IGNORE_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
     const IGNORE_SUFFIXES: &[&str] = &[
         "Config",
         "Cfg",
@@ -294,6 +371,14 @@ pub(crate) fn is_dto_or_config_name(name: &str) -> bool {
         "Meta",
         "Metadata",
         "Snapshot",
+        "Manifest",
+        "View",
+        "Directives",
+        "Overrides",
+        "Requirements",
+        "Event",
+        "Ref",
+        "Settings",
     ];
     IGNORE_SUFFIXES.iter().any(|s| name.ends_with(s))
 }

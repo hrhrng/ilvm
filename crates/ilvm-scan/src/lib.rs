@@ -3,20 +3,29 @@ pub mod rust_ast;
 pub mod scaffold;
 pub mod ts_ast;
 
-use crate::model::{AstScanReport, Language};
+use crate::model::{AstScanReport, Language, ScanOptions};
 
 /// Scan a collection of `(relative_path, source_text)` Rust and/or TypeScript files
 /// using real AST + intra-procedural CFG analysis (`syn` for Rust, `oxc_parser` for TS/JS).
 pub fn scan_sources<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> AstScanReport {
+    scan_sources_with_options(files, ScanOptions::default())
+}
+
+/// Scan with explicit [`ScanOptions`] (e.g., enabling `audit_outer_enums` when `--core` is set).
+pub fn scan_sources_with_options<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    options: ScanOptions,
+) -> AstScanReport {
     let mut report = AstScanReport::default();
     for (path, src) in files {
         match detect_language(path) {
-            Some(Language::Rust) => rust_ast::scan_rust_file(path, src, &mut report),
+            Some(Language::Rust) => rust_ast::scan_rust_file(path, src, options, &mut report),
             Some(Language::TypeScript) => ts_ast::scan_ts_file(path, src, &mut report),
             None => {}
         }
     }
     report.matrices.sort();
+    report.outer_stateful_enums.sort();
     report.findings.sort();
     report
 }

@@ -3,23 +3,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Expr, ExprAssign, ExprMethodCall, ExprTry, Fields, ImplItem, Item, ItemImpl,
-    Stmt, Type,
+    Attribute, BinOp, Block, Expr, ExprAssign, ExprBinary, ExprMethodCall, ExprTry, Fields,
+    ImplItem, Item, ItemFn, ItemImpl, Stmt, Type,
 };
 
 use crate::model::{
-    AstFinding, AstScanReport, AstStateField, FindingKind, Language, MethodFieldSummary, Severity,
-    TypeStateMatrix, is_constructor_name, is_dto_or_config_name, is_teardown_method_name,
+    AstFinding, AstScanReport, AstStateField, FindingKind, Language, MethodFieldSummary,
+    OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix, is_constructor_name,
+    is_dto_or_config_name, is_teardown_method_name, is_telemetry_or_cache_field,
 };
 
 struct RustStructInfo {
     line: usize,
     suppressed_clippy_bools: bool,
+    is_serde_dto: bool,
+    has_explicit_fsm_field: bool,
+    /// State-bearing fields: `field_name -> (compact_ty, kind)`
     fields: BTreeMap<String, (String, &'static str)>,
+    /// All fields (including `Notify`, `Condvar`, `Thread`, `AtomicU8`, etc.)
+    all_fields: BTreeMap<String, String>,
+}
+
+struct RustEnumInfo {
+    line: usize,
+    variant_count: usize,
+    is_serde_dto: bool,
 }
 
 /// Pure, zero-I/O Rust AST + intra-procedural CFG analyzer powered by `syn`.
-pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
+pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut AstScanReport) {
     report.files_scanned += 1;
     report.rust_files += 1;
 
@@ -34,14 +46,29 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
     };
 
     let mut structs: BTreeMap<String, RustStructInfo> = BTreeMap::new();
+    let mut enums: BTreeMap<String, RustEnumInfo> = BTreeMap::new();
     let mut impls: Vec<&ItemImpl> = Vec::new();
-    collect_prod_items(&parsed.items, &mut structs, &mut impls);
+    let mut free_fns: Vec<&ItemFn> = Vec::new();
+    let mut state_consts: BTreeSet<String> = BTreeSet::new();
+
+    collect_prod_items(
+        &parsed.items,
+        &mut structs,
+        &mut enums,
+        &mut impls,
+        &mut free_fns,
+        &mut state_consts,
+    );
 
     // Per-struct analysis state
     let mut field_tracks: BTreeMap<String, BTreeMap<String, AstStateField>> = BTreeMap::new();
     let mut method_tracks: BTreeMap<String, Vec<MethodFieldSummary>> = BTreeMap::new();
     let mut has_drop_map: BTreeMap<String, bool> = BTreeMap::new();
     let mut is_future_driver: BTreeMap<String, bool> = BTreeMap::new();
+    let mut struct_has_bit_packed_cas: BTreeMap<String, bool> = BTreeMap::new();
+    let mut struct_has_atomic_cas_or_sub: BTreeMap<String, bool> = BTreeMap::new();
+    let mut enum_methods_or_fns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut enum_delegated_to_core: BTreeSet<String> = BTreeSet::new();
 
     for (sname, sinfo) in &structs {
         let mut fmap = BTreeMap::new();
@@ -62,9 +89,42 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
         method_tracks.insert(sname.clone(), Vec::new());
     }
 
-    // Walk every impl block and bind exact method -> struct field reads/writes/CFG hazards
+    // Track file-level bit-pack/unpack shift helpers (e.g. `pack_bucket` / `unpack_bucket`)
+    // and free functions taking or matching on outer state enums (e.g. `validate_migration_catalog`)
+    let mut file_has_pack_shift = false;
+    for func in &free_fns {
+        let fname = func.sig.ident.to_string();
+        let lower_fn = fname.to_ascii_lowercase();
+        if (lower_fn.contains("pack")
+            || lower_fn.contains("encode")
+            || lower_fn.contains("decode")
+            || lower_fn.contains("bits")
+            || lower_fn.contains("mask"))
+            && block_has_bit_shift(&func.block)
+        {
+            file_has_pack_shift = true;
+        }
+        if options.audit_outer_enums && is_transition_fn_name(&fname) {
+            let mut referenced = collect_referenced_type_prefixes(&func.block);
+            for input in &func.sig.inputs {
+                if let syn::FnArg::Typed(pt) = input {
+                    collect_type_idents(&pt.ty, &mut referenced);
+                }
+            }
+            for ename in enums.keys() {
+                if referenced.contains(ename) {
+                    enum_methods_or_fns
+                        .entry(ename.clone())
+                        .or_default()
+                        .insert(fname.clone());
+                }
+            }
+        }
+    }
+
+    // Walk every impl block and bind exact method -> struct/enum field reads/writes/CFG hazards
     for item_impl in &impls {
-        let Some(struct_name) = extract_impl_type_name(&item_impl.self_ty) else {
+        let Some(type_name) = extract_impl_type_name(&item_impl.self_ty) else {
             continue;
         };
         let trait_name = item_impl
@@ -74,15 +134,37 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
         let is_drop_impl = trait_name.as_deref() == Some("Drop");
         let is_future_impl = trait_name.as_deref() == Some("Future");
 
+        // Track inherent transition methods on outer state enums (only when --core audit is active)
+        if options.audit_outer_enums && enums.contains_key(&type_name) && trait_name.is_none() {
+            for impl_item in &item_impl.items {
+                if let ImplItem::Fn(m) = impl_item
+                    && !has_cfg_test(&m.attrs)
+                {
+                    let mname = m.sig.ident.to_string();
+                    if mname.starts_with("as_fsm")
+                        || mname.starts_with("to_fsm")
+                        || mname.starts_with("into_fsm")
+                    {
+                        enum_delegated_to_core.insert(type_name.clone());
+                    } else if is_enum_transition_method(&mname) {
+                        enum_methods_or_fns
+                            .entry(type_name.clone())
+                            .or_default()
+                            .insert(mname);
+                    }
+                }
+            }
+        }
+
         if is_drop_impl {
-            has_drop_map.insert(struct_name.clone(), true);
+            has_drop_map.insert(type_name.clone(), true);
         }
         if is_future_impl {
-            is_future_driver.insert(struct_name.clone(), true);
+            is_future_driver.insert(type_name.clone(), true);
         }
 
         let known_fields: BTreeMap<String, &'static str> = structs
-            .get(&struct_name)
+            .get(&type_name)
             .map(|s| {
                 s.fields
                     .iter()
@@ -107,8 +189,15 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
             let mut cfg = MethodCfgAnalysis::new(&known_fields);
             cfg.analyze_block(&method.block);
 
+            if cfg.has_atomic_cas && (cfg.has_bit_shift || file_has_pack_shift) {
+                struct_has_bit_packed_cas.insert(type_name.clone(), true);
+            }
+            if cfg.has_atomic_cas || cfg.has_atomic_arithmetic {
+                struct_has_atomic_cas_or_sub.insert(type_name.clone(), true);
+            }
+
             // Update struct-level matrices if this struct was indexed
-            if let Some(fmap) = field_tracks.get_mut(&struct_name) {
+            if let Some(fmap) = field_tracks.get_mut(&type_name) {
                 for f in &cfg.populates {
                     if let Some(sf) = fmap.get_mut(f)
                         && !is_ctor
@@ -126,7 +215,7 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
                         sf.read_in.insert(mname.clone());
                     }
                 }
-                if let Some(mlist) = method_tracks.get_mut(&struct_name) {
+                if let Some(mlist) = method_tracks.get_mut(&type_name) {
                     mlist.push(MethodFieldSummary {
                         method_name: mname.clone(),
                         line: mline,
@@ -148,15 +237,16 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
                 report.findings.push(AstFinding {
                     severity: Severity::High,
                     kind: FindingKind::EarlyReturnStateTear,
+                    patterns: Vec::new(),
                     language: Language::Rust,
                     file: file.to_string(),
                     line: cfg.first_tear_line.unwrap_or(mline),
-                    type_name: struct_name.clone(),
+                    type_name: type_name.clone(),
                     method_name: Some(mname.clone()),
                     fields: fields.clone(),
                     summary: format!(
                         "`{}::{}` mutates [{}] before an unguarded `?` early return without rollback/cleanup",
-                        struct_name,
+                        type_name,
                         mname,
                         fields.join(", ")
                     ),
@@ -173,14 +263,15 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
                 report.findings.push(AstFinding {
                     severity: Severity::High,
                     kind: FindingKind::EarlyReturnStateTear,
+                    patterns: Vec::new(),
                     language: Language::Rust,
                     file: file.to_string(),
                     line: try_line,
-                    type_name: struct_name.clone(),
+                    type_name: type_name.clone(),
                     method_name: Some(mname.clone()),
                     fields: vec![call_name.clone()],
                     summary: format!(
-                        "`Future::poll` on `{struct_name}` returns early via `{call_name}(...)?` without closing/cleaning connection state on error"
+                        "`Future::poll` on `{type_name}` returns early via `{call_name}(...)?` without closing/cleaning connection state on error"
                     ),
                     fix_hint: "Attach `.inspect_err(|_| { ...close/cleanup... })?` before propagating the error out of `poll`.".to_string(),
                 });
@@ -192,15 +283,16 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
                 report.findings.push(AstFinding {
                     severity: Severity::High,
                     kind: FindingKind::AsyncAwaitCancelUnsafe,
+                    patterns: Vec::new(),
                     language: Language::Rust,
                     file: file.to_string(),
                     line: cfg.first_await_hazard_line.unwrap_or(mline),
-                    type_name: struct_name.clone(),
+                    type_name: type_name.clone(),
                     method_name: Some(mname.clone()),
                     fields: fields.clone(),
                     summary: format!(
                         "async `{}::{}` mutates [{}] before `.await` and clears/finalizes after `.await` — dropping the Future at `.await` leaves torn/leaked state",
-                        struct_name,
+                        type_name,
                         mname,
                         fields.join(", ")
                     ),
@@ -214,15 +306,16 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
                 report.findings.push(AstFinding {
                     severity: Severity::High,
                     kind: FindingKind::AsyncAwaitCancelUnsafe,
+                    patterns: Vec::new(),
                     language: Language::Rust,
                     file: file.to_string(),
                     line: cfg.first_await_hazard_line.unwrap_or(mline),
-                    type_name: struct_name.clone(),
+                    type_name: type_name.clone(),
                     method_name: Some(mname.clone()),
                     fields: vars.clone(),
                     summary: format!(
                         "async `{}::{}` spawns/acquires [{}] before `.await` and registers/publishes after `.await` — cancelling at `.await` can orphan the live resource",
-                        struct_name,
+                        type_name,
                         mname,
                         vars.join(", ")
                     ),
@@ -232,7 +325,51 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
         }
     }
 
-    // Build per-struct matrices and emit Pass A (Implicit Multi-Flag FSM) & Pass B (Asymmetric Cleanup)
+    // Emit Rule 4: Outer Stateful Enum triage (gated behind `--core` / `audit_outer_enums`,
+    // and skipping enums already delegated to `--core` via `as_fsm_*`/`to_fsm_*` adapters)
+    if options.audit_outer_enums {
+        for (ename, einfo) in &enums {
+            let delegated = enum_delegated_to_core.contains(ename);
+            let fns: Vec<String> = enum_methods_or_fns
+                .get(ename)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let has_logic = !delegated && !fns.is_empty();
+            report.outer_stateful_enums.push(OuterEnumSummary {
+                file: file.to_string(),
+                line: einfo.line,
+                name: ename.clone(),
+                variant_count: einfo.variant_count,
+                has_transition_logic: has_logic,
+                is_serde_dto: einfo.is_serde_dto,
+                methods_or_fns: fns.clone(),
+            });
+            if has_logic {
+                report.findings.push(AstFinding {
+                    severity: Severity::Medium,
+                    kind: FindingKind::OuterStatefulEnum,
+                    patterns: Vec::new(),
+                    language: Language::Rust,
+                    file: file.to_string(),
+                    line: einfo.line,
+                    type_name: ename.clone(),
+                    method_name: None,
+                    fields: fns.clone(),
+                    summary: format!(
+                        "outer enum `{ename}` ({} variants) has transition/validation logic outside `--core`: [{}]",
+                        einfo.variant_count,
+                        fns.join(", ")
+                    ),
+                    fix_hint: format!(
+                        "Evaluate whether `{ename}` is a P0 lifecycle/upgrade state machine that should be moved into `--core`."
+                    ),
+                });
+            }
+        }
+    }
+
+    // Build per-struct matrices & emit unified IMPLICIT_FSM (at most 1 per struct across
+    // multi_flag / atomic_encoded / coupled_collections / barrier_drain) + ASYMMETRIC_CLEANUP
     for (sname, sinfo) in &structs {
         let Some(fmap) = field_tracks.get(sname) else {
             continue;
@@ -241,11 +378,20 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
         let has_drop = *has_drop_map.get(sname).unwrap_or(&false);
         let has_teardown = has_drop || methods.iter().any(|m| m.is_teardown);
 
+        // FP Filter 3: Pure Serialize/Deserialize DTO with zero own mutating methods
+        let has_own_mutating_method = methods
+            .iter()
+            .any(|m| !m.is_constructor && (!m.populates.is_empty() || !m.clears.is_empty()));
+        if sinfo.is_serde_dto && !has_own_mutating_method && !sinfo.suppressed_clippy_bools {
+            continue;
+        }
+
         let relevant_fields: Vec<AstStateField> = fmap
             .values()
             .filter(|sf| {
-                if sf.kind == "option" || sf.kind == "collection" || sf.kind == "handle" {
-                    sf.is_mutated() || (sf.kind == "handle" && *is_future_driver.get(sname).unwrap_or(&false))
+                if matches!(sf.kind.as_str(), "option" | "collection" | "handle") {
+                    sf.is_mutated()
+                        || (sf.kind == "handle" && *is_future_driver.get(sname).unwrap_or(&false))
                 } else {
                     sf.is_mutated() || is_lifecycle_bool_name(&sf.name)
                 }
@@ -256,58 +402,210 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
         let mutated_fields: Vec<&AstStateField> =
             relevant_fields.iter().filter(|f| f.is_mutated()).collect();
 
-        if mutated_fields.len() >= 2
-            || (sinfo.suppressed_clippy_bools && !mutated_fields.is_empty() && relevant_fields.len() >= 2)
+        // FP Filter 1: Struct already governed by an explicit enum/struct FSM field
+        let governed_and_clean = sinfo.has_explicit_fsm_field
+            && mutated_fields
+                .iter()
+                .filter(|f| f.kind == "bool" || f.kind == "atomic_bool")
+                .count()
+                < 2;
+
+        // FP Filter 2: Pure RAII worker/server handle (`{stop/shutdown/tx, Option<JoinHandle>}` mutated only on teardown)
+        let pure_raii_handle = is_pure_raii_worker_handle(&relevant_fields, &methods);
+
+        let mut fsm_patterns: Vec<String> = Vec::new();
+        let mut fsm_fields: BTreeMap<String, String> = BTreeMap::new();
+        let mut fsm_notes: Vec<String> = Vec::new();
+        let mut combo_states_opt: Option<u64> = None;
+
+        // Pattern 1: multi_flag (coupled mutated bool/Option/collection/handle fields)
+        if !governed_and_clean
+            && !pure_raii_handle
+            && (mutated_fields.len() >= 2
+                || (sinfo.suppressed_clippy_bools
+                    && !mutated_fields.is_empty()
+                    && relevant_fields.len() >= 2))
         {
             let bits = mutated_fields.len().max(relevant_fields.len()).min(30) as u32;
             let combo_states = 1u64 << bits;
-            let field_names: Vec<String> = relevant_fields
-                .iter()
-                .map(|f| format!("{}:{}", f.name, f.kind))
-                .collect();
+            combo_states_opt = Some(combo_states);
+            fsm_patterns.push("multi_flag".to_string());
+            for f in &relevant_fields {
+                fsm_fields.insert(f.name.clone(), f.kind.clone());
+            }
+            fsm_notes.push(format!(
+                "~{combo_states} implicit states across {} mutated fields{}",
+                mutated_fields.len(),
+                if sinfo.suppressed_clippy_bools {
+                    " (with #[allow(clippy::struct_excessive_bools)])"
+                } else {
+                    ""
+                }
+            ));
+        }
 
+        // Pattern 2: atomic_encoded (AtomicU8/AtomicU16 + waiter/consts/CAS, bit-packed AtomicU64,
+        // or flow-control credit/window counters)
+        if !sinfo.has_explicit_fsm_field {
+            let small_atomics: Vec<(String, String)> = sinfo
+                .all_fields
+                .iter()
+                .filter(|(_, ty)| ty.contains("AtomicU8") || ty.contains("AtomicU16"))
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect();
+            let u64_atomics: Vec<(String, String)> = sinfo
+                .all_fields
+                .iter()
+                .filter(|(n, ty)| {
+                    (ty.contains("AtomicU64") || ty.contains("AtomicUsize"))
+                        && !is_telemetry_or_cache_field(n)
+                        && !is_pure_counter_name(n)
+                })
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect();
+            let window_atomics: Vec<(String, String)> = sinfo
+                .all_fields
+                .iter()
+                .filter(|(n, ty)| {
+                    (ty.contains("AtomicU32") || ty.contains("AtomicU64") || ty.contains("AtomicU8"))
+                        && is_window_or_credit_name(n)
+                })
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect();
+            let has_waiter = has_sync_waiter_field(&sinfo.all_fields);
+            let has_bool_atomic = sinfo.all_fields.values().any(|ty| ty.contains("AtomicBool"));
+            let bit_packed = *struct_has_bit_packed_cas.get(sname).unwrap_or(&false);
+            let has_cas_or_arith = *struct_has_atomic_cas_or_sub.get(sname).unwrap_or(&false);
+
+            if !small_atomics.is_empty()
+                && (has_waiter || !state_consts.is_empty() || has_cas_or_arith)
+            {
+                fsm_patterns.push("atomic_encoded".to_string());
+                for (n, ty) in small_atomics {
+                    fsm_fields.insert(n, ty);
+                }
+                fsm_notes.push("AtomicU8/AtomicU16 phase states + waiter/consts/CAS".to_string());
+            } else if !u64_atomics.is_empty() && bit_packed {
+                fsm_patterns.push("atomic_encoded".to_string());
+                for (n, ty) in u64_atomics {
+                    fsm_fields.insert(n, ty);
+                }
+                fsm_notes.push("bit-packed AtomicU64 with shift + compare_exchange".to_string());
+            } else if window_atomics.len() >= 2 && (has_bool_atomic || has_waiter) {
+                fsm_patterns.push("atomic_encoded".to_string());
+                for (n, ty) in window_atomics {
+                    fsm_fields.insert(n, ty);
+                }
+                fsm_notes.push("atomic flow-control credit/window counters + close/waiter".to_string());
+            }
+        }
+
+        // Pattern 3: coupled_collections (multiple non-telemetry collections with explicit lifecycle phase)
+        if !sinfo.has_explicit_fsm_field {
+            let collection_fields: Vec<(String, String)> = sinfo
+                .all_fields
+                .iter()
+                .filter(|(n, ty)| !is_telemetry_or_cache_field(n) && is_collection_type(ty))
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect();
+            let has_phase_collection = collection_fields
+                .iter()
+                .any(|(n, _)| is_phase_collection_name(n));
+            if collection_fields.len() >= 2 && has_phase_collection {
+                fsm_patterns.push("coupled_collections".to_string());
+                for (n, ty) in &collection_fields {
+                    fsm_fields.insert(n.clone(), ty.clone());
+                }
+                fsm_notes.push(format!(
+                    "{} coupled lifecycle collections",
+                    collection_fields.len()
+                ));
+            }
+        }
+
+        // Pattern 4: barrier_drain (single atomic flag/counter + Notify/Condvar/Semaphore waiter)
+        if !sinfo.has_explicit_fsm_field && !pure_raii_handle {
+            let sync_waiters: Vec<(String, String)> = sinfo
+                .all_fields
+                .iter()
+                .filter(|(_, ty)| is_sync_waiter_type(ty))
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect();
+            let barrier_atomics: Vec<(String, String)> = sinfo
+                .all_fields
+                .iter()
+                .filter(|(n, ty)| {
+                    (ty.contains("AtomicBool")
+                        || ty.contains("AtomicU64")
+                        || ty.contains("AtomicUsize")
+                        || ty.contains("AtomicU32"))
+                        && is_barrier_or_drain_flag_name(n)
+                })
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect();
+            if !sync_waiters.is_empty() && !barrier_atomics.is_empty() {
+                fsm_patterns.push("barrier_drain".to_string());
+                for (n, ty) in barrier_atomics {
+                    fsm_fields.insert(n, ty);
+                }
+                for (n, ty) in sync_waiters {
+                    fsm_fields.insert(n, ty);
+                }
+                fsm_notes.push("atomic barrier / graceful-drain with waiter notification".to_string());
+            }
+        }
+
+        if !fsm_patterns.is_empty() {
+            let field_list: Vec<String> = fsm_fields
+                .into_iter()
+                .map(|(n, ty)| format!("{n}:{ty}"))
+                .collect();
             report.findings.push(AstFinding {
                 severity: Severity::High,
-                kind: FindingKind::ImplicitMultiFlagStateMachine,
+                kind: FindingKind::ImplicitFsm,
+                patterns: fsm_patterns.clone(),
                 language: Language::Rust,
                 file: file.to_string(),
                 line: sinfo.line,
                 type_name: sname.clone(),
                 method_name: None,
-                fields: field_names.clone(),
+                fields: field_list.clone(),
                 summary: format!(
-                    "struct `{sname}` encodes ~{combo_states} implicit states across {} mutated fields{} [{}]",
-                    mutated_fields.len(),
-                    if sinfo.suppressed_clippy_bools {
-                        " (with #[allow(clippy::struct_excessive_bools)])"
-                    } else {
-                        ""
-                    },
-                    field_names.join(", ")
+                    "struct `{sname}` [{}]: {} [{}]",
+                    fsm_patterns.join("+"),
+                    fsm_notes.join("; "),
+                    field_list.join(", ")
                 ),
                 fix_hint: format!(
-                    "Consolidate coupled flags/handles into an explicit enum FSM (run `ilvm fsm-scan --scaffold {sname}` for a starter `.ilvm` spec)."
+                    "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold {sname}` for a starter `.ilvm` spec)."
                 ),
             });
 
-            report.matrices.push(TypeStateMatrix {
-                file: file.to_string(),
-                line: sinfo.line,
-                language: Language::Rust,
-                type_name: sname.clone(),
-                suppressed_clippy_bools: sinfo.suppressed_clippy_bools,
-                has_teardown_method: has_teardown,
-                state_fields: relevant_fields.clone(),
-                methods: methods.clone(),
-                combo_states,
-            });
+            if let Some(combo_states) = combo_states_opt.or_else(|| {
+                if relevant_fields.len() >= 2 {
+                    Some(1u64 << (relevant_fields.len().min(30) as u32))
+                } else {
+                    None
+                }
+            }) {
+                report.matrices.push(TypeStateMatrix {
+                    file: file.to_string(),
+                    line: sinfo.line,
+                    language: Language::Rust,
+                    type_name: sname.clone(),
+                    suppressed_clippy_bools: sinfo.suppressed_clippy_bools,
+                    has_teardown_method: has_teardown,
+                    state_fields: relevant_fields.clone(),
+                    methods: methods.clone(),
+                    combo_states,
+                });
+            }
         }
 
         // Pass B: Asymmetric Init/Teardown Cleanup
-        // Look at resource/collection/option/bool fields populated in active methods vs cleared in teardown methods
         let teardown_methods: Vec<&MethodFieldSummary> =
             methods.iter().filter(|m| m.is_teardown).collect();
-        if !teardown_methods.is_empty() {
+        if !teardown_methods.is_empty() && !pure_raii_handle {
             let mut cleared_in_teardown: BTreeSet<String> = BTreeSet::new();
             for tm in &teardown_methods {
                 cleared_in_teardown.extend(tm.clears.iter().cloned());
@@ -334,6 +632,7 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
                     report.findings.push(AstFinding {
                         severity: Severity::High,
                         kind: FindingKind::AsymmetricCleanup,
+                        patterns: Vec::new(),
                         language: Language::Rust,
                         file: file.to_string(),
                         line: sinfo.line,
@@ -356,7 +655,10 @@ pub fn scan_rust_file(file: &str, src: &str, report: &mut AstScanReport) {
 fn collect_prod_items<'a>(
     items: &'a [Item],
     structs: &mut BTreeMap<String, RustStructInfo>,
+    enums: &mut BTreeMap<String, RustEnumInfo>,
     impls: &mut Vec<&'a ItemImpl>,
+    free_fns: &mut Vec<&'a ItemFn>,
+    state_consts: &mut BTreeSet<String>,
 ) {
     for item in items {
         match item {
@@ -365,7 +667,32 @@ fn collect_prod_items<'a>(
                     continue;
                 }
                 if let Some((_, sub_items)) = &m.content {
-                    collect_prod_items(sub_items, structs, impls);
+                    collect_prod_items(sub_items, structs, enums, impls, free_fns, state_consts);
+                }
+            }
+            Item::Const(c) => {
+                if has_cfg_test(&c.attrs) {
+                    continue;
+                }
+                let cname = c.ident.to_string();
+                if is_state_const_name(&cname) {
+                    state_consts.insert(cname);
+                }
+            }
+            Item::Enum(e) => {
+                if has_cfg_test(&e.attrs) {
+                    continue;
+                }
+                let ename = e.ident.to_string();
+                if is_state_enum_name(&ename) {
+                    enums.insert(
+                        ename,
+                        RustEnumInfo {
+                            line: e.ident.span().start().line,
+                            variant_count: e.variants.len(),
+                            is_serde_dto: has_serde_derive(&e.attrs),
+                        },
+                    );
                 }
             }
             Item::Struct(s) => {
@@ -378,22 +705,31 @@ fn collect_prod_items<'a>(
                 }
                 if let Fields::Named(named) = &s.fields {
                     let mut fields = BTreeMap::new();
+                    let mut all_fields = BTreeMap::new();
+                    let mut has_explicit_fsm_field = false;
                     for f in &named.named {
                         if let Some(ident) = &f.ident {
                             let fname = ident.to_string();
                             let fty = compact_type(&f.ty);
-                            if let Some(kind) = classify_rust_field(&fname, &fty) {
-                                fields.insert(fname, (fty, kind));
+                            if is_explicit_fsm_field(&fname, &fty) {
+                                has_explicit_fsm_field = true;
                             }
+                            if let Some(kind) = classify_rust_field(&fname, &fty) {
+                                fields.insert(fname.clone(), (fty.clone(), kind));
+                            }
+                            all_fields.insert(fname, fty);
                         }
                     }
-                    if !fields.is_empty() {
+                    if !all_fields.is_empty() {
                         structs.insert(
                             name,
                             RustStructInfo {
                                 line: s.ident.span().start().line,
                                 suppressed_clippy_bools: has_clippy_excessive_bools(&s.attrs),
+                                is_serde_dto: has_serde_derive(&s.attrs),
+                                has_explicit_fsm_field,
                                 fields,
+                                all_fields,
                             },
                         );
                     }
@@ -405,9 +741,247 @@ fn collect_prod_items<'a>(
                 }
                 impls.push(imp);
             }
+            Item::Fn(func) => {
+                if has_cfg_test(&func.attrs) {
+                    continue;
+                }
+                free_fns.push(func);
+            }
             _ => {}
         }
     }
+}
+
+fn is_pure_raii_worker_handle(
+    fields: &[AstStateField],
+    methods: &[MethodFieldSummary],
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let has_join = fields.iter().any(|f| {
+        f.ty.contains("JoinHandle")
+            || f.name.contains("worker")
+            || f.name.contains("thread")
+            || f.name.contains("join")
+    });
+    if !has_join {
+        return false;
+    }
+    let all_raii_shape = fields.iter().all(|f| {
+        f.ty.contains("JoinHandle")
+            || f.ty.contains("Sender")
+            || f.ty.contains("PathBuf")
+            || f.name.contains("stop")
+            || f.name.contains("shutdown")
+            || f.name.contains("tx")
+            || f.name.contains("join")
+            || f.name.contains("worker")
+            || f.name.contains("thread")
+            || f.name.contains("socket")
+    });
+    if !all_raii_shape {
+        return false;
+    }
+    // Mutated ONLY in constructor or teardown methods (never toggled back-and-forth during active life)
+    methods.iter().all(|m| {
+        m.is_constructor || m.is_teardown || (m.populates.is_empty() && m.clears.is_empty())
+    })
+}
+
+fn is_explicit_fsm_field(name: &str, ty: &str) -> bool {
+    let base = ty.rsplit("::").next().unwrap_or(ty);
+    let base = base.split('<').next().unwrap_or(base);
+    if (base.ends_with("Phase")
+        || base.ends_with("Fsm")
+        || base.ends_with("FsmState")
+        || base.ends_with("StateMachine")
+        || base.ends_with("LifecycleState"))
+        && base.len() > 5
+    {
+        return true;
+    }
+    // Language-generic check: field named `phase`/`lifecycle`/`fsm`/`state` whose type is an
+    // explicit domain enum/struct (not a bool, Atomic*, Option, primitive int, or collection).
+    let lower = name.to_ascii_lowercase();
+    let is_state_slot_name = matches!(lower.as_str(), "phase" | "lifecycle" | "fsm" | "state")
+        || lower.ends_with("_phase")
+        || lower.ends_with("_fsm");
+    is_state_slot_name
+        && !ty.contains("Atomic")
+        && !ty.starts_with("Option<")
+        && !is_collection_type(ty)
+        && !matches!(
+            base,
+            "bool"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "String"
+                | "Arc"
+                | "Mutex"
+                | "RwLock"
+                | "Other"
+        )
+}
+
+fn is_enum_transition_method(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "next" | "step" | "advance" | "transition")
+        || lower.starts_with("can_transition")
+        || lower.starts_with("transition")
+        || lower.starts_with("apply_")
+        || lower.starts_with("validate_")
+        || lower.starts_with("verify_")
+        || lower.starts_with("evaluate_")
+        || lower.starts_with("step_")
+        || lower.starts_with("advance_")
+}
+
+fn block_has_bit_shift(block: &Block) -> bool {
+    let mut found = false;
+    struct ShiftFinder<'a>(&'a mut bool);
+    impl<'ast> Visit<'ast> for ShiftFinder<'_> {
+        fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {
+            if matches!(node.op, BinOp::Shl(_) | BinOp::Shr(_)) {
+                *self.0 = true;
+            }
+            visit::visit_expr_binary(self, node);
+        }
+    }
+    ShiftFinder(&mut found).visit_block(block);
+    found
+}
+
+fn is_state_enum_name(name: &str) -> bool {
+    const SUFFIXES: &[&str] = &["State", "Phase", "Status", "Stage", "Lifecycle"];
+    SUFFIXES
+        .iter()
+        .any(|suf| name.ends_with(suf) && name.len() > suf.len())
+}
+
+fn is_state_const_name(name: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "_PENDING", "_OK", "_ERR", "_ERROR", "_DONE", "_CLOSED", "_OPEN", "_RUNNING", "_STOPPED",
+        "_STATE",
+    ];
+    SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+fn is_transition_fn_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("validate_")
+        || lower.starts_with("verify_")
+        || lower.starts_with("transition")
+        || lower.starts_with("can_")
+        || lower.starts_with("next_")
+        || lower.starts_with("advance_")
+        || lower.starts_with("apply_")
+        || lower.starts_with("evaluate_")
+        || lower.starts_with("step_")
+}
+
+fn is_pure_counter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("_hits")
+        || lower.ends_with("_misses")
+        || lower.ends_with("_bytes")
+        || lower.ends_with("_fetched")
+        || lower.ends_with("_fetches")
+        || lower.ends_with("_loaded")
+        || lower.ends_with("_count")
+        || lower.ends_with("_total")
+}
+
+fn is_window_or_credit_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("window")
+        || lower.contains("credit")
+        || lower.contains("budget")
+        || lower.contains("permit")
+        || lower.contains("halves")
+        || lower.contains("inflight")
+        || lower.contains("in_flight")
+        || lower.contains("active_")
+}
+
+fn is_collection_type(ty: &str) -> bool {
+    ty.contains("HashMap")
+        || ty.contains("FxHashMap")
+        || ty.contains("BTreeMap")
+        || ty.contains("DashMap")
+        || ty.contains("ConcurrentHashMap")
+        || ty.contains("HashSet")
+        || ty.contains("BTreeSet")
+        || ty.contains("VecDeque")
+}
+
+fn is_phase_collection_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "draining",
+        "in_flight",
+        "inflight",
+        "pending",
+        "cooldown",
+        "active",
+        "evicted",
+        "queued",
+        "waiting",
+        "parked",
+        "closing",
+        "blocked",
+        "stopped",
+    ];
+    HINTS.iter().any(|h| lower.contains(h))
+}
+
+fn is_sync_waiter_type(ty: &str) -> bool {
+    ty.contains("Notify")
+        || ty.contains("Condvar")
+        || ty.contains("Semaphore")
+        || ty.contains("Barrier")
+        || ty == "Thread"
+        || ty.ends_with("::Thread")
+}
+
+fn has_sync_waiter_field(all_fields: &BTreeMap<String, String>) -> bool {
+    all_fields.values().any(|ty| is_sync_waiter_type(ty))
+}
+
+fn is_barrier_or_drain_flag_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "draining",
+        "done",
+        "closed",
+        "shutdown",
+        "in_flight",
+        "inflight",
+        "active_",
+        "pending",
+        "ready",
+        "completed",
+        "finished",
+        "signaled",
+    ];
+    HINTS.iter().any(|h| lower.contains(h))
+}
+
+fn has_serde_derive(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if !a.path().is_ident("derive") {
+            return false;
+        }
+        let s = tokens_compact(&a.meta);
+        s.contains("Serialize") || s.contains("Deserialize")
+    })
 }
 
 fn has_cfg_test(attrs: &[Attribute]) -> bool {
@@ -492,6 +1066,9 @@ fn extract_impl_type_name(ty: &Type) -> Option<String> {
 }
 
 fn classify_rust_field(name: &str, ty: &str) -> Option<&'static str> {
+    if is_telemetry_or_cache_field(name) {
+        return None;
+    }
     const STATIC_ATTRS: &[&str] = &[
         "is_dir",
         "is_file",
@@ -517,13 +1094,7 @@ fn classify_rust_field(name: &str, ty: &str) -> Option<&'static str> {
     if ty.contains("OnceLock") || ty.contains("OnceCell") {
         return Some("once_lock");
     }
-    if ty.contains("HashMap")
-        || ty.contains("FxHashMap")
-        || ty.contains("BTreeMap")
-        || ty.contains("HashSet")
-        || ty.contains("BTreeSet")
-        || ty.contains("DashMap")
-    {
+    if is_collection_type(ty) {
         return Some("collection");
     }
     if ty.starts_with("Option<") && ty.ends_with('>') {
@@ -586,6 +1157,40 @@ fn is_lifecycle_bool_name(name: &str) -> bool {
     HINTS.iter().any(|h| name.contains(h))
 }
 
+fn collect_referenced_type_prefixes(block: &Block) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    struct PrefixCollector<'a>(&'a mut BTreeSet<String>);
+    impl<'ast> Visit<'ast> for PrefixCollector<'_> {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            for seg in &node.segments {
+                let s = seg.ident.to_string();
+                if s.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    self.0.insert(s);
+                }
+            }
+            visit::visit_path(self, node);
+        }
+    }
+    PrefixCollector(&mut out).visit_block(block);
+    out
+}
+
+fn collect_type_idents(ty: &Type, out: &mut BTreeSet<String>) {
+    struct TypeCollector<'a>(&'a mut BTreeSet<String>);
+    impl<'ast> Visit<'ast> for TypeCollector<'_> {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            for seg in &node.segments {
+                let s = seg.ident.to_string();
+                if s.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    self.0.insert(s);
+                }
+            }
+            visit::visit_path(self, node);
+        }
+    }
+    TypeCollector(out).visit_type(ty);
+}
+
 struct MethodCfgAnalysis<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     reads: BTreeSet<String>,
@@ -593,6 +1198,11 @@ struct MethodCfgAnalysis<'a> {
     clears: BTreeSet<String>,
     await_points: usize,
     early_exits: usize,
+
+    // Atomic encoding / bit-packing signals
+    has_atomic_cas: bool,
+    has_atomic_arithmetic: bool,
+    has_bit_shift: bool,
 
     // Intra-procedural CFG tracking
     currently_mutated: BTreeSet<String>,
@@ -602,12 +1212,12 @@ struct MethodCfgAnalysis<'a> {
     await_cancel_torn_fields: BTreeSet<String>,
     first_await_hazard_line: Option<usize>,
 
-    // Spawn/acquire -> await -> publish/register tracking (catches codex#64833 style bugs)
+    // Spawn/acquire -> await -> publish/register tracking
     spawned_before_await: BTreeSet<String>,
     async_unhanded_resources: BTreeSet<String>,
     seen_await: bool,
 
-    // Future::poll driver `?` tracking (catches quinn#2857 style bugs)
+    // Future::poll driver `?` tracking
     has_close_or_terminate_call: bool,
     unguarded_driver_try: Option<(usize, String)>,
 }
@@ -621,6 +1231,9 @@ impl<'a> MethodCfgAnalysis<'a> {
             clears: BTreeSet::new(),
             await_points: 0,
             early_exits: 0,
+            has_atomic_cas: false,
+            has_atomic_arithmetic: false,
+            has_bit_shift: false,
             currently_mutated: BTreeSet::new(),
             mutated_before_await: BTreeSet::new(),
             early_return_torn_fields: BTreeSet::new(),
@@ -645,7 +1258,6 @@ impl<'a> MethodCfgAnalysis<'a> {
         match stmt {
             Stmt::Local(local) => {
                 if let Some(init) = &local.init {
-                    // Check if binding spawns/creates a live resource before an `.await`
                     if let Some(var_name) = extract_pat_ident(&local.pat)
                         && expr_looks_like_resource_spawn(&init.expr)
                     {
@@ -665,7 +1277,6 @@ impl<'a> MethodCfgAnalysis<'a> {
     }
 
     fn analyze_expr(&mut self, expr: &Expr) {
-        // Walk sub-expressions in execution order via a dedicated visitor
         let mut v = StmtOrderVisitor { cfg: self };
         v.visit_expr(expr);
     }
@@ -681,8 +1292,6 @@ impl<'a> MethodCfgAnalysis<'a> {
         if self.known_fields.contains_key(field) {
             self.clears.insert(field.to_string());
             self.currently_mutated.remove(field);
-            // If this field was populated BEFORE an `.await` and is cleared AFTER that `.await`,
-            // dropping the future at `.await` skips this cleanup!
             if self.mutated_before_await.contains(field) {
                 self.await_cancel_torn_fields.insert(field.to_string());
                 if self.first_await_hazard_line.is_none() {
@@ -739,8 +1348,14 @@ struct StmtOrderVisitor<'a, 'b> {
 }
 
 impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
+    fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {
+        if matches!(node.op, BinOp::Shl(_) | BinOp::Shr(_)) {
+            self.cfg.has_bit_shift = true;
+        }
+        visit::visit_expr_binary(self, node);
+    }
+
     fn visit_expr_assign(&mut self, node: &'ast ExprAssign) {
-        // Evaluate RHS first (execution order in Rust)
         self.visit_expr(&node.right);
 
         if let Some(field) = extract_self_field(&node.left) {
@@ -761,12 +1376,21 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
 
         if matches!(
             mname.as_str(),
+            "compare_exchange" | "compare_exchange_weak" | "fetch_update"
+        ) {
+            self.cfg.has_atomic_cas = true;
+        }
+        if matches!(mname.as_str(), "fetch_sub" | "fetch_add" | "swap") {
+            self.cfg.has_atomic_arithmetic = true;
+        }
+
+        if matches!(
+            mname.as_str(),
             "terminate" | "close" | "implicit_close" | "abort" | "shutdown" | "abandon_start"
         ) {
             self.cfg.has_close_or_terminate_call = true;
         }
 
-        // Check post-await handoff/publish of a spawned resource (codex#64833 pattern)
         if self.cfg.seen_await
             && (mname.starts_with("publish")
                 || mname.starts_with("register")
@@ -786,7 +1410,6 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
             }
         }
 
-        // Check `self.<field>.<mutating_method>(...)` (also works through `.lock().unwrap()`)
         if let Some(field) = extract_self_field_through_lock(&node.receiver) {
             match mname.as_str() {
                 "take" | "remove" | "clear" | "drain" => {
@@ -871,7 +1494,6 @@ fn extract_self_field_through_lock(expr: &Expr) -> Option<String> {
     if let Some(f) = extract_self_field(expr) {
         return Some(f);
     }
-    // Handle `self.<field>.lock().unwrap()` or `self.<field>.lock().await`
     if let Expr::MethodCall(mc) = expr {
         let m = mc.method.to_string();
         if matches!(m.as_str(), "lock" | "unwrap" | "expect" | "as_mut" | "borrow_mut") {

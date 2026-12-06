@@ -12,6 +12,7 @@ use oxc_span::{GetSpan, SourceType};
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, Language, MethodFieldSummary, Severity,
     TypeStateMatrix, is_constructor_name, is_dto_or_config_name, is_teardown_method_name,
+    is_telemetry_or_cache_field,
 };
 
 /// Pure, zero-I/O TypeScript / JavaScript AST + intra-procedural CFG analyzer powered by `oxc_parser`.
@@ -236,6 +237,7 @@ fn analyze_ts_class(
             report.findings.push(AstFinding {
                 severity: Severity::High,
                 kind: FindingKind::EarlyReturnStateTear,
+                patterns: Vec::new(),
                 language: Language::TypeScript,
                 file: file.to_string(),
                 line: cfg.first_throw_line.unwrap_or(mline),
@@ -256,6 +258,7 @@ fn analyze_ts_class(
             report.findings.push(AstFinding {
                 severity: Severity::High,
                 kind: FindingKind::AsyncAwaitCancelUnsafe,
+                patterns: Vec::new(),
                 language: Language::TypeScript,
                 file: file.to_string(),
                 line: cfg.first_await_hazard_line.unwrap_or(mline),
@@ -291,7 +294,8 @@ fn analyze_ts_class(
 
         report.findings.push(AstFinding {
             severity: Severity::High,
-            kind: FindingKind::ImplicitMultiFlagStateMachine,
+            kind: FindingKind::ImplicitFsm,
+            patterns: vec!["multi_flag".to_string()],
             language: Language::TypeScript,
             file: file.to_string(),
             line: class_line,
@@ -299,7 +303,7 @@ fn analyze_ts_class(
             method_name: None,
             fields: field_names.clone(),
             summary: format!(
-                "class `{class_name}` encodes ~{combo_states} implicit states across {} mutated fields [{}]",
+                "class `{class_name}` [multi_flag]: ~{combo_states} implicit states across {} mutated fields [{}]",
                 mutated_fields.len(),
                 field_names.join(", ")
             ),
@@ -351,6 +355,7 @@ fn analyze_ts_class(
                 report.findings.push(AstFinding {
                     severity: Severity::High,
                     kind: FindingKind::AsymmetricCleanup,
+                    patterns: Vec::new(),
                     language: Language::TypeScript,
                     file: file.to_string(),
                     line: class_line,
@@ -371,6 +376,7 @@ fn analyze_ts_class(
         report.findings.push(AstFinding {
             severity: Severity::High,
             kind: FindingKind::AsymmetricCleanup,
+            patterns: Vec::new(),
             language: Language::TypeScript,
             file: file.to_string(),
             line: class_line,
@@ -782,6 +788,9 @@ fn infer_ts_expr_type(expr: &Expression<'_>) -> String {
 }
 
 fn classify_ts_field(name: &str, ty: &str) -> Option<&'static str> {
+    if is_telemetry_or_cache_field(name) {
+        return None;
+    }
     let lower_name = name.to_ascii_lowercase();
     let lower_ty = ty.to_ascii_lowercase();
 

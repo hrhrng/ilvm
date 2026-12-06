@@ -16,8 +16,9 @@ use ilvm_core::{
     trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
     validate_trace_from_source,
 };
+use ilvm_scan::model::ScanOptions;
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
-use ilvm_scan::{detect_language, scan_sources};
+use ilvm_scan::{detect_language, scan_sources_with_options};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -50,7 +51,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "ILVM — Intent-Level Virtual Machine (v0.2.0)\n\
+        "ILVM — Intent-Level Virtual Machine (v0.2.1)\n\
          \n\
          ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
@@ -911,7 +912,12 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             .iter()
             .filter(|(_, _, is_core)| !*is_core)
             .map(|(p, s, _)| (p.as_str(), s.as_str()));
-        let ast_report = scan_sources(ast_input);
+        let ast_report = scan_sources_with_options(
+            ast_input,
+            ScanOptions {
+                audit_outer_enums: core_canon.is_some(),
+            },
+        );
 
         if let Some(target_type) = &scaffold_type {
             if let Some(matrix) = ast_report
