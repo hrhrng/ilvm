@@ -1,0 +1,336 @@
+{
+  "name": "holdout2_v024__nats-io_nats.rs",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout2/nats-io_nats.rs",
+  "files_scanned": 55,
+  "rust_files": 55,
+  "ts_files": 0,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 72.47,
+  "files_per_sec": 758.9,
+  "total_findings": 16,
+  "high_findings": 16,
+  "by_kind": {
+    "IMPLICIT_FSM": 16
+  },
+  "by_pattern": {
+    "coupled_collections": 1,
+    "multi_flag": 16
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/connection.rs",
+      "line": 87,
+      "type_name": "Connection",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "can_flush:bool",
+        "write_buf:collection"
+      ],
+      "summary": "struct `Connection` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [can_flush:bool, write_buf:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Connection` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/connector.rs",
+      "line": 171,
+      "type_name": "Connector",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "current:option",
+        "discovered:HashMap<Other, Discovered>",
+        "kept_tls:HashSet<Other>",
+        "tls_asked_by:option"
+      ],
+      "summary": "struct `Connector` [multi_flag+coupled_collections]: ~16 implicit states across 4 active (guarded/toggled) fields; 2 data-flow-coupled collections [current:option, discovered:HashMap<Other, Discovered>, kept_tls:HashSet<Other>, tls_asked_by:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Connector` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/consumer/pull.rs",
+      "line": 755,
+      "type_name": "Ordered",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "create_stream:option",
+        "limit_exceeded:bool",
+        "missed_heartbeats:bool",
+        "stream:option"
+      ],
+      "summary": "struct `Ordered` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [create_stream:option, limit_exceeded:bool, missed_heartbeats:bool, stream:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Ordered` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/consumer/pull.rs",
+      "line": 901,
+      "type_name": "Stream",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "heartbeat_timeout:option",
+        "pending_request:bool",
+        "terminated:bool"
+      ],
+      "summary": "struct `Stream` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [heartbeat_timeout:option, pending_request:bool, terminated:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Stream` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/consumer/push.rs",
+      "line": 531,
+      "type_name": "Ordered",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "heartbeat_sleep:option",
+        "state_change_future:option",
+        "subscriber:option",
+        "subscriber_future:option"
+      ],
+      "summary": "struct `Ordered` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [heartbeat_sleep:option, state_change_future:option, subscriber:option, subscriber_future:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Ordered` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/context.rs",
+      "line": 2002,
+      "type_name": "StreamNames",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "done:bool",
+        "page_request:option"
+      ],
+      "summary": "struct `StreamNames` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [done:bool, page_request:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold StreamNames` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/context.rs",
+      "line": 2079,
+      "type_name": "Streams",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "done:bool",
+        "page_request:option"
+      ],
+      "summary": "struct `Streams` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [done:bool, page_request:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Streams` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/kv/mod.rs",
+      "line": 1433,
+      "type_name": "History",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "delivered_all:option",
+        "done:bool"
+      ],
+      "summary": "struct `History` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [delivered_all:option, done:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold History` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/object_store/mod.rs",
+      "line": 884,
+      "type_name": "List",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "done:bool",
+        "subscription:option"
+      ],
+      "summary": "struct `List` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [done:bool, subscription:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold List` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/object_store/mod.rs",
+      "line": 939,
+      "type_name": "Object",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "digest:option",
+        "has_pending_messages:bool",
+        "subscription:option",
+        "subscription_future:option"
+      ],
+      "summary": "struct `Object` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [digest:option, has_pending_messages:bool, subscription:option, subscription_future:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Object` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/stream.rs",
+      "line": 1583,
+      "type_name": "InfoWithSubjects",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "info_request:option",
+        "pages_done:bool"
+      ],
+      "summary": "struct `InfoWithSubjects` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [info_request:option, pages_done:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold InfoWithSubjects` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/stream.rs",
+      "line": 2240,
+      "type_name": "ConsumerNames",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "done:bool",
+        "page_request:option"
+      ],
+      "summary": "struct `ConsumerNames` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [done:bool, page_request:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ConsumerNames` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/jetstream/stream.rs",
+      "line": 2318,
+      "type_name": "Consumers",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "done:bool",
+        "page_request:option"
+      ],
+      "summary": "struct `Consumers` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [done:bool, page_request:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Consumers` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "async-nats/src/lib.rs",
+      "line": 565,
+      "type_name": "ConnectionHandler",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "multiplexer:option",
+        "subscriptions:collection"
+      ],
+      "summary": "struct `ConnectionHandler` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [multiplexer:option, subscriptions:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ConnectionHandler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "nats/src/jetstream/mod.rs",
+      "line": 500,
+      "type_name": "PagedIterator",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "done:bool",
+        "items:collection"
+      ],
+      "summary": "struct `PagedIterator` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [done:bool, items:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold PagedIterator` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "nats/src/object_store.rs",
+      "line": 261,
+      "type_name": "Object",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "digest:option",
+        "has_pending_messages:bool"
+      ],
+      "summary": "struct `Object` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [digest:option, has_pending_messages:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Object` for a starter `.ilvm` spec)."
+    }
+  ]
+}

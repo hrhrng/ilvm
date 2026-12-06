@@ -1,0 +1,1408 @@
+{
+  "name": "val1_v024__aio-libs_aiohttp",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/aio-libs_aiohttp",
+  "files_scanned": 66,
+  "rust_files": 0,
+  "ts_files": 0,
+  "py_files": 66,
+  "parse_errors": 0,
+  "elapsed_ms": 49.03,
+  "files_per_sec": 1346.1,
+  "total_findings": 72,
+  "high_findings": 72,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 14,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 3,
+    "EARLY_RETURN_STATE_TEAR": 19,
+    "IMPLICIT_FSM": 36
+  },
+  "by_pattern": {
+    "coupled_collections": 6,
+    "multi_flag": 36
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/_websocket/reader_py.py",
+      "line": 81,
+      "type_name": "WebSocketDataQueue",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_eof:bool",
+        "_exception:option",
+        "_stalled_reader:handle",
+        "_waiter:handle"
+      ],
+      "summary": "class `WebSocketDataQueue` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_eof:bool, _exception:option, _stalled_reader:handle, _waiter:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WebSocketDataQueue`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/_websocket/reader_py.py",
+      "line": 190,
+      "type_name": "WebSocketReader",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_decompressobj:option",
+        "_exc:option",
+        "_frame_fin:bool",
+        "_frame_mask:option",
+        "_has_mask:bool",
+        "_payload_fragments:collection"
+      ],
+      "summary": "class `WebSocketReader` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [_decompressobj:option, _exc:option, _frame_fin:bool, _frame_mask:option, _has_mask:bool, _payload_fragments:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WebSocketReader`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/_websocket/writer.py",
+      "line": 40,
+      "type_name": "WebSocketWriter",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_closing:bool",
+        "_compressobj:option"
+      ],
+      "summary": "class `WebSocketWriter` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_closing:bool, _compressobj:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WebSocketWriter`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/base_protocol.py",
+      "line": 19,
+      "type_name": "BaseProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_buffer_paused:bool",
+        "_drain_waiters:collection",
+        "_paused:bool",
+        "_reading_paused:bool",
+        "transport:handle"
+      ],
+      "summary": "class `BaseProtocol` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [_buffer_paused:bool, _drain_waiters:collection, _paused:bool, _reading_paused:bool, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BaseProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/client_middleware_digest_auth.py",
+      "line": 153,
+      "type_name": "DigestAuthMiddleware",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_origin:option",
+        "_protection_space:collection"
+      ],
+      "summary": "class `DigestAuthMiddleware` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_origin:option, _protection_space:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold DigestAuthMiddleware`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/client_proto.py",
+      "line": 33,
+      "type_name": "ResponseHandler",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_closed:handle",
+        "_connection_lost_called:bool",
+        "_payload:option",
+        "_payload_parser:handle",
+        "_payload_parser_failed:bool",
+        "_read_timeout_handle:handle",
+        "_should_close:bool",
+        "_skip_payload:bool"
+      ],
+      "summary": "class `ResponseHandler` [multi_flag]: ~256 implicit states across 8 active (guarded/toggled) fields [_closed:handle, _connection_lost_called:bool, _payload:option, _payload_parser:handle, _payload_parser_failed:bool, _read_timeout_handle:handle, _should_close:bool, _skip_payload:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ResponseHandler`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 254,
+      "type_name": "UploadTracker",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_bound:bool",
+        "_checkpoints:collection",
+        "_exc:option",
+        "_final:bool",
+        "_finished:bool",
+        "_writer:handle"
+      ],
+      "summary": "class `UploadTracker` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [_bound:bool, _checkpoints:collection, _exc:option, _final:bool, _finished:bool, _writer:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold UploadTracker`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 417,
+      "type_name": "ClientResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "__writer:handle",
+        "_body:option",
+        "_closed:bool",
+        "_connection:option",
+        "_continue:handle",
+        "_cookies:option",
+        "_in_context:bool",
+        "_raw_cookie_headers:option",
+        "_released:bool",
+        "_stream_writer:handle",
+        "_upload_complete:handle",
+        "content:handle"
+      ],
+      "summary": "class `ClientResponse` [multi_flag]: ~4096 implicit states across 12 active (guarded/toggled) fields [__writer:handle, _body:option, _closed:bool, _connection:option, _continue:handle, _cookies:option, _in_context:bool, _raw_cookie_headers:option, _released:bool, _stream_writer:handle, _upload_complete:handle, content:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ClientResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 1235,
+      "type_name": "ClientRequest",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_continue:option",
+        "_skip_auto_headers:option",
+        "_writer_task:handle",
+        "proxy:option"
+      ],
+      "summary": "class `ClientRequest` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_continue:option, _skip_auto_headers:option, _writer_task:handle, proxy:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ClientRequest`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/client_ws.py",
+      "line": 54,
+      "type_name": "ClientWebSocketResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_close_wait:handle",
+        "_closed:bool",
+        "_closing:bool",
+        "_heartbeat_cb:handle",
+        "_heartbeat_reset_handle:handle",
+        "_need_heartbeat_reset:bool",
+        "_ping_task:handle",
+        "_pong_response_cb:handle",
+        "_waiting:bool"
+      ],
+      "summary": "class `ClientWebSocketResponse` [multi_flag]: ~512 implicit states across 9 active (guarded/toggled) fields [_close_wait:handle, _closed:bool, _closing:bool, _heartbeat_cb:handle, _heartbeat_reset_handle:handle, _need_heartbeat_reset:bool, _ping_task:handle, _pong_response_cb:handle, _waiting:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ClientWebSocketResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/compression_utils.py",
+      "line": 392,
+      "type_name": "ZLibDecompressor",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_last_empty:bool",
+        "_pending_unused_data:option"
+      ],
+      "summary": "class `ZLibDecompressor` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_last_empty:bool, _pending_unused_data:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ZLibDecompressor`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "aiohttp/connector.py",
+      "line": 288,
+      "type_name": "BaseConnector",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_acquired:set[ResponseHandler]",
+        "_cleanup_closed_handle:handle",
+        "_cleanup_closed_transports:list[asyncio.Transport | None]",
+        "_cleanup_handle:handle",
+        "_closed:bool",
+        "_conns:defaultdict[ConnectionKey, deque[tuple[ResponseHandler, float]]]",
+        "_waiters:defaultdict[ConnectionKey, OrderedDict[asyncio.Future[None], None]]"
+      ],
+      "summary": "class `BaseConnector` [multi_flag+coupled_collections]: ~128 implicit states across 7 active (guarded/toggled) fields; 4 data-flow-coupled collections [_acquired:set[ResponseHandler], _cleanup_closed_handle:handle, _cleanup_closed_transports:list[asyncio.Transport | None], _cleanup_handle:handle, _closed:bool, _conns:defaultdict[ConnectionKey, deque[tuple[ResponseHandler, float]]], _waiters:defaultdict[ConnectionKey, OrderedDict[asyncio.Future[None], None]]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BaseConnector`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "aiohttp/connector.py",
+      "line": 867,
+      "type_name": "_DNSCacheTable",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_addrs_rr:OrderedDict[tuple[str, int], tuple[Iterator[ResolveResult], int]]",
+        "_timestamps:dict[tuple[str, int], float]"
+      ],
+      "summary": "class `_DNSCacheTable` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [_addrs_rr:OrderedDict[tuple[str, int], tuple[Iterator[ResolveResult], int]], _timestamps:dict[tuple[str, int], float]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold _DNSCacheTable`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "aiohttp/cookiejar.py",
+      "line": 66,
+      "type_name": "CookieJar",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_access_generations:dict[_CookieKey, int]",
+        "_cookies:defaultdict[_JarKey, SimpleCookie]",
+        "_domain_counts:dict[str, int]",
+        "_expirations:dict[_CookieKey, float]",
+        "_expire_heap:list[tuple[float, _CookieKey]]",
+        "_host_only_cookies:set[_CookieKey]"
+      ],
+      "summary": "class `CookieJar` [multi_flag+coupled_collections]: ~64 implicit states across 6 active (guarded/toggled) fields; 6 data-flow-coupled collections [_access_generations:dict[_CookieKey, int], _cookies:defaultdict[_JarKey, SimpleCookie], _domain_counts:dict[str, int], _expirations:dict[_CookieKey, float], _expire_heap:list[tuple[float, _CookieKey]], _host_only_cookies:set[_CookieKey]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold CookieJar`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/helpers.py",
+      "line": 669,
+      "type_name": "TimerContext",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_cancelled:bool",
+        "_tasks:collection"
+      ],
+      "summary": "class `TimerContext` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_cancelled:bool, _tasks:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold TimerContext`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/helpers.py",
+      "line": 788,
+      "type_name": "HeadersMixin",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_content_dict:collection",
+        "_stored_content_type:option"
+      ],
+      "summary": "class `HeadersMixin` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_content_dict:collection, _stored_content_type:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HeadersMixin`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/http_parser.py",
+      "line": 314,
+      "type_name": "HttpParser",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_lines:collection",
+        "_payload_has_more_data:bool",
+        "_payload_parser:option",
+        "_pending_upgrade:bool",
+        "_upgraded:bool"
+      ],
+      "summary": "class `HttpParser` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [_lines:collection, _payload_has_more_data:bool, _payload_parser:option, _pending_upgrade:bool, _upgraded:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HttpParser`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/http_parser.py",
+      "line": 935,
+      "type_name": "HttpPayloadParser",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_eof_pending:bool",
+        "_more_data_available:bool",
+        "_paused:bool",
+        "_trailer_lines:collection"
+      ],
+      "summary": "class `HttpPayloadParser` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_eof_pending:bool, _more_data_available:bool, _paused:bool, _trailer_lines:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HttpPayloadParser`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/http_writer.py",
+      "line": 50,
+      "type_name": "StreamWriter",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_compress:option",
+        "_compress_cancelled:bool",
+        "_eof:bool",
+        "_headers_buf:option",
+        "_headers_written:bool",
+        "chunked:bool"
+      ],
+      "summary": "class `StreamWriter` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [_compress:option, _compress_cancelled:bool, _eof:bool, _headers_buf:option, _headers_written:bool, chunked:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold StreamWriter`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/multipart.py",
+      "line": 352,
+      "type_name": "BodyPartReader",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_at_eof:bool",
+        "_prev_chunk:option",
+        "_unread:collection"
+      ],
+      "summary": "class `BodyPartReader` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_at_eof:bool, _prev_chunk:option, _unread:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BodyPartReader`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/multipart.py",
+      "line": 770,
+      "type_name": "MultipartReader",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_at_bof:bool",
+        "_at_eof:bool",
+        "_last_part:option",
+        "_unread:collection"
+      ],
+      "summary": "class `MultipartReader` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_at_bof:bool, _at_eof:bool, _last_part:option, _unread:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold MultipartReader`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/multipart.py",
+      "line": 1329,
+      "type_name": "MultipartPayloadWriter",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_compress:option",
+        "_encoding_buffer:option"
+      ],
+      "summary": "class `MultipartPayloadWriter` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_compress:option, _encoding_buffer:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold MultipartPayloadWriter`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/payload.py",
+      "line": 976,
+      "type_name": "AsyncIterablePayload",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_cached_chunks:collection",
+        "_iter:option"
+      ],
+      "summary": "class `AsyncIterablePayload` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_cached_chunks:collection, _iter:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold AsyncIterablePayload`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "aiohttp/streams.py",
+      "line": 71,
+      "type_name": "StreamReader",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_buffer:collections.deque[bytes]",
+        "_eof:bool",
+        "_eof_waiter:handle",
+        "_exception:option",
+        "_http_chunk_splits:collections.deque[int] | None",
+        "_waiter:handle"
+      ],
+      "summary": "class `StreamReader` [multi_flag+coupled_collections]: ~64 implicit states across 6 active (guarded/toggled) fields; 2 data-flow-coupled collections [_buffer:collections.deque[bytes], _eof:bool, _eof_waiter:handle, _exception:option, _http_chunk_splits:collections.deque[int] | None, _waiter:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold StreamReader`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/streams.py",
+      "line": 695,
+      "type_name": "DataQueue",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_buffer:collection",
+        "_eof:bool",
+        "_exception:option",
+        "_waiter:handle"
+      ],
+      "summary": "class `DataQueue` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_buffer:collection, _eof:bool, _exception:option, _waiter:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold DataQueue`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_app.py",
+      "line": 73,
+      "type_name": "Application",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_frozen:bool",
+        "_pre_frozen:bool",
+        "_run_middlewares:bool",
+        "_state:collection"
+      ],
+      "summary": "class `Application` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_frozen:bool, _pre_frozen:bool, _run_middlewares:bool, _state:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Application`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_fileresponse.py",
+      "line": 85,
+      "type_name": "FileResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_preparing:bool",
+        "_started:bool"
+      ],
+      "summary": "class `FileResponse` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_preparing:bool, _started:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold FileResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_protocol.py",
+      "line": 149,
+      "type_name": "RequestHandler",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_close:bool",
+        "_current_request:option",
+        "_force_close:bool",
+        "_handler_waiter:handle",
+        "_keepalive:bool",
+        "_keepalive_handle:handle",
+        "_manager:option",
+        "_messages:collection",
+        "_request_factory:option",
+        "_request_handler:handle",
+        "_request_in_progress:bool",
+        "_task_handler:handle",
+        "_waiter:handle"
+      ],
+      "summary": "class `RequestHandler` [multi_flag]: ~8192 implicit states across 13 active (guarded/toggled) fields [_close:bool, _current_request:option, _force_close:bool, _handler_waiter:handle, _keepalive:bool, _keepalive_handle:handle, _manager:option, _messages:collection, _request_factory:option, _request_handler:handle, _request_in_progress:bool, _task_handler:handle, _waiter:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold RequestHandler`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_request.py",
+      "line": 126,
+      "type_name": "BaseRequest",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_post:option",
+        "_read_bytes:option"
+      ],
+      "summary": "class `BaseRequest` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_post:option, _read_bytes:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BaseRequest`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 74,
+      "type_name": "StreamResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_chunked:bool",
+        "_compression:bool",
+        "_compression_force:option",
+        "_discard_body:bool",
+        "_eof_sent:bool",
+        "_keep_alive:bool",
+        "_must_be_empty_body:bool",
+        "_payload_writer:handle",
+        "_req:option",
+        "_state:collection"
+      ],
+      "summary": "class `StreamResponse` [multi_flag]: ~1024 implicit states across 10 active (guarded/toggled) fields [_chunked:bool, _compression:bool, _compression_force:option, _discard_body:bool, _eof_sent:bool, _keep_alive:bool, _must_be_empty_body:bool, _payload_writer:handle, _req:option, _state:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold StreamResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 576,
+      "type_name": "Response",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_body:option",
+        "_body_restarts:bool",
+        "_body_written:bool",
+        "_compressed_body:option"
+      ],
+      "summary": "class `Response` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_body:option, _body_restarts:bool, _body_written:bool, _compressed_body:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Response`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_runner.py",
+      "line": 311,
+      "type_name": "BaseRunner",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_server:option",
+        "_sites:collection"
+      ],
+      "summary": "class `BaseRunner` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_server:option, _sites:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BaseRunner`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_urldispatcher.py",
+      "line": 214,
+      "type_name": "UrlMappingMatchInfo",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_apps:collection",
+        "_current_app:option",
+        "_frozen:bool"
+      ],
+      "summary": "class `UrlMappingMatchInfo` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_apps:collection, _current_app:option, _frozen:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold UrlMappingMatchInfo`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_urldispatcher.py",
+      "line": 501,
+      "type_name": "StaticResource",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_allowed_methods:set",
+        "_routes:dict"
+      ],
+      "summary": "class `StaticResource` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [_allowed_methods:set, _routes:dict]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold StaticResource`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_urldispatcher.py",
+      "line": 984,
+      "type_name": "UrlDispatcher",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_named_resources:dict[str, AbstractResource]",
+        "_resources:list[AbstractResource]"
+      ],
+      "summary": "class `UrlDispatcher` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [_named_resources:dict[str, AbstractResource], _resources:list[AbstractResource]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold UrlDispatcher`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "aiohttp/web_ws.py",
+      "line": 72,
+      "type_name": "WebSocketResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_close_wait:handle",
+        "_closed:bool",
+        "_closing:bool",
+        "_heartbeat_cb:handle",
+        "_heartbeat_reset_handle:handle",
+        "_loop:option",
+        "_need_heartbeat_reset:bool",
+        "_parser:handle",
+        "_ping_task:handle",
+        "_pong_response_cb:handle",
+        "_reader:handle",
+        "_waiting:bool",
+        "_writer:handle"
+      ],
+      "summary": "class `WebSocketResponse` [multi_flag]: ~8192 implicit states across 13 active (guarded/toggled) fields [_close_wait:handle, _closed:bool, _closing:bool, _heartbeat_cb:handle, _heartbeat_reset_handle:handle, _loop:option, _need_heartbeat_reset:bool, _parser:handle, _ping_task:handle, _pong_response_cb:handle, _reader:handle, _waiting:bool, _writer:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WebSocketResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_proto.py",
+      "line": 33,
+      "type_name": "ResponseHandler",
+      "method_name": "close,abort,connection_lost,eof_received,pause_reading,resume_reading,_drain_tail,set_exception,_drop_timeout,start_timeout",
+      "caller_scope": null,
+      "fields": [
+        "_closed"
+      ],
+      "summary": "class `ResponseHandler` teardown [close, abort, connection_lost, eof_received, pause_reading, resume_reading, _drain_tail, set_exception, _drop_timeout, start_timeout] does not clear/cancel tracked resource(s) [_closed]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 254,
+      "type_name": "UploadTracker",
+      "method_name": "_attempt_finished",
+      "caller_scope": null,
+      "fields": [
+        "_exc"
+      ],
+      "summary": "class `UploadTracker` teardown [_attempt_finished] does not clear/cancel tracked resource(s) [_exc]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 417,
+      "type_name": "ClientResponse",
+      "method_name": "__reset_writer,__del__,_response_eof,close,release,_cleanup_writer,_on_chunk_response_received,__aexit__",
+      "caller_scope": null,
+      "fields": [
+        "_body",
+        "_cookies",
+        "_raw_cookie_headers",
+        "_upload_complete",
+        "content"
+      ],
+      "summary": "class `ClientResponse` teardown [__reset_writer, __del__, _response_eof, close, release, _cleanup_writer, _on_chunk_response_received, __aexit__] does not clear/cancel tracked resource(s) [_body, _cookies, _raw_cookie_headers, _upload_complete, content]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 1235,
+      "type_name": "ClientRequest",
+      "method_name": "_terminate",
+      "caller_scope": null,
+      "fields": [
+        "_continue",
+        "_skip_auto_headers",
+        "proxy"
+      ],
+      "summary": "class `ClientRequest` teardown [_terminate] does not clear/cancel tracked resource(s) [_continue, _skip_auto_headers, proxy]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_ws.py",
+      "line": 54,
+      "type_name": "ClientWebSocketResponse",
+      "method_name": "_cancel_heartbeat,_cancel_pong_response_cb,_flush_heartbeat_reset,_ping_task_done,_set_closed,_set_closing,__aexit__",
+      "caller_scope": null,
+      "fields": [
+        "_close_wait"
+      ],
+      "summary": "class `ClientWebSocketResponse` teardown [_cancel_heartbeat, _cancel_pong_response_cb, _flush_heartbeat_reset, _ping_task_done, _set_closed, _set_closing, __aexit__] does not clear/cancel tracked resource(s) [_close_wait]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/payload.py",
+      "line": 976,
+      "type_name": "AsyncIterablePayload",
+      "method_name": "write_with_length",
+      "caller_scope": null,
+      "fields": [
+        "_cached_chunks"
+      ],
+      "summary": "class `AsyncIterablePayload` teardown [write_with_length] does not clear/cancel tracked resource(s) [_cached_chunks]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/streams.py",
+      "line": 71,
+      "type_name": "StreamReader",
+      "method_name": "feed_eof,begin_http_chunk_receiving",
+      "caller_scope": null,
+      "fields": [
+        "_buffer",
+        "_exception"
+      ],
+      "summary": "class `StreamReader` teardown [feed_eof, begin_http_chunk_receiving] does not clear/cancel tracked resource(s) [_buffer, _exception]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/streams.py",
+      "line": 695,
+      "type_name": "DataQueue",
+      "method_name": "feed_eof",
+      "caller_scope": null,
+      "fields": [
+        "_buffer",
+        "_exception"
+      ],
+      "summary": "class `DataQueue` teardown [feed_eof] does not clear/cancel tracked resource(s) [_buffer, _exception]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_protocol.py",
+      "line": 149,
+      "type_name": "RequestHandler",
+      "method_name": "connection_lost,keep_alive,close,force_close",
+      "caller_scope": null,
+      "fields": [
+        "_current_request",
+        "_handler_waiter",
+        "_messages"
+      ],
+      "summary": "class `RequestHandler` teardown [connection_lost, keep_alive, close, force_close] does not clear/cancel tracked resource(s) [_current_request, _handler_waiter, _messages]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 74,
+      "type_name": "StreamResponse",
+      "method_name": "write_eof",
+      "caller_scope": null,
+      "fields": [
+        "_compression_force",
+        "_state"
+      ],
+      "summary": "class `StreamResponse` teardown [write_eof] does not clear/cancel tracked resource(s) [_compression_force, _state]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 576,
+      "type_name": "Response",
+      "method_name": "write_eof",
+      "caller_scope": null,
+      "fields": [
+        "_compressed_body"
+      ],
+      "summary": "class `Response` teardown [write_eof] does not clear/cancel tracked resource(s) [_compressed_body]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_runner.py",
+      "line": 311,
+      "type_name": "BaseRunner",
+      "method_name": "cleanup",
+      "caller_scope": null,
+      "fields": [
+        "_sites"
+      ],
+      "summary": "class `BaseRunner` teardown [cleanup] does not clear/cancel tracked resource(s) [_sites]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_ws.py",
+      "line": 72,
+      "type_name": "WebSocketResponse",
+      "method_name": "_cancel_heartbeat,_cancel_pong_response_cb,_flush_heartbeat_reset,_ping_task_done,_set_closed,write_eof,_set_closing,_cancel",
+      "caller_scope": null,
+      "fields": [
+        "_close_wait",
+        "_loop",
+        "_reader"
+      ],
+      "summary": "class `WebSocketResponse` teardown [_cancel_heartbeat, _cancel_pong_response_cb, _flush_heartbeat_reset, _ping_task_done, _set_closed, write_eof, _set_closing, _cancel] does not clear/cancel tracked resource(s) [_close_wait, _loop, _reader]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/worker.py",
+      "line": 33,
+      "type_name": "GunicornWebWorker",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_task"
+      ],
+      "summary": "class `GunicornWebWorker` spawns background task(s) [_task] without any `.cancel()` teardown path",
+      "fix_hint": "Cancel and await background tasks in `close()` / `__aexit__()` to prevent orphaned asyncio tasks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/_websocket/reader_py.py",
+      "line": 349,
+      "type_name": "WebSocketReader",
+      "method_name": "_handle_frame",
+      "caller_scope": null,
+      "fields": [
+        "_decompressobj"
+      ],
+      "summary": "`WebSocketReader._handle_frame()` mutates [_decompressobj] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/_websocket/reader_py.py",
+      "line": 557,
+      "type_name": "WebSocketReader",
+      "method_name": "_feed_data",
+      "caller_scope": null,
+      "fields": [
+        "_frame_fin",
+        "_has_mask"
+      ],
+      "summary": "`WebSocketReader._feed_data()` mutates [_frame_fin, _has_mask] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client.py",
+      "line": 1603,
+      "type_name": "_SessionRequestContextManager",
+      "method_name": "__aenter__",
+      "caller_scope": null,
+      "fields": [
+        "_resp"
+      ],
+      "summary": "`_SessionRequestContextManager.__aenter__()` mutates [_resp] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 716,
+      "type_name": "ClientResponse",
+      "method_name": "start",
+      "caller_scope": null,
+      "fields": [
+        "_connection"
+      ],
+      "summary": "`ClientResponse.start()` mutates [_connection] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/client_reqrep.py",
+      "line": 884,
+      "type_name": "ClientResponse",
+      "method_name": "read",
+      "caller_scope": null,
+      "fields": [
+        "_body"
+      ],
+      "summary": "`ClientResponse.read()` mutates [_body] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/connector.py",
+      "line": 1220,
+      "type_name": "TCPConnector",
+      "method_name": "_resolve_host",
+      "caller_scope": null,
+      "fields": [
+        "_resolve_host_tasks"
+      ],
+      "summary": "`TCPConnector._resolve_host()` mutates [_resolve_host_tasks] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/connector.py",
+      "line": 1409,
+      "type_name": "TCPConnector",
+      "method_name": "_start_tls_connection",
+      "caller_scope": null,
+      "fields": [
+        "_cleanup_closed_transports"
+      ],
+      "summary": "`TCPConnector._start_tls_connection()` mutates [_cleanup_closed_transports] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/http_parser.py",
+      "line": 449,
+      "type_name": "HttpParser",
+      "method_name": "feed_data",
+      "caller_scope": null,
+      "fields": [
+        "_lines"
+      ],
+      "summary": "`HttpParser.feed_data()` mutates [_lines] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/http_parser.py",
+      "line": 1170,
+      "type_name": "HttpPayloadParser",
+      "method_name": "feed_data",
+      "caller_scope": null,
+      "fields": [
+        "_more_data_available",
+        "_trailer_lines"
+      ],
+      "summary": "`HttpPayloadParser.feed_data()` mutates [_more_data_available, _trailer_lines] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/http_parser.py",
+      "line": 1281,
+      "type_name": "_DecompressStage",
+      "method_name": "decompress",
+      "caller_scope": null,
+      "fields": [
+        "_started_decoding"
+      ],
+      "summary": "`_DecompressStage.decompress()` mutates [_started_decoding] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/http_writer.py",
+      "line": 206,
+      "type_name": "StreamWriter",
+      "method_name": "write",
+      "caller_scope": null,
+      "fields": [
+        "_compress_cancelled"
+      ],
+      "summary": "`StreamWriter.write()` mutates [_compress_cancelled] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/http_writer.py",
+      "line": 317,
+      "type_name": "StreamWriter",
+      "method_name": "write_eof",
+      "caller_scope": null,
+      "fields": [
+        "_compress_cancelled"
+      ],
+      "summary": "`StreamWriter.write_eof()` mutates [_compress_cancelled] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/multipart.py",
+      "line": 461,
+      "type_name": "BodyPartReader",
+      "method_name": "read_chunk",
+      "caller_scope": null,
+      "fields": [
+        "_at_eof"
+      ],
+      "summary": "`BodyPartReader.read_chunk()` mutates [_at_eof] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/multipart.py",
+      "line": 521,
+      "type_name": "BodyPartReader",
+      "method_name": "_read_chunk_from_stream",
+      "caller_scope": null,
+      "fields": [
+        "_prev_chunk"
+      ],
+      "summary": "`BodyPartReader._read_chunk_from_stream()` mutates [_prev_chunk] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_protocol.py",
+      "line": 384,
+      "type_name": "RequestHandler",
+      "method_name": "shutdown",
+      "caller_scope": null,
+      "fields": [
+        "_force_close"
+      ],
+      "summary": "`RequestHandler.shutdown()` mutates [_force_close] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 425,
+      "type_name": "StreamResponse",
+      "method_name": "_prepare_headers",
+      "caller_scope": null,
+      "fields": [
+        "_keep_alive"
+      ],
+      "summary": "`StreamResponse._prepare_headers()` mutates [_keep_alive] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 662,
+      "type_name": "Response",
+      "method_name": "body",
+      "caller_scope": null,
+      "fields": [
+        "_body"
+      ],
+      "summary": "`Response.body()` mutates [_body] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_response.py",
+      "line": 747,
+      "type_name": "Response",
+      "method_name": "write_eof",
+      "caller_scope": null,
+      "fields": [
+        "_body_written"
+      ],
+      "summary": "`Response.write_eof()` mutates [_body_written] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_ws.py",
+      "line": 366,
+      "type_name": "WebSocketResponse",
+      "method_name": "_pre_start",
+      "caller_scope": null,
+      "fields": [
+        "_loop"
+      ],
+      "summary": "`WebSocketResponse._pre_start()` mutates [_loop] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/payload.py",
+      "line": 1070,
+      "type_name": "AsyncIterablePayload",
+      "method_name": "write_with_length",
+      "caller_scope": null,
+      "fields": [
+        "_iter"
+      ],
+      "summary": "async `AsyncIterablePayload.write_with_length()` cleans up [_iter] inside `except Exception:` across `await` without `finally:` or `except BaseException:` \u2014 Python 3.8+ `asyncio.CancelledError` bypasses cleanup",
+      "fix_hint": "Catch `BaseException` (and shield cleanup with `anyio.CancelScope(shield=True)` / `try/finally`) so task cancellation still releases resources."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_fileresponse.py",
+      "line": 275,
+      "type_name": "FileResponse",
+      "method_name": "prepare",
+      "caller_scope": null,
+      "fields": [
+        "_preparing"
+      ],
+      "summary": "async `FileResponse.prepare()` mutates [_preparing] before `await` and clears/restores after `await` without `finally` / `CancelledError` handler \u2014 task cancellation leaves torn/leaked state",
+      "fix_hint": "Move cleanup into a `finally:` block (not just `except Exception:`, which misses `asyncio.CancelledError`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "python",
+      "file": "aiohttp/web_ws.py",
+      "line": 657,
+      "type_name": "WebSocketResponse",
+      "method_name": "receive",
+      "caller_scope": null,
+      "fields": [
+        "self",
+        "_parser",
+        "_writer"
+      ],
+      "summary": "async `WebSocketResponse.receive()` cleans up [self, _parser, _writer] inside `except Exception:` across `await` without `finally:` or `except BaseException:` \u2014 Python 3.8+ `asyncio.CancelledError` bypasses cleanup",
+      "fix_hint": "Catch `BaseException` (and shield cleanup with `anyio.CancelScope(shield=True)` / `try/finally`) so task cancellation still releases resources."
+    }
+  ]
+}

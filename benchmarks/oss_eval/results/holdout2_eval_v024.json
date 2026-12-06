@@ -1,0 +1,428 @@
+{
+  "summary": {
+    "total_cases": 15,
+    "repos_covered": 7,
+    "repo_list": [
+      "Kludex/uvicorn",
+      "grpc/grpc-node",
+      "nats-io/nats.rs",
+      "python-websockets/websockets",
+      "seanmonstar/reqwest",
+      "trpc/trpc",
+      "urllib3/urllib3"
+    ],
+    "ast_cfg_hits": 9,
+    "ast_cfg_recall_pct": 60.0,
+    "rust_hits": 0,
+    "rust_total": 4,
+    "ts_hits": 4,
+    "ts_total": 5,
+    "py_hits": 5,
+    "py_total": 6,
+    "l1_lexer_ablation_hits": 0,
+    "l1_lexer_ablation_recall_pct": 0.0,
+    "localized_cfg_fix_cleared": 1,
+    "localized_cfg_total": 5,
+    "avg_scan_ms": 3.95
+  },
+  "cases": [
+    {
+      "id": "nats-1641",
+      "repo": "nats-io/nats.rs",
+      "pr": 1641,
+      "language": "rust",
+      "domain": "messaging_client",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "Subscription",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 6.42,
+      "post_ms": 6.05,
+      "parse_errors": []
+    },
+    {
+      "id": "nats-1608",
+      "repo": "nats-io/nats.rs",
+      "pr": 1608,
+      "language": "rust",
+      "domain": "messaging_client",
+      "bug_class": "drop_teardown_hazard",
+      "target_type": "Subscriber",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 4.84,
+      "post_ms": 4.8,
+      "parse_errors": []
+    },
+    {
+      "id": "reqwest-2434",
+      "repo": "seanmonstar/reqwest",
+      "pr": 2434,
+      "language": "rust",
+      "domain": "http_client",
+      "bug_class": "missing_pool_timer",
+      "target_type": "ClientBuilder",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 5.57,
+      "post_ms": 5.98,
+      "parse_errors": []
+    },
+    {
+      "id": "reqwest-1782",
+      "repo": "seanmonstar/reqwest",
+      "pr": 1782,
+      "language": "rust",
+      "domain": "http_client",
+      "bug_class": "premature_abort",
+      "target_type": "Response",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 1.98,
+      "post_ms": 2.25,
+      "parse_errors": []
+    },
+    {
+      "id": "grpc-node-3102",
+      "repo": "grpc/grpc-node",
+      "pr": 3102,
+      "language": "typescript",
+      "domain": "rpc_transport",
+      "bug_class": "cancel_state_machine",
+      "target_type": "RetryingCall",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.2,
+      "post_ms": 2.1,
+      "parse_errors": []
+    },
+    {
+      "id": "grpc-node-2898",
+      "repo": "grpc/grpc-node",
+      "pr": 2898,
+      "language": "typescript",
+      "domain": "rpc_transport",
+      "bug_class": "timer_leak",
+      "target_type": "LrsCallState",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.2,
+      "post_ms": 2.11,
+      "parse_errors": []
+    },
+    {
+      "id": "grpc-node-3022",
+      "repo": "grpc/grpc-node",
+      "pr": 3022,
+      "language": "typescript",
+      "domain": "rpc_transport",
+      "bug_class": "keepalive_teardown",
+      "target_type": "Server",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.09,
+      "post_ms": 1.98,
+      "parse_errors": []
+    },
+    {
+      "id": "trpc-8193",
+      "repo": "trpc/trpc",
+      "pr": 8193,
+      "language": "typescript",
+      "domain": "rpc_websocket",
+      "bug_class": "reconnect_fsm",
+      "target_type": "WsClient",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 1,
+      "fix_status": "CLEARED",
+      "l1_ablation_hit": false,
+      "pre_ms": 1.99,
+      "post_ms": 1.99,
+      "parse_errors": []
+    },
+    {
+      "id": "trpc-8199",
+      "repo": "trpc/trpc",
+      "pr": 8199,
+      "language": "typescript",
+      "domain": "rpc_websocket",
+      "bug_class": "subscription_state_tear",
+      "target_type": "WsClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.47,
+      "post_ms": 2.07,
+      "parse_errors": []
+    },
+    {
+      "id": "urllib3-5254",
+      "repo": "urllib3/urllib3",
+      "pr": 5254,
+      "language": "python",
+      "domain": "http_client",
+      "bug_class": "lock_leak",
+      "target_type": "_HTTP2ProbeCache",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "coupled_collections",
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.09,
+      "post_ms": 1.81,
+      "parse_errors": []
+    },
+    {
+      "id": "urllib3-5271",
+      "repo": "urllib3/urllib3",
+      "pr": 5271,
+      "language": "python",
+      "domain": "http_client",
+      "bug_class": "decoder_fsm",
+      "target_type": "GzipDecoder",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 6,
+      "post_all_file_findings": 6,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.67,
+      "post_ms": 3.34,
+      "parse_errors": []
+    },
+    {
+      "id": "uvicorn-3267",
+      "repo": "Kludex/uvicorn",
+      "pr": 3267,
+      "language": "python",
+      "domain": "asgi_server",
+      "bug_class": "async_cancel_wakeup",
+      "target_type": "ZttpH2Protocol",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.65,
+      "post_ms": 2.91,
+      "parse_errors": []
+    },
+    {
+      "id": "uvicorn-3269",
+      "repo": "Kludex/uvicorn",
+      "pr": 3269,
+      "language": "python",
+      "domain": "asgi_server",
+      "bug_class": "connection_drain_fsm",
+      "target_type": "ZttpH2Protocol",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.72,
+      "post_ms": 2.8,
+      "parse_errors": []
+    },
+    {
+      "id": "uvicorn-3276",
+      "repo": "Kludex/uvicorn",
+      "pr": 3276,
+      "language": "python",
+      "domain": "asgi_server",
+      "bug_class": "shutdown_fsm",
+      "target_type": "RequestResponseCycle",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.72,
+      "post_ms": 2.84,
+      "parse_errors": []
+    },
+    {
+      "id": "websockets-1752",
+      "repo": "python-websockets/websockets",
+      "pr": 1752,
+      "language": "python",
+      "domain": "websocket_protocol",
+      "bug_class": "gc_cycle_cleanup",
+      "target_type": "Connection",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 4,
+      "post_all_file_findings": 4,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 15.59,
+      "post_ms": 10.25,
+      "parse_errors": []
+    }
+  ]
+}

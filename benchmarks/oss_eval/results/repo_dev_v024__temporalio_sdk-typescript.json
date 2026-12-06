@@ -1,0 +1,248 @@
+{
+  "name": "dev_v024__temporalio_sdk-typescript",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/temporalio_sdk-typescript",
+  "files_scanned": 351,
+  "rust_files": 21,
+  "ts_files": 330,
+  "py_files": 0,
+  "parse_errors": 1,
+  "elapsed_ms": 52.57,
+  "files_per_sec": 6676.7,
+  "total_findings": 12,
+  "high_findings": 12,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 2,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+    "EARLY_RETURN_STATE_TEAR": 2,
+    "IMPLICIT_FSM": 7
+  },
+  "by_pattern": {
+    "atomic_encoded": 1,
+    "closure_flags": 1,
+    "multi_flag": 5
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "contrib/workflow-streams/src/client.ts",
+      "line": 105,
+      "type_name": "WorkflowStreamClient",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "currentFlush:handle",
+        "flusherError:option",
+        "flusherStopped:bool",
+        "flusherTask:handle",
+        "pending:option"
+      ],
+      "summary": "class `WorkflowStreamClient` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [currentFlush:handle, flusherError:option, flusherStopped:bool, flusherTask:handle, pending:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WorkflowStreamClient`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "closure_flags"
+      ],
+      "language": "typescript",
+      "file": "packages/client/src/async-completion-client.ts",
+      "line": 420,
+      "type_name": "AsyncCompletionClient",
+      "method_name": "heartbeat",
+      "caller_scope": null,
+      "fields": [
+        "cancelRequested:bool",
+        "paused:bool",
+        "reset:bool"
+      ],
+      "summary": "class `AsyncCompletionClient.heartbeat()` [closure_flags]: ~8 implicit states across 3 closure/async-captured local flags [cancelRequested:bool, paused:bool, reset:bool]",
+      "fix_hint": "Consolidate closure/generator lifecycle booleans into a single explicit phase enum or state object with single-entry completion."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "atomic_encoded"
+      ],
+      "language": "rust",
+      "file": "packages/core-bridge/src/helpers/abort_controller.rs",
+      "line": 34,
+      "type_name": "AbortControllerInner",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "state:AtomicU8"
+      ],
+      "summary": "struct `AbortControllerInner` [atomic_encoded]: AtomicU8/AtomicU16 phase states + waiter/consts/CAS [state:AtomicU8]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold AbortControllerInner` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/worker/src/runtime-metrics.ts",
+      "line": 235,
+      "type_name": "MetricsBuffer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "pendingUpdates:option",
+        "runtime:option"
+      ],
+      "summary": "class `MetricsBuffer` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [pendingUpdates:option, runtime:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold MetricsBuffer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/worker/src/runtime.ts",
+      "line": 28,
+      "type_name": "Runtime",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "backRefs:collection",
+        "shutdownSignalCallbacks:collection"
+      ],
+      "summary": "class `Runtime` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [backRefs:collection, shutdownSignalCallbacks:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Runtime`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/worker/src/workflow/vm-shared.ts",
+      "line": 193,
+      "type_name": "GlobalHandlers",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "bundleFilenameToSourceMapConsumer:collection",
+        "installed:bool"
+      ],
+      "summary": "class `GlobalHandlers` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [bundleFilenameToSourceMapConsumer:collection, installed:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold GlobalHandlers`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/workflow/src/internals.ts",
+      "line": 188,
+      "type_name": "Activator",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "cancelled:bool",
+        "currentRandomStorage:option",
+        "inProgressSignals:collection",
+        "knownFlags:collection",
+        "namedRandomStreams:collection",
+        "sentPatches:collection"
+      ],
+      "summary": "class `Activator` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [cancelled:bool, currentRandomStorage:option, inProgressSignals:collection, knownFlags:collection, namedRandomStreams:collection, sentPatches:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Activator`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "contrib/workflow-streams/src/client.ts",
+      "line": 105,
+      "type_name": "WorkflowStreamClient",
+      "method_name": "flush,[Symbol.asyncDispose]",
+      "caller_scope": null,
+      "fields": [
+        "pending"
+      ],
+      "summary": "class `WorkflowStreamClient` teardown [flush, [Symbol.asyncDispose]] does not clear tracked resource(s)/map(s)/timer(s) [pending]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/workflow/src/internals.ts",
+      "line": 188,
+      "type_name": "Activator",
+      "method_name": "setRandomnessSeed,updateRandomSeed,handleWorkflowFailure",
+      "caller_scope": null,
+      "fields": [
+        "currentRandomStorage",
+        "knownFlags",
+        "sentPatches"
+      ],
+      "summary": "class `Activator` teardown [setRandomnessSeed, updateRandomSeed, handleWorkflowFailure] does not clear tracked resource(s)/map(s)/timer(s) [currentRandomStorage, knownFlags, sentPatches]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/worker/src/runtime-metrics.ts",
+      "line": 324,
+      "type_name": "MetricsBuffer",
+      "method_name": "retrieveUpdatesInternal",
+      "caller_scope": "internal_only",
+      "fields": [
+        "pendingUpdates"
+      ],
+      "summary": "`MetricsBuffer.retrieveUpdatesInternal()` mutates [pendingUpdates] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/worker/src/workflow/threaded-vm.ts",
+      "line": 182,
+      "type_name": "WorkerThreadClient",
+      "method_name": "destroy",
+      "caller_scope": "public",
+      "fields": [
+        "shutDownRequested"
+      ],
+      "summary": "`WorkerThreadClient.destroy()` mutates [shutDownRequested] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "typescript",
+      "file": "contrib/workflow-streams/src/client.ts",
+      "line": 394,
+      "type_name": "WorkflowStreamClient",
+      "method_name": "_doFlush",
+      "caller_scope": "internal_only",
+      "fields": [
+        "pending"
+      ],
+      "summary": "async `WorkflowStreamClient._doFlush()` mutates [pending] before `await` and clears/restores after `await` without `try/finally` \u2014 rejection or abort leaves torn/leaked state",
+      "fix_hint": "Move cleanup into a `finally` block or model pending in-flight state explicitly with idempotent cancellation."
+    }
+  ]
+}

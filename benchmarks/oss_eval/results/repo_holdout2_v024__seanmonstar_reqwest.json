@@ -1,0 +1,16 @@
+{
+  "name": "holdout2_v024__seanmonstar_reqwest",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout2/seanmonstar_reqwest",
+  "files_scanned": 40,
+  "rust_files": 40,
+  "ts_files": 0,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 35.04,
+  "files_per_sec": 1141.6,
+  "total_findings": 0,
+  "high_findings": 0,
+  "by_kind": {},
+  "by_pattern": {},
+  "findings": []
+}

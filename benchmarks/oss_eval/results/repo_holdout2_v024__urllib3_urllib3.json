@@ -1,0 +1,276 @@
+{
+  "name": "holdout2_v024__urllib3_urllib3",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout2/urllib3_urllib3",
+  "files_scanned": 44,
+  "rust_files": 0,
+  "ts_files": 1,
+  "py_files": 43,
+  "parse_errors": 0,
+  "elapsed_ms": 33.97,
+  "files_per_sec": 1295.4,
+  "total_findings": 14,
+  "high_findings": 14,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 2,
+    "EARLY_RETURN_STATE_TEAR": 5,
+    "IMPLICIT_FSM": 7
+  },
+  "by_pattern": {
+    "coupled_collections": 1,
+    "multi_flag": 7
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/urllib3/connection.py",
+      "line": 122,
+      "type_name": "HTTPConnection",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_has_connected_to_proxy:bool",
+        "_response_options:option"
+      ],
+      "summary": "class `HTTPConnection` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_has_connected_to_proxy:bool, _response_options:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HTTPConnection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/urllib3/connection.py",
+      "line": 697,
+      "type_name": "HTTPSConnection",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_has_connected_to_proxy:bool",
+        "is_verified:bool",
+        "proxy_is_verified:bool"
+      ],
+      "summary": "class `HTTPSConnection` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_has_connected_to_proxy:bool, is_verified:bool, proxy_is_verified:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HTTPSConnection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/urllib3/contrib/emscripten/connection.py",
+      "line": 25,
+      "type_name": "EmscriptenHTTPConnection",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_closed:bool",
+        "_response:option"
+      ],
+      "summary": "class `EmscriptenHTTPConnection` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_closed:bool, _response:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold EmscriptenHTTPConnection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/urllib3/contrib/emscripten/response.py",
+      "line": 30,
+      "type_name": "EmscriptenHttpResponseWrapper",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_body:option",
+        "_closed:bool",
+        "_uncached_read_occurred:bool",
+        "length_is_certain:bool"
+      ],
+      "summary": "class `EmscriptenHttpResponseWrapper` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_body:option, _closed:bool, _uncached_read_occurred:bool, length_is_certain:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold EmscriptenHttpResponseWrapper`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "src/urllib3/http2/probe.py",
+      "line": 6,
+      "type_name": "_HTTP2ProbeCache",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_cache_locks:dict[tuple[str, int], threading.RLock]",
+        "_cache_values:dict[tuple[str, int], bool | None]"
+      ],
+      "summary": "class `_HTTP2ProbeCache` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [_cache_locks:dict[tuple[str, int], threading.RLock], _cache_values:dict[tuple[str, int], bool | None]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold _HTTP2ProbeCache`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/urllib3/response.py",
+      "line": 483,
+      "type_name": "BaseHTTPResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_decoder:option",
+        "_decoder_initialized:bool",
+        "_has_decoded_content:bool"
+      ],
+      "summary": "class `BaseHTTPResponse` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_decoder:option, _decoder_initialized:bool, _has_decoded_content:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BaseHTTPResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/urllib3/response.py",
+      "line": 728,
+      "type_name": "HTTPResponse",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_body:option",
+        "_decoder:option",
+        "_fp:option",
+        "_uncached_read_occurred:bool"
+      ],
+      "summary": "class `HTTPResponse` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_body:option, _decoder:option, _fp:option, _uncached_read_occurred:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HTTPResponse`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/contrib/emscripten/fetch.py",
+      "line": 302,
+      "type_name": "_JSPIReadStream",
+      "method_name": "__del__,close",
+      "caller_scope": null,
+      "fields": [
+        "current_buffer"
+      ],
+      "summary": "class `_JSPIReadStream` teardown [__del__, close] does not clear/cancel tracked resource(s) [current_buffer]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/response.py",
+      "line": 728,
+      "type_name": "HTTPResponse",
+      "method_name": "drain_conn,close,_update_chunk_length",
+      "caller_scope": null,
+      "fields": [
+        "_body"
+      ],
+      "summary": "class `HTTPResponse` teardown [drain_conn, close, _update_chunk_length] does not clear/cancel tracked resource(s) [_body]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/connection.py",
+      "line": 938,
+      "type_name": "HTTPSConnection",
+      "method_name": "connect",
+      "caller_scope": null,
+      "fields": [
+        "_has_connected_to_proxy"
+      ],
+      "summary": "`HTTPSConnection.connect()` mutates [_has_connected_to_proxy] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/connectionpool.py",
+      "line": 328,
+      "type_name": "HTTPConnectionPool",
+      "method_name": "_put_conn",
+      "caller_scope": null,
+      "fields": [
+        "pool"
+      ],
+      "summary": "`HTTPConnectionPool._put_conn()` mutates [pool] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/contrib/emscripten/connection.py",
+      "line": 125,
+      "type_name": "EmscriptenHTTPConnection",
+      "method_name": "request",
+      "caller_scope": null,
+      "fields": [
+        "_response"
+      ],
+      "summary": "`EmscriptenHTTPConnection.request()` mutates [_response] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/response.py",
+      "line": 685,
+      "type_name": "BaseHTTPResponse",
+      "method_name": "_decode",
+      "caller_scope": null,
+      "fields": [
+        "_has_decoded_content"
+      ],
+      "summary": "`BaseHTTPResponse._decode()` mutates [_has_decoded_content] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/urllib3/response.py",
+      "line": 1513,
+      "type_name": "HTTPResponse",
+      "method_name": "read_chunked",
+      "caller_scope": null,
+      "fields": [
+        "_uncached_read_occurred"
+      ],
+      "summary": "`HTTPResponse.read_chunked()` mutates [_uncached_read_occurred] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    }
+  ]
+}

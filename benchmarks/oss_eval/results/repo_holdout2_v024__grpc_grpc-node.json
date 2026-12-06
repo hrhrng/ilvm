@@ -1,0 +1,940 @@
+{
+  "name": "holdout2_v024__grpc_grpc-node",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout2/grpc_grpc-node",
+  "files_scanned": 696,
+  "rust_files": 0,
+  "ts_files": 696,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 38.58,
+  "files_per_sec": 18038.8,
+  "total_findings": 47,
+  "high_findings": 47,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 12,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+    "IMPLICIT_FSM": 34
+  },
+  "by_pattern": {
+    "multi_flag": 34
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/load-balancer-priority.ts",
+      "line": 183,
+      "type_name": "PriorityLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "children:collection",
+        "latestUpdates:collection",
+        "updatesPaused:bool"
+      ],
+      "summary": "class `PriorityLoadBalancer` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [children:collection, latestUpdates:collection, updatesPaused:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold PriorityLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/load-balancer-weighted-target.ts",
+      "line": 170,
+      "type_name": "WeightedTargetLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "targets:collection",
+        "updatesPaused:bool"
+      ],
+      "summary": "class `WeightedTargetLoadBalancer` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [targets:collection, updatesPaused:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WeightedTargetLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/load-balancer-xds-cluster-manager.ts",
+      "line": 124,
+      "type_name": "XdsClusterManager",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "children:collection",
+        "updatesPaused:bool"
+      ],
+      "summary": "class `XdsClusterManager` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [children:collection, updatesPaused:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold XdsClusterManager`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/resolver-xds.ts",
+      "line": 113,
+      "type_name": "XdsResolver",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "bootstrapInfo:option",
+        "clusterRefs:collection",
+        "xdsDependencyManager:option"
+      ],
+      "summary": "class `XdsResolver` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [bootstrapInfo:option, clusterRefs:collection, xdsDependencyManager:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold XdsResolver`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/server.ts",
+      "line": 91,
+      "type_name": "FilterChainEntry",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "hasRouteConfigErrors:bool",
+        "virtualHosts:option"
+      ],
+      "summary": "class `FilterChainEntry` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [hasRouteConfigErrors:bool, virtualHosts:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold FilterChainEntry`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/server.ts",
+      "line": 348,
+      "type_name": "BoundPortEntry",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "currentConfig:option",
+        "pendingConfig:option",
+        "servingStatusListeners:collection"
+      ],
+      "summary": "class `BoundPortEntry` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [currentConfig:option, pendingConfig:option, servingStatusListeners:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold BoundPortEntry`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/xds-client.ts",
+      "line": 106,
+      "type_name": "ResourceTimer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "resourceSeen:bool",
+        "timer:timer"
+      ],
+      "summary": "class `ResourceTimer` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [resourceSeen:bool, timer:timer]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResourceTimer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/xds-client.ts",
+      "line": 832,
+      "type_name": "XdsSingleServerClient",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "adsCallState:option",
+        "lrsCallState:option"
+      ],
+      "summary": "class `XdsSingleServerClient` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [adsCallState:option, lrsCallState:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold XdsSingleServerClient`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/xds-client.ts",
+      "line": 1151,
+      "type_name": "XdsClient",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "authorityStateMap:collection",
+        "bootstrapInfo:option",
+        "certificateProviderRegistryPopulated:bool",
+        "typeRegistry:collection"
+      ],
+      "summary": "class `XdsClient` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [authorityStateMap:collection, bootstrapInfo:option, certificateProviderRegistryPopulated:bool, typeRegistry:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold XdsClient`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/backoff-timeout.ts",
+      "line": 44,
+      "type_name": "BackoffTimeout",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "hasRef:bool",
+        "running:bool",
+        "timerId:timer"
+      ],
+      "summary": "class `BackoffTimeout` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [hasRef:bool, running:bool, timerId:timer]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold BackoffTimeout`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/certificate-provider.ts",
+      "line": 62,
+      "type_name": "FileWatcherCertificateProvider",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "caListeners:collection",
+        "fileResultPromise:handle",
+        "identityListeners:collection",
+        "latestCaUpdate:option",
+        "latestIdentityUpdate:option",
+        "refreshTimer:timer"
+      ],
+      "summary": "class `FileWatcherCertificateProvider` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [caListeners:collection, fileResultPromise:handle, identityListeners:collection, latestCaUpdate:option, latestIdentityUpdate:option, refreshTimer:timer]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold FileWatcherCertificateProvider`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/channel-credentials.ts",
+      "line": 313,
+      "type_name": "CertificateProviderChannelCredentialsImpl",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "latestCaUpdate:option",
+        "latestIdentityUpdate:option"
+      ],
+      "summary": "class `CertificateProviderChannelCredentialsImpl` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [latestCaUpdate:option, latestIdentityUpdate:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold CertificateProviderChannelCredentialsImpl`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/internal-channel.ts",
+      "line": 186,
+      "type_name": "InternalChannel",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "callRefTimer:timer",
+        "configSelector:option",
+        "currentResolutionError:option",
+        "idleTimer:timer",
+        "serviceUrlCache:collection",
+        "wrappedSubchannels:collection"
+      ],
+      "summary": "class `InternalChannel` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [callRefTimer:timer, configSelector:option, currentResolutionError:option, idleTimer:timer, serviceUrlCache:collection, wrappedSubchannels:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold InternalChannel`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-child-handler.ts",
+      "line": 34,
+      "type_name": "ChildLoadBalancerHandler",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "currentChild:option",
+        "latestConfig:option",
+        "pendingChild:option"
+      ],
+      "summary": "class `ChildLoadBalancerHandler` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [currentChild:option, latestConfig:option, pendingChild:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ChildLoadBalancerHandler`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-outlier-detection.ts",
+      "line": 464,
+      "type_name": "OutlierDetectionLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "ejectionTimer:timer",
+        "latestConfig:option",
+        "timerStartTime:option"
+      ],
+      "summary": "class `OutlierDetectionLoadBalancer` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [ejectionTimer:timer, latestConfig:option, timerStartTime:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold OutlierDetectionLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-pick-first.ts",
+      "line": 173,
+      "type_name": "PickFirstLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "connectionDelayTimeout:timer",
+        "currentPick:option",
+        "latestAddressList:option",
+        "reportHealthStatus:bool",
+        "stickyTransientFailureMode:bool"
+      ],
+      "summary": "class `PickFirstLoadBalancer` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [connectionDelayTimeout:timer, currentPick:option, latestAddressList:option, reportHealthStatus:bool, stickyTransientFailureMode:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold PickFirstLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-round-robin.ts",
+      "line": 97,
+      "type_name": "RoundRobinLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "currentReadyPicker:option",
+        "updatesPaused:bool"
+      ],
+      "summary": "class `RoundRobinLoadBalancer` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [currentReadyPicker:option, updatesPaused:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold RoundRobinLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-weighted-round-robin.ts",
+      "line": 239,
+      "type_name": "WeightedRoundRobinLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "children:collection",
+        "latestConfig:option",
+        "updatesPaused:bool",
+        "weightUpdateTimer:timer"
+      ],
+      "summary": "class `WeightedRoundRobinLoadBalancer` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [children:collection, latestConfig:option, updatesPaused:bool, weightUpdateTimer:timer]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WeightedRoundRobinLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancing-call.ts",
+      "line": 55,
+      "type_name": "LoadBalancingCall",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "ended:bool",
+        "metadata:option"
+      ],
+      "summary": "class `LoadBalancingCall` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [ended:bool, metadata:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold LoadBalancingCall`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/orca.ts",
+      "line": 277,
+      "type_name": "OobMetricsDataProducer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "dataWatchers:collection",
+        "metricsCall:handle"
+      ],
+      "summary": "class `OobMetricsDataProducer` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [dataWatchers:collection, metricsCall:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold OobMetricsDataProducer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/resolver-dns.ts",
+      "line": 53,
+      "type_name": "DnsResolver",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "continueResolving:bool",
+        "isNextResolutionTimerRunning:bool",
+        "nextResolutionTimer:timer",
+        "pendingLookupPromise:handle",
+        "pendingTxtPromise:handle",
+        "returnedIpResult:bool"
+      ],
+      "summary": "class `DnsResolver` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [continueResolving:bool, isNextResolutionTimerRunning:bool, nextResolutionTimer:timer, pendingLookupPromise:handle, pendingTxtPromise:handle, returnedIpResult:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold DnsResolver`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/resolving-call.ts",
+      "line": 44,
+      "type_name": "ResolvingCall",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "deadlineTimer:timer",
+        "ended:bool",
+        "filterStack:option",
+        "listener:option",
+        "metadata:option",
+        "writeFilterPending:bool"
+      ],
+      "summary": "class `ResolvingCall` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [deadlineTimer:timer, ended:bool, filterStack:option, listener:option, metadata:option, writeFilterPending:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResolvingCall`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/resolving-load-balancer.ts",
+      "line": 165,
+      "type_name": "ResolvingLoadBalancer",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "continueResolving:bool",
+        "previousServiceConfig:option"
+      ],
+      "summary": "class `ResolvingLoadBalancer` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [continueResolving:bool, previousServiceConfig:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResolvingLoadBalancer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/retrying-call.ts",
+      "line": 185,
+      "type_name": "RetryingCall",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "hedgingTimer:timer",
+        "readStarted:bool",
+        "retryTimer:timer",
+        "transparentRetryUsed:bool"
+      ],
+      "summary": "class `RetryingCall` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [hedgingTimer:timer, readStarted:bool, retryTimer:timer, transparentRetryUsed:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold RetryingCall`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server-credentials.ts",
+      "line": 224,
+      "type_name": "CertificateProviderServerCredentials",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "latestCaUpdate:option",
+        "latestIdentityUpdate:option"
+      ],
+      "summary": "class `CertificateProviderServerCredentials` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [latestCaUpdate:option, latestIdentityUpdate:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold CertificateProviderServerCredentials`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server-interceptors.ts",
+      "line": 125,
+      "type_name": "InterceptingServerListenerImpl",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "cancelled:bool",
+        "hasPendingHalfClose:bool",
+        "hasPendingMessage:bool"
+      ],
+      "summary": "class `InterceptingServerListenerImpl` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [cancelled:bool, hasPendingHalfClose:bool, hasPendingMessage:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold InterceptingServerListenerImpl`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server-interceptors.ts",
+      "line": 361,
+      "type_name": "ServerInterceptingCall",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "pendingStatus:option",
+        "sentMetadata:bool"
+      ],
+      "summary": "class `ServerInterceptingCall` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [pendingStatus:option, sentMetadata:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ServerInterceptingCall`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server-interceptors.ts",
+      "line": 526,
+      "type_name": "BaseServerInterceptingCall",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "cancelNotified:bool",
+        "cancelled:bool",
+        "deadlineTimer:timer",
+        "isReadPending:bool",
+        "listener:option",
+        "metadataSent:bool",
+        "receivedHalfClose:bool",
+        "streamEnded:bool",
+        "wantTrailers:bool"
+      ],
+      "summary": "class `BaseServerInterceptingCall` [multi_flag]: ~512 implicit states across 9 active (guarded/toggled) fields [cancelNotified:bool, cancelled:bool, deadlineTimer:timer, isReadPending:bool, listener:option, metadataSent:bool, receivedHalfClose:bool, streamEnded:bool, wantTrailers:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold BaseServerInterceptingCall`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server.ts",
+      "line": 270,
+      "type_name": "Server",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "boundPorts:collection",
+        "handlers:collection",
+        "http2Servers:collection",
+        "shutdown:bool",
+        "started:bool"
+      ],
+      "summary": "class `Server` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [boundPorts:collection, handlers:collection, http2Servers:collection, shutdown:bool, started:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Server`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/single-subchannel-channel.ts",
+      "line": 37,
+      "type_name": "SubchannelCallWrapper",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "childCall:option",
+        "halfClosePending:bool",
+        "pendingMessage:option",
+        "pendingStatus:option",
+        "readPending:bool",
+        "writeFilterPending:bool"
+      ],
+      "summary": "class `SubchannelCallWrapper` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [childCall:option, halfClosePending:bool, pendingMessage:option, pendingStatus:option, readPending:bool, writeFilterPending:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold SubchannelCallWrapper`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/subchannel-call.ts",
+      "line": 120,
+      "type_name": "Http2SubchannelCall",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "canPush:bool",
+        "finalStatus:option",
+        "isPushPending:bool",
+        "readsClosed:bool",
+        "serverEndedCall:bool",
+        "statusOutput:bool"
+      ],
+      "summary": "class `Http2SubchannelCall` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [canPush:bool, finalStatus:option, isPushPending:bool, readsClosed:bool, serverEndedCall:bool, statusOutput:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Http2SubchannelCall`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/subchannel-interface.ts",
+      "line": 83,
+      "type_name": "BaseSubchannelWrapper",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "healthListeners:collection",
+        "healthy:bool"
+      ],
+      "summary": "class `BaseSubchannelWrapper` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [healthListeners:collection, healthy:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold BaseSubchannelWrapper`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/subchannel.ts",
+      "line": 66,
+      "type_name": "Subchannel",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "continueConnecting:bool",
+        "dataProducers:collection",
+        "stateListeners:collection",
+        "subchannelChannel:option",
+        "transport:handle"
+      ],
+      "summary": "class `Subchannel` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [continueConnecting:bool, dataProducers:collection, stateListeners:collection, subchannelChannel:option, transport:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Subchannel`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/transport.ts",
+      "line": 102,
+      "type_name": "Http2Transport",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "activeCalls:collection",
+        "disconnectHandled:bool",
+        "keepaliveTimer:timer",
+        "pendingSendKeepalivePing:bool"
+      ],
+      "summary": "class `Http2Transport` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [activeCalls:collection, disconnectHandled:bool, keepaliveTimer:timer, pendingSendKeepalivePing:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Http2Transport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js-xds/src/load-balancer-priority.ts",
+      "line": 183,
+      "type_name": "PriorityLoadBalancer",
+      "method_name": "destroy",
+      "caller_scope": null,
+      "fields": [
+        "latestUpdates"
+      ],
+      "summary": "class `PriorityLoadBalancer` teardown [destroy] does not clear tracked resource(s)/map(s)/timer(s) [latestUpdates]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/internal-channel.ts",
+      "line": 186,
+      "type_name": "InternalChannel",
+      "method_name": "enterIdle,close",
+      "caller_scope": null,
+      "fields": [
+        "connectivityStateWatchers",
+        "wrappedSubchannels"
+      ],
+      "summary": "class `InternalChannel` teardown [enterIdle, close] does not clear tracked resource(s)/map(s)/timer(s) [connectivityStateWatchers, wrappedSubchannels]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-child-handler.ts",
+      "line": 34,
+      "type_name": "ChildLoadBalancerHandler",
+      "method_name": "destroy",
+      "caller_scope": null,
+      "fields": [
+        "latestConfig"
+      ],
+      "summary": "class `ChildLoadBalancerHandler` teardown [destroy] does not clear tracked resource(s)/map(s)/timer(s) [latestConfig]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-outlier-detection.ts",
+      "line": 464,
+      "type_name": "OutlierDetectionLoadBalancer",
+      "method_name": "destroy",
+      "caller_scope": null,
+      "fields": [
+        "latestConfig",
+        "timerStartTime"
+      ],
+      "summary": "class `OutlierDetectionLoadBalancer` teardown [destroy] does not clear tracked resource(s)/map(s)/timer(s) [latestConfig, timerStartTime]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-pick-first.ts",
+      "line": 173,
+      "type_name": "PickFirstLoadBalancer",
+      "method_name": "onSubchannelStateUpdate,startNextSubchannelConnecting,connectToAddressList",
+      "caller_scope": null,
+      "fields": [
+        "latestAddressList"
+      ],
+      "summary": "class `PickFirstLoadBalancer` teardown [onSubchannelStateUpdate, startNextSubchannelConnecting, connectToAddressList] does not clear tracked resource(s)/map(s)/timer(s) [latestAddressList]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/load-balancer-weighted-round-robin.ts",
+      "line": 239,
+      "type_name": "WeightedRoundRobinLoadBalancer",
+      "method_name": "destroy",
+      "caller_scope": null,
+      "fields": [
+        "latestConfig"
+      ],
+      "summary": "class `WeightedRoundRobinLoadBalancer` teardown [destroy] does not clear tracked resource(s)/map(s)/timer(s) [latestConfig]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/resolving-call.ts",
+      "line": 44,
+      "type_name": "ResolvingCall",
+      "method_name": "reportResolverError,cancelWithStatus",
+      "caller_scope": null,
+      "fields": [
+        "filterStack",
+        "listener",
+        "metadata"
+      ],
+      "summary": "class `ResolvingCall` teardown [reportResolverError, cancelWithStatus] does not clear tracked resource(s)/map(s)/timer(s) [filterStack, listener, metadata]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server-interceptors.ts",
+      "line": 526,
+      "type_name": "BaseServerInterceptingCall",
+      "method_name": "notifyOnCancel,sendStatus",
+      "caller_scope": null,
+      "fields": [
+        "listener"
+      ],
+      "summary": "class `BaseServerInterceptingCall` teardown [notifyOnCancel, sendStatus] does not clear tracked resource(s)/map(s)/timer(s) [listener]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/server.ts",
+      "line": 270,
+      "type_name": "Server",
+      "method_name": "forceShutdown",
+      "caller_scope": null,
+      "fields": [
+        "handlers",
+        "http2Servers"
+      ],
+      "summary": "class `Server` teardown [forceShutdown] does not clear tracked resource(s)/map(s)/timer(s) [handlers, http2Servers]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/single-subchannel-channel.ts",
+      "line": 37,
+      "type_name": "SubchannelCallWrapper",
+      "method_name": "constructor",
+      "caller_scope": null,
+      "fields": [
+        "timer"
+      ],
+      "summary": "class `SubchannelCallWrapper` arms `setInterval`/`setTimeout` in [constructor] without any `clearInterval`/`clearTimeout` cleanup",
+      "fix_hint": "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/subchannel.ts",
+      "line": 66,
+      "type_name": "Subchannel",
+      "method_name": "handleBackoffTimer",
+      "caller_scope": null,
+      "fields": [
+        "dataProducers",
+        "stateListeners",
+        "subchannelChannel"
+      ],
+      "summary": "class `Subchannel` teardown [handleBackoffTimer] does not clear tracked resource(s)/map(s)/timer(s) [dataProducers, stateListeners, subchannelChannel]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/transport.ts",
+      "line": 102,
+      "type_name": "Http2Transport",
+      "method_name": "handleDisconnect,clearKeepaliveTimeout",
+      "caller_scope": null,
+      "fields": [
+        "activeCalls",
+        "disconnectListeners"
+      ],
+      "summary": "class `Http2Transport` teardown [handleDisconnect, clearKeepaliveTimeout] does not clear tracked resource(s)/map(s)/timer(s) [activeCalls, disconnectListeners]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/grpc-js/src/single-subchannel-channel.ts",
+      "line": 153,
+      "type_name": "SubchannelCallWrapper",
+      "method_name": "sendMessageWithContext",
+      "caller_scope": "public",
+      "fields": [
+        "writeFilterPending"
+      ],
+      "summary": "async `SubchannelCallWrapper.sendMessageWithContext()` mutates [writeFilterPending] before `await` and clears/restores after `await` without `try/finally` \u2014 rejection or abort leaves torn/leaked state",
+      "fix_hint": "Move cleanup into a `finally` block or model pending in-flight state explicitly with idempotent cancellation."
+    }
+  ]
+}

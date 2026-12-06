@@ -1,0 +1,44 @@
+{
+  "name": "holdout2_v024__trpc_trpc",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout2/trpc_trpc",
+  "files_scanned": 445,
+  "rust_files": 0,
+  "ts_files": 445,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 21.26,
+  "files_per_sec": 20928.7,
+  "total_findings": 1,
+  "high_findings": 1,
+  "by_kind": {
+    "IMPLICIT_FSM": 1
+  },
+  "by_pattern": {
+    "multi_flag": 1
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/src/links/wsLink/wsClient/wsClient.ts",
+      "line": 80,
+      "type_name": "WsClient",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "allowReconnect:bool",
+        "connectionRejected:bool",
+        "inactivityTimeoutEnabled:bool",
+        "nextConnection:option",
+        "reconnecting:handle",
+        "replacementError:handle"
+      ],
+      "summary": "class `WsClient` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [allowReconnect:bool, connectionRejected:bool, inactivityTimeoutEnabled:bool, nextConnection:option, reconnecting:handle, replacementError:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WsClient`)."
+    }
+  ]
+}

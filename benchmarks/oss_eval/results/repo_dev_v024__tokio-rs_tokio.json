@@ -1,0 +1,514 @@
+{
+  "name": "dev_v024__tokio-rs_tokio",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/tokio-rs_tokio",
+  "files_scanned": 469,
+  "rust_files": 469,
+  "ts_files": 0,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 164.28,
+  "files_per_sec": 2854.8,
+  "total_findings": 25,
+  "high_findings": 25,
+  "by_kind": {
+    "EARLY_RETURN_STATE_TEAR": 1,
+    "IMPLICIT_FSM": 24
+  },
+  "by_pattern": {
+    "atomic_encoded": 1,
+    "barrier_drain": 15,
+    "multi_flag": 8
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio-macros/src/entry.rs",
+      "line": 74,
+      "type_name": "Configuration",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "crate_name:option",
+        "flavor:option",
+        "start_paused:option",
+        "unhandled_panic:option",
+        "worker_threads:option"
+      ],
+      "summary": "struct `Configuration` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [crate_name:option, flavor:option, start_paused:option, unhandled_panic:option, worker_threads:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Configuration` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio-test/src/task.rs",
+      "line": 64,
+      "type_name": "ThreadWaker",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "condvar:Condvar",
+        "state:Mutex<usize>"
+      ],
+      "summary": "struct `ThreadWaker` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [condvar:Condvar, state:Mutex<usize>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ThreadWaker` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio-util/src/io/simplex.rs",
+      "line": 21,
+      "type_name": "Inner",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "receiver_waker:option",
+        "sender_waker:option"
+      ],
+      "summary": "struct `Inner` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [receiver_waker:option, sender_waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Inner` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio-util/src/sync/cancellation_token/tree_node.rs",
+      "line": 46,
+      "type_name": "TreeNode",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "inner:Mutex<Inner>",
+        "waker:tokio::sync::Notify"
+      ],
+      "summary": "struct `TreeNode` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [inner:Mutex<Inner>, waker:tokio::sync::Notify]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold TreeNode` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio-util/src/task/task_tracker.rs",
+      "line": 169,
+      "type_name": "TaskTrackerInner",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "on_last_exit:Notify",
+        "state:AtomicUsize"
+      ],
+      "summary": "struct `TaskTrackerInner` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [on_last_exit:Notify, state:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold TaskTrackerInner` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio-util/src/time/delay_queue.rs",
+      "line": 135,
+      "type_name": "DelayQueue",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "delay:option",
+        "waker:option"
+      ],
+      "summary": "struct `DelayQueue` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [delay:option, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold DelayQueue` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio-util/src/time/delay_queue.rs",
+      "line": 162,
+      "type_name": "SlabStorage",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "compact_called:bool",
+        "key_map:collection"
+      ],
+      "summary": "struct `SlabStorage` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [compact_called:bool, key_map:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold SlabStorage` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio/src/io/blocking.rs",
+      "line": 14,
+      "type_name": "Blocking",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "inner:option",
+        "need_flush:bool"
+      ],
+      "summary": "struct `Blocking` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [inner:option, need_flush:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Blocking` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio/src/io/util/mem.rs",
+      "line": 77,
+      "type_name": "SimplexStream",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "is_closed:bool",
+        "read_waker:option",
+        "write_waker:option"
+      ],
+      "summary": "struct `SimplexStream` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [is_closed:bool, read_waker:option, write_waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold SimplexStream` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/loom/std/barrier.rs",
+      "line": 38,
+      "type_name": "Barrier",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "cvar:Condvar",
+        "lock:Mutex<BarrierState>"
+      ],
+      "summary": "struct `Barrier` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [cvar:Condvar, lock:Mutex<BarrierState>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Barrier` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/runtime/blocking/pool.rs",
+      "line": 113,
+      "type_name": "LockedImpl",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "condvar:Condvar",
+        "mutex:Mutex<LockedInner>"
+      ],
+      "summary": "struct `LockedImpl` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [condvar:Condvar, mutex:Mutex<LockedInner>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold LockedImpl` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/runtime/blocking/sharded.rs",
+      "line": 101,
+      "type_name": "ShardedImpl",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "condvar:Condvar",
+        "coord:Mutex<ShardedCoord>",
+        "is_shutdown:AtomicBool",
+        "non_empty_mask:AtomicUsize",
+        "push_index:AtomicUsize"
+      ],
+      "summary": "struct `ShardedImpl` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [condvar:Condvar, coord:Mutex<ShardedCoord>, is_shutdown:AtomicBool, non_empty_mask:AtomicUsize, push_index:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ShardedImpl` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/runtime/park.rs",
+      "line": 21,
+      "type_name": "Inner",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "condvar:Condvar",
+        "mutex:Mutex<Other>",
+        "state:AtomicUsize"
+      ],
+      "summary": "struct `Inner` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [condvar:Condvar, mutex:Mutex<Other>, state:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Inner` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/runtime/scheduler/multi_thread/park.rs",
+      "line": 31,
+      "type_name": "Inner",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "condvar:Condvar",
+        "mutex:Mutex<Other>",
+        "state:AtomicUsize"
+      ],
+      "summary": "struct `Inner` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [condvar:Condvar, mutex:Mutex<Other>, state:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Inner` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/runtime/scheduler/multi_thread/trace.rs",
+      "line": 8,
+      "type_name": "TraceStatus",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "result_ready:Notify",
+        "trace_end:Barrier",
+        "trace_requested:AtomicBool",
+        "trace_result:Mutex<Option<Dump>>",
+        "trace_start:Barrier"
+      ],
+      "summary": "struct `TraceStatus` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [result_ready:Notify, trace_end:Barrier, trace_requested:AtomicBool, trace_result:Mutex<Option<Dump>>, trace_start:Barrier]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold TraceStatus` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio/src/runtime/scheduler/multi_thread/worker.rs",
+      "line": 116,
+      "type_name": "Core",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "is_searching:bool",
+        "is_shutdown:bool",
+        "is_traced:bool",
+        "lifo_slot:option"
+      ],
+      "summary": "struct `Core` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [is_searching:bool, is_shutdown:bool, is_traced:bool, lifo_slot:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Core` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/barrier.rs",
+      "line": 42,
+      "type_name": "Barrier",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "state:Mutex<BarrierState>"
+      ],
+      "summary": "struct `Barrier` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [state:Mutex<BarrierState>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Barrier` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "atomic_encoded"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/batch_semaphore.rs",
+      "line": 35,
+      "type_name": "Semaphore",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "permits:AtomicUsize"
+      ],
+      "summary": "struct `Semaphore` [atomic_encoded]: bit-packed AtomicU64 with 1-hop shift + compare_exchange [permits:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Semaphore` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/broadcast.rs",
+      "line": 370,
+      "type_name": "Shared",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "notify_last_rx_drop:Notify",
+        "num_tx:AtomicUsize",
+        "num_weak_tx:AtomicUsize",
+        "tail:Mutex<Tail>"
+      ],
+      "summary": "struct `Shared` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [notify_last_rx_drop:Notify, num_tx:AtomicUsize, num_weak_tx:AtomicUsize, tail:Mutex<Tail>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Shared` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/mpsc/chan.rs",
+      "line": 52,
+      "type_name": "Chan",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "notify_rx_closed:Notify",
+        "tx_count:AtomicUsize",
+        "tx_weak_count:AtomicUsize"
+      ],
+      "summary": "struct `Chan` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [notify_rx_closed:Notify, tx_count:AtomicUsize, tx_weak_count:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Chan` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/once_cell.rs",
+      "line": 70,
+      "type_name": "OnceCell",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "semaphore:Semaphore",
+        "value_set:AtomicBool"
+      ],
+      "summary": "struct `OnceCell` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [semaphore:Semaphore, value_set:AtomicBool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold OnceCell` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/set_once.rs",
+      "line": 93,
+      "type_name": "SetOnce",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "notify:Notify",
+        "value_set:AtomicBool"
+      ],
+      "summary": "struct `SetOnce` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [notify:Notify, value_set:AtomicBool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold SetOnce` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "tokio/src/sync/watch.rs",
+      "line": 296,
+      "type_name": "Shared",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "notify_rx:big_notify::BigNotify",
+        "notify_tx:Notify",
+        "ref_count_rx:AtomicUsize",
+        "ref_count_tx:AtomicUsize",
+        "value:RwLock<T>"
+      ],
+      "summary": "struct `Shared` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [notify_rx:big_notify::BigNotify, notify_tx:Notify, ref_count_rx:AtomicUsize, ref_count_tx:AtomicUsize, value:RwLock<T>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Shared` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "tokio/src/util/linked_list.rs",
+      "line": 24,
+      "type_name": "LinkedList",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "head:option",
+        "tail:option"
+      ],
+      "summary": "struct `LinkedList` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [head:option, tail:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold LinkedList` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "tokio/src/io/util/copy.rs",
+      "line": 207,
+      "type_name": "CopyBuffer",
+      "method_name": "poll_copy",
+      "caller_scope": "internal_only",
+      "fields": [
+        "need_flush"
+      ],
+      "summary": "`CopyBuffer::poll_copy` mutates [need_flush] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    }
+  ]
+}

@@ -5,7 +5,8 @@ Reproducible evaluation harness for `ilvm fsm-scan --ast` across real-world **Ru
 ## 1. Anti-Cherry-Picking & Anti-Overfitting Protocol
 
 - **Dev Set** ([`manifest.json`](manifest.json)): 25 real merged bug-fix PRs across **13 repositories** (Rust + TypeScript) used during `v0.2.1` → `v0.2.2` design.
-- **Unseen Hold-Out Blind Set** ([`holdout_manifest.json`](holdout_manifest.json)): **14 real merged bug-fix PRs** + **7 brand-new unseen repositories** (`rustls/rustls`, `tower-rs/tower`, `socketio/socket.io`, `openai/openai-node`, `modelcontextprotocol/python-sdk`, `encode/httpx`, `aio-libs/aiohttp`) spanning **Rust, TypeScript, and Python 3**. Evaluated **once** against the frozen `v0.2.3` binary with **zero rule tuning**.
+- **Validation-1** *(former Hold-Out-1)* ([`holdout_manifest.json`](holdout_manifest.json)): **14 real merged PRs** + **7 repositories** (`rustls`, `tower`, `socket.io`, `openai-node`, `mcp/python-sdk`, `httpx`, `aiohttp`) evaluated blind on `v0.2.3`, then reclassified as Validation-1 once inspected for `v0.2.4`.
+- **Unseen Hold-Out Set 2** ([`holdout2_manifest.json`](holdout2_manifest.json)): **15 real merged PRs** + **7 never-inspected repositories** (`nats-io/nats.rs`, `seanmonstar/reqwest`, `grpc/grpc-node`, `trpc/trpc`, `urllib3/urllib3`, `Kludex/uvicorn`, `python-websockets/websockets`) spanning **Rust, TypeScript, and Python 3**. Source code is **never inspected** so Hold-Out Set 2 remains permanently uncontaminated across future releases (`60.0%` = `9/15` vs `0.0%` L1 Lexer on frozen `v0.2.4`, `5,858 files/s` across 1,325 prod files with 0 parse errors).
 - Exact pre-fix (`base_sha = merge_commit.parents[0]`) and post-fix (`fix_sha = merge_commit`) SHAs and target types/methods are extracted strictly from PR git diffs **prior to running `ilvm`**.
 
 ## 2. Reproducing the Results

@@ -1,0 +1,140 @@
+{
+  "name": "val1_v024__rustls_rustls",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/rustls_rustls",
+  "files_scanned": 135,
+  "rust_files": 134,
+  "ts_files": 0,
+  "py_files": 1,
+  "parse_errors": 0,
+  "elapsed_ms": 108.89,
+  "files_per_sec": 1239.8,
+  "total_findings": 6,
+  "high_findings": 6,
+  "by_kind": {
+    "EARLY_RETURN_STATE_TEAR": 1,
+    "IMPLICIT_FSM": 4,
+    "MISSING_TEARDOWN_CLEANUP": 1
+  },
+  "by_pattern": {
+    "coupled_collections": 1,
+    "multi_flag": 4
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "bogo/src/opts.rs",
+      "line": 18,
+      "type_name": "Options",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "expect_ech_retry_configs:option",
+        "expect_no_ech_name_override:bool",
+        "groups:option",
+        "initial_write_on_resume:option",
+        "max_version:option",
+        "min_version:option",
+        "support_tls12:bool",
+        "support_tls13:bool",
+        "verify_prefs:option"
+      ],
+      "summary": "struct `Options` [multi_flag]: ~512 implicit states across 9 active (guarded/toggled) fields [expect_ech_retry_configs:option, expect_no_ech_name_override:bool, groups:option, initial_write_on_resume:option, max_version:option, min_version:option, support_tls12:bool, support_tls13:bool, verify_prefs:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Options` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "rustls/src/common_state.rs",
+      "line": 74,
+      "type_name": "ConnectionOutputs",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "early_exporter:option",
+        "exporter:option"
+      ],
+      "summary": "struct `ConnectionOutputs` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [early_exporter:option, exporter:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ConnectionOutputs` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "rustls/src/conn/send.rs",
+      "line": 14,
+      "type_name": "SendPath",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "has_sent_close_notify:bool",
+        "may_send_application_data:bool"
+      ],
+      "summary": "struct `SendPath` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [has_sent_close_notify:bool, may_send_application_data:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold SendPath` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "rustls/src/limited_cache.rs",
+      "line": 15,
+      "type_name": "LimitedCache",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "map:HashMap<K, V>",
+        "oldest:VecDeque<K>"
+      ],
+      "summary": "struct `LimitedCache` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [map:HashMap<K, V>, oldest:VecDeque<K>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold LimitedCache` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "MISSING_TEARDOWN_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "rustls/src/limited_cache.rs",
+      "line": 15,
+      "type_name": "LimitedCache",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "oldest"
+      ],
+      "summary": "struct `LimitedCache` stores effectfully-released resources in [oldest] (insert + remove-then-release) without `impl Drop` or any bulk `.drain()`/`.clear()` teardown",
+      "fix_hint": "Implement `Drop` or an explicit teardown method that drains the collection and releases every remaining resource."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "rustls/src/client/ech.rs",
+      "line": 657,
+      "type_name": "EchState",
+      "method_name": "grease_psk",
+      "caller_scope": "internal_only",
+      "fields": [
+        "grease_psk_identities"
+      ],
+      "summary": "`EchState::grease_psk` mutates [grease_psk_identities] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    }
+  ]
+}

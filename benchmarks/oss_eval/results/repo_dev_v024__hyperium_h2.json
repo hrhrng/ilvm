@@ -1,0 +1,130 @@
+{
+  "name": "dev_v024__hyperium_h2",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/hyperium_h2",
+  "files_scanned": 58,
+  "rust_files": 56,
+  "ts_files": 0,
+  "py_files": 2,
+  "parse_errors": 0,
+  "elapsed_ms": 141.43,
+  "files_per_sec": 410.1,
+  "total_findings": 6,
+  "high_findings": 6,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 1,
+    "EARLY_RETURN_STATE_TEAR": 2,
+    "IMPLICIT_FSM": 3
+  },
+  "by_pattern": {
+    "multi_flag": 3
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "src/hpack/table.rs",
+      "line": 13,
+      "type_name": "Table",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "indices:option",
+        "slots:collection"
+      ],
+      "summary": "struct `Table` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [indices:option, slots:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Table` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "src/proto/go_away.rs",
+      "line": 11,
+      "type_name": "GoAway",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "close_now:bool",
+        "going_away:option",
+        "pending:option"
+      ],
+      "summary": "struct `GoAway` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [close_now:bool, going_away:option, pending:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold GoAway` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "src/proto/ping_pong.rs",
+      "line": 15,
+      "type_name": "PingPong",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "pending_ping:option",
+        "pending_pong:option",
+        "user_pings:option"
+      ],
+      "summary": "struct `PingPong` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [pending_ping:option, pending_pong:option, user_pings:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold PingPong` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "src/hpack/table.rs",
+      "line": 13,
+      "type_name": "Table",
+      "method_name": "resize",
+      "caller_scope": null,
+      "fields": [
+        "indices"
+      ],
+      "summary": "struct `Table` teardown [resize] clears some fields but never releases tracked resource(s) [indices]",
+      "fix_hint": "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "src/proto/streams/recv.rs",
+      "line": 633,
+      "type_name": "Recv",
+      "method_name": "apply_local_settings",
+      "caller_scope": "internal_only",
+      "fields": [
+        "is_extended_connect_protocol_enabled"
+      ],
+      "summary": "`Recv::apply_local_settings` mutates [is_extended_connect_protocol_enabled] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "src/proto/streams/send.rs",
+      "line": 598,
+      "type_name": "Send",
+      "method_name": "apply_remote_settings",
+      "caller_scope": "public",
+      "fields": [
+        "is_extended_connect_protocol_enabled"
+      ],
+      "summary": "`Send::apply_remote_settings` mutates [is_extended_connect_protocol_enabled] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    }
+  ]
+}

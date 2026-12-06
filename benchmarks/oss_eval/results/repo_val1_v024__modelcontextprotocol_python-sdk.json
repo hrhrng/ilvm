@@ -1,0 +1,511 @@
+{
+  "name": "val1_v024__modelcontextprotocol_python-sdk",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/modelcontextprotocol_python-sdk",
+  "files_scanned": 365,
+  "rust_files": 0,
+  "ts_files": 5,
+  "py_files": 360,
+  "parse_errors": 0,
+  "elapsed_ms": 92.5,
+  "files_per_sec": 3946.0,
+  "total_findings": 24,
+  "high_findings": 24,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 5,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+    "EARLY_RETURN_STATE_TEAR": 3,
+    "IMPLICIT_FSM": 15
+  },
+  "by_pattern": {
+    "barrier_drain": 4,
+    "coupled_collections": 5,
+    "multi_flag": 13
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/mcp/client/auth/extensions/identity_assertion.py",
+      "line": 60,
+      "type_name": "IdentityAssertionOAuthProvider",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_initialized:bool",
+        "_tokens:option"
+      ],
+      "summary": "class `IdentityAssertionOAuthProvider` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_initialized:bool, _tokens:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold IdentityAssertionOAuthProvider`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/mcp/client/caching.py",
+      "line": 181,
+      "type_name": "ClientResponseCache",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_generations:collection",
+        "_warned_store_ops:collection"
+      ],
+      "summary": "class `ClientResponseCache` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_generations:collection, _warned_store_ops:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ClientResponseCache`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/mcp/client/client.py",
+      "line": 268,
+      "type_name": "Client",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_entered:bool",
+        "_exit_stack:handle",
+        "_session:handle"
+      ],
+      "summary": "class `Client` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_entered:bool, _exit_stack:handle, _session:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Client`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "src/mcp/client/session.py",
+      "line": 388,
+      "type_name": "ClientSession",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_binding_queues:dict[str, tuple[MemoryObjectSendStream[BaseModel], MemoryObjectReceiveStream[BaseModel]]]",
+        "_discover_result:option",
+        "_discover_server_info:option",
+        "_initialize_result:option",
+        "_listen_routes:dict[RequestId, ListenRoute]",
+        "_task_group:handle",
+        "_tool_output_schemas:dict[str, dict[str, Any] | None]",
+        "_tool_output_validators:dict[str, Validator]",
+        "_x_mcp_header_maps:dict[str, dict[tuple[str, unknown], str]]"
+      ],
+      "summary": "class `ClientSession` [multi_flag+coupled_collections]: ~512 implicit states across 9 active (guarded/toggled) fields; 5 data-flow-coupled collections [_binding_queues:dict[str, tuple[MemoryObjectSendStream[BaseModel], MemoryObjectReceiveStream[BaseModel]]], _discover_result:option, _discover_server_info:option, _initialize_result:option, _listen_routes:dict[RequestId, ListenRoute], _task_group:handle, _tool_output_schemas:dict[str, dict[str, Any] | None], _tool_output_validators:dict[str, Validator], _x_mcp_header_maps:dict[str, dict[tuple[str, unknown], str]]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ClientSession`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "src/mcp/client/session_group.py",
+      "line": 87,
+      "type_name": "ClientSessionGroup",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_prompts:dict[str, types.Prompt]",
+        "_resources:dict[str, types.Resource]",
+        "_session_exit_stacks:dict[mcp.ClientSession, contextlib.AsyncExitStack]",
+        "_sessions:dict[mcp.ClientSession, _ComponentNames]",
+        "_tool_to_session:dict[str, mcp.ClientSession]",
+        "_tools:dict[str, types.Tool]"
+      ],
+      "summary": "class `ClientSessionGroup` [multi_flag+coupled_collections]: ~64 implicit states across 6 active (guarded/toggled) fields; 6 data-flow-coupled collections [_prompts:dict[str, types.Prompt], _resources:dict[str, types.Resource], _session_exit_stacks:dict[mcp.ClientSession, contextlib.AsyncExitStack], _sessions:dict[mcp.ClientSession, _ComponentNames], _tool_to_session:dict[str, mcp.ClientSession], _tools:dict[str, types.Tool]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ClientSessionGroup`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "src/mcp/client/subscriptions.py",
+      "line": 75,
+      "type_name": "ListenRoute",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_pending:collection",
+        "_wake:anyio.Event",
+        "acked:anyio.Event",
+        "end:option",
+        "honored:option"
+      ],
+      "summary": "class `ListenRoute` [multi_flag+barrier_drain]: ~8 implicit states across 3 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [_pending:collection, _wake:anyio.Event, acked:anyio.Event, end:option, honored:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ListenRoute`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "src/mcp/server/connection.py",
+      "line": 185,
+      "type_name": "Connection",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client_capabilities:option",
+        "initialized:anyio.Event"
+      ],
+      "summary": "class `Connection` [barrier_drain]: sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [client_capabilities:option, initialized:anyio.Event]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Connection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/mcp/server/lowlevel/server.py",
+      "line": 129,
+      "type_name": "Server",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_request_handlers:collection",
+        "_session_manager:option"
+      ],
+      "summary": "class `Server` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_request_handlers:collection, _session_manager:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Server`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/mcp/server/mcpserver/utilities/func_metadata.py",
+      "line": 124,
+      "type_name": "FuncMetadata",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_adapter:option",
+        "output_schema:collection"
+      ],
+      "summary": "class `FuncMetadata` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_adapter:option, output_schema:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold FuncMetadata`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "src/mcp/server/sse.py",
+      "line": 66,
+      "type_name": "SseServerTransport",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_read_stream_writers:dict[UUID, ContextSendStream[SessionMessage | Exception]]",
+        "_session_owners:dict[UUID, AuthorizationContext]"
+      ],
+      "summary": "class `SseServerTransport` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [_read_stream_writers:dict[UUID, ContextSendStream[SessionMessage | Exception]], _session_owners:dict[UUID, AuthorizationContext]]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold SseServerTransport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "src/mcp/server/streamable_http.py",
+      "line": 150,
+      "type_name": "StreamableHTTPServerTransport",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_read_stream:option",
+        "_read_stream_writer:option",
+        "_request_streams:dict[RequestId, tuple[MemoryObjectSendStream[EventMessage], MemoryObjectReceiveStream[EventMessage]]]",
+        "_sse_stream_writers:dict[RequestId, MemoryObjectSendStream[SSEEvent]]",
+        "_terminated:bool",
+        "_write_stream:option",
+        "_write_stream_reader:option",
+        "idle_scope:option"
+      ],
+      "summary": "class `StreamableHTTPServerTransport` [multi_flag+coupled_collections]: ~256 implicit states across 8 active (guarded/toggled) fields; 2 data-flow-coupled collections [_read_stream:option, _read_stream_writer:option, _request_streams:dict[RequestId, tuple[MemoryObjectSendStream[EventMessage], MemoryObjectReceiveStream[EventMessage]]], _sse_stream_writers:dict[RequestId, MemoryObjectSendStream[SSEEvent]], _terminated:bool, _write_stream:option, _write_stream_reader:option, idle_scope:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold StreamableHTTPServerTransport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "python",
+      "file": "src/mcp/server/streamable_http_manager.py",
+      "line": 45,
+      "type_name": "StreamableHTTPSessionManager",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_has_started:bool",
+        "_server_instances:dict[str, StreamableHTTPServerTransport]",
+        "_session_owners:dict[str, AuthorizationContext]",
+        "_task_group:option"
+      ],
+      "summary": "class `StreamableHTTPSessionManager` [multi_flag+coupled_collections]: ~16 implicit states across 4 active (guarded/toggled) fields; 2 data-flow-coupled collections [_has_started:bool, _server_instances:dict[str, StreamableHTTPServerTransport], _session_owners:dict[str, AuthorizationContext], _task_group:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold StreamableHTTPSessionManager`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "src/mcp/shared/direct_dispatcher.py",
+      "line": 99,
+      "type_name": "DirectDispatcher",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_close_event:anyio.Event",
+        "_closed:bool",
+        "_in_flight_ids:collection",
+        "_on_notify:option",
+        "_on_notify_intercept:option",
+        "_on_request:option",
+        "_peer:option",
+        "_ready:anyio.Event",
+        "_running:bool"
+      ],
+      "summary": "class `DirectDispatcher` [multi_flag+barrier_drain]: ~128 implicit states across 7 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [_close_event:anyio.Event, _closed:bool, _in_flight_ids:collection, _on_notify:option, _on_notify_intercept:option, _on_request:option, _peer:option, _ready:anyio.Event, _running:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold DirectDispatcher`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "src/mcp/shared/jsonrpc_dispatcher.py",
+      "line": 141,
+      "type_name": "_JSONRPCDispatchContext",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_closed:bool",
+        "cancel_requested:anyio.Event"
+      ],
+      "summary": "class `_JSONRPCDispatchContext` [barrier_drain]: sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [_closed:bool, cancel_requested:anyio.Event]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold _JSONRPCDispatchContext`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "src/mcp/shared/jsonrpc_dispatcher.py",
+      "line": 264,
+      "type_name": "JSONRPCDispatcher",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_closed:bool",
+        "_in_flight:collection",
+        "_on_notify_intercept:option",
+        "_pending:collection",
+        "_running:bool",
+        "_tg:handle"
+      ],
+      "summary": "class `JSONRPCDispatcher` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [_closed:bool, _in_flight:collection, _on_notify_intercept:option, _pending:collection, _running:bool, _tg:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold JSONRPCDispatcher`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/client/client.py",
+      "line": 268,
+      "type_name": "Client",
+      "method_name": "__aexit__",
+      "caller_scope": null,
+      "fields": [
+        "_exit_stack"
+      ],
+      "summary": "class `Client` teardown [__aexit__] does not clear/cancel tracked resource(s) [_exit_stack]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/client/session.py",
+      "line": 388,
+      "type_name": "ClientSession",
+      "method_name": "__aexit__,_close_binding_queues,_settle_listen_routes_closed",
+      "caller_scope": null,
+      "fields": [
+        "_discover_result",
+        "_discover_server_info",
+        "_initialize_result",
+        "_task_group",
+        "_tool_output_schemas",
+        "_tool_output_validators",
+        "_x_mcp_header_maps"
+      ],
+      "summary": "class `ClientSession` teardown [__aexit__, _close_binding_queues, _settle_listen_routes_closed] does not clear/cancel tracked resource(s) [_discover_result, _discover_server_info, _initialize_result, _task_group, _tool_output_schemas, _tool_output_validators, _x_mcp_header_maps]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/client/session_group.py",
+      "line": 87,
+      "type_name": "ClientSessionGroup",
+      "method_name": "__aexit__",
+      "caller_scope": null,
+      "fields": [
+        "_prompts",
+        "_resources",
+        "_session_exit_stacks",
+        "_sessions",
+        "_tool_to_session",
+        "_tools"
+      ],
+      "summary": "class `ClientSessionGroup` teardown [__aexit__] does not clear/cancel tracked resource(s) [_prompts, _resources, _session_exit_stacks, _sessions, _tool_to_session, _tools]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/server/streamable_http.py",
+      "line": 150,
+      "type_name": "StreamableHTTPServerTransport",
+      "method_name": "handle_request,_handle_delete_request,terminate",
+      "caller_scope": null,
+      "fields": [
+        "_sse_stream_writers",
+        "idle_scope"
+      ],
+      "summary": "class `StreamableHTTPServerTransport` teardown [handle_request, _handle_delete_request, terminate] does not clear/cancel tracked resource(s) [_sse_stream_writers, idle_scope]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/shared/jsonrpc_dispatcher.py",
+      "line": 264,
+      "type_name": "JSONRPCDispatcher",
+      "method_name": "_fan_out_closed",
+      "caller_scope": null,
+      "fields": [
+        "_in_flight",
+        "_on_notify_intercept",
+        "_tg"
+      ],
+      "summary": "class `JSONRPCDispatcher` teardown [_fan_out_closed] does not clear/cancel tracked resource(s) [_in_flight, _on_notify_intercept, _tg]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/client/auth/extensions/identity_assertion.py",
+      "line": 193,
+      "type_name": "IdentityAssertionOAuthProvider",
+      "method_name": "_auth_flow",
+      "caller_scope": null,
+      "fields": [
+        "_initialized",
+        "_tokens"
+      ],
+      "summary": "`IdentityAssertionOAuthProvider._auth_flow()` mutates [_initialized, _tokens] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/client/session_group.py",
+      "line": 372,
+      "type_name": "ClientSessionGroup",
+      "method_name": "_establish_session",
+      "caller_scope": null,
+      "fields": [
+        "_session_exit_stacks"
+      ],
+      "summary": "`ClientSessionGroup._establish_session()` mutates [_session_exit_stacks] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/server/mcpserver/server.py",
+      "line": 345,
+      "type_name": "MCPServer",
+      "method_name": "_apply_extension",
+      "caller_scope": null,
+      "fields": [
+        "_extensions"
+      ],
+      "summary": "`MCPServer._apply_extension()` mutates [_extensions] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "python",
+      "file": "src/mcp/client/session_group.py",
+      "line": 368,
+      "type_name": "ClientSessionGroup",
+      "method_name": "_establish_session",
+      "caller_scope": null,
+      "fields": [
+        "session_stack"
+      ],
+      "summary": "async `ClientSessionGroup._establish_session()` cleans up [session_stack] inside `except Exception:` across `await` without `finally:` or `except BaseException:` \u2014 Python 3.8+ `asyncio.CancelledError` bypasses cleanup",
+      "fix_hint": "Catch `BaseException` (and shield cleanup with `anyio.CancelScope(shield=True)` / `try/finally`) so task cancellation still releases resources."
+    }
+  ]
+}

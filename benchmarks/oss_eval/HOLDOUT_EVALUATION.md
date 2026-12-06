@@ -107,6 +107,44 @@ Sampling up to 4 evenly spaced `IMPLICIT_FSM` findings per unseen repo (`n = 22`
 
 ---
 
-## 3. Live Hold-Out Zero-Day Bugs (Strict Zero-Mock E2E Reproduced)
+## 3. Live Hold-Out-1 Zero-Day Bugs (Strict Zero-Mock E2E Reproduced)
 
-Out of the blind Hold-Out sweep, **3 live bugs across `modelcontextprotocol/python-sdk` (Python) and `socketio/socket.io` (TypeScript)** passed our strict **zero-mock / public-API / upstream-design-intent E2E reproduction gate** against unmodified upstream code (plus 1 coupled Dev-Set bug in `modelcontextprotocol/typescript-sdk`, 4 total). Earlier weaker/contrived PoCs (`FailingStack`, post-exit `ClientSessionGroup.__aexit__`, `redis/node-redis` internal `RedisClusterSlots`) were explicitly audited and downgraded, and 1 Hold-Out candidate (`StreamableHTTPServerTransport._sse_stream_writers`) was refuted by live ASGI testing. Full E2E scripts and transcripts are recorded in [`ZERO_DAY_CANDIDATES.md`](ZERO_DAY_CANDIDATES.md) and [`pocs/`](pocs/).
+Out of the Hold-Out-1 sweep, **3 live bugs across `modelcontextprotocol/python-sdk` (Python) and `socketio/socket.io` (TypeScript)** passed our strict **zero-mock / public-API / upstream-design-intent E2E reproduction gate** against unmodified upstream code (plus 1 coupled Dev-Set bug in `modelcontextprotocol/typescript-sdk`, 4 total). Earlier weaker/contrived PoCs (`FailingStack`, post-exit `ClientSessionGroup.__aexit__`, `redis/node-redis` internal `RedisClusterSlots`) were explicitly audited and downgraded, and 1 Hold-Out-1 candidate (`StreamableHTTPServerTransport._sse_stream_writers`) was refuted by live ASGI testing. Full E2E scripts and transcripts are recorded in [`ZERO_DAY_CANDIDATES.md`](ZERO_DAY_CANDIDATES.md) and [`pocs/`](pocs/).
+
+---
+
+## 4. Round-2 Permanently Uncontaminated Blind Hold-Out (`ilvm v0.2.4`)
+
+Because Hold-Out-1's misses and FPs were inspected to guide `v0.2.4`, **Hold-Out-1 is permanently reclassified as `Validation-1`** and can no longer be reported as blind.
+
+To evaluate `ilvm v0.2.4` (all 9 zero-wordlist upgrades: `MISSING_TEARDOWN_CLEANUP`, Rust `impl Drop` ownership semantics, by-value `mut self` + constructor-scoped non-escaping `&mut self`, lazy-init `Option` cache exclusion, `caller_scope`, TS closure/async-generator `closure_flags`, TS/Python same-file inheritance, Python `except Exception:` `CancelledError` bypass detector, and Python 1-hop `except` rollback) **without any data leakage**, we locked a **brand-new Round-2 Blind Hold-Out Set** ([`holdout2_manifest.json`](holdout2_manifest.json)) across **7 never-inspected repositories**:
+
+- **Rust**: `nats-io/nats.rs`, `seanmonstar/reqwest`
+- **TypeScript**: `grpc/grpc-node`, `trpc/trpc`
+- **Python 3**: `urllib3/urllib3`, `Kludex/uvicorn`, `python-websockets/websockets`
+
+> **Permanent Blindness Guarantee**: No source code inside Hold-Out Set 2 was opened or inspected before or after running frozen `ilvm v0.2.4`. Hold-Out Set 2 remains strictly uncontaminated for future `v0.2.5+` benchmarks.
+
+### A. 3-Split Generalization Matrix (`v0.2.4` Frozen)
+
+| Split | Repos | PRs | L1 Lexer | `v0.2.3` | **`v0.2.4` (Frozen)** | Localized Pre-Fix Hits | Contamination Status |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Dev Set** ([`manifest.json`](manifest.json)) | 13 | 25 (Rs/TS) | 3/25 (12.0%) | 19/25 (76.0%) | **19/25 (76.0%)** | 6/25 (2/6 cleared) | Seen in `v0.2.1`–`v0.2.2` |
+| **Validation-1** ([`holdout_manifest.json`](holdout_manifest.json)) | 6 | 14 (Rs/TS/Py) | 1/14 (7.1%) | 7/14 (50.0%) | **9/14 (64.3%)** *(Py 6/6=100%)* | 6/14 | Seen after `v0.2.3` |
+| **Unseen Hold-Out Set 2** ([`holdout2_manifest.json`](holdout2_manifest.json)) | **7** | **15 (Rs/TS/Py)** | **0/15 (0.0%)** | — | **9/15 (60.0%)** *(TS 4/5=80%, Py 5/6=83.3%, Rs 0/4)* | **5/15 (1/5 cleared: `trpc#8193`)** | **100% Blind — Uninspected** |
+| **Total Across All 26 Repos** | **26** | **54** | **4/54 (7.4%)** | — | **37/54 (68.5%)** | **17/54 (31.5%)** | **9.3× over L1 Lexer** |
+
+### B. Full-Repo Unseen Hold-Out Set 2 Sweep (6 Cloned Repos, 1,325 Prod Files)
+
+| Unseen Hold-Out-2 Repo | Lang | Files | Parse Err | Time | Throughput | `IMPLICIT_FSM` | `ASYMMETRIC_CLEANUP` | `EARLY_RETURN_STATE_TEAR` | `ASYNC_AWAIT_CANCEL_UNSAFE` | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `seanmonstar/reqwest` | Rust | 40 | 0 | 35.0 ms | 1,142 files/s | 0 | 0 | 0 | 0 | **0** |
+| `nats-io/nats.rs` | Rust | 55 | 0 | 72.5 ms | 759 files/s | 16 | 0 | 0 | 0 | **16** |
+| `trpc/trpc` | TypeScript | 445 | 0 | 21.3 ms | 20,929 files/s | 1 | 0 | 0 | 0 | **1** |
+| `grpc/grpc-node` | TypeScript | 696 | 0 | 38.6 ms | 18,039 files/s | 34 | 12 | 0 | 1 | **47** |
+| `urllib3/urllib3` | Python | 44 | 0 | 34.0 ms | 1,295 files/s | 7 | 2 | 5 | 0 | **14** |
+| `Kludex/uvicorn` | Python | 45 | 0 | 24.9 ms | 1,809 files/s | 19 | 8 | 5 | 1 | **33** |
+| **Hold-Out-2 Total** | **3 langs** | **1,325** | **0** | **0.23 s** | **5,858 files/s** | **77** | **22** | **10** | **2** | **111** |
+
+- **Zero-noise highlights**: `seanmonstar/reqwest` (40 Rust files) yielded **0 alerts**; `trpc/trpc` (445 TypeScript files) yielded **exactly 1 alert** (`WsClient` — the exact class fixed by both `#8193` and `#8199`, with `#8193`'s `ASYMMETRIC_CLEANUP` clearing automatically on the post-fix commit!).
+- **Dogfood `mabox` verification (`v0.2.4`)**: Across 167 Rust files in `mabox`, all 5 previously reported false positives from `mabox-firecracker` (lazy-init `Option` cache ×2) and `mabox-node` (`Drop` owned plain-data fields ×3) were eliminated (`0/5`), bringing `mabox` non-FSM alerts down to 6 total.

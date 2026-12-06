@@ -1,0 +1,414 @@
+{
+  "name": "dev_v024__quinn-rs_quinn",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/quinn-rs_quinn",
+  "files_scanned": 89,
+  "rust_files": 89,
+  "ts_files": 0,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 66.66,
+  "files_per_sec": 1335.1,
+  "total_findings": 20,
+  "high_findings": 20,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 3,
+    "EARLY_RETURN_STATE_TEAR": 3,
+    "IMPLICIT_FSM": 14
+  },
+  "by_pattern": {
+    "barrier_drain": 3,
+    "coupled_collections": 2,
+    "multi_flag": 11
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/congestion/bbr/bw_estimation.rs",
+      "line": 7,
+      "type_name": "BandwidthEstimation",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "prev_acked_time:option",
+        "sent_time:option"
+      ],
+      "summary": "struct `BandwidthEstimation` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [prev_acked_time:option, sent_time:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold BandwidthEstimation` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/congestion/bbr/mod.rs",
+      "line": 26,
+      "type_name": "Bbr",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "exit_probe_rtt_at:option",
+        "exiting_quiescence:bool",
+        "is_at_full_bandwidth:bool",
+        "probe_rtt_last_started_at:option"
+      ],
+      "summary": "struct `Bbr` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [exit_probe_rtt_at:option, exiting_quiescence:bool, is_at_full_bandwidth:bool, probe_rtt_last_started_at:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Bbr` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/mod.rs",
+      "line": 134,
+      "type_name": "Connection",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "accepted_0rtt:bool",
+        "close:bool",
+        "error:option",
+        "events:collection",
+        "next_bundled_ack_time:option",
+        "prev_crypto:option",
+        "prev_path:option",
+        "retry_src_cid:option",
+        "spin:bool",
+        "timers:handle",
+        "zero_rtt_crypto:option"
+      ],
+      "summary": "struct `Connection` [multi_flag]: ~2048 implicit states across 11 active (guarded/toggled) fields [accepted_0rtt:bool, close:bool, error:option, events:collection, next_bundled_ack_time:option, prev_crypto:option, prev_path:option, retry_src_cid:option, spin:bool, timers:handle, zero_rtt_crypto:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Connection` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/spaces.rs",
+      "line": 20,
+      "type_name": "PacketSpace",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "immediate_ack_pending:bool",
+        "ping_pending:bool"
+      ],
+      "summary": "struct `PacketSpace` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [immediate_ack_pending:bool, ping_pending:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold PacketSpace` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/spaces.rs",
+      "line": 628,
+      "type_name": "PendingAcks",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "earliest_ack_eliciting_since_last_ack_sent:option",
+        "immediate_ack_required:bool",
+        "largest_packet:option"
+      ],
+      "summary": "struct `PendingAcks` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [earliest_ack_eliciting_since_last_ack_sent:option, immediate_ack_required:bool, largest_packet:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold PendingAcks` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/streams/send.rs",
+      "line": 6,
+      "type_name": "Send",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "fin_pending:bool",
+        "stop_reason:option"
+      ],
+      "summary": "struct `Send` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [fin_pending:bool, stop_reason:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Send` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/streams/state.rs",
+      "line": 69,
+      "type_name": "StreamsState",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "flow_control_adjusted:bool",
+        "recv:FxHashMap<StreamId, Option<StreamRecv>>",
+        "send:FxHashMap<StreamId, Option<Box<Send>>>"
+      ],
+      "summary": "struct `StreamsState` [multi_flag+coupled_collections]: ~8 implicit states across 3 active (guarded/toggled) fields; 2 data-flow-coupled collections [flow_control_adjusted:bool, recv:FxHashMap<StreamId, Option<StreamRecv>>, send:FxHashMap<StreamId, Option<Box<Send>>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold StreamsState` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/endpoint.rs",
+      "line": 45,
+      "type_name": "Endpoint",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "last_stateless_reset:option",
+        "server_config:option"
+      ],
+      "summary": "struct `Endpoint` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [last_stateless_reset:option, server_config:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Endpoint` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "quinn-proto/src/endpoint.rs",
+      "line": 1142,
+      "type_name": "ConnectionIndex",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "connection_ids:FxHashMap<ConnectionId, RouteDatagramTo>",
+        "connection_ids_initial:HashMap<ConnectionId, RouteDatagramTo>",
+        "incoming_connection_remotes:HashMap<FourTuple, ConnectionHandle>",
+        "outgoing_connection_remotes:HashMap<SocketAddr, ConnectionHandle>"
+      ],
+      "summary": "struct `ConnectionIndex` [multi_flag+coupled_collections]: ~16 implicit states across 4 active (guarded/toggled) fields; 4 data-flow-coupled collections [connection_ids:FxHashMap<ConnectionId, RouteDatagramTo>, connection_ids_initial:HashMap<ConnectionId, RouteDatagramTo>, incoming_connection_remotes:HashMap<FourTuple, ConnectionHandle>, outgoing_connection_remotes:HashMap<SocketAddr, ConnectionHandle>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ConnectionIndex` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "quinn/src/connection.rs",
+      "line": 1158,
+      "type_name": "Shared",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "closed:Notify",
+        "connected:Arc<Notify>",
+        "datagram_received:Notify",
+        "datagrams_unblocked:Notify",
+        "handshake_confirmed:Notify",
+        "ref_count:AtomicUsize"
+      ],
+      "summary": "struct `Shared` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [closed:Notify, connected:Arc<Notify>, datagram_received:Notify, datagrams_unblocked:Notify, handshake_confirmed:Notify, ref_count:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Shared` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn/src/connection.rs",
+      "line": 1173,
+      "type_name": "State",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "buffered_transmit:option",
+        "timer:option",
+        "timer_deadline:option"
+      ],
+      "summary": "struct `State` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [buffered_transmit:option, timer:option, timer_deadline:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold State` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "quinn/src/endpoint.rs",
+      "line": 562,
+      "type_name": "Shared",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "idle:Notify",
+        "incoming:Notify",
+        "ref_count:AtomicUsize"
+      ],
+      "summary": "struct `Shared` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [idle:Notify, incoming:Notify, ref_count:AtomicUsize]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Shared` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "quinn/src/recv_stream.rs",
+      "line": 52,
+      "type_name": "RecvStream",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "all_data_read:bool",
+        "reset:option"
+      ],
+      "summary": "struct `RecvStream` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [all_data_read:bool, reset:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold RecvStream` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "rust",
+      "file": "quinn/src/tests.rs",
+      "line": 325,
+      "type_name": "HandshakeBlocker",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "changed:Condvar",
+        "state:Mutex<HandshakeBlockerState>"
+      ],
+      "summary": "struct `HandshakeBlocker` [barrier_drain]: sync waiter paired with atomic/lock/cancellation state [changed:Condvar, state:Mutex<HandshakeBlockerState>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold HandshakeBlocker` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "quinn-proto/src/congestion/bbr/mod.rs",
+      "line": 26,
+      "type_name": "Bbr",
+      "method_name": "on_end_acks",
+      "caller_scope": null,
+      "fields": [
+        "probe_rtt_last_started_at"
+      ],
+      "summary": "struct `Bbr` teardown [on_end_acks] clears some fields but never releases tracked resource(s) [probe_rtt_last_started_at]",
+      "fix_hint": "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/spaces.rs",
+      "line": 628,
+      "type_name": "PendingAcks",
+      "method_name": "acks_sent",
+      "caller_scope": null,
+      "fields": [
+        "largest_packet"
+      ],
+      "summary": "struct `PendingAcks` teardown [acks_sent] clears some fields but never releases tracked resource(s) [largest_packet]",
+      "fix_hint": "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "quinn/src/connection.rs",
+      "line": 1173,
+      "type_name": "State",
+      "method_name": "forward_app_events,close,drop",
+      "caller_scope": null,
+      "fields": [
+        "buffered_transmit",
+        "timer",
+        "timer_deadline"
+      ],
+      "summary": "struct `State` teardown [forward_app_events, close, drop] clears some fields but never releases tracked resource(s) [buffered_transmit, timer, timer_deadline]",
+      "fix_hint": "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/mod.rs",
+      "line": 991,
+      "type_name": "Connection",
+      "method_name": "poll_transmit",
+      "caller_scope": "public",
+      "fields": [
+        "app_limited",
+        "next_bundled_ack_time"
+      ],
+      "summary": "`Connection::poll_transmit` mutates [app_limited, next_bundled_ack_time] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "quinn-proto/src/connection/mod.rs",
+      "line": 2761,
+      "type_name": "Connection",
+      "method_name": "process_decrypted_packet",
+      "caller_scope": "internal_only",
+      "fields": [
+        "accepted_0rtt",
+        "endpoint_events"
+      ],
+      "summary": "`Connection::process_decrypted_packet` mutates [accepted_0rtt, endpoint_events] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "quinn-proto/src/frame.rs",
+      "line": 632,
+      "type_name": "Iter",
+      "method_name": "try_next",
+      "caller_scope": "internal_only",
+      "fields": [
+        "last_ty"
+      ],
+      "summary": "`Iter::try_next` mutates [last_ty] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    }
+  ]
+}

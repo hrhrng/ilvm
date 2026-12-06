@@ -1,0 +1,686 @@
+{
+  "name": "holdout2_v024__Kludex_uvicorn",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout2/Kludex_uvicorn",
+  "files_scanned": 45,
+  "rust_files": 0,
+  "ts_files": 0,
+  "py_files": 45,
+  "parse_errors": 0,
+  "elapsed_ms": 24.87,
+  "files_per_sec": 1809.4,
+  "total_findings": 33,
+  "high_findings": 33,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 8,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+    "EARLY_RETURN_STATE_TEAR": 5,
+    "IMPLICIT_FSM": 19
+  },
+  "by_pattern": {
+    "barrier_drain": 8,
+    "coupled_collections": 1,
+    "multi_flag": 17
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/lifespan/on.py",
+      "line": 31,
+      "type_name": "LifespanOn",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "error_occurred:bool",
+        "shutdown_event:asyncio.Event",
+        "shutdown_failed:bool",
+        "startup_event:asyncio.Event",
+        "startup_failed:bool"
+      ],
+      "summary": "class `LifespanOn` [multi_flag+barrier_drain]: ~8 implicit states across 3 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [error_occurred:bool, shutdown_event:asyncio.Event, shutdown_failed:bool, startup_event:asyncio.Event, startup_failed:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold LifespanOn`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/middleware/wsgi.py",
+      "line": 102,
+      "type_name": "WSGIResponder",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "exc_info:option",
+        "response_started:bool",
+        "send_event:asyncio.Event",
+        "send_queue:collection"
+      ],
+      "summary": "class `WSGIResponder` [multi_flag+barrier_drain]: ~8 implicit states across 3 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [exc_info:option, response_started:bool, send_event:asyncio.Event, send_queue:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WSGIResponder`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/auto_zttp_impl.py",
+      "line": 15,
+      "type_name": "AutoZttpProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "timeout_task:handle",
+        "transport:handle"
+      ],
+      "summary": "class `AutoZttpProtocol` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [timeout_task:handle, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold AutoZttpProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/flow_control.py",
+      "line": 10,
+      "type_name": "FlowControl",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_is_writable_event:asyncio.Event",
+        "read_paused:bool",
+        "write_paused:bool"
+      ],
+      "summary": "class `FlowControl` [multi_flag+barrier_drain]: ~4 implicit states across 2 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [_is_writable_event:asyncio.Event, read_paused:bool, write_paused:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold FlowControl`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/h11_impl.py",
+      "line": 40,
+      "type_name": "H11Protocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client:option",
+        "timeout_keep_alive_task:handle",
+        "transport:handle"
+      ],
+      "summary": "class `H11Protocol` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [client:option, timeout_keep_alive_task:handle, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold H11Protocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/h11_impl.py",
+      "line": 366,
+      "type_name": "RequestResponseCycle",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "response_complete:bool",
+        "response_started:bool"
+      ],
+      "summary": "class `RequestResponseCycle` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [response_complete:bool, response_started:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold RequestResponseCycle`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/httptools_impl.py",
+      "line": 44,
+      "type_name": "HttpToolsProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client:option",
+        "expect_100_continue:bool",
+        "headers:collection",
+        "pipeline:collection",
+        "timeout_keep_alive_task:handle",
+        "transport:handle"
+      ],
+      "summary": "class `HttpToolsProtocol` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [client:option, expect_100_continue:bool, headers:collection, pipeline:collection, timeout_keep_alive_task:handle, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold HttpToolsProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/httptools_impl.py",
+      "line": 377,
+      "type_name": "RequestResponseCycle",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "chunked_encoding:bool",
+        "response_complete:bool",
+        "response_started:bool"
+      ],
+      "summary": "class `RequestResponseCycle` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [chunked_encoding:bool, response_complete:bool, response_started:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold RequestResponseCycle`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/zttp_h2_impl.py",
+      "line": 35,
+      "type_name": "ZttpH2Protocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client:option",
+        "cycles:collection",
+        "handling_events:bool",
+        "shutdown_requested:bool",
+        "timeout_keep_alive_task:handle",
+        "transport:handle"
+      ],
+      "summary": "class `ZttpH2Protocol` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [client:option, cycles:collection, handling_events:bool, shutdown_requested:bool, timeout_keep_alive_task:handle, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ZttpH2Protocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/zttp_h2_impl.py",
+      "line": 352,
+      "type_name": "RequestResponseCycle",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "body_complete:bool",
+        "bodyless:bool",
+        "disconnected:bool",
+        "response_complete:bool",
+        "response_started:bool",
+        "trailers:collection",
+        "trailers_expected:bool"
+      ],
+      "summary": "class `RequestResponseCycle` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [body_complete:bool, bodyless:bool, disconnected:bool, response_complete:bool, response_started:bool, trailers:collection, trailers_expected:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold RequestResponseCycle`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/zttp_impl.py",
+      "line": 28,
+      "type_name": "ZttpProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client:option",
+        "timeout_keep_alive_task:handle",
+        "transport:handle"
+      ],
+      "summary": "class `ZttpProtocol` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [client:option, timeout_keep_alive_task:handle, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold ZttpProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/http/zttp_impl.py",
+      "line": 319,
+      "type_name": "RequestResponseCycle",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "bodyless:bool",
+        "chunked_encoding:bool",
+        "response_complete:bool",
+        "response_started:bool"
+      ],
+      "summary": "class `RequestResponseCycle` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [bodyless:bool, chunked_encoding:bool, response_complete:bool, response_started:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold RequestResponseCycle`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/websockets_impl.py",
+      "line": 62,
+      "type_name": "WebSocketProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client:option",
+        "closed_event:asyncio.Event",
+        "connect_sent:bool",
+        "handshake_completed_event:asyncio.Event",
+        "handshake_started_event:asyncio.Event",
+        "initial_response:option",
+        "lost_connection_before_handshake:bool",
+        "transport:handle"
+      ],
+      "summary": "class `WebSocketProtocol` [multi_flag+barrier_drain]: ~32 implicit states across 5 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [client:option, closed_event:asyncio.Event, connect_sent:bool, handshake_completed_event:asyncio.Event, handshake_started_event:asyncio.Event, initial_response:option, lost_connection_before_handshake:bool, transport:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WebSocketProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/websockets_sansio_impl.py",
+      "line": 50,
+      "type_name": "WebSocketsSansIOProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "client:option",
+        "close_sent:bool",
+        "close_timer:handle",
+        "disconnected:bool",
+        "frames:collection",
+        "handshake_complete:bool",
+        "handshake_initiated:bool",
+        "initial_response:option",
+        "pending_ping_payload:option",
+        "ping_timer:handle",
+        "pong_timer:handle",
+        "queue:collection",
+        "read_paused:bool",
+        "transport:handle",
+        "writable:asyncio.Event"
+      ],
+      "summary": "class `WebSocketsSansIOProtocol` [multi_flag+coupled_collections+barrier_drain]: ~16384 implicit states across 14 active (guarded/toggled) fields; 2 data-flow-coupled collections; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [client:option, close_sent:bool, close_timer:handle, disconnected:bool, frames:collection, handshake_complete:bool, handshake_initiated:bool, initial_response:option, pending_ping_payload:option, ping_timer:handle, pong_timer:handle, queue:collection, read_paused:bool, transport:handle, writable:asyncio.Event]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WebSocketsSansIOProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/wsproto_impl.py",
+      "line": 68,
+      "type_name": "WSProtocol",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "buffer:handle",
+        "client:option",
+        "close_sent:bool",
+        "close_timer:handle",
+        "disconnected:bool",
+        "handshake_complete:bool",
+        "pending_ping_payload:option",
+        "ping_timer:handle",
+        "pong_timer:handle",
+        "queue:collection",
+        "read_paused:bool",
+        "response_started:bool",
+        "transport:handle",
+        "writable:asyncio.Event"
+      ],
+      "summary": "class `WSProtocol` [multi_flag+barrier_drain]: ~8192 implicit states across 13 active (guarded/toggled) fields; sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [buffer:handle, client:option, close_sent:bool, close_timer:handle, disconnected:bool, handshake_complete:bool, pending_ping_payload:option, ping_timer:handle, pong_timer:handle, queue:collection, read_paused:bool, response_started:bool, transport:handle, writable:asyncio.Event]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold WSProtocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/server.py",
+      "line": 67,
+      "type_name": "Server",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "force_exit:bool",
+        "should_exit:bool",
+        "started:bool"
+      ],
+      "summary": "class `Server` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [force_exit:bool, should_exit:bool, started:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Server`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/supervisors/basereload.py",
+      "line": 25,
+      "type_name": "BaseReload",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "is_restarting:bool",
+        "should_exit:threading.Event"
+      ],
+      "summary": "class `BaseReload` [barrier_drain]: sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [is_restarting:bool, should_exit:threading.Event]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold BaseReload`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "uvicorn/supervisors/multiprocess.py",
+      "line": 26,
+      "type_name": "Process",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_server:option",
+        "process:handle"
+      ],
+      "summary": "class `Process` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_server:option, process:handle]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Process`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "barrier_drain"
+      ],
+      "language": "python",
+      "file": "uvicorn/supervisors/multiprocess.py",
+      "line": 141,
+      "type_name": "Multiprocess",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "processes:collection",
+        "should_exit:threading.Event"
+      ],
+      "summary": "class `Multiprocess` [barrier_drain]: sync waiter (Event/Condition/Semaphore) paired with mutable state/lock [processes:collection, should_exit:threading.Event]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Multiprocess`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/http/h11_impl.py",
+      "line": 40,
+      "type_name": "H11Protocol",
+      "method_name": "connection_lost,_unset_keepalive_if_required,data_received,send_400_response,shutdown,timeout_keep_alive_handler",
+      "caller_scope": null,
+      "fields": [
+        "client"
+      ],
+      "summary": "class `H11Protocol` teardown [connection_lost, _unset_keepalive_if_required, data_received, send_400_response, shutdown, timeout_keep_alive_handler] does not clear/cancel tracked resource(s) [client]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/http/httptools_impl.py",
+      "line": 44,
+      "type_name": "HttpToolsProtocol",
+      "method_name": "connection_lost,_unset_keepalive_if_required,data_received,send_400_response,on_message_begin,shutdown,timeout_keep_alive_handler",
+      "caller_scope": null,
+      "fields": [
+        "client",
+        "pipeline"
+      ],
+      "summary": "class `HttpToolsProtocol` teardown [connection_lost, _unset_keepalive_if_required, data_received, send_400_response, on_message_begin, shutdown, timeout_keep_alive_handler] does not clear/cancel tracked resource(s) [client, pipeline]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/http/zttp_h2_impl.py",
+      "line": 35,
+      "type_name": "ZttpH2Protocol",
+      "method_name": "connection_lost,_unset_keepalive_if_required,data_received,on_stream_closed,_close_connection,timeout_keep_alive_handler",
+      "caller_scope": null,
+      "fields": [
+        "client",
+        "cycles"
+      ],
+      "summary": "class `ZttpH2Protocol` teardown [connection_lost, _unset_keepalive_if_required, data_received, on_stream_closed, _close_connection, timeout_keep_alive_handler] does not clear/cancel tracked resource(s) [client, cycles]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/http/zttp_impl.py",
+      "line": 28,
+      "type_name": "ZttpProtocol",
+      "method_name": "connection_lost,_unset_keepalive_if_required,data_received,handle_remote_protocol_error,send_400_response,shutdown,timeout_keep_alive_handler",
+      "caller_scope": null,
+      "fields": [
+        "client"
+      ],
+      "summary": "class `ZttpProtocol` teardown [connection_lost, _unset_keepalive_if_required, data_received, handle_remote_protocol_error, send_400_response, shutdown, timeout_keep_alive_handler] does not clear/cancel tracked resource(s) [client]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/websockets_impl.py",
+      "line": 62,
+      "type_name": "WebSocketProtocol",
+      "method_name": "connection_lost,shutdown,run_asgi",
+      "caller_scope": null,
+      "fields": [
+        "client",
+        "initial_response",
+        "scope"
+      ],
+      "summary": "class `WebSocketProtocol` teardown [connection_lost, shutdown, run_asgi] does not clear/cancel tracked resource(s) [client, initial_response, scope]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/websockets_sansio_impl.py",
+      "line": 50,
+      "type_name": "WebSocketsSansIOProtocol",
+      "method_name": "data_received,handle_events,handle_pong,stop_keepalive,keepalive_timeout,handle_handshake_exception,run_asgi",
+      "caller_scope": null,
+      "fields": [
+        "client",
+        "frames",
+        "initial_response",
+        "queue"
+      ],
+      "summary": "class `WebSocketsSansIOProtocol` teardown [data_received, handle_events, handle_pong, stop_keepalive, keepalive_timeout, handle_handshake_exception, run_asgi] does not clear/cancel tracked resource(s) [client, frames, initial_response, queue]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/wsproto_impl.py",
+      "line": 68,
+      "type_name": "WSProtocol",
+      "method_name": "data_received,handle_events,handle_pong,stop_keepalive,keepalive_timeout,run_asgi",
+      "caller_scope": null,
+      "fields": [
+        "client",
+        "queue"
+      ],
+      "summary": "class `WSProtocol` teardown [data_received, handle_events, handle_pong, stop_keepalive, keepalive_timeout, run_asgi] does not clear/cancel tracked resource(s) [client, queue]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/supervisors/multiprocess.py",
+      "line": 26,
+      "type_name": "Process",
+      "method_name": "kill",
+      "caller_scope": null,
+      "fields": [
+        "_server"
+      ],
+      "summary": "class `Process` teardown [kill] does not clear/cancel tracked resource(s) [_server]",
+      "fix_hint": "Clear all dicts/sets/queues and `.cancel()`/`.close()` all Task/handle fields in teardown (`close`/`__aexit__`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/middleware/wsgi.py",
+      "line": 144,
+      "type_name": "WSGIResponder",
+      "method_name": "__call__",
+      "caller_scope": null,
+      "fields": [
+        "send_queue"
+      ],
+      "summary": "`WSGIResponder.__call__()` mutates [send_queue] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/http/httptools_impl.py",
+      "line": 495,
+      "type_name": "RequestResponseCycle",
+      "method_name": "send",
+      "caller_scope": null,
+      "fields": [
+        "response_started"
+      ],
+      "summary": "`RequestResponseCycle.send()` mutates [response_started] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/websockets_sansio_impl.py",
+      "line": 534,
+      "type_name": "WebSocketsSansIOProtocol",
+      "method_name": "send",
+      "caller_scope": null,
+      "fields": [
+        "close_sent",
+        "close_timer",
+        "queue"
+      ],
+      "summary": "`WebSocketsSansIOProtocol.send()` mutates [close_sent, close_timer, queue] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/wsproto_impl.py",
+      "line": 55,
+      "type_name": "WebsocketBuffer",
+      "method_name": "extend",
+      "caller_scope": null,
+      "fields": [
+        "value"
+      ],
+      "summary": "`WebsocketBuffer.extend()` mutates [value] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/protocols/websockets/wsproto_impl.py",
+      "line": 476,
+      "type_name": "WSProtocol",
+      "method_name": "send",
+      "caller_scope": null,
+      "fields": [
+        "close_sent",
+        "close_timer",
+        "queue"
+      ],
+      "summary": "`WSProtocol.send()` mutates [close_sent, close_timer, queue] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "python",
+      "file": "uvicorn/server.py",
+      "line": 189,
+      "type_name": "Server",
+      "method_name": "startup",
+      "caller_scope": null,
+      "fields": [
+        "self.lifespan"
+      ],
+      "summary": "async `Server.startup()` cleans up [self.lifespan] inside `except Exception:` across `await` without `finally:` or `except BaseException:` \u2014 Python 3.8+ `asyncio.CancelledError` bypasses cleanup",
+      "fix_hint": "Catch `BaseException` (and shield cleanup with `anyio.CancelScope(shield=True)` / `try/finally`) so task cancellation still releases resources."
+    }
+  ]
+}

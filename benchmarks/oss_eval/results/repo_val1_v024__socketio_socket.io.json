@@ -1,0 +1,368 @@
+{
+  "name": "val1_v024__socketio_socket.io",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/socketio_socket.io",
+  "files_scanned": 107,
+  "rust_files": 0,
+  "ts_files": 107,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 21.13,
+  "files_per_sec": 5062.9,
+  "total_findings": 19,
+  "high_findings": 19,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 6,
+    "IMPLICIT_FSM": 11,
+    "MISSING_TEARDOWN_CLEANUP": 2
+  },
+  "by_pattern": {
+    "closure_flags": 1,
+    "multi_flag": 10
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/engine.io-client/lib/socket.ts",
+      "line": 332,
+      "type_name": "Socket",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "readyState:handle",
+        "transport:handle"
+      ],
+      "summary": "class `Socket` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [readyState:handle, transport:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Socket`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/engine.io/lib/socket.ts",
+      "line": 20,
+      "type_name": "Socket",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "hasRefreshedPingTimeout:bool",
+        "pingIntervalTimer:timer",
+        "pingTimeoutTimer:timer",
+        "transport:handle"
+      ],
+      "summary": "class `Socket` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [hasRefreshedPingTimeout:bool, pingIntervalTimer:timer, pingTimeoutTimer:timer, transport:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Socket`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "closure_flags"
+      ],
+      "language": "typescript",
+      "file": "packages/engine.io/lib/transports/polling.ts",
+      "line": 280,
+      "type_name": "Polling",
+      "method_name": "doWrite",
+      "caller_scope": null,
+      "fields": [
+        "isDone:bool",
+        "isErrored:bool"
+      ],
+      "summary": "class `Polling.doWrite()` [closure_flags]: ~4 implicit states across 2 closure/async-captured local flags [isDone:bool, isErrored:bool]",
+      "fix_hint": "Consolidate closure/generator lifecycle booleans into a single explicit phase enum or state object with single-entry completion."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/engine.io/lib/userver.ts",
+      "line": 322,
+      "type_name": "ResponseWrapper",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "ended:bool",
+        "statusWritten:bool"
+      ],
+      "summary": "class `ResponseWrapper` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [ended:bool, statusWritten:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResponseWrapper`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io-adapter/lib/cluster-adapter.ts",
+      "line": 744,
+      "type_name": "ClusterAdapterWithHeartbeat",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "cleanupTimer:timer",
+        "customRequests:collection",
+        "heartbeatTimer:timer",
+        "nodesMap:collection"
+      ],
+      "summary": "class `ClusterAdapterWithHeartbeat` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [cleanupTimer:timer, customRequests:collection, heartbeatTimer:timer, nodesMap:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ClusterAdapterWithHeartbeat`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io-adapter/lib/in-memory-adapter.ts",
+      "line": 46,
+      "type_name": "Adapter",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "rooms:collection",
+        "sids:collection"
+      ],
+      "summary": "class `Adapter` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [rooms:collection, sids:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Adapter`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io-client/lib/manager.ts",
+      "line": 101,
+      "type_name": "Manager",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_reconnecting:bool",
+        "_reconnection:bool",
+        "skipReconnect:bool"
+      ],
+      "summary": "class `Manager` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_reconnecting:bool, _reconnection:bool, skipReconnect:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Manager`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io-cluster-engine/lib/engine.ts",
+      "line": 167,
+      "type_name": "ClusterEngine",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_remoteTransports:collection",
+        "_requests:collection"
+      ],
+      "summary": "class `ClusterEngine` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_remoteTransports:collection, _requests:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ClusterEngine`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io/lib/client.ts",
+      "line": 38,
+      "type_name": "Client",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "conn:handle",
+        "connectTimeout:timer",
+        "sockets:collection"
+      ],
+      "summary": "class `Client` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [conn:handle, connectTimeout:timer, sockets:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Client`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io/lib/index.ts",
+      "line": 159,
+      "type_name": "Server",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_serveClient:bool",
+        "parentNsps:collection"
+      ],
+      "summary": "class `Server` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_serveClient:bool, parentNsps:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Server`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/socket.io/lib/namespace.ts",
+      "line": 121,
+      "type_name": "Namespace",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_preConnectSockets:collection",
+        "sockets:collection"
+      ],
+      "summary": "class `Namespace` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_preConnectSockets:collection, sockets:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Namespace`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/engine.io/lib/transports-uws/polling.ts",
+      "line": 16,
+      "type_name": "Polling",
+      "method_name": "doClose,onDataRequest",
+      "caller_scope": null,
+      "fields": [
+        "timer"
+      ],
+      "summary": "class `Polling` arms `setInterval`/`setTimeout` in [doClose, onDataRequest] without any `clearInterval`/`clearTimeout` cleanup",
+      "fix_hint": "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/engine.io/lib/transports/polling.ts",
+      "line": 17,
+      "type_name": "Polling",
+      "method_name": "doClose,onDataRequest",
+      "caller_scope": null,
+      "fields": [
+        "timer"
+      ],
+      "summary": "class `Polling` arms `setInterval`/`setTimeout` in [doClose, onDataRequest] without any `clearInterval`/`clearTimeout` cleanup",
+      "fix_hint": "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/socket.io-adapter/lib/cluster-adapter.ts",
+      "line": 744,
+      "type_name": "ClusterAdapterWithHeartbeat",
+      "method_name": "close",
+      "caller_scope": null,
+      "fields": [
+        "customRequests",
+        "nodesMap"
+      ],
+      "summary": "class `ClusterAdapterWithHeartbeat` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [customRequests, nodesMap]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/socket.io-adapter/lib/in-memory-adapter.ts",
+      "line": 409,
+      "type_name": "SessionAwareAdapter",
+      "method_name": "constructor",
+      "caller_scope": null,
+      "fields": [
+        "timer"
+      ],
+      "summary": "class `SessionAwareAdapter` arms `setInterval`/`setTimeout` in [constructor] without any `clearInterval`/`clearTimeout` cleanup",
+      "fix_hint": "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/socket.io/lib/broadcast-operator.ts",
+      "line": 20,
+      "type_name": "BroadcastOperator",
+      "method_name": "emit",
+      "caller_scope": null,
+      "fields": [
+        "timer"
+      ],
+      "summary": "class `BroadcastOperator` arms `setInterval`/`setTimeout` in [emit] without any `clearInterval`/`clearTimeout` cleanup",
+      "fix_hint": "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/socket.io/lib/socket.ts",
+      "line": 86,
+      "type_name": "Socket",
+      "method_name": "registerAckCallback",
+      "caller_scope": null,
+      "fields": [
+        "timer"
+      ],
+      "summary": "class `Socket` arms `setInterval`/`setTimeout` in [registerAckCallback] without any `clearInterval`/`clearTimeout` cleanup",
+      "fix_hint": "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "MISSING_TEARDOWN_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/socket.io-adapter/lib/cluster-adapter.ts",
+      "line": 179,
+      "type_name": "ClusterAdapter",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "requests"
+      ],
+      "summary": "class `ClusterAdapter` stores effectfully-released resources in [requests] without any bulk `.clear()` teardown method",
+      "fix_hint": "Add a `close()`/`dispose()` teardown method that releases every remaining resource and clears the Map/Set."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "MISSING_TEARDOWN_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/socket.io-cluster-engine/lib/engine.ts",
+      "line": 167,
+      "type_name": "ClusterEngine",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_requests"
+      ],
+      "summary": "class `ClusterEngine` stores effectfully-released resources in [_requests] without any bulk `.clear()` teardown method",
+      "fix_hint": "Add a `close()`/`dispose()` teardown method that releases every remaining resource and clears the Map/Set."
+    }
+  ]
+}

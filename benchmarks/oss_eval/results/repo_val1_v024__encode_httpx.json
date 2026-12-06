@@ -1,0 +1,93 @@
+{
+  "name": "val1_v024__encode_httpx",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/encode_httpx",
+  "files_scanned": 23,
+  "rust_files": 0,
+  "ts_files": 0,
+  "py_files": 23,
+  "parse_errors": 0,
+  "elapsed_ms": 15.83,
+  "files_per_sec": 1453.0,
+  "total_findings": 4,
+  "high_findings": 4,
+  "by_kind": {
+    "EARLY_RETURN_STATE_TEAR": 2,
+    "IMPLICIT_FSM": 2
+  },
+  "by_pattern": {
+    "multi_flag": 2
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "httpx/_decoders.py",
+      "line": 321,
+      "type_name": "LineDecoder",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "buffer:collection",
+        "trailing_cr:bool"
+      ],
+      "summary": "class `LineDecoder` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [buffer:collection, trailing_cr:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold LineDecoder`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "python",
+      "file": "httpx/_models.py",
+      "line": 515,
+      "type_name": "Response",
+      "method_name": null,
+      "caller_scope": null,
+      "fields": [
+        "_request:option",
+        "is_closed:bool",
+        "is_stream_consumed:bool"
+      ],
+      "summary": "class `Response` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_request:option, is_closed:bool, is_stream_consumed:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit Enum FSM (run `ilvm fsm-scan --scaffold Response`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "httpx/_decoders.py",
+      "line": 143,
+      "type_name": "BrotliDecoder",
+      "method_name": "decode",
+      "caller_scope": null,
+      "fields": [
+        "seen_data"
+      ],
+      "summary": "`BrotliDecoder.decode()` mutates [seen_data] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "python",
+      "file": "httpx/_decoders.py",
+      "line": 191,
+      "type_name": "ZStandardDecoder",
+      "method_name": "decode",
+      "caller_scope": null,
+      "fields": [
+        "seen_data"
+      ],
+      "summary": "`ZStandardDecoder.decode()` mutates [seen_data] before an unguarded `raise` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible logic in `try: ... finally: ...` or defer state commit until after validation/I/O succeeds."
+    }
+  ]
+}

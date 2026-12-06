@@ -1,0 +1,16 @@
+{
+  "name": "val1_v024__tower-rs_tower",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/tower-rs_tower",
+  "files_scanned": 113,
+  "rust_files": 113,
+  "ts_files": 0,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 31.1,
+  "files_per_sec": 3633.9,
+  "total_findings": 0,
+  "high_findings": 0,
+  "by_kind": {},
+  "by_pattern": {},
+  "findings": []
+}
