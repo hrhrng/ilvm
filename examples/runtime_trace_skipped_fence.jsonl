@@ -1,0 +1,6 @@
+// Buggy runtime trace: host code accidentally skipped `fence_node` and called `start_on` directly!
+// `ilvm trace-check` catches this protocol violation in milliseconds with zero production code invasion.
+{"kind":"start","flow":"migrate","args":{"target":"NodeB"}}
+{"kind":"effect_ok","effect":"bump_fence","value":2}
+{"kind":"effect_ok","effect":"checkpoint","value":"snap-001"}
+{"kind":"effect_ok","effect":"start_on"}

@@ -1,0 +1,6 @@
+// Valid runtime trace emitted by a conforming host implementation (zero-intrusion CI check)
+{"kind":"start","flow":"migrate","args":{"target":"NodeB"},"expect_state":{"phase":"Migrating","fence":1}}
+{"kind":"effect_ok","effect":"bump_fence","value":2,"expect_state":{"fence":2}}
+{"kind":"effect_ok","effect":"checkpoint","value":"snap-001"}
+{"kind":"effect_ok","effect":"fence_node"}
+{"kind":"effect_ok","effect":"start_on","expect_state":{"owner":"NodeB","phase":"Running","fence":2}}

@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::{Target, emit_target};
-use ilvm_core::{check_source, compile_source, diff_sources, traces_from_source};
+use ilvm_core::{
+    check_source, compile_source, diff_sources, traces_from_source, validate_trace_from_source,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -21,6 +23,7 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[1..]),
         "graph" => cmd_graph(&args[1..]),
         "traces" => cmd_traces(&args[1..]),
+        "trace-check" => cmd_trace_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'\n");
@@ -38,9 +41,10 @@ fn print_usage() {
            ilvm check   <file.ilvm> [--max-states N]\n\
            ilvm diff    <v1.ilvm> <v2.ilvm>\n\
            ilvm inspect <file.ilvm>\n\
-           ilvm graph   <file.ilvm> [--out <file.mmd>]\n\
-           ilvm traces  <file.ilvm> [--out <file.json>]\n\
-           ilvm build   <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
+           ilvm graph       <file.ilvm> [--out <file.mmd>]\n\
+           ilvm traces      <file.ilvm> [--out <file.json>]\n\
+           ilvm trace-check <spec.ilvm> <actual.jsonl>\n\
+           ilvm build       <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
     );
 }
 
@@ -347,6 +351,47 @@ fn cmd_graph(args: &[String]) -> ExitCode {
                 print!("{mmd}");
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_trace_check(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!("usage: ilvm trace-check <spec.ilvm> <actual.jsonl>");
+        return ExitCode::FAILURE;
+    }
+    let Ok(spec_src) = read_src(&args[0]) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(jsonl) = read_src(&args[1]) else {
+        return ExitCode::FAILURE;
+    };
+    match validate_trace_from_source(&spec_src, &jsonl) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok((ir, report)) => {
+            if let Some(fail) = report.failure {
+                eprintln!("FAIL trace-check against `{}` v{}:", ir.name, ir.version);
+                eprintln!("  {fail}");
+                eprintln!("  state at failure: {}", report.final_state_summary);
+                ExitCode::FAILURE
+            } else {
+                println!(
+                    "OK trace-check `{}` v{}: {} events verified, final state: {}",
+                    ir.name, ir.version, report.lines_checked, report.final_state_summary
+                );
+                if !report.checkpoints_observed.is_empty() {
+                    println!(
+                        "   checkpoints traversed: @{}",
+                        report.checkpoints_observed.join(" -> @")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
         }
     }
 }

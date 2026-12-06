@@ -11,6 +11,7 @@ pub mod ir;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
+pub mod trace_check;
 pub mod traces;
 pub mod upgrade;
 pub mod validate;
@@ -21,6 +22,7 @@ use crate::emit::{Target, emit_target};
 use crate::ir::IrModule;
 use crate::lower::lower_module;
 use crate::parser::parse_module;
+use crate::trace_check::{TraceCheckReport, validate_jsonl_trace};
 use crate::traces::{TraceSuite, format_trace_suite_json, generate_trace_suite};
 use crate::upgrade::{UpgradeReport, verify_upgrade};
 use crate::validate::validate_module;
@@ -68,4 +70,14 @@ pub fn traces_from_source(
     let suite = generate_trace_suite(&ir, cfg).map_err(|d| vec![d])?;
     let json = format_trace_suite_json(&suite);
     Ok((ir, suite, json))
+}
+
+/// Zero-intrusion CI trace validator: verify an actual runtime JSONL log against a `.ilvm` spec.
+pub fn validate_trace_from_source(
+    spec_src: &str,
+    jsonl_log: &str,
+) -> Result<(IrModule, TraceCheckReport), Vec<Diagnostic>> {
+    let ir = compile_source(spec_src)?;
+    let report = validate_jsonl_trace(&ir, jsonl_log).map_err(|d| vec![d])?;
+    Ok((ir, report))
 }

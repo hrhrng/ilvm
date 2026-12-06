@@ -5,7 +5,10 @@ use std::process::Command;
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::Target;
 use ilvm_core::emit::mermaid::emit_mermaid;
-use ilvm_core::{check_source, compile_source, diff_sources, emit_from_source, traces_from_source};
+use ilvm_core::{
+    check_source, compile_source, diff_sources, emit_from_source, traces_from_source,
+    validate_trace_from_source,
+};
 
 fn example_src(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -475,4 +478,53 @@ console.log(`TS_DRT_OK cases=${suite.cases.length} steps=${totalSteps}`);
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_zero_intrusion_trace_check_valid_and_catches_skipped_fence_and_drift() {
+    let spec = example_src("sandbox_migrate_v1.ilvm");
+    let valid_log = example_src("runtime_trace_valid.jsonl");
+    let skipped_fence_log = example_src("runtime_trace_skipped_fence.jsonl");
+
+    // 1. Valid runtime trace passes completely
+    let (_, ok_rep) = validate_trace_from_source(&spec, &valid_log).expect("valid trace parses");
+    assert!(ok_rep.is_valid(), "expected valid trace, got {:?}", ok_rep.failure);
+    assert_eq!(ok_rep.lines_checked, 5);
+    assert_eq!(
+        ok_rep.checkpoints_observed,
+        vec!["bump", "snapshot", "fence_old", "start_target"]
+    );
+
+    // 2. Anti-vacuity: host implementation skips `fence_node` and calls `start_on` -> CAUGHT!
+    let (_, bad_rep) =
+        validate_trace_from_source(&spec, &skipped_fence_log).expect("bad trace parses");
+    let fail = bad_rep
+        .failure
+        .expect("INV-ILVM-9: skipped fence_node MUST fail trace-check");
+    assert_eq!(fail.code, "E_TRACE_EFFECT_MISMATCH");
+    assert!(fail.message.contains("fence_node"));
+    assert!(fail.message.contains("start_on"));
+
+    // 3. Anti-vacuity: host state drifts from spec (`expect_state` mismatch) -> CAUGHT!
+    let drifted_log = r#"
+{"kind":"start","flow":"migrate","args":{"target":"NodeB"}}
+{"kind":"effect_ok","effect":"bump_fence","value":2}
+{"kind":"effect_ambiguous","effect":"checkpoint","expect_state":{"phase":"Running"}}
+"#;
+    let (_, drift_rep) = validate_trace_from_source(&spec, drifted_log).expect("drift trace parses");
+    let drift_fail = drift_rep
+        .failure
+        .expect("runtime state drift MUST fail trace-check");
+    assert_eq!(drift_fail.code, "E_TRACE_STATE_DRIFT");
+
+    // 4. Anti-vacuity: monotonic fence decrease reported by buggy host -> CAUGHT!
+    let regress_log = r#"
+{"kind":"start","flow":"migrate","args":{"target":"NodeB"}}
+{"kind":"effect_ok","effect":"bump_fence","value":0}
+"#;
+    let (_, mono_rep) = validate_trace_from_source(&spec, regress_log).expect("mono trace parses");
+    let mono_fail = mono_rep
+        .failure
+        .expect("monotonic fence regression MUST fail trace-check");
+    assert_eq!(mono_fail.code, "E_TRACE_MONOTONIC");
 }

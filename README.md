@@ -1,6 +1,19 @@
 # ILVM — Intent-Level Virtual Machine
 
-> **The LLVM for Human Intent.** Write sequential, effect-checked flows once — verify them with built-in Multi-shot BFS & rolling-upgrade lenses, then compile to zero-dependency **Rust**, **TypeScript**, **Quint (TLA+)**, and **Lean 4**.
+> **A composable, LLVM-style FVDD toolsuite.** Start with **zero-intrusion CI gates** (`check`, `trace-check`, `diff`, `graph`, `traces`) on any language today, and progressively assemble toward verified multi-target code generation (**Rust**, **TypeScript**, **Quint**, **Lean 4**).
+
+## Composable FVDD Toolsuite
+
+Every ILVM sub-tool works standalone in CI with **zero production code invasion** and shares the same deterministic `FlowIR`:
+
+| Tool | Role in FVDD | Zero-Intrusion? |
+| :--- | :--- | :--- |
+| **`ilvm check`** | Multi-shot BFS fault explorer (`Ok`, `Rejected`, `Ambiguous(applied=true/false)`, `Cancel`) with shortest counterexample | Yes |
+| **`ilvm trace-check`** | Validates real runtime JSONL logs from Rust/Go/TS/Python against `.ilvm` specs (catches skipped steps, state drift, monotonic regressions) | **Yes (zero code change)** |
+| **`ilvm traces`** | Emits language-agnostic JSON differential replay suites to test multiple backends/languages identically | Yes |
+| **`ilvm diff`** | Rolling-upgrade lens verifier (`v1 → v2` checkpoint compatibility & invariant preservation over all reachable `v1` states) | Yes |
+| **`ilvm graph`** | Emits Mermaid flow diagrams with red counterexample highlighting for business & engineering review | Yes |
+| **`ilvm build`** | Optional progressive codegen into zero-dependency Rust, TypeScript, Quint, Lean 4, and Mermaid | Optional codegen |
 
 ---
 
@@ -51,10 +64,14 @@ cargo run -p ilvm-cli -- inspect examples/sandbox_migrate_v1.ilvm
 # 5. Export Mermaid state graph (highlights counterexample path in red on violations!)
 cargo run -p ilvm-cli -- graph examples/sandbox_migrate_v1_buggy.ilvm
 
-# 6. Export language-agnostic JSON trace suite for cross-language differential replay (Rust / TS / Go / ...)
+# 6. Zero-intrusion CI trace validation against real host logs (valid passes; skipped fence caught!)
+cargo run -p ilvm-cli -- trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
+cargo run -p ilvm-cli -- trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_skipped_fence.jsonl
+
+# 7. Export language-agnostic JSON trace suite for cross-language differential replay (Rust / TS / Go / ...)
 cargo run -p ilvm-cli -- traces examples/sandbox_migrate_v1.ilvm --out out/traces.json
 
-# 7. Emit Rust, TypeScript, Quint, Lean 4, and Mermaid from a single source of truth
+# 8. Emit Rust, TypeScript, Quint, Lean 4, and Mermaid from a single source of truth
 cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,quint,lean,mermaid --out out/
 ```
 
