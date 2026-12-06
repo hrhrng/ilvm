@@ -1,19 +1,25 @@
 # ILVM Roadmap — From Zero-Intrusion FVDD Small Tools to a Verifiable Intent Language
 
-> **Core Strategy**: Start with standalone, zero-dependency small tools that catch real state-machine bugs in existing codebases **today** (zero production code rewrite) — then progressively build up to an executable, model-checked intent language whose generated cores are **correct by construction**.
+> **Core Strategy**: Start with standalone, zero-dependency small tools that catch real state-machine bugs in existing codebases **today** (zero production code rewrite) — then progressively assemble into an executable, model-checked intent language whose generated cores are **correct by construction**.
 
 ---
 
-## 1. Guiding Principles & Boundaries
+## 1. Guiding Principles & Ecosystem Boundaries
 
 1. **Small Tools First → Language Later (Zero-Friction Funnel)**  
    No engineering team adopts a brand-new programming language on day one. Teams *will* run a 0.1-second CLI (`ilvm fsm-scan`, `ilvm ledger-check`, `ilvm trace-check`) that surfaces hidden state-machine bugs in their existing Rust/TS/Go repo immediately — and naturally migrate their highest-risk P0 cores into `.ilvm` over time.
 2. **Two-Zone Security Architecture (`Sanctuary` vs. `Host I/O Shell`)**
    - **Inside the `.ilvm` Sanctuary (~5–10% of LOC, P0 cores)**: Persistent, cross-node, security/isolation-critical state machines. Verified at compile time by construction (types, capability whitelist, mandatory Fail-Closed `Ambiguous`, CALM monotonicity, exhaustive fault/cancel model checking, rolling-upgrade lenses). Retrofitting linters are unnecessary inside generated code.
    - **Outside in the Host I/O Shell (~90–95% of LOC, plus legacy repos)**: Database drivers, VMM/container runtimes, FUSE, HTTP proxies, CLI. Never rewritten in `.ilvm`, **permanently guarded by ILVM's small tools** so AI agents and engineers cannot quietly grow rogue multi-`bool` state machines, leak handles across `.await`, or drift from the verified core.
-3. **Never Reinvent `rustc`, CodeQL, or Z3**  
+3. **Control-Plane FSM × Native Data-Plane (Works for Low-Level Systems Too)**  
+   ILVM is **not** limited to CRUD web apps. In OS/storage/AI-infra engines (e.g., `ext4`/`ublk`/`uffd` block & page lifecycles, microVM slot pools, `vLLM` KV-cache block allocation), ILVM governs the **control-plane & resource-lifecycle FSM**, while native Rust/C/CUDA executes the hot data path through explicit `Effect` and typed token contracts.
+4. **Two-Ended Convergence (`fvdd-skill` + `ilvm` + Companion Ecosystem)**
+   - [`hrhrng/fvdd-skill`](https://github.com/hrhrng/fvdd-skill): Soft architectural methodology & AI coding discipline (works on any repo immediately).
+   - [`hrhrng/ilvm`](https://github.com/hrhrng/ilvm): Hard executable & CI enforcement toolsuite converging with `fvdd-skill` (e.g., `ilvm init` scaffolding the 5-ring FVDD layout).
+   - Companion repos (kept strictly decoupled): protocol attack corpora (`fvdd-corpus`: HTTP CL.TE, WS MSB63, S3 XML, zip-slip seeds) and host-side runtime harnesses (`Shuttle`, `Miri`, `CancelAfterPolls`, `cargo-mutants` in host `*-verify` crates).
+5. **Never Reinvent `rustc`, CodeQL, or Z3**  
    Build only what tightly leverages `FlowIR` (native Rust model checking, CPS checkpoints, upgrade lenses, trace validation/mining, lightweight AST/intra-procedural CFG radar). Bridge to or export for mature external engines for unbounded theorem proving (Lean 4), SMT solving (Z3 / cvc5), and whole-program taint (CodeQL / Semgrep).
-4. **Honest Modeling Boundary (Refinement Gap)**  
+6. **Honest Modeling Boundary (Refinement Gap)**  
    Humans (assisted by AI) remain responsible for the irreducible 20%: choosing the abstraction boundary and defining business/security invariants. ILVM eliminates the other 80%: exhaustive fault/concurrency exploration, rolling-upgrade preservation, and long-term spec-vs-code drift.
 
 ---
@@ -27,7 +33,16 @@
 | **L3 — Intra-Procedural CFG** | **Async `.await` cancel-safety** (state mutated / resource held across `.await`), `?` early-return cleanup leaks | **Planned (v0.2)** in `crates/ilvm-scan`; whole-program semantics bridged if needed |
 | **L4 — Dataflow / Dominator / Taint** | Checking storage ports never bypass `validate_fence` or `tenant_id` | **Planned (v0.4)** via rule export from `.ilvm` contracts to Semgrep / CodeQL |
 | **L5 — Dynamic Trace Mining** | Language-agnostic clustering of runtime JSONL logs into observed Mermaid graphs & candidate `.ilvm` specs | **Planned (v0.2)** in `ilvm-core` (`ilvm trace-mine`) |
-| **L6 — Exhaustive, Symbolic & Unbounded Verification** | Native Rust TLC/Stateright-class BFS + Symmetry + Tarjan SCC Liveness; SMT (Z3) & Lean 4 for unbounded proofs | **Partial (v0.1 BFS + Quint/Lean emit)** → **v0.3–v1.0** |
+| **L6 — Exhaustive, Symbolic & Unbounded Verification** | Native Rust TLC/Stateright-class BFS + Symmetry + Tarjan SCC Liveness + DST; SMT (Z3) & Lean 4 for unbounded proofs | **Partial (v0.1 BFS + Quint/Lean emit)** → **v0.3–v1.0** |
+
+### Equivalence Mapping to the TLA+ Ecosystem
+
+| TLA+ Ecosystem Component | ILVM Equivalent | Roadmap Milestone |
+| :--- | :--- | :--- |
+| `.tla` specification language | `.ilvm` + `FlowIR` (and v1.0 Rust/TS subset frontends) | v0.1 prototype → v0.3 full types → v1.0 host subsets |
+| **TLC** (explicit-state BFS + concurrency + Liveness) | **`ilvm-core` built-in pure-Rust model checker** (parallel BFS + symmetry/POR + multi-actor network + Tarjan SCC Liveness) | v0.1 single-flow Safety → v0.3 optional TLC bridge → **v0.4 native full replacement** |
+| **Apalache** (symbolic model checker) | `FlowIR → SMT-LIB` (Z3 / cvc5) | **v1.0 (L6)** |
+| **TLAPS** (unbounded theorem prover) | `FlowIR → Lean 4` | v0.1 emitter stub → **v0.3 / v1.0 (L6)** |
 
 ---
 
@@ -35,7 +50,7 @@
 
 ### Phase 1 — v0.1: Zero-Intrusion FVDD Small Tools & `FlowIR` Core *(Shipped ✅)*
 
-Everything below is implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), and verified read-only against a 279k-LOC Rust systems codebase (`mabox`):
+Implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), and verified read-only against a 279k-LOC Rust systems codebase (`mabox`):
 
 - **Stage-1 Zero-Intrusion Small Tools**:
   - `ilvm ledger-check`: Audits Markdown invariant ledgers for duplicate IDs, required prefixes, missing anti-vacuity cases, and broken file path references.
@@ -51,69 +66,85 @@ Everything below is implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), 
 
 ---
 
-### Phase 2 — v0.2: Deep Shell Radar (`ilvm-scan`) & Dynamic Trace Mining (`trace-mine`)
+### Phase 2 — v0.2: Deep Shell Radar (`ilvm-scan`), Trace Mining & AI/Business Ergonomics
 
-**Goal**: Make ILVM the highest-ROI standalone audit & onboarding toolkit for existing distributed/async repositories, and eliminate the blank-page friction of writing `.ilvm` specs.
+**Goal**: Make ILVM the highest-ROI standalone audit & onboarding toolkit for existing distributed/async repositories, eliminate blank-page spec friction, and make AI agents first-class users.
 
 - **New crate `crates/ilvm-scan` (Real AST + Lightweight CFG, `ilvm-core` remains zero-dep)**:
   - Parse Rust cleanly with `syn` (keeping L1 zero-dep fallback intact):
     - Bind every field read/write to its exact `struct` and `impl` method (eliminating same-file field-name collisions).
-    - **Asymmetric Init/Teardown & `?`-Early-Return Detector**: Flag structs where setup methods mutate/populate $k$ flags or `Option<Handle>` fields while cleanup / abort / `Drop` / error-return paths clear fewer than $k$.
+    - **Asymmetric Init/Teardown & `?`-Early-Return Detector**: Flag structs where setup methods populate $k$ flags or `Option<Handle>` fields while cleanup / abort / `Drop` / error-return paths clear fewer than $k$.
     - **Async `.await` Cancel-Safety Radar**: Build intra-procedural CFG over `async fn` bodies and flag mutations or acquired handles/slots held across `.await` suspension points without RAII `Drop` guards.
-    - **Method-Level Transition Table & `--scaffold`**: Emit a Markdown/Mermaid table of observed method transitions and auto-generate a starter `.ilvm` file for human/AI review.
+    - **Method-Level Transition Table & `--scaffold`**: Emit observed method transitions and auto-generate a starter `.ilvm` spec for human/AI review.
 - **Dynamic Trace Mining (`ilvm trace-mine <trace1.jsonl> [trace2.jsonl ...]`)**:
-  - Zero-dependency, language-agnostic analysis of real runtime JSONL logs:
-    - Infer observed states, transitions, and effect sequences into a Mermaid diagram;
-    - Diff observed behavior against an existing `.ilvm` spec (surfacing undocumented transitions);
-    - Propose candidate invariants (e.g., monotonicity, mutual exclusion) and emit a starter `.ilvm` skeleton.
+  - Zero-dependency, language-agnostic clustering of real runtime JSONL logs into observed Mermaid state graphs, spec-vs-reality diffs, and candidate `.ilvm` skeletons.
+- **AI-Native Cold-Start & CEGIS Loop**:
+  - `ilvm init`: Scaffold the 5-ring `fvdd-skill` directory structure (`spec/invariants.md`, pure core, CI gate hooks).
+  - `ilvm grammar` / compact `llms.txt` (< 400 tokens) so any LLM writes valid `.ilvm` on the first shot.
+  - Structured `--format json` diagnostics & Fix-It hints across `check`, `diff`, and `trace-check` for automated AI CEGIS repair loops.
+- **Dual-View Business & Engineering Visualizer**:
+  - `ilvm graph --view business|engineering` (plus zero-dep standalone HTML export) so non-technical PMs and engineers audit the exact same `FlowIR` and counterexample redlines.
+- **Anti-Vacuity Spec Hygiene**:
+  - Built-in unreachable-checkpoint / dead-flow warnings in `ilvm check`;
+  - `ilvm mutate`: Automated spec mutation testing (dropping `@checkpoints`, weakening `requires`, breaking `Ambiguous` arms) to prove declared invariants are non-vacuous.
 
 ---
 
-### Phase 3 — v0.3: Production-Grade `.ilvm` Language & Transitional External Verifiers
+### Phase 3 — v0.3: Production `.ilvm` Language, Timers/Leases, Canary Rollback & Host Runtime SDK
 
-**Goal**: Make `.ilvm` expressive enough to replace real hand-written P0 state machines (such as control-plane lifecycles, upload queues, VFS staging, and resource slot pools) without hacks.
+**Goal**: Make `.ilvm` expressive and ergonomic enough to replace real hand-written P0 cores (control-plane lifecycles, upload queues, VFS staging, slot pools) with Temporal-like developer experience.
 
-- **`FlowIR` & Language Extensions**:
+- **`FlowIR` & Language Expressiveness**:
   - Composite value types: `struct`, `map<K, V>`, `Option<T>`, `Result<T, E>`, bounded `list<T>`.
-  - Re-entrant / external event handlers while parked at checkpoints (e.g., `on cancel_requested while @copy_snapshot => ...`, lease expiration, operator abort).
-  - Production-ready codegen upgrades: optional `serde` derives, generated `migrate_v1_to_v2(old: V1Checkpoint) -> V2Checkpoint` functions, and generated trace-emitter hooks so `ilvm trace-check` works automatically.
-- **Transitional Multi-Backend Verification Runner (`ilvm verify --backend quint|tlc|lean`)**:
-  - Optionally invoke installed `quint` / `tlc` / `lake` in CI directly from `ilvm`, failing the build if any external proof or temporal check fails and translating counterexamples back to `.ilvm` steps.
-  - Serves as a bridge for multi-actor interleaving and Liveness while the native Rust engine is built in Phase 4.
+  - Re-entrant / external interrupts while parked at checkpoints (e.g., `on cancel_requested while @copy_snapshot => ...`, operator abort).
+  - **`secret<T>` Non-Leak Type**: Compile-time taint boundary forbidding credentials/tokens from entering error strings, logs, JSONL traces, or non-allowlisted effects.
+  - **Deterministic Timers, Leases & Clock Skew** *(grounded in Gray-Cheriton Leases, Lamport's Real-Time TLA+, and TrueTime uncertainty intervals)*:
+    - First-class logical `after(ttl)` timers and interval-typed lease checks (`Valid | Expired | Uncertain(clock_skew)`), mirroring ILVM's Fail-Closed `Ambiguous` model.
+    - Safety model checking allows adversarial early/late timer firing (proving safety relies on `monotonic` fencing tokens, never lucky wall clocks), using discrete event-boundary clock jumping (`deadline - ε`, `deadline`, `deadline + ε`) to avoid state explosion.
+- **Canary Coexistence & Bidirectional Upgrade Safety**:
+  - Extend `ilvm diff` beyond forward `v1 → v2` to verify **bidirectional canary coexistence & rollback (`v1 ↔ v2`)** while old and new nodes share one persistent store.
+- **Temporal-Like Host Runtime SDK & Multi-Port Differential TCK**:
+  - Thin `ilvm-runtime` adapters (Rust & TypeScript) implementing the **Persist-Before-Effect Outbox** pattern directly over generated pure FSMs.
+  - **`ilvm test-harness`**: Auto-generate a **Reference In-Memory Port + Multi-Backend Differential Oracle TCK** (plus one-click export of any BFS/trace counterexample into a permanent host `#[test]` / `vitest` regression test).
+- **Transitional External Verifier Runner (`ilvm verify --backend quint|tlc|lean`)**:
+  - Invoke installed `quint` / `tlc` / `lake` in CI for multi-actor concurrency & temporal liveness before the native engine lands, translating counterexamples back to `.ilvm` lines.
 
 ---
 
-### Phase 4 — v0.4: Native Rust Distributed Model Checker (Retiring JVM/TLC from the Main Path)
+### Phase 4 — v0.4: Native Distributed/Liveness Engine, Cross-Service Contracts & Hyperproperties
 
-**Goal**: Embed TLC / Stateright-class model-checking algorithms natively inside `ilvm-core` on typed `FlowIR` — single static binary, zero JVM dependency, 10–100x faster than TLC, exact `.ilvm` source diagnostics.
+**Goal**: Embed TLC / Stateright-class algorithms natively inside `ilvm-core` on typed `FlowIR` (retiring JVM/TLC from the main path) and scale verification across service boundaries.
 
-- **Native Multi-Actor & Network Fault Model**:
-  - First-class `actor` / `cluster` topology declarations over a deterministic adversarial network (message reorder, duplication, drop, partition, node crash & restart with durable checkpoint recovery).
-- **Scalable Pure-Rust State Exploration**:
-  - Parallel BFS worker pool + compact canonical state fingerprinting;
-  - Symmetry Reduction (collapsing isomorphic node/tenant ID permutations);
-  - Partial-Order Reduction (POR) for independent local transitions.
-- **Native Liveness & Fairness (`eventually` / `leads_to`)**:
-  - Tarjan Strongly Connected Components (SCC) cycle detection with Weak Fairness (`WF`) and Strong Fairness (`SF`) directly on `FlowIR` — verifying convergence (e.g., stuck migrations always resolve once the network heals) without launching TLC.
+- **Native Pure-Rust Distributed Model Checker (TLC Replacement)**:
+  - First-class `actor` / `cluster` topology declarations over an adversarial network (reorder, duplicate, drop, partition, node crash & durable restart).
+  - Parallel BFS + canonical state fingerprinting + **Symmetry Reduction** + **Partial-Order Reduction (POR)**.
+  - **Native Liveness & Fairness (`eventually` / `leads_to`)**: Tarjan Strongly Connected Components (SCC) with Weak (`WF`) and Strong (`SF`) fairness directly on `FlowIR` — 10–100x faster than JVM TLC with zero external dependencies.
+  - **Deterministic Simulation Testing (DST) Fallback**: When massive state spaces hit `max_states`, seamlessly run seed-reproducible (`--seed N`) FoundationDB/TigerBeetle-style fault-injected simulation for 100k+ steps.
+- **Cross-Service Assume-Guarantee Verification**:
+  - Compositional `contract` imports so Service A's `effect` binds to Service B's `.ilvm` postconditions/invariants ($S_A + S_B$ complexity instead of $S_A \times S_B$ explosion), plus bounded joint composition for tightly coupled pairs (e.g., `control-plane × worker-node`).
+- **Dual-Trace Hyperproperties (Non-Interference)**:
+  - Verify multi-tenant isolation (`tenant A`'s actions can never alter `tenant B`'s observable projection) as a first-class relational property across paired traces.
 - **L4 Host-Boundary Contract Exporters**:
-  - Export Semgrep / CodeQL query packs from `.ilvm` `tenant_scoped` and `requires fenced` declarations to detect host storage ports that bypass the generated core.
+  - Export Semgrep / CodeQL dominator & taint rules from `.ilvm` `tenant_scoped` and `requires fenced` declarations to catch host ports bypassing the generated core.
+- **Pragmatic Self-Hosting Milestone**:
+  - Dogfood `.ilvm` to write ILVM's own stateful orchestration pipelines (multi-backend verification coordinator & CI job workflows), while keeping low-level lexer/BFS hot loops in zero-dep native Rust.
 
 ---
 
-### Phase 5 — v1.0: Progressive Host-Language Frontends, L6 Unbounded Backends & IDE Loop
+### Phase 5 — v1.0: Host-Language Subset Frontends, L6 Unbounded Backends & IDE Loop
 
-**Goal**: Erase the ergonomics gap between everyday programming languages and formal verification.
+**Goal**: Erase the remaining ergonomics gap between everyday host languages and formal verification.
 
 - **Host-Language Subset Frontends (Multi-Frontend → Single `FlowIR`)**:
-  - Compile a restricted, pure subset of **TypeScript** and **Rust** directly into `FlowIR` (using the exact same verifier, upgrade lens, and trace suite), removing the need for teams to learn a new surface syntax.
-- **L6 Symbolic & Unbounded Proof Backends**:
-  - Direct `FlowIR → SMT-LIB` export (Z3 / cvc5 bounded symbolic checking and `k-induction` / IC3-PDR for large/unbounded integer domains);
-  - Complete Lean 4 theorem & induction proof obligation export for arbitrary-depth structures (e.g., DAG garbage collection, multi-tenant non-interference);
-  - Keep `--emit quint/tla` as an **independent third-party cross-auditor** to guard against bugs in ILVM's own checker.
+  - Compile a restricted, pure subset of **TypeScript** and **Rust** directly into `FlowIR` (eliminating new-syntax friction for humans and LLMs alike).
+- **L6 Symbolic, Timed-Zone & Unbounded Proof Backends**:
+  - Direct `FlowIR → SMT-LIB` export (Z3 / cvc5 bounded symbolic checks, `k-induction` / IC3-PDR, and **Alur & Dill / UPPAAL-style DBM clock-zone constraints** for exact real-time bounded-skew proofs);
+  - Complete **Lean 4** unbounded induction proof obligation export (e.g., arbitrary-depth DAG GC, non-interference);
+  - Keep `--emit quint/tla` permanently as an **independent third-party cross-auditor** against bugs in ILVM's own checker.
 - **Multi-Language AST Radar (`tree-sitter`)**:
   - Extend `crates/ilvm-scan` beyond Rust to TypeScript and Go.
 - **Real-Time Editor & AI Feedback (`ilvm-lsp`)**:
-  - Live inline counterexample traces, live Mermaid flow graphs, and instant `Ambiguous` / `monotonic` / upgrade-break diagnostics on save.
+  - Live inline counterexamples, live dual-view Mermaid flow graphs, and instant `Ambiguous` / `monotonic` / upgrade-break diagnostics on save.
 
 ---
 
@@ -121,7 +152,7 @@ Everything below is implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), 
 
 To stay strictly focused and prevent complexity bloat, ILVM will **never**:
 
-- **Become a general-purpose systems programming language**: OS syscalls, `ext4`/block storage, SIMD, custom allocators, FUSE, and VMM drivers belong in Rust/C/Zig.
+- **Become a general-purpose systems programming language**: OS syscalls, `ext4`/block storage, SIMD, CUDA, FUSE, and VMM drivers belong in Rust/C/Zig.
 - **Build a custom SMT solver or rewrite `rustc` / CodeQL**: Always bridge to or emit for established solvers and whole-program static analyzers.
 - **Force P1/P2 ephemeral local state into `.ilvm`**: Connection backoff, parser buffers, and one-shot CLI state stay in ordinary host code; only P0 persistent, cross-node, or security-critical cores belong in `.ilvm`.
 - **Compromise `ilvm-core` purity**: `crates/ilvm-core` remains zero-I/O, zero-external-dependency, deterministic, and `#![forbid(unsafe_code)]`, dogfooding every invariant in [`spec/invariants.md`](../spec/invariants.md) with paired positive and negative anti-vacuity tests.
