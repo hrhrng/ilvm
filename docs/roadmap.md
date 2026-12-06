@@ -78,11 +78,11 @@ Implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), and verified read-on
     - **Method-Level Transition Table & `--scaffold`**: Emit observed method transitions and auto-generate a starter `.ilvm` spec for human/AI review.
 - **Dynamic Trace Mining (`ilvm trace-mine <trace1.jsonl> [trace2.jsonl ...]`)**:
   - Zero-dependency, language-agnostic clustering of real runtime JSONL logs into observed Mermaid state graphs, spec-vs-reality diffs, and candidate `.ilvm` skeletons.
-- **AI-Native Cold-Start & CEGIS Loop**:
-  - `ilvm init`: Scaffold the 5-ring `fvdd-skill` directory structure (`spec/invariants.md`, pure core, CI gate hooks).
+- **AI-Native Cold-Start, CEGIS Counterexample Bank & Dual-View Visuals**:
+  - `ilvm init`: Scaffold the 5-ring `fvdd-skill` directory structure (`spec/invariants.md`, layered pure core, CI gate hooks).
   - `ilvm grammar` / compact `llms.txt` (< 400 tokens) so any LLM writes valid `.ilvm` on the first shot.
   - Structured `--format json` diagnostics & Fix-It hints across `check`, `diff`, and `trace-check` for automated AI CEGIS repair loops.
-- **Dual-View Business & Engineering Visualizer**:
+  - **Permanent CEGIS Counterexample Bank (`--counterexamples-dir`)**: Automatically persist every discovered minimal counterexample and replay the entire historical bank in `<1ms` *before* running full BFS, guaranteeing monotonic non-regression (zero AI whack-a-mole).
   - `ilvm graph --view business|engineering` (plus zero-dep standalone HTML export) so non-technical PMs and engineers audit the exact same `FlowIR` and counterexample redlines.
 - **Anti-Vacuity Spec Hygiene**:
   - Built-in unreachable-checkpoint / dead-flow warnings in `ilvm check`;
@@ -90,12 +90,17 @@ Implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), and verified read-on
 
 ---
 
-### Phase 3 — v0.3: Production `.ilvm` Language, Timers/Leases, Canary Rollback & Host Runtime SDK
+### Phase 3 — v0.3: Production `.ilvm` Language, Stateless `policy`, Capabilities, Timers & Host SDK
 
-**Goal**: Make `.ilvm` expressive and ergonomic enough to replace real hand-written P0 cores (control-plane lifecycles, upload queues, VFS staging, slot pools) with Temporal-like developer experience.
+**Goal**: Make `.ilvm` expressive and ergonomic enough to replace real hand-written P0 cores (control-plane lifecycles, security policies, upload queues, VFS staging, slot pools) with Temporal-like developer experience.
 
 - **`FlowIR` & Language Expressiveness**:
   - Composite value types: `struct`, `map<K, V>`, `Option<T>`, `Result<T, E>`, bounded `list<T>`.
+  - **Stateless `policy` Declarations (Cedar-Style Security Core)**: Pure stateless decision functions (RBAC, tenant authorization, isolation tier matching, egress SSRF, quota evaluation) sharing the exact same typed domain with stateful `flow`s — directly targeting SMT (Z3) & Lean 4 unbounded proofs.
+  - **5-Class `IoOutcome` & Idempotent vs. Non-Idempotent Dual-Track Fallback**:
+    - Distinguish `Ok`, `Conflict` (CAS version conflict → safe re-read/retry), `Retryable` (guaranteed not applied), `Rejected` (permanent rejection), and `Ambiguous` (unknown).
+    - Distinguish `mutating idempotent(op_id)` effects (may replay with the same `op_id` after `Ambiguous`) from non-idempotent `mutating` effects (compile-time forbidden to blindly retry or fail over without `Fence` or `Reconcile`).
+  - **Explicit `ProviderCapabilities` (`requires_cap(...)`)**: Declare required Port capabilities (e.g., `ConditionalWrite`, `SerializableTx`) directly on `effects` so adapters can never silently downgrade semantics across backends.
   - Re-entrant / external interrupts while parked at checkpoints (e.g., `on cancel_requested while @copy_snapshot => ...`, operator abort).
   - **`secret<T>` Non-Leak Type**: Compile-time taint boundary forbidding credentials/tokens from entering error strings, logs, JSONL traces, or non-allowlisted effects.
   - **Deterministic Timers, Leases & Clock Skew** *(grounded in Gray-Cheriton Leases, Lamport's Real-Time TLA+, and TrueTime uncertainty intervals)*:
@@ -103,9 +108,10 @@ Implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), and verified read-on
     - Safety model checking allows adversarial early/late timer firing (proving safety relies on `monotonic` fencing tokens, never lucky wall clocks), using discrete event-boundary clock jumping (`deadline - ε`, `deadline`, `deadline + ε`) to avoid state explosion.
 - **Canary Coexistence & Bidirectional Upgrade Safety**:
   - Extend `ilvm diff` beyond forward `v1 → v2` to verify **bidirectional canary coexistence & rollback (`v1 ↔ v2`)** while old and new nodes share one persistent store.
-- **Temporal-Like Host Runtime SDK & Multi-Port Differential TCK**:
+- **Production Hardening, Temporal-Like Host SDK & Multi-Port TCK**:
+  - **`ilvm build --prod-invariants fail-fast`**: Weave TigerBeetle-style O(1) release-active safety assertions directly into generated Rust/TS `step()` functions so impossible states fail fast rather than corrupting tenant data.
   - Thin `ilvm-runtime` adapters (Rust & TypeScript) implementing the **Persist-Before-Effect Outbox** pattern directly over generated pure FSMs.
-  - **`ilvm test-harness`**: Auto-generate a **Reference In-Memory Port + Multi-Backend Differential Oracle TCK** (plus one-click export of any BFS/trace counterexample into a permanent host `#[test]` / `vitest` regression test).
+  - **`ilvm test-harness`**: Auto-generate a **Reference In-Memory Port + Multi-Backend Differential Oracle TCK**, a **Persist-Before-Effect Outbox crash-point simulator** (verifying zero emitted effects on pre-commit crash and idempotent replay on post-commit crash), and one-click export of any counterexample into a host `#[test]` / `vitest` regression test.
 - **Transitional External Verifier Runner (`ilvm verify --backend quint|tlc|lean`)**:
   - Invoke installed `quint` / `tlc` / `lake` in CI for multi-actor concurrency & temporal liveness before the native engine lands, translating counterexamples back to `.ilvm` lines.
 
@@ -122,8 +128,10 @@ Implemented, dogfooded on `ilvm` itself (`INV-ILVM-1..12`), and verified read-on
   - **Deterministic Simulation Testing (DST) Fallback**: When massive state spaces hit `max_states`, seamlessly run seed-reproducible (`--seed N`) FoundationDB/TigerBeetle-style fault-injected simulation for 100k+ steps.
 - **Cross-Service Assume-Guarantee Verification**:
   - Compositional `contract` imports so Service A's `effect` binds to Service B's `.ilvm` postconditions/invariants ($S_A + S_B$ complexity instead of $S_A \times S_B$ explosion), plus bounded joint composition for tightly coupled pairs (e.g., `control-plane × worker-node`).
-- **Dual-Trace Hyperproperties (Non-Interference)**:
-  - Verify multi-tenant isolation (`tenant A`'s actions can never alter `tenant B`'s observable projection) as a first-class relational property across paired traces.
+- **Dual-Trace Hyperproperties (Non-Interference, Transparency & Optimization Equivalence)**:
+  - **Multi-tenant non-interference**: `tenant A`'s actions can never alter `tenant B`'s observable projection or error codes across paired traces;
+  - **Crash / Sleep Transparency**: Normal trace vs. trace with injected sleep/wake or crash/restore yields identical observable outputs;
+  - **Reference-vs-Optimized Equivalence**: Verify an aggressively cached, batched, or compacted core remains observationally equivalent to its simple reference `.ilvm` specification.
 - **L4 Host-Boundary Contract Exporters**:
   - Export Semgrep / CodeQL dominator & taint rules from `.ilvm` `tenant_scoped` and `requires fenced` declarations to catch host ports bypassing the generated core.
 - **Pragmatic Self-Hosting Milestone**:
