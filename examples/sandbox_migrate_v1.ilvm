@@ -1,0 +1,63 @@
+// Canonical safe cross-node sandbox migration flow (v1).
+// Every mutating effect explicitly handles Rejected and Ambiguous (Fail-Closed),
+// and the old node is fenced BEFORE starting the target node.
+module sandbox_migrate version 1
+
+type NodeId = enum { NodeA, NodeB }
+type Phase  = enum { Running, Migrating, NeedsReconcile }
+
+state Sandbox {
+  phase: Phase = Running,
+  owner: NodeId = NodeA,
+  monotonic fence: u64 = 1,
+  live_nodes: set<NodeId> = {NodeA},
+}
+
+effects {
+  mutating bump_fence(next: u64) -> u64;
+  mutating checkpoint(node: NodeId, fence: u64) -> string;
+  mutating fence_node(node: NodeId, fence: u64) -> ()
+    apply { live_nodes.remove(node); };
+  mutating start_on(node: NodeId, snap: string, fence: u64) -> ()
+    apply { live_nodes.insert(node); };
+}
+
+invariant INV_S1 "同一时刻绝不能有两个节点同时运行同一个沙箱" {
+  live_nodes.len() <= 1
+}
+
+invariant INV_S2 "处于 Running 时，归属节点必须在线" {
+  phase == Running => live_nodes.contains(owner)
+}
+
+flow migrate(target: NodeId) requires phase == Running && target != owner {
+  let old = owner;
+  phase = Migrating;
+
+  @bump
+  let next_fence = perform bump_fence(fence + 1) on {
+    Rejected  => { phase = Running; return Err("bump_rejected"); }
+    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_fence"); }
+  };
+  fence = next_fence;
+
+  @snapshot
+  let snap = perform checkpoint(old, fence) on {
+    Rejected  => { phase = Running; return Err("snap_failed"); }
+    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_snap"); }
+  };
+
+  @fence_old
+  perform fence_node(old, fence) on {
+    Rejected | Ambiguous => { phase = NeedsReconcile; return Err("must_fence_first"); }
+  };
+
+  @start_target
+  perform start_on(target, snap, fence) on {
+    Rejected  => { phase = NeedsReconcile; return Err("start_rejected"); }
+    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_target"); }
+  };
+
+  owner = target;
+  phase = Running;
+}

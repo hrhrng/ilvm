@@ -1,0 +1,18 @@
+[package]
+name = "ilvm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI frontend for ILVM (Intent-Level Virtual Machine): check, diff, inspect, and build."
+
+[[bin]]
+name = "ilvm"
+path = "src/main.rs"
+
+[dependencies]
+ilvm-core = { path = "../ilvm-core" }
+
+[lints]
+workspace = true

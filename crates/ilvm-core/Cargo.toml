@@ -1,0 +1,11 @@
+[package]
+name = "ilvm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure, zero-I/O Intent-Level Virtual Machine compiler core: parser, validator, CPS lowerer, multi-shot BFS model checker, upgrade verifier, and multi-target emitters."
+
+[lints]
+workspace = true

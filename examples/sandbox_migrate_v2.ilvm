@@ -1,0 +1,77 @@
+// Evolved v2 migration flow with an added readonly health probe (`@probe_target`)
+// and explicit rolling-upgrade lens (`migrate v1 -> v2`).
+module sandbox_migrate version 2
+
+type NodeId = enum { NodeA, NodeB }
+type Phase  = enum { Running, Migrating, NeedsReconcile }
+
+state Sandbox {
+  phase: Phase = Running,
+  owner: NodeId = NodeA,
+  monotonic fence: u64 = 1,
+  live_nodes: set<NodeId> = {NodeA},
+  health_checked: bool = false,
+}
+
+effects {
+  mutating bump_fence(next: u64) -> u64;
+  mutating checkpoint(node: NodeId, fence: u64) -> string;
+  mutating fence_node(node: NodeId, fence: u64) -> ()
+    apply { live_nodes.remove(node); };
+  mutating start_on(node: NodeId, snap: string, fence: u64) -> ()
+    apply { live_nodes.insert(node); };
+  readonly probe_health(node: NodeId) -> bool;
+}
+
+invariant INV_S1 "同一时刻绝不能有两个节点同时运行同一个沙箱" {
+  live_nodes.len() <= 1
+}
+
+invariant INV_S2 "处于 Running 时，归属节点必须在线" {
+  phase == Running => live_nodes.contains(owner)
+}
+
+flow migrate(target: NodeId) requires phase == Running && target != owner {
+  let old = owner;
+  phase = Migrating;
+
+  @bump_v2
+  let next_fence = perform bump_fence(fence + 1) on {
+    Rejected  => { phase = Running; return Err("bump_rejected"); }
+    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_fence"); }
+  };
+  fence = next_fence;
+
+  @snapshot
+  let snap = perform checkpoint(old, fence) on {
+    Rejected  => { phase = Running; return Err("snap_failed"); }
+    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_snap"); }
+  };
+
+  @fence_old
+  perform fence_node(old, fence) on {
+    Rejected | Ambiguous => { phase = NeedsReconcile; return Err("must_fence_first"); }
+  };
+
+  @start_target
+  perform start_on(target, snap, fence) on {
+    Rejected  => { phase = NeedsReconcile; return Err("start_rejected"); }
+    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_target"); }
+  };
+
+  @probe_target
+  let healthy = perform probe_health(target) on {
+    Rejected | Ambiguous => { phase = NeedsReconcile; return Err("probe_failed"); }
+  };
+  health_checked = healthy;
+
+  owner = target;
+  phase = Running;
+}
+
+migrate v1 -> v2 {
+  @bump         => @bump_v2,
+  @snapshot     => @snapshot,
+  @fence_old    => @fence_old,
+  @start_target => @start_target,
+}

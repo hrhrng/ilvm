@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "crates/ilvm-core",
+    "crates/ilvm-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["hrhrng"]
+repository = "https://github.com/hrhrng/ilvm"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
