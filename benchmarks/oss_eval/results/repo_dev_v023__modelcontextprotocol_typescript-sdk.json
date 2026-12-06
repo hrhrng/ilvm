@@ -1,0 +1,308 @@
+{
+  "name": "dev_v023__modelcontextprotocol_typescript-sdk",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/modelcontextprotocol_typescript-sdk",
+  "files_scanned": 296,
+  "rust_files": 0,
+  "ts_files": 296,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 41.93,
+  "files_per_sec": 7059.8,
+  "total_findings": 16,
+  "high_findings": 16,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 2,
+    "EARLY_RETURN_STATE_TEAR": 5,
+    "IMPLICIT_FSM": 9
+  },
+  "by_pattern": {
+    "multi_flag": 9
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/client/src/client/client.ts",
+      "line": 575,
+      "type_name": "Client",
+      "method_name": null,
+      "fields": [
+        "_autoOpenedSubscription:handle",
+        "_listenState:collection"
+      ],
+      "summary": "class `Client` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_autoOpenedSubscription:handle, _listenState:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Client`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/core-internal/src/shared/protocol.ts",
+      "line": 625,
+      "type_name": "Protocol",
+      "method_name": null,
+      "fields": [
+        "_acceptedResultTypes:collection",
+        "_customSchemaRequestMethods:collection",
+        "_pendingDebouncedNotifications:collection",
+        "_requestHandlerAbortControllers:collection",
+        "_timeoutInfo:timer",
+        "_transport:handle"
+      ],
+      "summary": "class `Protocol` [multi_flag]: ~64 implicit states across 6 active (guarded/toggled) fields [_acceptedResultTypes:collection, _customSchemaRequestMethods:collection, _pendingDebouncedNotifications:collection, _requestHandlerAbortControllers:collection, _timeoutInfo:timer, _transport:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold Protocol`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/core-internal/src/util/inMemory.ts",
+      "line": 16,
+      "type_name": "InMemoryTransport",
+      "method_name": null,
+      "fields": [
+        "_closed:bool",
+        "_otherTransport:handle"
+      ],
+      "summary": "class `InMemoryTransport` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_closed:bool, _otherTransport:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold InMemoryTransport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/server/src/server/listenRouter.ts",
+      "line": 302,
+      "type_name": "StdioListenRouter",
+      "method_name": null,
+      "fields": [
+        "_serverCapabilities:option",
+        "_subs:collection"
+      ],
+      "summary": "class `StdioListenRouter` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_serverCapabilities:option, _subs:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold StdioListenRouter`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/server/src/server/mcp.ts",
+      "line": 137,
+      "type_name": "McpServer",
+      "method_name": null,
+      "fields": [
+        "_completionHandlerInitialized:bool",
+        "_promptHandlersInitialized:bool",
+        "_resourceHandlersInitialized:bool",
+        "_toolHandlersInitialized:bool"
+      ],
+      "summary": "class `McpServer` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [_completionHandlerInitialized:bool, _promptHandlersInitialized:bool, _resourceHandlersInitialized:bool, _toolHandlersInitialized:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold McpServer`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/server/src/server/perRequestTransport.ts",
+      "line": 128,
+      "type_name": "PerRequestHTTPServerTransport",
+      "method_name": null,
+      "fields": [
+        "_closed:bool",
+        "_dispatchWindowOpen:bool",
+        "_started:bool",
+        "_terminalDelivered:bool",
+        "_used:bool"
+      ],
+      "summary": "class `PerRequestHTTPServerTransport` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [_closed:bool, _dispatchWindowOpen:bool, _started:bool, _terminalDelivered:bool, _used:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold PerRequestHTTPServerTransport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/server/src/server/serveStdio.ts",
+      "line": 147,
+      "type_name": "StdioConnectionChannel",
+      "method_name": null,
+      "fields": [
+        "_closed:bool",
+        "_pendingRequests:collection"
+      ],
+      "summary": "class `StdioConnectionChannel` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_closed:bool, _pendingRequests:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold StdioConnectionChannel`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/server/src/server/stdio.ts",
+      "line": 35,
+      "type_name": "StdioServerTransport",
+      "method_name": null,
+      "fields": [
+        "_closed:bool",
+        "_started:bool"
+      ],
+      "summary": "class `StdioServerTransport` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_closed:bool, _started:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold StdioServerTransport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "packages/server/src/server/streamableHttp.ts",
+      "line": 259,
+      "type_name": "WebStandardStreamableHTTPServerTransport",
+      "method_name": null,
+      "fields": [
+        "_closed:bool",
+        "_hasHandledRequest:bool",
+        "_initialized:bool",
+        "_requestResponseMap:collection",
+        "_requestToStreamMapping:collection",
+        "_started:bool",
+        "_streamMapping:collection"
+      ],
+      "summary": "class `WebStandardStreamableHTTPServerTransport` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [_closed:bool, _hasHandledRequest:bool, _initialized:bool, _requestResponseMap:collection, _requestToStreamMapping:collection, _started:bool, _streamMapping:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WebStandardStreamableHTTPServerTransport`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/core-internal/src/shared/protocol.ts",
+      "line": 625,
+      "type_name": "Protocol",
+      "method_name": "_onclose,close",
+      "fields": [
+        "_acceptedResultTypes",
+        "_customSchemaRequestMethods"
+      ],
+      "summary": "class `Protocol` teardown [_onclose, close] does not clear tracked resource(s)/map(s)/timer(s) [_acceptedResultTypes, _customSchemaRequestMethods]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/server/src/server/streamableHttp.ts",
+      "line": 259,
+      "type_name": "WebStandardStreamableHTTPServerTransport",
+      "method_name": "close",
+      "fields": [
+        "_requestToStreamMapping"
+      ],
+      "summary": "class `WebStandardStreamableHTTPServerTransport` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [_requestToStreamMapping]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/src/client/sse.ts",
+      "line": 469,
+      "type_name": "SSEClientTransport",
+      "method_name": "_send",
+      "fields": [
+        "_resourceMetadataUrl",
+        "_scope"
+      ],
+      "summary": "`SSEClientTransport._send()` mutates [_resourceMetadataUrl, _scope] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/src/client/streamableHttp.ts",
+      "line": 629,
+      "type_name": "StreamableHTTPClientTransport",
+      "method_name": "_startOrAuthSse",
+      "fields": [
+        "_resourceMetadataUrl",
+        "_scope"
+      ],
+      "summary": "`StreamableHTTPClientTransport._startOrAuthSse()` mutates [_resourceMetadataUrl, _scope] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/client/src/client/streamableHttp.ts",
+      "line": 1092,
+      "type_name": "StreamableHTTPClientTransport",
+      "method_name": "_send",
+      "fields": [
+        "_resourceMetadataUrl",
+        "_scope"
+      ],
+      "summary": "`StreamableHTTPClientTransport._send()` mutates [_resourceMetadataUrl, _scope] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/server/src/server/perRequestTransport.ts",
+      "line": 198,
+      "type_name": "PerRequestHTTPServerTransport",
+      "method_name": "handleMessage",
+      "fields": [
+        "_used"
+      ],
+      "summary": "`PerRequestHTTPServerTransport.handleMessage()` mutates [_used] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "packages/server/src/server/streamableHttp.ts",
+      "line": 1254,
+      "type_name": "WebStandardStreamableHTTPServerTransport",
+      "method_name": "send",
+      "fields": [
+        "_requestResponseMap"
+      ],
+      "summary": "`WebStandardStreamableHTTPServerTransport.send()` mutates [_requestResponseMap] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    }
+  ]
+}

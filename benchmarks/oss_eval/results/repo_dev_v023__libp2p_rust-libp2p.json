@@ -1,0 +1,921 @@
+{
+  "name": "dev_v023__libp2p_rust-libp2p",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/libp2p_rust-libp2p",
+  "files_scanned": 370,
+  "rust_files": 369,
+  "ts_files": 0,
+  "py_files": 1,
+  "parse_errors": 0,
+  "elapsed_ms": 159.84,
+  "files_per_sec": 2314.8,
+  "total_findings": 47,
+  "high_findings": 47,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 2,
+    "EARLY_RETURN_STATE_TEAR": 4,
+    "IMPLICIT_FSM": 41
+  },
+  "by_pattern": {
+    "coupled_collections": 22,
+    "multi_flag": 41
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "misc/allow-block-list/src/lib.rs",
+      "line": 80,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "close_connections:collection",
+        "waker:option"
+      ],
+      "summary": "struct `Behaviour` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [close_connections:collection, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "misc/connection-limits/src/lib.rs",
+      "line": 73,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "bypass_peer_id:HashSet<PeerId>",
+        "established_inbound_connections:HashSet<ConnectionId>",
+        "established_outbound_connections:HashSet<ConnectionId>",
+        "pending_inbound_connections:HashMap<Source, HashSet<ConnectionId>>",
+        "pending_outbound_connections:HashSet<ConnectionId>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~32 implicit states across 5 active (guarded/toggled) fields; 5 data-flow-coupled collections [bypass_peer_id:HashSet<PeerId>, established_inbound_connections:HashSet<ConnectionId>, established_outbound_connections:HashSet<ConnectionId>, pending_inbound_connections:HashMap<Source, HashSet<ConnectionId>>, pending_outbound_connections:HashSet<ConnectionId>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "misc/peer-store/src/memory_store.rs",
+      "line": 52,
+      "type_name": "MemoryStore",
+      "method_name": null,
+      "fields": [
+        "pending_events:collection",
+        "waker:option"
+      ],
+      "summary": "struct `MemoryStore` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [pending_events:collection, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold MemoryStore` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "muxers/mplex/src/io.rs",
+      "line": 65,
+      "type_name": "Multiplexed",
+      "method_name": null,
+      "fields": [
+        "blocking_stream:option",
+        "open_buffer:VecDeque<LocalStreamId>",
+        "pending_frames:VecDeque<Frame<LocalStreamId>>"
+      ],
+      "summary": "struct `Multiplexed` [multi_flag+coupled_collections]: ~8 implicit states across 3 active (guarded/toggled) fields; 2 data-flow-coupled collections [blocking_stream:option, open_buffer:VecDeque<LocalStreamId>, pending_frames:VecDeque<Frame<LocalStreamId>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Multiplexed` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/autonat/src/v2/client/behaviour.rs",
+      "line": 60,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "peer_info:collection",
+        "pending_events:collection"
+      ],
+      "summary": "struct `Behaviour` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [peer_info:collection, pending_events:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/autonat/src/v2/client/handler/dial_request.rs",
+      "line": 71,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "queued_events:VecDeque<ConnectionHandlerEvent<ConnectionHandler::OutboundProtocol, Other, ConnectionHandler::ToBehaviour>>",
+        "queued_streams:VecDeque<oneshot::Sender<Result<Stream, StreamUpgradeError<OutboundUpgradeSend::Error>>>>"
+      ],
+      "summary": "struct `Handler` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [queued_events:VecDeque<ConnectionHandlerEvent<ConnectionHandler::OutboundProtocol, Other, ConnectionHandler::ToBehaviour>>, queued_streams:VecDeque<oneshot::Sender<Result<Stream, StreamUpgradeError<OutboundUpgradeSend::Error>>>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/autonat/src/v2/server/behaviour.rs",
+      "line": 23,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "dialing_dial_back:HashMap<ConnectionId, DialBackCommand>",
+        "pending_events:VecDeque<ToSwarm<NetworkBehaviour::ToSwarm, ConnectionHandler::FromBehaviour>>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [dialing_dial_back:HashMap<ConnectionId, DialBackCommand>, pending_events:VecDeque<ToSwarm<NetworkBehaviour::ToSwarm, ConnectionHandler::FromBehaviour>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/dcutr/src/behaviour.rs",
+      "line": 71,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "direct_to_relayed_connections:HashMap<ConnectionId, ConnectionId>",
+        "queued_events:VecDeque<ToSwarm<Event, Either<handler::relayed::Command, Infallible>>>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [direct_to_relayed_connections:HashMap<ConnectionId, ConnectionId>, queued_events:VecDeque<ToSwarm<Event, Either<handler::relayed::Command, Infallible>>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/floodsub/src/layer.rs",
+      "line": 56,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "connected_peers:HashMap<PeerId, SmallVec<Other>>",
+        "events:VecDeque<ToSwarm<Event, FloodsubRpc>>",
+        "target_peers:FnvHashSet<PeerId>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~8 implicit states across 3 active (guarded/toggled) fields; 3 data-flow-coupled collections [connected_peers:HashMap<PeerId, SmallVec<Other>>, events:VecDeque<ToSwarm<Event, FloodsubRpc>>, target_peers:FnvHashSet<PeerId>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/gossipsub/src/behaviour.rs",
+      "line": 293,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "blacklisted_peers:HashSet<PeerId>",
+        "connected_peers:HashMap<PeerId, PeerDetails>",
+        "count_sent_iwant:HashMap<PeerId, usize>",
+        "events:VecDeque<ToSwarm<Event, HandlerIn>>",
+        "explicit_peers:HashSet<PeerId>",
+        "fanout:HashMap<TopicHash, BTreeSet<PeerId>>",
+        "fanout_last_pub:HashMap<TopicHash, Instant>",
+        "mesh:HashMap<TopicHash, BTreeSet<PeerId>>",
+        "metrics:option",
+        "px_peers:HashSet<PeerId>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~1024 implicit states across 10 active (guarded/toggled) fields; 9 data-flow-coupled collections [blacklisted_peers:HashSet<PeerId>, connected_peers:HashMap<PeerId, PeerDetails>, count_sent_iwant:HashMap<PeerId, usize>, events:VecDeque<ToSwarm<Event, HandlerIn>>, explicit_peers:HashSet<PeerId>, fanout:HashMap<TopicHash, BTreeSet<PeerId>>, fanout_last_pub:HashMap<TopicHash, Instant>, mesh:HashMap<TopicHash, BTreeSet<PeerId>>, metrics:option, px_peers:HashSet<PeerId>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/gossipsub/src/handler.rs",
+      "line": 93,
+      "type_name": "EnabledHandler",
+      "method_name": null,
+      "fields": [
+        "inbound_substream:option",
+        "outbound_substream:option",
+        "outbound_substream_establishing:bool",
+        "peer_kind:option",
+        "peer_kind_sent:bool"
+      ],
+      "summary": "struct `EnabledHandler` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [inbound_substream:option, outbound_substream:option, outbound_substream_establishing:bool, peer_kind:option, peer_kind_sent:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold EnabledHandler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/identify/src/behaviour.rs",
+      "line": 116,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "connected:HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>",
+        "events:VecDeque<ToSwarm<Event, InEvent>>",
+        "our_observed_addresses:HashMap<ConnectionId, Multiaddr>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~8 implicit states across 3 active (guarded/toggled) fields; 3 data-flow-coupled collections [connected:HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>, events:VecDeque<ToSwarm<Event, InEvent>>, our_observed_addresses:HashMap<ConnectionId, Multiaddr>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/identify/src/handler.rs",
+      "line": 62,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "exchanged_one_periodic_identify:bool",
+        "remote_info:option"
+      ],
+      "summary": "struct `Handler` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [exchanged_one_periodic_identify:bool, remote_info:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/kad/src/behaviour.rs",
+      "line": 67,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "add_provider_job:option",
+        "auto_mode:bool",
+        "connected_peers:FnvHashSet<PeerId>",
+        "connections:HashMap<ConnectionId, PeerId>",
+        "no_events_waker:option",
+        "put_record_job:option",
+        "queued_events:VecDeque<ToSwarm<Event, HandlerIn>>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~128 implicit states across 7 active (guarded/toggled) fields; 3 data-flow-coupled collections [add_provider_job:option, auto_mode:bool, connected_peers:FnvHashSet<PeerId>, connections:HashMap<ConnectionId, PeerId>, no_events_waker:option, put_record_job:option, queued_events:VecDeque<ToSwarm<Event, HandlerIn>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/kad/src/bootstrap.rs",
+      "line": 13,
+      "type_name": "Status",
+      "method_name": null,
+      "fields": [
+        "throttle_timer:option",
+        "waker:option"
+      ],
+      "summary": "struct `Status` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [throttle_timer:option, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Status` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/kad/src/handler.rs",
+      "line": 57,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "pending_messages:collection",
+        "pending_streams:collection",
+        "protocol_status:option"
+      ],
+      "summary": "struct `Handler` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [pending_messages:collection, pending_streams:collection, protocol_status:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/kad/src/record/store/memory.rs",
+      "line": 32,
+      "type_name": "MemoryStore",
+      "method_name": null,
+      "fields": [
+        "provided:collection",
+        "records:collection"
+      ],
+      "summary": "struct `MemoryStore` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [provided:collection, records:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold MemoryStore` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/mdns/src/behaviour.rs",
+      "line": 122,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "if_tasks:HashMap<IpAddr, P::TaskHandle>",
+        "pending_events:VecDeque<ToSwarm<Event, Infallible>>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [if_tasks:HashMap<IpAddr, P::TaskHandle>, pending_events:VecDeque<ToSwarm<Event, Infallible>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/perf/src/client/behaviour.rs",
+      "line": 45,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "connected:collection",
+        "queued_events:collection"
+      ],
+      "summary": "struct `Behaviour` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [connected:collection, queued_events:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/ping/src/handler.rs",
+      "line": 131,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "inbound:option",
+        "outbound:option"
+      ],
+      "summary": "struct `Handler` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [inbound:option, outbound:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/relay/src/behaviour.rs",
+      "line": 256,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "auto_status_change:bool",
+        "queued_actions:collection",
+        "waker:option"
+      ],
+      "summary": "struct `Behaviour` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [auto_status_change:bool, queued_actions:collection, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/relay/src/behaviour/handler.rs",
+      "line": 350,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "active_connect_requests:HashMap<CircuitId, PendingConnect>",
+        "active_reservation:option",
+        "idle_at:option",
+        "queued_events:VecDeque<ConnectionHandlerEvent<ConnectionHandler::OutboundProtocol, Other, ConnectionHandler::ToBehaviour>>",
+        "reservation_request_future:option"
+      ],
+      "summary": "struct `Handler` [multi_flag+coupled_collections]: ~32 implicit states across 5 active (guarded/toggled) fields; 2 data-flow-coupled collections [active_connect_requests:HashMap<CircuitId, PendingConnect>, active_reservation:option, idle_at:option, queued_events:VecDeque<ConnectionHandlerEvent<ConnectionHandler::OutboundProtocol, Other, ConnectionHandler::ToBehaviour>>, reservation_request_future:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/relay/src/behaviour/rate_limiter.rs",
+      "line": 73,
+      "type_name": "GenericRateLimiter",
+      "method_name": null,
+      "fields": [
+        "buckets:HashMap<Id, u32>",
+        "refill_schedule:VecDeque<Other>"
+      ],
+      "summary": "struct `GenericRateLimiter` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [buckets:HashMap<Id, u32>, refill_schedule:VecDeque<Other>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold GenericRateLimiter` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/relay/src/priv_client.rs",
+      "line": 93,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "listener_id_to_connection_id:HashMap<ListenerId, ConnectionId>",
+        "pending_handler_commands:HashMap<ConnectionId, handler::In>",
+        "queued_actions:VecDeque<ToSwarm<Event, Either<handler::In, Infallible>>>",
+        "reservation_addresses:HashMap<ConnectionId, Other>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~16 implicit states across 4 active (guarded/toggled) fields; 4 data-flow-coupled collections [listener_id_to_connection_id:HashMap<ListenerId, ConnectionId>, pending_handler_commands:HashMap<ConnectionId, handler::In>, queued_actions:VecDeque<ToSwarm<Event, Either<handler::In, Infallible>>>, reservation_addresses:HashMap<ConnectionId, Other>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/relay/src/priv_client/handler.rs",
+      "line": 103,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "pending_streams:VecDeque<oneshot::Sender<Result<Stream, StreamUpgradeError<Infallible>>>>",
+        "queued_events:VecDeque<ConnectionHandlerEvent<ConnectionHandler::OutboundProtocol, Other, ConnectionHandler::ToBehaviour>>"
+      ],
+      "summary": "struct `Handler` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [pending_streams:VecDeque<oneshot::Sender<Result<Stream, StreamUpgradeError<Infallible>>>>, queued_events:VecDeque<ConnectionHandlerEvent<ConnectionHandler::OutboundProtocol, Other, ConnectionHandler::ToBehaviour>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/relay/src/priv_client/transport.rs",
+      "line": 315,
+      "type_name": "Listener",
+      "method_name": null,
+      "fields": [
+        "is_closed:bool",
+        "queued_events:collection",
+        "waker:option"
+      ],
+      "summary": "struct `Listener` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [is_closed:bool, queued_events:collection, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Listener` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/rendezvous/src/client.rs",
+      "line": 44,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "waiting_for_discovery:HashMap<OutboundRequestId, Other>",
+        "waiting_for_register:HashMap<OutboundRequestId, Other>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [waiting_for_discovery:HashMap<OutboundRequestId, Other>, waiting_for_register:HashMap<OutboundRequestId, Other>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/rendezvous/src/server.rs",
+      "line": 385,
+      "type_name": "Registrations",
+      "method_name": null,
+      "fields": [
+        "abort_handles:HashMap<RegistrationId, AbortHandle>",
+        "registrations:HashMap<RegistrationId, Registration>"
+      ],
+      "summary": "struct `Registrations` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [abort_handles:HashMap<RegistrationId, AbortHandle>, registrations:HashMap<RegistrationId, Registration>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Registrations` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "protocols/request-response/src/handler.rs",
+      "line": 54,
+      "type_name": "Handler",
+      "method_name": null,
+      "fields": [
+        "pending_events:collection",
+        "pending_outbound:collection"
+      ],
+      "summary": "struct `Handler` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [pending_events:collection, pending_outbound:collection]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Handler` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/request-response/src/lib.rs",
+      "line": 346,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "connected:HashMap<PeerId, SmallVec<Other>>",
+        "pending_events:VecDeque<ToSwarm<Event<TCodec::Request, TCodec::Response>, OutboundMessage<TCodec>>>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [connected:HashMap<PeerId, SmallVec<Other>>, pending_events:VecDeque<ToSwarm<Event<TCodec::Request, TCodec::Response>, OutboundMessage<TCodec>>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/stream/src/shared.rs",
+      "line": 14,
+      "type_name": "Shared",
+      "method_name": null,
+      "fields": [
+        "connections:HashMap<ConnectionId, PeerId>",
+        "supported_inbound_protocols:HashMap<StreamProtocol, mpsc::Sender<Other>>"
+      ],
+      "summary": "struct `Shared` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [connections:HashMap<ConnectionId, PeerId>, supported_inbound_protocols:HashMap<StreamProtocol, mpsc::Sender<Other>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Shared` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "protocols/upnp/src/behaviour.rs",
+      "line": 160,
+      "type_name": "Behaviour",
+      "method_name": null,
+      "fields": [
+        "add_requests:HashMap<Mapping, AddRequestState>",
+        "mappings:HashMap<MappingKey, Other>",
+        "pending_events:VecDeque<Event>",
+        "remove_requests:HashMap<Mapping, u32>"
+      ],
+      "summary": "struct `Behaviour` [multi_flag+coupled_collections]: ~16 implicit states across 4 active (guarded/toggled) fields; 4 data-flow-coupled collections [add_requests:HashMap<Mapping, AddRequestState>, mappings:HashMap<MappingKey, Other>, pending_events:VecDeque<Event>, remove_requests:HashMap<Mapping, u32>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Behaviour` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "swarm/src/connection/pool.rs",
+      "line": 89,
+      "type_name": "Pool",
+      "method_name": null,
+      "fields": [
+        "established:FnvHashMap<PeerId, FnvHashMap<ConnectionId, EstablishedConnection<THandler::FromBehaviour>>>",
+        "no_established_connections_waker:option",
+        "pending:HashMap<ConnectionId, PendingConnection>"
+      ],
+      "summary": "struct `Pool` [multi_flag+coupled_collections]: ~8 implicit states across 3 active (guarded/toggled) fields; 2 data-flow-coupled collections [established:FnvHashMap<PeerId, FnvHashMap<ConnectionId, EstablishedConnection<THandler::FromBehaviour>>>, no_established_connections_waker:option, pending:HashMap<ConnectionId, PendingConnection>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Pool` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "swarm/src/lib.rs",
+      "line": 309,
+      "type_name": "Swarm",
+      "method_name": null,
+      "fields": [
+        "confirmed_external_addr:HashSet<Multiaddr>",
+        "listened_addrs:HashMap<ListenerId, SmallVec<Other>>"
+      ],
+      "summary": "struct `Swarm` [multi_flag+coupled_collections]: ~4 implicit states across 2 active (guarded/toggled) fields; 2 data-flow-coupled collections [confirmed_external_addr:HashSet<Multiaddr>, listened_addrs:HashMap<ListenerId, SmallVec<Other>>]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Swarm` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "transports/quic/src/transport.rs",
+      "line": 70,
+      "type_name": "GenTransport",
+      "method_name": null,
+      "fields": [
+        "dialer:collection",
+        "hole_punch_attempts:collection",
+        "waker:option"
+      ],
+      "summary": "struct `GenTransport` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [dialer:collection, hole_punch_attempts:collection, waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold GenTransport` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "transports/quic/src/transport.rs",
+      "line": 419,
+      "type_name": "Listener",
+      "method_name": null,
+      "fields": [
+        "accept:option",
+        "close_listener_waker:option",
+        "is_closed:bool",
+        "listening_addresses:collection",
+        "pending_event:option"
+      ],
+      "summary": "struct `Listener` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [accept:option, close_listener_waker:option, is_closed:bool, listening_addresses:collection, pending_event:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Listener` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "transports/tcp/src/lib.rs",
+      "line": 441,
+      "type_name": "ListenStream",
+      "method_name": null,
+      "fields": [
+        "close_listener_waker:option",
+        "is_closed:bool",
+        "pause:option",
+        "pending_event:option"
+      ],
+      "summary": "struct `ListenStream` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [close_listener_waker:option, is_closed:bool, pause:option, pending_event:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ListenStream` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "transports/webrtc-websys/src/connection.rs",
+      "line": 28,
+      "type_name": "Connection",
+      "method_name": null,
+      "fields": [
+        "closed:bool",
+        "no_drop_listeners_waker:option"
+      ],
+      "summary": "struct `Connection` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [closed:bool, no_drop_listeners_waker:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Connection` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "transports/webrtc/src/tokio/connection.rs",
+      "line": 51,
+      "type_name": "Connection",
+      "method_name": null,
+      "fields": [
+        "close_fut:option",
+        "no_drop_listeners_waker:option",
+        "outbound_fut:option"
+      ],
+      "summary": "struct `Connection` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [close_fut:option, no_drop_listeners_waker:option, outbound_fut:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Connection` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "transports/webrtc/src/tokio/transport.rs",
+      "line": 166,
+      "type_name": "ListenStream",
+      "method_name": null,
+      "fields": [
+        "close_listener_waker:option",
+        "report_closed:option"
+      ],
+      "summary": "struct `ListenStream` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [close_listener_waker:option, report_closed:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ListenStream` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag",
+        "coupled_collections"
+      ],
+      "language": "rust",
+      "file": "transports/webrtc/src/tokio/udp_mux.rs",
+      "line": 72,
+      "type_name": "UDPMuxNewAddr",
+      "method_name": null,
+      "fields": [
+        "conns:HashMap<String, UDPMuxConn>",
+        "is_closed:bool",
+        "new_addrs:HashSet<SocketAddr>",
+        "send_buffer:option"
+      ],
+      "summary": "struct `UDPMuxNewAddr` [multi_flag+coupled_collections]: ~16 implicit states across 4 active (guarded/toggled) fields; 2 data-flow-coupled collections [conns:HashMap<String, UDPMuxConn>, is_closed:bool, new_addrs:HashSet<SocketAddr>, send_buffer:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold UDPMuxNewAddr` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "protocols/kad/src/behaviour.rs",
+      "line": 67,
+      "type_name": "Behaviour",
+      "method_name": "set_mode",
+      "fields": [
+        "add_provider_job",
+        "connected_peers",
+        "connections",
+        "put_record_job",
+        "queued_events"
+      ],
+      "summary": "struct `Behaviour` teardown [set_mode] clears some fields but never releases tracked resource(s) [add_provider_job, connected_peers, connections, put_record_job, queued_events]",
+      "fix_hint": "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "rust",
+      "file": "protocols/relay/src/behaviour.rs",
+      "line": 256,
+      "type_name": "Behaviour",
+      "method_name": "set_status",
+      "fields": [
+        "queued_actions"
+      ],
+      "summary": "struct `Behaviour` teardown [set_status] clears some fields but never releases tracked resource(s) [queued_actions]",
+      "fix_hint": "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "misc/connection-limits/src/lib.rs",
+      "line": 326,
+      "type_name": "Behaviour",
+      "method_name": "handle_established_inbound_connection",
+      "fields": [
+        "pending_inbound_connections"
+      ],
+      "summary": "`Behaviour::handle_established_inbound_connection` mutates [pending_inbound_connections] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "protocols/autonat/src/v1/behaviour/as_client.rs",
+      "line": 284,
+      "type_name": "AsClient",
+      "method_name": "do_probe",
+      "fields": [
+        "last_probe"
+      ],
+      "summary": "`AsClient::do_probe` mutates [last_probe] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "protocols/kad/src/handler.rs",
+      "line": 578,
+      "type_name": "Handler",
+      "method_name": "queue_new_stream",
+      "fields": [
+        "pending_streams"
+      ],
+      "summary": "`Handler::queue_new_stream` mutates [pending_streams] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "rust",
+      "file": "protocols/relay/src/priv_client/handler.rs",
+      "line": 196,
+      "type_name": "Handler",
+      "method_name": "make_new_reservation",
+      "fields": [
+        "pending_streams",
+        "queued_events"
+      ],
+      "summary": "`Handler::make_new_reservation` mutates [pending_streams, queued_events] before an unguarded `?` early return without rollback/cleanup",
+      "fix_hint": "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed."
+    }
+  ]
+}

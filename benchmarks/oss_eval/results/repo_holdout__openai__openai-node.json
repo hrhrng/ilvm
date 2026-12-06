@@ -1,0 +1,754 @@
+{
+  "name": "holdout/openai/openai-node",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/holdout/openai_openai-node",
+  "files_scanned": 537,
+  "rust_files": 0,
+  "ts_files": 536,
+  "py_files": 1,
+  "parse_errors": 0,
+  "elapsed_ms": 61.38,
+  "files_per_sec": 8749.0,
+  "total_findings": 42,
+  "high_findings": 42,
+  "by_kind": {
+    "ASYMMETRIC_CLEANUP": 13,
+    "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+    "EARLY_RETURN_STATE_TEAR": 8,
+    "IMPLICIT_FSM": 20
+  },
+  "by_pattern": {
+    "multi_flag": 20
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/auth/workload-identity-auth.ts",
+      "line": 162,
+      "type_name": "WorkloadIdentityAuth",
+      "method_name": null,
+      "fields": [
+        "cachedToken:option",
+        "refreshPromise:handle"
+      ],
+      "summary": "class `WorkloadIdentityAuth` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [cachedToken:option, refreshPromise:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WorkloadIdentityAuth`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/internal/auth/x509-workload-identity-auth.ts",
+      "line": 208,
+      "type_name": "X509WorkloadIdentityAuth",
+      "method_name": null,
+      "fields": [
+        "#cachedToken:option",
+        "#refresh:option"
+      ],
+      "summary": "class `X509WorkloadIdentityAuth` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [#cachedToken:option, #refresh:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold X509WorkloadIdentityAuth`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/internal/ws-connection-controller.ts",
+      "line": 86,
+      "type_name": "WebSocketConnection",
+      "method_name": null,
+      "fields": [
+        "_intentionallyClosed:bool",
+        "_isReconnecting:bool",
+        "_permanentClosed:bool"
+      ],
+      "summary": "class `WebSocketConnection` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [_intentionallyClosed:bool, _isReconnecting:bool, _permanentClosed:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WebSocketConnection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/internal/ws.ts",
+      "line": 382,
+      "type_name": "SendQueue",
+      "method_name": null,
+      "fields": [
+        "_flushing:bool",
+        "_queue:option"
+      ],
+      "summary": "class `SendQueue` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [_flushing:bool, _queue:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold SendQueue`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/AssistantStream.ts",
+      "line": 161,
+      "type_name": "AssistantStream",
+      "method_name": null,
+      "fields": [
+        "#currentContent:option",
+        "#currentRunStepSnapshot:option",
+        "#currentToolCall:option",
+        "#finalRun:option",
+        "#messageIDOwners:collection",
+        "#messageSnapshot:option",
+        "#runStepIDOwners:collection"
+      ],
+      "summary": "class `AssistantStream` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [#currentContent:option, #currentRunStepSnapshot:option, #currentToolCall:option, #finalRun:option, #messageIDOwners:collection, #messageSnapshot:option, #runStepIDOwners:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold AssistantStream`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/ChatCompletionStream.ts",
+      "line": 1290,
+      "type_name": "ChatCompletionStream",
+      "method_name": null,
+      "fields": [
+        "#audioDoneChoiceIndexes:collection",
+        "#currentChatCompletionSnapshot:option",
+        "#hasAutoParseableTool:bool",
+        "#params:option",
+        "#rejectsUnfinishedTurns:bool"
+      ],
+      "summary": "class `ChatCompletionStream` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [#audioDoneChoiceIndexes:collection, #currentChatCompletionSnapshot:option, #hasAutoParseableTool:bool, #params:option, #rejectsUnfinishedTurns:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ChatCompletionStream`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/EventStream.ts",
+      "line": 1384,
+      "type_name": "EventStream",
+      "method_name": null,
+      "fields": [
+        "#catchingPromiseCreated:bool",
+        "#ended:bool",
+        "#pendingListenerCleanup:collection"
+      ],
+      "summary": "class `EventStream` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#catchingPromiseCreated:bool, #ended:bool, #pendingListenerCleanup:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold EventStream`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/agents/agent-session-stream.ts",
+      "line": 72,
+      "type_name": "AgentSessionStream",
+      "method_name": null,
+      "fields": [
+        "#reading:bool",
+        "controller:handle"
+      ],
+      "summary": "class `AgentSessionStream` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [#reading:bool, controller:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold AgentSessionStream`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/agents/turn-state.ts",
+      "line": 6,
+      "type_name": "TurnState",
+      "method_name": null,
+      "fields": [
+        "#calls:collection",
+        "#eventIDs:collection",
+        "#turnEnded:bool"
+      ],
+      "summary": "class `TurnState` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#calls:collection, #eventIDs:collection, #turnEnded:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold TurnState`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/beta/agents/agent-turn-result-collector.ts",
+      "line": 13,
+      "type_name": "AgentTurnResultCollector",
+      "method_name": null,
+      "fields": [
+        "#idle:bool",
+        "#messages:collection",
+        "#sessionFailed:bool",
+        "#terminal:bool",
+        "#turn:option"
+      ],
+      "summary": "class `AgentTurnResultCollector` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [#idle:bool, #messages:collection, #sessionFailed:bool, #terminal:bool, #turn:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold AgentTurnResultCollector`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/beta/agents/result-collection.ts",
+      "line": 10,
+      "type_name": "ResultCollection",
+      "method_name": null,
+      "fields": [
+        "#enabled:bool",
+        "#ended:bool",
+        "#iterator:option",
+        "#uncollectedEvents:bool"
+      ],
+      "summary": "class `ResultCollection` [multi_flag]: ~16 implicit states across 4 active (guarded/toggled) fields [#enabled:bool, #ended:bool, #iterator:option, #uncollectedEvents:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResultCollection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/live/transcript-grouper.ts",
+      "line": 123,
+      "type_name": "TranscriptGrouper",
+      "method_name": null,
+      "fields": [
+        "anchor:option",
+        "closed:bool",
+        "dispatching:bool",
+        "seenIds:collection",
+        "timer:timer"
+      ],
+      "summary": "class `TranscriptGrouper` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [anchor:option, closed:bool, dispatching:bool, seenIds:collection, timer:timer]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold TranscriptGrouper`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/live/transcript-grouping.ts",
+      "line": 64,
+      "type_name": "TranscriptGrouping",
+      "method_name": null,
+      "fields": [
+        "buffered:option",
+        "current:option"
+      ],
+      "summary": "class `TranscriptGrouping` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [buffered:option, current:option]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold TranscriptGrouping`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/responses/ResponseStream.ts",
+      "line": 142,
+      "type_name": "ResponseStream",
+      "method_name": null,
+      "fields": [
+        "#completedOutput:collection",
+        "#currentResponseSnapshot:option",
+        "#finalResponse:option",
+        "#interimOrderDirty:bool",
+        "#outputPositions:collection",
+        "#unfinishedOutput:collection",
+        "#wireByIdentity:collection"
+      ],
+      "summary": "class `ResponseStream` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [#completedOutput:collection, #currentResponseSnapshot:option, #finalResponse:option, #interimOrderDirty:bool, #outputPositions:collection, #unfinishedOutput:collection, #wireByIdentity:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResponseStream`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/responses/responses-websocket-accumulator.ts",
+      "line": 146,
+      "type_name": "ResponsesWebSocketAccumulator",
+      "method_name": null,
+      "fields": [
+        "#current:handle",
+        "#indices:collection",
+        "#partial:collection",
+        "#partialStream:option",
+        "#shellBounds:collection"
+      ],
+      "summary": "class `ResponsesWebSocketAccumulator` [multi_flag]: ~32 implicit states across 5 active (guarded/toggled) fields [#current:handle, #indices:collection, #partial:collection, #partialStream:option, #shellBounds:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResponsesWebSocketAccumulator`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/responses/responses-websocket-lane.ts",
+      "line": 50,
+      "type_name": "ResponsesWebSocketLane",
+      "method_name": null,
+      "fields": [
+        "#failure:option",
+        "#queue:handle",
+        "#reading:bool"
+      ],
+      "summary": "class `ResponsesWebSocketLane` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#failure:option, #queue:handle, #reading:bool]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResponsesWebSocketLane`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/responses/responses-websocket-session.ts",
+      "line": 83,
+      "type_name": "ResponsesWebSocketSession",
+      "method_name": null,
+      "fields": [
+        "#closed:bool",
+        "#failedTransport:handle",
+        "#lanes:collection"
+      ],
+      "summary": "class `ResponsesWebSocketSession` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [#closed:bool, #failedTransport:handle, #lanes:collection]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold ResponsesWebSocketSession`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/webrtc/connection.ts",
+      "line": 26,
+      "type_name": "WebRTCConnection",
+      "method_name": null,
+      "fields": [
+        "attempt:option",
+        "connectionEvents:handle"
+      ],
+      "summary": "class `WebRTCConnection` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [attempt:option, connectionEvents:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold WebRTCConnection`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/lib/webrtc/data-channel.ts",
+      "line": 6,
+      "type_name": "DataChannel",
+      "method_name": null,
+      "fields": [
+        "connectionEvents:handle",
+        "disposed:bool",
+        "events:handle"
+      ],
+      "summary": "class `DataChannel` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [connectionEvents:handle, disposed:bool, events:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold DataChannel`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "typescript",
+      "file": "src/realtime/translations/ws.ts",
+      "line": 221,
+      "type_name": "OpenAIRealtimeTranslationWS",
+      "method_name": null,
+      "fields": [
+        "_closeTimer:timer",
+        "_failure:option",
+        "_finishPromise:handle",
+        "_finishTimer:timer",
+        "_inputClosed:bool",
+        "_signal:option",
+        "socket:handle"
+      ],
+      "summary": "class `OpenAIRealtimeTranslationWS` [multi_flag]: ~128 implicit states across 7 active (guarded/toggled) fields [_closeTimer:timer, _failure:option, _finishPromise:handle, _finishTimer:timer, _inputClosed:bool, _signal:option, socket:handle]",
+      "fix_hint": "Extract lifecycle flags/maps/timers into an explicit discriminated-union FSM (run `ilvm fsm-scan --scaffold OpenAIRealtimeTranslationWS`)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/internal/ws-adapter-browser.ts",
+      "line": 46,
+      "type_name": "BrowserWebSocket",
+      "method_name": "close",
+      "fields": [
+        "_listenerMap"
+      ],
+      "summary": "class `BrowserWebSocket` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [_listenerMap]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/internal/ws-adapter-node.ts",
+      "line": 109,
+      "type_name": "NodeWebSocket",
+      "method_name": "close",
+      "fields": [
+        "_listenerMap"
+      ],
+      "summary": "class `NodeWebSocket` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [_listenerMap]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/ChatCompletionStream.ts",
+      "line": 1290,
+      "type_name": "ChatCompletionStream",
+      "method_name": "#beginRequest",
+      "fields": [
+        "#params"
+      ],
+      "summary": "class `ChatCompletionStream` teardown [#beginRequest] does not clear tracked resource(s)/map(s)/timer(s) [#params]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/agents/agent-session-stream.ts",
+      "line": 72,
+      "type_name": "AgentSessionStream",
+      "method_name": "abort",
+      "fields": [
+        "#parsedResult",
+        "#stream"
+      ],
+      "summary": "class `AgentSessionStream` teardown [abort] does not clear tracked resource(s)/map(s)/timer(s) [#parsedResult, #stream]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/beta/agents/agent-turn-result-collector.ts",
+      "line": 13,
+      "type_name": "AgentTurnResultCollector",
+      "method_name": "release",
+      "fields": [
+        "#turn"
+      ],
+      "summary": "class `AgentTurnResultCollector` teardown [release] does not clear tracked resource(s)/map(s)/timer(s) [#turn]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/live/transcript-grouper.ts",
+      "line": 123,
+      "type_name": "TranscriptGrouper",
+      "method_name": "close,finish,clearTimer",
+      "fields": [
+        "anchor"
+      ],
+      "summary": "class `TranscriptGrouper` teardown [close, finish, clearTimer] does not clear tracked resource(s)/map(s)/timer(s) [anchor]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/responses/ResponseStream.ts",
+      "line": 142,
+      "type_name": "ResponseStream",
+      "method_name": "#beginRequest",
+      "fields": [
+        "#finalResponse"
+      ],
+      "summary": "class `ResponseStream` teardown [#beginRequest] does not clear tracked resource(s)/map(s)/timer(s) [#finalResponse]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/realtime/translations/ws.ts",
+      "line": 221,
+      "type_name": "OpenAIRealtimeTranslationWS",
+      "method_name": "close,_settleFinish",
+      "fields": [
+        "_closeTimer",
+        "_failure",
+        "_finishPromise"
+      ],
+      "summary": "class `OpenAIRealtimeTranslationWS` teardown [close, _settleFinish] does not clear tracked resource(s)/map(s)/timer(s) [_closeTimer, _failure, _finishPromise]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/resources/beta/responses/ws-base.ts",
+      "line": 74,
+      "type_name": "ResponsesWSBase",
+      "method_name": "close",
+      "fields": [
+        "socket"
+      ],
+      "summary": "class `ResponsesWSBase` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [socket]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/resources/live/forks/ws-base.ts",
+      "line": 62,
+      "type_name": "ForksWSBase",
+      "method_name": "close",
+      "fields": [
+        "socket"
+      ],
+      "summary": "class `ForksWSBase` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [socket]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/resources/live/sideband/ws-base.ts",
+      "line": 68,
+      "type_name": "SidebandWSBase",
+      "method_name": "close",
+      "fields": [
+        "socket"
+      ],
+      "summary": "class `SidebandWSBase` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [socket]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/resources/live/ws-base.ts",
+      "line": 58,
+      "type_name": "LiveWSBase",
+      "method_name": "close",
+      "fields": [
+        "socket"
+      ],
+      "summary": "class `LiveWSBase` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [socket]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYMMETRIC_CLEANUP",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/resources/responses/ws-base.ts",
+      "line": 76,
+      "type_name": "ResponsesWSBase",
+      "method_name": "close",
+      "fields": [
+        "socket"
+      ],
+      "summary": "class `ResponsesWSBase` teardown [close] does not clear tracked resource(s)/map(s)/timer(s) [socket]",
+      "fix_hint": "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/internal/ws-credentials.ts",
+      "line": 130,
+      "type_name": "WebSocketCredentials",
+      "method_name": "build",
+      "fields": [
+        "initialAuthUsedAPIKey"
+      ],
+      "summary": "`WebSocketCredentials.build()` mutates [initialAuthUsedAPIKey] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/AssistantStream.ts",
+      "line": 474,
+      "type_name": "AssistantStream",
+      "method_name": "#addEvent",
+      "fields": [
+        "#currentEvent"
+      ],
+      "summary": "`AssistantStream.#addEvent()` mutates [#currentEvent] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/AssistantStream.ts",
+      "line": 669,
+      "type_name": "AssistantStream",
+      "method_name": "#handleMessage",
+      "fields": [
+        "#messageSnapshot"
+      ],
+      "summary": "`AssistantStream.#handleMessage()` mutates [#messageSnapshot] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/ChatCompletionStream.ts",
+      "line": 1819,
+      "type_name": "ChatCompletionStream",
+      "method_name": "_createChatCompletion",
+      "fields": [
+        "#hasAutoParseableTool",
+        "#params"
+      ],
+      "summary": "`ChatCompletionStream._createChatCompletion()` mutates [#hasAutoParseableTool, #params] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/ChatCompletionStream.ts",
+      "line": 1914,
+      "type_name": "ChatCompletionStream",
+      "method_name": "#accumulateChatCompletion",
+      "fields": [
+        "#audioDoneChoiceIndexes",
+        "#currentChatCompletionSnapshot"
+      ],
+      "summary": "`ChatCompletionStream.#accumulateChatCompletion()` mutates [#audioDoneChoiceIndexes, #currentChatCompletionSnapshot] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/EventStream.ts",
+      "line": 2121,
+      "type_name": "EventStream",
+      "method_name": "_emit",
+      "fields": [
+        "#ended"
+      ],
+      "summary": "`EventStream._emit()` mutates [#ended] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/lib/responses/ResponseStream.ts",
+      "line": 548,
+      "type_name": "ResponseStream",
+      "method_name": "#addEvent",
+      "fields": [
+        "#currentResponseSnapshot"
+      ],
+      "summary": "`ResponseStream.#addEvent()` mutates [#currentResponseSnapshot] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "EARLY_RETURN_STATE_TEAR",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/realtime/translations/ws.ts",
+      "line": 312,
+      "type_name": "OpenAIRealtimeTranslationWS",
+      "method_name": "send",
+      "fields": [
+        "_inputClosed"
+      ],
+      "summary": "`OpenAIRealtimeTranslationWS.send()` mutates [_inputClosed] before an unguarded `throw` without `try/finally` rollback",
+      "fix_hint": "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+      "patterns": [],
+      "language": "typescript",
+      "file": "src/internal/ws-connection-controller.ts",
+      "line": 699,
+      "type_name": "WebSocketConnection",
+      "method_name": "_reconnect",
+      "fields": [
+        "_isReconnecting"
+      ],
+      "summary": "async `WebSocketConnection._reconnect()` mutates [_isReconnecting] before `await` and clears/restores after `await` without `try/finally` \u2014 rejection or abort leaves torn/leaked state",
+      "fix_hint": "Move cleanup into a `finally` block or model pending in-flight state explicitly with idempotent cancellation."
+    }
+  ]
+}

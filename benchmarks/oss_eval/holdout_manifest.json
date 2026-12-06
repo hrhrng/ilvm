@@ -1,0 +1,270 @@
+{
+  "version": "0.2.3-holdout",
+  "selection_protocol": "Strictly frozen Unseen Hold-Out Blind Evaluation Set across 6 brand-new repositories never inspected during v0.2.2/v0.2.3 rule development (rustls/rustls, tower-rs/tower, socketio/socket.io, openai/openai-node, modelcontextprotocol/python-sdk, aio-libs/aiohttp) spanning Rust, TypeScript, and Python. Base/fix SHAs, file_path, and target_type were locked strictly from PR git diffs BEFORE running frozen ilvm v0.2.3 once with zero rule tuning.",
+  "cases": [
+    {
+      "id": "rustls-3380",
+      "repo": "rustls/rustls",
+      "pr": 3380,
+      "url": "https://github.com/rustls/rustls/pull/3380",
+      "language": "rust",
+      "domain": "tls_protocol",
+      "bug_class": "implicit_fsm_flag",
+      "base_sha": "2aecca925d86fd624e6177a70c7aa95d647ceb97",
+      "fix_sha": "ee887feed765f522127330a68b66dd762312bbac",
+      "file_path": "rustls/src/common_state.rs",
+      "target_type": "CommonState",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "CommonState lacked exhausted-key state tracking across multiple boolean flags"
+    },
+    {
+      "id": "rustls-3440",
+      "repo": "rustls/rustls",
+      "pr": 3440,
+      "url": "https://github.com/rustls/rustls/pull/3440",
+      "language": "rust",
+      "domain": "tls_protocol",
+      "bug_class": "session_expiry",
+      "base_sha": "1033d0166755abea9eafd2a896df01c481c40c79",
+      "fix_sha": "8b8de3da77373c37a0d3b5a29b9d54ecf61a36f8",
+      "file_path": "rustls/src/client/mod.rs",
+      "target_type": "Retrieved",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Expire TLS 1.2 client sessions that have zero lifetime"
+    },
+    {
+      "id": "tower-874",
+      "repo": "tower-rs/tower",
+      "pr": 874,
+      "url": "https://github.com/tower-rs/tower/pull/874",
+      "language": "rust",
+      "domain": "service_load_balancer",
+      "bug_class": "stale_cached_state",
+      "base_sha": "251296dc54a044383dffd16d2179b443e2615672",
+      "fix_sha": "df06d70dbea345facbffb5881fe8647f53bf424d",
+      "file_path": "tower/src/balance/p2c/service.rs",
+      "target_type": "Balance",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Clear cached P2C ready_index after a discovery removal evicts a service"
+    },
+    {
+      "id": "tower-668",
+      "repo": "tower-rs/tower",
+      "pr": 668,
+      "url": "https://github.com/tower-rs/tower/pull/668",
+      "language": "rust",
+      "domain": "service_load_balancer",
+      "bug_class": "cancellation_liveness",
+      "base_sha": "22b6fc743bbf10a58cd26398ce3bd8e90a839e46",
+      "fix_sha": "edd922d6d089f8a267e0427293bf09601323bb30",
+      "file_path": "tower/src/ready_cache/cache.rs",
+      "target_type": "ReadyCache",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Ensure ReadyCache cancellation wakes polling tasks"
+    },
+    {
+      "id": "socketio-5540",
+      "repo": "socketio/socket.io",
+      "pr": 5540,
+      "url": "https://github.com/socketio/socket.io/pull/5540",
+      "language": "typescript",
+      "domain": "realtime_transport",
+      "bug_class": "abort_callback_leak",
+      "base_sha": "ae7fb46e08c5ed964b4a1ea8b1703e816511598e",
+      "fix_sha": "915a3ed6b7ca7b8ef9196ff74eaf5a89afe62a73",
+      "file_path": "packages/engine.io/lib/transports/polling.ts",
+      "target_type": "Polling",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Run polling write callback when client aborts compressed response"
+    },
+    {
+      "id": "socketio-4971",
+      "repo": "socketio/socket.io",
+      "pr": 4971,
+      "url": "https://github.com/socketio/socket.io/pull/4971",
+      "language": "typescript",
+      "domain": "realtime_transport",
+      "bug_class": "asymmetric_cleanup",
+      "base_sha": "b5ccfd4838b901c7c4efd1e5e07a0bd083620619",
+      "fix_sha": "e347a3c24e773cf59f589110989fd56703a9057c",
+      "file_path": "packages/socket.io/lib/index.ts",
+      "target_type": "Server",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Server.close did not await async adapter close across namespaces"
+    },
+    {
+      "id": "openai-node-2613",
+      "repo": "openai/openai-node",
+      "pr": 2613,
+      "url": "https://github.com/openai/openai-node/pull/2613",
+      "language": "typescript",
+      "domain": "ai_sdk_streaming",
+      "bug_class": "early_exit_cleanup",
+      "base_sha": "a6170d3fb9bcc0070ff71fbe1213ca06c6c3e24e",
+      "fix_sha": "03acf94b7d76551bf4d612fe7582ddb6975c8ea3",
+      "file_path": "src/core/streaming.ts",
+      "target_type": "Stream",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Stream iterator aborted controller too late during early-exit cleanup"
+    },
+    {
+      "id": "openai-node-2745",
+      "repo": "openai/openai-node",
+      "pr": 2745,
+      "url": "https://github.com/openai/openai-node/pull/2745",
+      "language": "typescript",
+      "domain": "ai_sdk_client",
+      "bug_class": "listener_leak",
+      "base_sha": "35dcdbf24cef0b60f8c2dbfbbef20f7ecb4d766c",
+      "fix_sha": "a93347a5bd997f4eccb1bf9dc45bfc6d440ac099",
+      "file_path": "src/client.ts",
+      "target_type": "OpenAI",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Bound fallback abort subscriptions with weak lifetimes"
+    },
+    {
+      "id": "mcp-py-3395",
+      "repo": "modelcontextprotocol/python-sdk",
+      "pr": 3395,
+      "url": "https://github.com/modelcontextprotocol/python-sdk/pull/3395",
+      "language": "python",
+      "domain": "mcp_protocol",
+      "bug_class": "session_lifecycle",
+      "base_sha": "6705402e246dc4eb1fcdf4d9902b78d3c9c36e1b",
+      "fix_sha": "d2290ca3434731b68ea3e2270bc06a6e6575931b",
+      "file_path": "src/mcp/server/streamable_http.py",
+      "target_type": "StreamableHTTPServerTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Expire idle Streamable HTTP sessions by default and cap concurrent sessions"
+    },
+    {
+      "id": "mcp-py-3188",
+      "repo": "modelcontextprotocol/python-sdk",
+      "pr": 3188,
+      "url": "https://github.com/modelcontextprotocol/python-sdk/pull/3188",
+      "language": "python",
+      "domain": "mcp_protocol",
+      "bug_class": "async_cancel_race",
+      "base_sha": "e8ef1381538fbbf1cd4f44d675c1659af7b56571",
+      "fix_sha": "923341c98acf6bb7c3300e54252e78582b2cf49e",
+      "file_path": "src/mcp/shared/jsonrpc_dispatcher.py",
+      "target_type": "JSONRPCDispatcher",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Stop answering cancelled JSON-RPC requests in dispatcher"
+    },
+    {
+      "id": "aiohttp-14492",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14492,
+      "url": "https://github.com/aio-libs/aiohttp/pull/14492",
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "async_cancel_corruption",
+      "base_sha": "e37743a105789d6384f603dccb6a7968cbe5328b",
+      "fix_sha": "83fc669f2b696dadca3dbb086a9a5ed7e6ca8f2c",
+      "file_path": "aiohttp/http_writer.py",
+      "target_type": "StreamWriter",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ],
+      "summary": "Fix compressed body corruption in StreamWriter after a cancelled write"
+    },
+    {
+      "id": "aiohttp-14519",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14519,
+      "url": "https://github.com/aio-libs/aiohttp/pull/14519",
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "implicit_fsm_reentrancy",
+      "base_sha": "34cd9bed988cebc11d3b5e541d9bd616c4e69d16",
+      "fix_sha": "96cdce9a3f11fa895a81f2e16fb0044b0c085836",
+      "file_path": "aiohttp/http_writer.py",
+      "target_type": "StreamWriter",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Fix repeated write_eof() raising zlib.error on a closing transport"
+    },
+    {
+      "id": "aiohttp-14552",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14552,
+      "url": "https://github.com/aio-libs/aiohttp/pull/14552",
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "partial_init_state_tear",
+      "base_sha": "b958ef9e5e34a92b3b23096c8a27a02780d3219e",
+      "fix_sha": "c0e632d9c15cff196b96dc2169429b5133b4c549",
+      "file_path": "aiohttp/http_writer.py",
+      "target_type": "StreamWriter",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Reset StreamWriter fields (length, chunked, _compress) after failed prepare"
+    },
+    {
+      "id": "aiohttp-14524",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14524,
+      "url": "https://github.com/aio-libs/aiohttp/pull/14524",
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "implicit_fsm_reentrancy",
+      "base_sha": "52fd0fd00b052fb14b6f02df486d6332d45133bb",
+      "fix_sha": "4113f539b0f704a9c2533e94309697be232c233f",
+      "file_path": "aiohttp/web_response.py",
+      "target_type": "Response",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "summary": "Fix payload body being written again by a repeated write_eof() in Response"
+    }
+  ]
+}

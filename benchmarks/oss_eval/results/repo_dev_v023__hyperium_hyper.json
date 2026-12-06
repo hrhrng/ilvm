@@ -1,0 +1,76 @@
+{
+  "name": "dev_v023__hyperium_hyper",
+  "path": "/Users/botty/.t3/projects/ilvm/benchmarks/oss_eval/repos/hyperium_hyper",
+  "files_scanned": 64,
+  "rust_files": 64,
+  "ts_files": 0,
+  "py_files": 0,
+  "parse_errors": 0,
+  "elapsed_ms": 36.88,
+  "files_per_sec": 1735.2,
+  "total_findings": 3,
+  "high_findings": 3,
+  "by_kind": {
+    "IMPLICIT_FSM": 3
+  },
+  "by_pattern": {
+    "multi_flag": 3
+  },
+  "findings": [
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "src/proto/h1/dispatch.rs",
+      "line": 22,
+      "type_name": "Dispatcher",
+      "method_name": null,
+      "fields": [
+        "body_rx:option",
+        "is_closing:bool",
+        "pending_result:option"
+      ],
+      "summary": "struct `Dispatcher` [multi_flag]: ~8 implicit states across 3 active (guarded/toggled) fields [body_rx:option, is_closing:bool, pending_result:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Dispatcher` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "src/proto/h1/io.rs",
+      "line": 32,
+      "type_name": "Buffered",
+      "method_name": null,
+      "fields": [
+        "flush_pipeline:bool",
+        "read_blocked:bool"
+      ],
+      "summary": "struct `Buffered` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [flush_pipeline:bool, read_blocked:bool]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold Buffered` for a starter `.ilvm` spec)."
+    },
+    {
+      "severity": "HIGH",
+      "kind": "IMPLICIT_FSM",
+      "patterns": [
+        "multi_flag"
+      ],
+      "language": "rust",
+      "file": "src/proto/h2/client.rs",
+      "line": 427,
+      "type_name": "ClientTask",
+      "method_name": null,
+      "fields": [
+        "closing:option",
+        "fut_ctx:option"
+      ],
+      "summary": "struct `ClientTask` [multi_flag]: ~4 implicit states across 2 active (guarded/toggled) fields [closing:option, fut_ctx:option]",
+      "fix_hint": "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold ClientTask` for a starter `.ilvm` spec)."
+    }
+  ]
+}

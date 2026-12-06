@@ -1,0 +1,707 @@
+{
+  "summary": {
+    "total_cases": 25,
+    "repos_covered": 13,
+    "repo_list": [
+      "hyperium/h2",
+      "hyperium/hyper",
+      "langchain-ai/langchainjs",
+      "libp2p/rust-libp2p",
+      "microsoft/playwright",
+      "modelcontextprotocol/typescript-sdk",
+      "nodejs/undici",
+      "openai/codex",
+      "quinn-rs/quinn",
+      "redis/node-redis",
+      "temporalio/sdk-rust",
+      "temporalio/sdk-typescript",
+      "tokio-rs/tokio"
+    ],
+    "ast_cfg_hits": 19,
+    "ast_cfg_recall_pct": 76.0,
+    "rust_hits": 12,
+    "rust_total": 15,
+    "ts_hits": 7,
+    "ts_total": 10,
+    "py_hits": 0,
+    "py_total": 0,
+    "l1_lexer_ablation_hits": 3,
+    "l1_lexer_ablation_recall_pct": 12.0,
+    "localized_cfg_fix_cleared": 2,
+    "localized_cfg_total": 6,
+    "avg_scan_ms": 3.45
+  },
+  "cases": [
+    {
+      "id": "quinn-2857",
+      "repo": "quinn-rs/quinn",
+      "pr": 2857,
+      "language": "rust",
+      "domain": "quic_transport",
+      "bug_class": "early_return_tear",
+      "target_type": "ConnectionDriver",
+      "target_method": "poll",
+      "expected_kinds": [
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 4,
+      "post_all_file_findings": 3,
+      "fix_status": "CLEARED",
+      "l1_ablation_hit": false,
+      "pre_ms": 5.89,
+      "post_ms": 5.24,
+      "parse_errors": []
+    },
+    {
+      "id": "quinn-2989",
+      "repo": "quinn-rs/quinn",
+      "pr": 2989,
+      "language": "rust",
+      "domain": "quic_transport",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "State",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": true,
+      "pre_ms": 4.56,
+      "post_ms": 4.65,
+      "parse_errors": []
+    },
+    {
+      "id": "quinn-3023",
+      "repo": "quinn-rs/quinn",
+      "pr": 3023,
+      "language": "rust",
+      "domain": "quic_transport",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "Connection",
+      "target_method": null,
+      "expected_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 8.39,
+      "post_ms": 8.68,
+      "parse_errors": []
+    },
+    {
+      "id": "tokio-8556",
+      "repo": "tokio-rs/tokio",
+      "pr": 8556,
+      "language": "rust",
+      "domain": "async_runtime",
+      "bug_class": "atomic_barrier_deadlock",
+      "target_type": "TreeNode",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "barrier_drain"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.73,
+      "post_ms": 2.84,
+      "parse_errors": []
+    },
+    {
+      "id": "tokio-8558",
+      "repo": "tokio-rs/tokio",
+      "pr": 8558,
+      "language": "rust",
+      "domain": "async_runtime",
+      "bug_class": "atomic_barrier_deadlock",
+      "target_type": "Shared",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "barrier_drain"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 4.2,
+      "post_ms": 4.12,
+      "parse_errors": []
+    },
+    {
+      "id": "tokio-8529",
+      "repo": "tokio-rs/tokio",
+      "pr": 8529,
+      "language": "rust",
+      "domain": "async_runtime",
+      "bug_class": "atomic_barrier_deadlock",
+      "target_type": "Semaphore",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "atomic_encoded"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.27,
+      "post_ms": 3.07,
+      "parse_errors": []
+    },
+    {
+      "id": "h2-1002",
+      "repo": "hyperium/h2",
+      "pr": 1002,
+      "language": "rust",
+      "domain": "http2_transport",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "Recv",
+      "target_method": null,
+      "expected_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.75,
+      "post_ms": 3.85,
+      "parse_errors": []
+    },
+    {
+      "id": "hyper-4275",
+      "repo": "hyperium/hyper",
+      "pr": 4275,
+      "language": "rust",
+      "domain": "http_engine",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "ClientTask",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.09,
+      "post_ms": 3.33,
+      "parse_errors": []
+    },
+    {
+      "id": "hyper-4222",
+      "repo": "hyperium/hyper",
+      "pr": 4222,
+      "language": "rust",
+      "domain": "http_engine",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "Dispatcher",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.3,
+      "post_ms": 3.62,
+      "parse_errors": []
+    },
+    {
+      "id": "hyper-4292",
+      "repo": "hyperium/hyper",
+      "pr": 4292,
+      "language": "rust",
+      "domain": "http_engine",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "State",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": true,
+      "pre_ms": 4.01,
+      "post_ms": 4.14,
+      "parse_errors": []
+    },
+    {
+      "id": "libp2p-6714",
+      "repo": "libp2p/rust-libp2p",
+      "pr": 6714,
+      "language": "rust",
+      "domain": "p2p_gossip",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "Behaviour",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "coupled_collections",
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 7.07,
+      "post_ms": 7.37,
+      "parse_errors": []
+    },
+    {
+      "id": "libp2p-6710",
+      "repo": "libp2p/rust-libp2p",
+      "pr": 6710,
+      "language": "rust",
+      "domain": "p2p_gossip",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "PeerScore",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.79,
+      "post_ms": 3.6,
+      "parse_errors": []
+    },
+    {
+      "id": "temporal-rust-1538",
+      "repo": "temporalio/sdk-rust",
+      "pr": 1538,
+      "language": "rust",
+      "domain": "distributed_workflow",
+      "bug_class": "atomic_barrier_deadlock",
+      "target_type": "WorkerActivityTasks",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "barrier_drain"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.79,
+      "post_ms": 3.92,
+      "parse_errors": []
+    },
+    {
+      "id": "codex-64833",
+      "repo": "openai/codex",
+      "pr": 64833,
+      "language": "rust",
+      "domain": "ai_agent_runtime",
+      "bug_class": "async_cancel_unsafe",
+      "target_type": "UnifiedExecProcess",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "barrier_drain"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": true,
+      "pre_ms": 3.17,
+      "post_ms": 3.38,
+      "parse_errors": []
+    },
+    {
+      "id": "codex-63351",
+      "repo": "openai/codex",
+      "pr": 63351,
+      "language": "rust",
+      "domain": "ai_agent_runtime",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "RemoteAppServerClient",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 0,
+      "fix_status": "CLEARED",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.35,
+      "post_ms": 3.32,
+      "parse_errors": []
+    },
+    {
+      "id": "mcp-ts-2547",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2547,
+      "language": "typescript",
+      "domain": "mcp_protocol",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "WebStandardStreamableHTTPServerTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 4,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.3,
+      "post_ms": 2.32,
+      "parse_errors": []
+    },
+    {
+      "id": "mcp-ts-2642",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2642,
+      "language": "typescript",
+      "domain": "mcp_protocol",
+      "bug_class": "async_cancel_unsafe",
+      "target_type": "Client",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.52,
+      "post_ms": 2.24,
+      "parse_errors": []
+    },
+    {
+      "id": "mcp-ts-2494",
+      "repo": "modelcontextprotocol/typescript-sdk",
+      "pr": 2494,
+      "language": "typescript",
+      "domain": "mcp_protocol",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "StdioServerTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 1.8,
+      "post_ms": 1.87,
+      "parse_errors": []
+    },
+    {
+      "id": "temporal-ts-2543",
+      "repo": "temporalio/sdk-typescript",
+      "pr": 2543,
+      "language": "typescript",
+      "domain": "distributed_workflow",
+      "bug_class": "early_return_tear",
+      "target_type": "Worker",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.25,
+      "post_ms": 2.39,
+      "parse_errors": []
+    },
+    {
+      "id": "redis-3691",
+      "repo": "redis/node-redis",
+      "pr": 3691,
+      "language": "typescript",
+      "domain": "redis_client",
+      "bug_class": "implicit_fsm_race",
+      "target_type": "RedisSocket",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.25,
+      "post_ms": 2.14,
+      "parse_errors": []
+    },
+    {
+      "id": "redis-3524",
+      "repo": "redis/node-redis",
+      "pr": 3524,
+      "language": "typescript",
+      "domain": "redis_client",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "RedisClient",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.28,
+      "post_ms": 2.34,
+      "parse_errors": []
+    },
+    {
+      "id": "playwright-44456",
+      "repo": "microsoft/playwright",
+      "pr": 44456,
+      "language": "typescript",
+      "domain": "browser_automation",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "HarTracer",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.11,
+      "post_ms": 2.13,
+      "parse_errors": []
+    },
+    {
+      "id": "playwright-44241",
+      "repo": "microsoft/playwright",
+      "pr": 44241,
+      "language": "typescript",
+      "domain": "browser_automation",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "ServerRegistry",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.01,
+      "post_ms": 1.93,
+      "parse_errors": []
+    },
+    {
+      "id": "langchain-11744",
+      "repo": "langchain-ai/langchainjs",
+      "pr": 11744,
+      "language": "typescript",
+      "domain": "ai_agent_sdk",
+      "bug_class": "async_cancel_unsafe",
+      "target_type": "MultiServerMCPClient",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.38,
+      "post_ms": 1.98,
+      "parse_errors": []
+    },
+    {
+      "id": "undici-6211",
+      "repo": "nodejs/undici",
+      "pr": 6211,
+      "language": "typescript",
+      "domain": "http_client",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "Agent",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 1.89,
+      "post_ms": 2.08,
+      "parse_errors": []
+    }
+  ]
+}
