@@ -114,6 +114,195 @@ impl CheckReport {
     pub fn is_ok(&self) -> bool {
         self.violation.is_none()
     }
+
+    /// Return all declared `@checkpoints` in `ir` that were never reached during BFS
+    /// (anti-vacuity dead-flow / dead-branch detector).
+    pub fn unreachable_checkpoints(&self, ir: &IrModule) -> Vec<String> {
+        let mut dead = Vec::new();
+        for flow in &ir.flows {
+            for cp in &flow.checkpoints {
+                if !self.reachable_checkpoints.contains(&cp.label) {
+                    dead.push(cp.label.clone());
+                }
+            }
+        }
+        dead
+    }
+}
+
+/// Deterministic structured JSON formatter for `ilvm check --format json` (AI CEGIS loop).
+pub fn format_check_report_json(ir: &IrModule, report: &CheckReport) -> String {
+    let mut out = String::new();
+    let dead = report.unreachable_checkpoints(ir);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"status\": \"{}\",\n",
+        if report.is_ok() { "OK" } else { "FAIL" }
+    ));
+    out.push_str(&format!("  \"module\": \"{}\",\n", json_esc(&ir.name)));
+    out.push_str(&format!("  \"version\": {},\n", ir.version));
+    out.push_str(&format!("  \"states_explored\": {},\n", report.states_explored));
+    out.push_str(&format!("  \"edges_explored\": {},\n", report.edges_explored));
+    out.push_str(&format!("  \"truncated\": {},\n", report.truncated));
+    let cps: Vec<String> = report
+        .reachable_checkpoints
+        .iter()
+        .map(|s| format!("\"{}\"", json_esc(s)))
+        .collect();
+    out.push_str(&format!("  \"reachable_checkpoints\": [{}],\n", cps.join(", ")));
+    let dead_json: Vec<String> = dead
+        .iter()
+        .map(|s| format!("\"{}\"", json_esc(s)))
+        .collect();
+    out.push_str(&format!(
+        "  \"unreachable_checkpoints\": [{}],\n",
+        dead_json.join(", ")
+    ));
+    if let Some(cex) = &report.violation {
+        out.push_str("  \"violation\": {\n");
+        out.push_str(&format!(
+            "    \"invariant_id\": \"{}\",\n",
+            json_esc(&cex.invariant_id)
+        ));
+        out.push_str(&format!(
+            "    \"business_description\": \"{}\",\n",
+            json_esc(&cex.business_description)
+        ));
+        out.push_str(&format!(
+            "    \"violating_state\": \"{}\",\n",
+            json_esc(&cex.violating_state.format_summary())
+        ));
+        let hint = if cex.trace.iter().any(|s| s.event.contains("Ambiguous(applied=true)")) {
+            "A mutating effect may have applied remotely before timing out (`Ambiguous(applied=true)`). Fence or reconcile before falling back."
+        } else if cex.invariant_id == "CALM_MONOTONIC" {
+            "A `monotonic` field decreased. Ensure monotonic tokens/counters only advance."
+        } else {
+            "Ensure fencing/preconditions run BEFORE mutating downstream state so the invariant holds across Ok/Rejected/Ambiguous/Cancel branches."
+        };
+        out.push_str(&format!("    \"fix_hint\": \"{}\",\n", json_esc(hint)));
+        out.push_str("    \"trace\": [\n");
+        for (i, step) in cex.trace.iter().enumerate() {
+            out.push_str(&format!(
+                "      {{\"step\": {i}, \"event\": \"{}\", \"state\": \"{}\"}}{}\n",
+                json_esc(&step.event),
+                json_esc(&step.state_summary),
+                if i + 1 < cex.trace.len() { "," } else { "" }
+            ));
+        }
+        out.push_str("    ]\n  }\n");
+    } else {
+        out.push_str("  \"violation\": null\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Convert a BFS `Counterexample` into a canonical JSONL trace file that can be persisted
+/// in `--counterexamples-dir` and replayed in <1ms via `validate_jsonl_trace` (CEGIS bank).
+pub fn counterexample_to_jsonl(cex: &Counterexample, ir: &IrModule) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "// CEGIS counterexample for module `{}` v{} violating [{}] — {}",
+        ir.name, ir.version, cex.invariant_id, cex.business_description
+    ));
+    for step in &cex.trace {
+        let ev = step.event.as_str();
+        if ev == "Init" {
+            continue;
+        }
+        if let Some(rest) = ev.strip_prefix("call ")
+            && let Some((fname, raw_args)) = rest.split_once('(')
+            && let Some(args_inner) = raw_args.strip_suffix(')')
+            && let Some(flow) = ir.flows.iter().find(|f| f.name == fname)
+        {
+            let vals: Vec<&str> = if args_inner.trim().is_empty() {
+                Vec::new()
+            } else {
+                args_inner.split(", ").collect()
+            };
+            let mut kv = Vec::new();
+            for (p, v) in flow.params.iter().zip(vals.iter()) {
+                let jval = format_bfs_val_as_json(v);
+                kv.push(format!("\"{}\":{}", json_esc(&p.name), jval));
+            }
+            lines.push(format!(
+                "{{\"kind\":\"start\",\"flow\":\"{}\",\"args\":{{{}}}}}",
+                json_esc(fname),
+                kv.join(",")
+            ));
+            continue;
+        }
+        if let Some(rest) = ev.strip_prefix('@')
+            && let Some((left, right)) = rest.split_once(" -> ")
+            && let Some((_, eff_name)) = left.split_once(' ')
+        {
+            if let Some(val_inner) = right.strip_prefix("Ok(").and_then(|s| s.strip_suffix(')')) {
+                if val_inner == "()" {
+                    lines.push(format!(
+                        "{{\"kind\":\"effect_ok\",\"effect\":\"{}\"}}",
+                        json_esc(eff_name)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "{{\"kind\":\"effect_ok\",\"effect\":\"{}\",\"value\":{}}}",
+                        json_esc(eff_name),
+                        format_bfs_val_as_json(val_inner)
+                    ));
+                }
+            } else if right == "Rejected" {
+                lines.push(format!(
+                    "{{\"kind\":\"effect_rejected\",\"effect\":\"{}\"}}",
+                    json_esc(eff_name)
+                ));
+            } else if right == "Ambiguous(applied=false)" {
+                lines.push(format!(
+                    "{{\"kind\":\"effect_ambiguous\",\"effect\":\"{}\",\"applied\":false}}",
+                    json_esc(eff_name)
+                ));
+            } else if right == "Ambiguous(applied=true)" {
+                lines.push(format!(
+                    "{{\"kind\":\"effect_ambiguous\",\"effect\":\"{}\",\"applied\":true}}",
+                    json_esc(eff_name)
+                ));
+            } else if right == "Cancel(applied=true)" {
+                lines.push(format!(
+                    "{{\"kind\":\"effect_cancel\",\"effect\":\"{}\",\"applied\":true}}",
+                    json_esc(eff_name)
+                ));
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn format_bfs_val_as_json(raw: &str) -> String {
+    let t = raw.trim();
+    if t == "true"
+        || t == "false"
+        || t.parse::<u64>().is_ok()
+        || (t.starts_with('"') && t.ends_with('"'))
+    {
+        t.to_string()
+    } else {
+        format!("\"{}\"", json_esc(t))
+    }
+}
+
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Diagnostic> {

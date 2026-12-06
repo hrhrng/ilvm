@@ -766,7 +766,7 @@ fn json_to_typed_value(j: &JsonVal, ty: &TypeExpr, ir: &IrModule) -> Result<Valu
 // --- Zero-dependency deterministic JSON parser ---
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     U64(u64),
@@ -775,7 +775,7 @@ enum JsonVal {
     Object(BTreeMap<String, JsonVal>),
 }
 
-fn parse_json(src: &str) -> Result<JsonVal, String> {
+pub(crate) fn parse_json(src: &str) -> Result<JsonVal, String> {
     let mut p = JsonParser {
         chars: src.chars().collect(),
         pos: 0,

@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 ilvm-core = { path = "../ilvm-core" }
+ilvm-scan = { path = "../ilvm-scan" }
 
 [lints]
 workspace = true

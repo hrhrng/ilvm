@@ -12,8 +12,10 @@ pub mod ir;
 pub mod ledger;
 pub mod lexer;
 pub mod lower;
+pub mod mutate;
 pub mod parser;
 pub mod trace_check;
+pub mod trace_mine;
 pub mod traces;
 pub mod upgrade;
 pub mod validate;
@@ -23,10 +25,12 @@ use crate::checker::{CheckConfig, CheckReport, check_module};
 use crate::emit::{Target, emit_target};
 use crate::ir::IrModule;
 use crate::lower::lower_module;
+use crate::mutate::{MutationReport, mutate_module};
 use crate::parser::parse_module;
 use crate::trace_check::{
     TraceCheckReport, TraceCoverageReport, compute_trace_coverage, validate_jsonl_trace,
 };
+use crate::trace_mine::{TraceMineReport, mine_jsonl_traces};
 use crate::traces::{TraceSuite, format_trace_suite_json, generate_trace_suite};
 use crate::upgrade::{UpgradeReport, verify_upgrade};
 use crate::validate::validate_module;
@@ -96,4 +100,75 @@ pub fn trace_coverage_from_source(
     let ir = compile_source(spec_src)?;
     let report = compute_trace_coverage(&ir, traces, cfg).map_err(|d| vec![d])?;
     Ok((ir, report))
+}
+
+/// L5 dynamic trace mining: cluster 1..N runtime JSONL logs (any language) into an observed
+/// Mermaid graph, candidate monotonic invariants, optional spec diff, and `.ilvm` starter skeleton.
+pub fn trace_mine_from_traces(
+    traces: &[(&str, &str)],
+    spec_src: Option<&str>,
+) -> Result<TraceMineReport, Vec<Diagnostic>> {
+    let spec_ir = match spec_src {
+        Some(s) => Some(compile_source(s)?),
+        None => None,
+    };
+    mine_jsonl_traces(traces, spec_ir.as_ref()).map_err(|d| vec![d])
+}
+
+/// Anti-vacuity spec mutation testing: mutate `FlowIR` checkpoints, `requires`, and `Ambiguous` arms
+/// to verify declared invariants actually catch injected faults.
+pub fn mutate_source(
+    src: &str,
+    cfg: &CheckConfig,
+) -> Result<(IrModule, MutationReport), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let report = mutate_module(&ir, cfg).map_err(|d| vec![d])?;
+    Ok((ir, report))
+}
+
+/// Compact (< 400-token) `.ilvm` syntax & 6-primitive reference card for AI coding agents (`ilvm grammar`).
+pub fn compact_grammar_card() -> &'static str {
+    r#"# ILVM Compact Grammar Card (v0.2 — 6 Irreducible Core Primitives)
+
+module <name> version <u64>
+
+type <EnumName> = enum { VariantA, VariantB }
+
+state <StateName> {
+  <field>: <Type> = <init_expr>,
+  monotonic <fence>: u64 = 1,          // CALM: statically & BFS non-decreasing
+  <set_field>: set<EnumName> = {VariantA},
+}
+
+effects {
+  readonly  <read_op>(arg: Type) -> RetType;
+  mutating  <write_op>(arg: Type) -> RetType
+    apply { <state_field>.insert(arg); }; // remote side-effect model for BFS
+}
+
+invariant <INV_ID> "<plain-language business rule>" {
+  <bool_expr>   // supports: == != < <= > >= && || ! => .len() .contains(x)
+}
+
+flow <flow_name>(param: Type) requires <bool_expr> {
+  let local_var = <expr>;
+  <state_field> = <expr>;
+  @<checkpoint_label>
+  let res = perform <effect_name>(args...) on {
+    Rejected  => { <stmts>; return Err("reason"); }
+    Ambiguous => { <stmts>; return Err("reconcile"); } // REQUIRED on mutating!
+  };
+}
+
+// Rolling-upgrade lens in v2:
+migrate v1 -> v2 {
+  checkpoint @old_label => @new_label;
+}
+
+// Rules:
+// 1. Every `mutating` perform MUST handle `Ambiguous` (or `_`) — Fail-Closed.
+// 2. `monotonic` fields can never decrease.
+// 3. BFS forks Ok, Rejected, Ambiguous(applied=false|true), Cancel(applied=true) at every @label.
+// 4. Higher-level patterns: parallel=quorum(N/N), race=quorum(1/N), query=readonly fn, heartbeat=monotonic progress.
+"#
 }

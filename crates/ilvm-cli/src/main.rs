@@ -3,15 +3,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ilvm_core::checker::CheckConfig;
+use ilvm_core::checker::{
+    CheckConfig, counterexample_to_jsonl, format_check_report_json,
+};
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::{Target, emit_target};
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
+use ilvm_core::mutate::MutantStatus;
 use ilvm_core::{
-    check_source, compile_source, diff_sources, trace_coverage_from_source, traces_from_source,
+    check_source, compact_grammar_card, compile_source, diff_sources, mutate_source,
+    trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
     validate_trace_from_source,
 };
+use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
+use ilvm_scan::{detect_language, scan_sources};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -28,8 +34,11 @@ fn main() -> ExitCode {
         "traces" => cmd_traces(&args[1..]),
         "trace-check" => cmd_trace_check(&args[1..]),
         "trace-coverage" => cmd_trace_coverage(&args[1..]),
+        "trace-mine" => cmd_trace_mine(&args[1..]),
         "ledger-check" => cmd_ledger_check(&args[1..]),
         "fsm-scan" => cmd_fsm_scan(&args[1..]),
+        "mutate" => cmd_mutate(&args[1..]),
+        "grammar" => cmd_grammar(),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'\n");
@@ -41,20 +50,23 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "ILVM — Intent-Level Virtual Machine (v0.1.0)\n\
+        "ILVM — Intent-Level Virtual Machine (v0.2.0)\n\
          \n\
-         ZERO-INTRUSION FVDD SMALL TOOLS (run on any repo today):\n\
+         ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
-           ilvm fsm-scan       <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N] [--format text|json]\n\
+           ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
            ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
+           ilvm trace-mine     <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]\n\
          \n\
-         MODEL CHECKING, UPGRADE LENSES & PROGRESSIVE CODEGEN:\n\
-           ilvm check          <file.ilvm> [--max-states N]\n\
+         MODEL CHECKING, ANTI-VACUITY, UPGRADE LENSES & PROGRESSIVE CODEGEN:\n\
+           ilvm check          <file.ilvm> [--max-states N] [--format text|json] [--counterexamples-dir <dir>]\n\
+           ilvm mutate         <file.ilvm> [--min-score N]\n\
            ilvm diff           <v1.ilvm> <v2.ilvm>\n\
            ilvm inspect        <file.ilvm>\n\
            ilvm graph          <file.ilvm> [--out <file.mmd>]\n\
            ilvm traces         <file.ilvm> [--out <file.json>]\n\
+           ilvm grammar\n\
            ilvm build          <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
     );
 }
@@ -68,26 +80,90 @@ fn read_src(path: &str) -> Result<String, ExitCode> {
 
 fn cmd_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: ilvm check <file.ilvm> [--max-states N]");
+        eprintln!(
+            "usage: ilvm check <file.ilvm> [--max-states N] [--format text|json] [--counterexamples-dir <dir>]"
+        );
         return ExitCode::FAILURE;
     };
     let mut cfg = CheckConfig::default();
+    let mut json_output = false;
+    let mut cex_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--max-states"
-            && let Some(val) = args.get(i + 1)
-            && let Ok(n) = val.parse::<usize>()
-        {
-            cfg.max_states = n;
-            i += 2;
-            continue;
+        match args[i].as_str() {
+            "--max-states" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    cfg.max_states = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--format" => {
+                if let Some(fmt) = args.get(i + 1) {
+                    match fmt.as_str() {
+                        "json" => json_output = true,
+                        "text" => json_output = false,
+                        other => {
+                            eprintln!("error: unknown --format '{other}' (expected text or json)");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires 'text' or 'json'");
+                return ExitCode::FAILURE;
+            }
+            "--counterexamples-dir" => {
+                if let Some(p) = args.get(i + 1) {
+                    cex_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --counterexamples-dir requires a directory path");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
         }
-        i += 1;
     }
 
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
+
+    // CEGIS fast-path: replay any saved historical counterexamples in <1ms before full BFS
+    if let Some(dir) = &cex_dir
+        && dir.is_dir()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        let mut bank: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .collect();
+        bank.sort();
+        for cex_file in bank {
+            if let Ok(jsonl) = fs::read_to_string(&cex_file)
+                && let Ok((_, rep)) = validate_trace_from_source(&src, &jsonl)
+                && let Some(fail) = rep.failure
+                && (fail.code == "E_TRACE_INVARIANT" || fail.code == "E_TRACE_MONOTONIC")
+            {
+                eprintln!(
+                    "FAIL (CEGIS historical regression replayed from `{}`): {}",
+                    cex_file.display(),
+                    fail
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     match check_source(&src, &cfg) {
         Err(diags) => {
             for d in diags {
@@ -96,6 +172,24 @@ fn cmd_check(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
         Ok((ir, report)) => {
+            if let Some(cex) = &report.violation
+                && let Some(dir) = &cex_dir
+            {
+                let _ = fs::create_dir_all(dir);
+                let filename = format!("{}_{}.jsonl", ir.name, cex.invariant_id);
+                let out_path = dir.join(filename);
+                let _ = fs::write(&out_path, counterexample_to_jsonl(cex, &ir));
+            }
+
+            if json_output {
+                print!("{}", format_check_report_json(&ir, &report));
+                return if report.is_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+
             if let Some(cex) = report.violation {
                 eprintln!(
                     "FAIL [{}] — {}",
@@ -117,6 +211,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     .iter()
                     .map(|s| s.as_str())
                     .collect();
+                let dead = report.unreachable_checkpoints(&ir);
                 println!(
                     "OK module `{}` v{}: {} states, {} edges, {} invariants verified.",
                     ir.name,
@@ -128,8 +223,17 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 if !cps.is_empty() {
                     println!("   reachable checkpoints: @{}", cps.join(", @"));
                 }
+                if !dead.is_empty() {
+                    println!(
+                        "   warning (anti-vacuity): unreachable checkpoint(s): @{}",
+                        dead.join(", @")
+                    );
+                }
                 if report.truncated {
-                    println!("   warning: state space truncated at max_states={}", cfg.max_states);
+                    println!(
+                        "   warning: state space truncated at max_states={}",
+                        cfg.max_states
+                    );
                 }
                 ExitCode::SUCCESS
             }
@@ -670,21 +774,37 @@ fn cmd_ledger_check(args: &[String]) -> ExitCode {
 }
 
 fn cmd_fsm_scan(args: &[String]) -> ExitCode {
-    let Some(target_dir_str) = args.first() else {
+    let Some(target_path_str) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-scan <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N] [--format text|json]"
+            "usage: ilvm fsm-scan <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
-    let target_dir = PathBuf::from(target_dir_str);
+    let target_path = PathBuf::from(target_path_str);
     let mut core_dir: Option<PathBuf> = None;
     let mut purity_check = false;
+    let mut use_ast = false;
+    let mut scaffold_type: Option<String> = None;
     let mut max_suspects: usize = 25;
     let mut json_output = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--ast" => {
+                use_ast = true;
+                i += 1;
+            }
+            "--scaffold" => {
+                if let Some(name) = args.get(i + 1) {
+                    scaffold_type = Some(name.clone());
+                    use_ast = true;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --scaffold requires a struct/class name");
+                return ExitCode::FAILURE;
+            }
             "--core" => {
                 if let Some(p) = args.get(i + 1) {
                     core_dir = Some(PathBuf::from(p));
@@ -732,15 +852,165 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         }
     }
 
-    // If `--purity-check` is passed without `--core`, treat `<dir>` itself as the pure core.
-    if purity_check && core_dir.is_none() {
-        core_dir = Some(target_dir.clone());
+    // Automatically activate real AST+CFG mode when pointing directly at a TS/JS file
+    if target_path.is_file()
+        && let Some(ext) = target_path.extension().and_then(|e| e.to_str())
+        && matches!(ext, "ts" | "tsx" | "mts" | "js" | "mjs")
+    {
+        use_ast = true;
     }
 
-    let Ok(target_canon) = fs::canonicalize(&target_dir) else {
-        eprintln!("error: directory '{}' does not exist", target_dir.display());
+    let Ok(target_canon) = fs::canonicalize(&target_path) else {
+        eprintln!("error: path '{}' does not exist", target_path.display());
         return ExitCode::FAILURE;
     };
+
+    // Real AST + intra-procedural CFG mode (Rust `syn` + TypeScript `oxc_parser`)
+    if use_ast {
+        let core_canon = match &core_dir {
+            Some(p) => match fs::canonicalize(p) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("error: --core '{}' not accessible: {e}", p.display());
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+
+        let mut source_files: Vec<PathBuf> = Vec::new();
+        if target_canon.is_file() {
+            source_files.push(target_canon.clone());
+        } else {
+            collect_rust_and_ts_prod_files(&target_canon, &mut source_files);
+            source_files.sort();
+        }
+
+        let mut loaded: Vec<(String, String, bool)> = Vec::new();
+        for path in &source_files {
+            let Ok(content) = fs::read_to_string(path) else {
+                continue;
+            };
+            let rel = if target_canon.is_file() {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string())
+            } else {
+                path.strip_prefix(&target_canon)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            };
+            let is_core = core_canon
+                .as_ref()
+                .is_some_and(|cc| path.starts_with(cc));
+            loaded.push((rel, content, is_core));
+        }
+
+        let ast_input = loaded
+            .iter()
+            .filter(|(_, _, is_core)| !*is_core)
+            .map(|(p, s, _)| (p.as_str(), s.as_str()));
+        let ast_report = scan_sources(ast_input);
+
+        if let Some(target_type) = &scaffold_type {
+            if let Some(matrix) = ast_report
+                .matrices
+                .iter()
+                .find(|m| &m.type_name == target_type)
+            {
+                print!("{}", scaffold_ilvm_from_matrix(matrix));
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "error: type '{target_type}' not found among discovered state matrices ({} matrices discovered)",
+                ast_report.matrices.len()
+            );
+            return ExitCode::FAILURE;
+        }
+
+        // Optionally run pure-core Sans-I/O purity gate on Rust core files too
+        let mut purity_failed = false;
+        if purity_check {
+            let rust_core_input = loaded
+                .iter()
+                .filter(|(p, _, _)| p.ends_with(".rs"))
+                .map(|(p, s, c)| (p.as_str(), s.as_str(), *c || core_canon.is_none()));
+            let purity_rep = scan_rust_files(rust_core_input, true);
+            if !purity_rep.purity_violations.is_empty() {
+                purity_failed = true;
+                if !json_output {
+                    eprintln!(
+                        "FAIL purity-check: {} violation(s) found inside pure core:",
+                        purity_rep.purity_violations.len()
+                    );
+                    for v in &purity_rep.purity_violations {
+                        eprintln!("  {}:{}: forbidden {} (`{}`)", v.file, v.line, v.rule, v.token);
+                    }
+                }
+            }
+        }
+
+        if json_output {
+            print!("{}", ast_report.format_json());
+            return if purity_failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+
+        println!(
+            "fsm-scan --ast `{}`: {} file(s) scanned (Rust={}, TypeScript={})",
+            target_path.display(),
+            ast_report.files_scanned,
+            ast_report.rust_files,
+            ast_report.ts_files
+        );
+        println!(
+            "  AST+CFG findings: {} total ({} HIGH), {} state matrices",
+            ast_report.findings.len(),
+            ast_report.high_count(),
+            ast_report.matrices.len()
+        );
+        for f in ast_report.findings.iter().take(max_suspects) {
+            let meth = f
+                .method_name
+                .as_deref()
+                .map(|m| format!("::{m}"))
+                .unwrap_or_default();
+            println!(
+                "    - [{}][{}] {}:{} `{}{}` — {}",
+                f.severity.as_str(),
+                f.kind.as_str(),
+                f.file,
+                f.line,
+                f.type_name,
+                meth,
+                f.summary
+            );
+        }
+        if ast_report.findings.len() > max_suspects {
+            println!(
+                "    ... ({} more; pass --max-suspects {} to see all)",
+                ast_report.findings.len() - max_suspects,
+                ast_report.findings.len()
+            );
+        }
+        if !ast_report.parse_errors.is_empty() {
+            println!("  parse warnings: {}", ast_report.parse_errors.len());
+        }
+        return if purity_failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    // Fast L1 lexer mode (zero-dep Rust scanner + pure-core gate)
+    if purity_check && core_dir.is_none() {
+        core_dir = Some(target_path.clone());
+    }
     let core_canon = match &core_dir {
         Some(p) => match fs::canonicalize(p) {
             Ok(c) => Some(c),
@@ -753,19 +1023,28 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     };
 
     let mut rust_files: Vec<PathBuf> = Vec::new();
-    collect_rust_prod_files(&target_canon, &mut rust_files);
-    rust_files.sort();
+    if target_canon.is_file() {
+        rust_files.push(target_canon.clone());
+    } else {
+        collect_rust_prod_files(&target_canon, &mut rust_files);
+        rust_files.sort();
+    }
 
     let mut loaded: Vec<(String, String, bool)> = Vec::new();
     for path in &rust_files {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
-        let rel = path
-            .strip_prefix(&target_canon)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = if target_canon.is_file() {
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string())
+        } else {
+            path.strip_prefix(&target_canon)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
         let is_core = core_canon
             .as_ref()
             .is_some_and(|cc| path.starts_with(cc));
@@ -787,7 +1066,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
 
     println!(
         "fsm-scan `{}`: {} Rust prod file(s) scanned ({} in pure core)",
-        target_dir.display(),
+        target_path.display(),
         report.files_scanned,
         report.core_files_scanned
     );
@@ -884,6 +1163,220 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn cmd_trace_mine(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!(
+            "usage: ilvm trace-mine <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]"
+        );
+        return ExitCode::FAILURE;
+    }
+    let mut trace_paths: Vec<String> = Vec::new();
+    let mut spec_path: Option<String> = None;
+    let mut out_graph: Option<String> = None;
+    let mut emit_ilvm: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => {
+                if let Some(p) = args.get(i + 1) {
+                    spec_path = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --spec requires a `.ilvm` path");
+                return ExitCode::FAILURE;
+            }
+            "--out-graph" => {
+                if let Some(p) = args.get(i + 1) {
+                    out_graph = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --out-graph requires an output path");
+                return ExitCode::FAILURE;
+            }
+            "--emit-ilvm" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_ilvm = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-ilvm requires an output path");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                trace_paths.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if trace_paths.is_empty() {
+        eprintln!("error: provide at least one JSONL trace file");
+        return ExitCode::FAILURE;
+    }
+
+    let mut loaded = Vec::new();
+    for p in &trace_paths {
+        let Ok(c) = read_src(p) else {
+            return ExitCode::FAILURE;
+        };
+        loaded.push((p.clone(), c));
+    }
+    let spec_src = match &spec_path {
+        Some(p) => match read_src(p) {
+            Ok(s) => Some(s),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match trace_mine_from_traces(&refs, spec_src.as_deref()) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok(rep) => {
+            println!(
+                "trace-mine: {} trace(s), {} events, {} unique transition edge(s)",
+                rep.total_traces,
+                rep.total_events,
+                rep.edges.len()
+            );
+            if !rep.observed_flows.is_empty() {
+                let fls: Vec<&str> = rep.observed_flows.iter().map(String::as_str).collect();
+                println!("  flows: {}", fls.join(", "));
+            }
+            if !rep.observed_effects.is_empty() {
+                let effs: Vec<&str> = rep.observed_effects.iter().map(String::as_str).collect();
+                println!("  effects: {}", effs.join(", "));
+            }
+            if !rep.monotonic_candidates.is_empty() {
+                let monos: Vec<&str> = rep.monotonic_candidates.iter().map(String::as_str).collect();
+                println!("  candidate monotonic fields: {}", monos.join(", "));
+            }
+            if !rep.undocumented_divergences.is_empty() {
+                println!(
+                    "  spec divergences ({}):",
+                    rep.undocumented_divergences.len()
+                );
+                for (lbl, d) in &rep.undocumented_divergences {
+                    println!("    - [{lbl}] {d}");
+                }
+            }
+            if let Some(dest) = out_graph {
+                if let Err(e) = fs::write(&dest, &rep.mermaid_graph) {
+                    eprintln!("error: failed to write '{dest}': {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!("  wrote observed Mermaid graph to {dest}");
+            }
+            if let Some(dest) = emit_ilvm {
+                if let Err(e) = fs::write(&dest, &rep.scaffold_ilvm) {
+                    eprintln!("error: failed to write '{dest}': {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!("  wrote starter `.ilvm` spec to {dest}");
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_mutate(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: ilvm mutate <file.ilvm> [--min-score N]");
+        return ExitCode::FAILURE;
+    };
+    let mut min_score: usize = 0;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--min-score"
+            && let Some(v) = args.get(i + 1)
+            && let Ok(n) = v.parse::<usize>()
+        {
+            min_score = n;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    match mutate_source(&src, &CheckConfig::default()) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok((_, rep)) => {
+            let score = rep.mutation_score_pct();
+            println!(
+                "mutate `{}`: {}/{} mutants killed ({score}%)",
+                rep.module_name, rep.killed, rep.total_mutants
+            );
+            for r in &rep.results {
+                match &r.status {
+                    MutantStatus::Killed { invariant_id, .. } => {
+                        println!("  [KILLED by {invariant_id}] {} — {}", r.id, r.description);
+                    }
+                    MutantStatus::Survived => {
+                        println!("  [SURVIVED] {} — {}", r.id, r.description);
+                    }
+                }
+            }
+            if score < min_score {
+                eprintln!("FAIL: mutation score {score}% is below --min-score {min_score}%");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_grammar() -> ExitCode {
+    print!("{}", compact_grammar_card());
+    ExitCode::SUCCESS
+}
+
+fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    children.sort();
+    for path in children {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if matches!(
+                name,
+                "target" | ".git" | "tests" | "__tests__" | "benches" | "examples" | "node_modules" | "dist" | "build"
+            ) {
+                continue;
+            }
+            collect_rust_and_ts_prod_files(&path, out);
+        } else if !name.ends_with(".test.ts")
+            && !name.ends_with(".spec.ts")
+            && !name.ends_with(".d.ts")
+            && detect_language(name).is_some()
+        {
+            out.push(path);
+        }
+    }
 }
 
 fn collect_rust_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {

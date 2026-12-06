@@ -6,20 +6,23 @@
 
 Every subcommand runs standalone from a single zero-dependency Rust binary:
 
-### Stage 1 — Zero-Intrusion FVDD Small Tools (Use on Existing Repos Today)
+### Stage 1 — Zero-Intrusion FVDD Small Tools (Use on Existing Rust/TS Repos Today)
 
 | Tool | What It Solves Immediately | Code Intrusion |
 | :--- | :--- | :--- |
+| **`ilvm fsm-scan --ast`** | **Real AST + Intra-Procedural CFG radar** (`syn` for Rust, `oxc_parser` for TypeScript): catches implicit multi-`bool`/`Option`/`Map`/`timer` state machines, **asymmetric init/teardown leaks**, **`?`/`throw` early-return state tears**, **async `.await` cancel-safety hazards**, enforces `--purity-check`, and auto-generates starter `.ilvm` via `--scaffold` | **Zero** |
 | **`ilvm ledger-check`** | Audits Markdown invariant ledgers (`formal/invariants.md`, `spec/invariants.md`) for duplicate IDs, required prefixes, missing anti-vacuity counterexamples, and **broken file links** | **Zero** |
-| **`ilvm fsm-scan`** | Comment/raw-string-safe Rust scanner: inventories explicit `*State/*Phase/*Status` enums, surfaces **implicit multi-flag `bool` state-machine suspects** outside your pure core, and enforces the **Sans-I/O purity gate** (`--purity-check`) | **Zero** |
 | **`ilvm trace-check`** | Replays real runtime JSONL logs (`start`, `effect_ok`, `effect_rejected`, `effect_ambiguous`, `effect_cancel`) against `.ilvm` specs to catch skipped fences, state drift, and monotonic regressions | **Zero (log-only)** |
 | **`ilvm trace-coverage`** | Defeats "happy-path-only" trace validation vacuity by measuring checkpoint & `(checkpoint, outcome)` fault-branch coverage against the BFS universe and gating `--min-checkpoint-pct` / `--min-outcome-pct` | **Zero (log-only)** |
+| **`ilvm trace-mine`** | Dynamic L5 trace miner: clusters runtime JSONL logs (any language) into an observed Mermaid flow graph, infers candidate `monotonic` fields, flags undocumented spec divergences, and drafts a starter `.ilvm` spec | **Zero (log-only)** |
 
-### Stage 2 — Spec Verification, Upgrade Lenses & Progressive Codegen
+### Stage 2 — Spec Verification, Anti-Vacuity, Upgrade Lenses & Progressive Codegen
 
 | Tool | Role in FVDD |
 | :--- | :--- |
-| **`ilvm check`** | Multi-shot BFS fault explorer (`Ok`, `Rejected`, `Ambiguous(applied=true/false)`, `Cancel`) with shortest counterexample |
+| **`ilvm check`** | Multi-shot BFS fault explorer (`Ok`, `Rejected`, `Ambiguous(applied=true/false)`, `Cancel`) with shortest counterexample, dead-checkpoint warnings, `--format json` Fix-It hints, and `--counterexamples-dir` CEGIS `<1ms` regression replay bank |
+| **`ilvm mutate`** | Anti-vacuity spec mutation testing directly on `FlowIR` (drops `requires`, skips mutating `@checkpoints`, treats `Ambiguous` as `Ok`) to prove declared invariants actually have teeth |
+| **`ilvm grammar`** | Prints a compact (< 400-token) `.ilvm` syntax & 6-primitive reference card for LLM coding agents |
 | **`ilvm diff`** | Rolling-upgrade lens verifier (`v1 → v2` checkpoint compatibility & invariant preservation over all reachable `v1` states) |
 | **`ilvm graph`** | Emits Mermaid flow diagrams with red counterexample highlighting for business & engineering review |
 | **`ilvm traces`** | Emits language-agnostic JSON differential replay suites to test multiple backends/languages identically |
@@ -92,10 +95,11 @@ cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,q
 
 ## Workspace Structure (Dogfooding FVDD)
 
-- `spec/invariants.md` — ILVM's own compiler & verifier invariants (`INV-ILVM-1..12`)
-- `docs/roadmap.md` — Phased roadmap from zero-intrusion FVDD small tools (v0.1) to native distributed/liveness model checking & host-language frontends (v1.0)
-- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, BFS verifier, ledger checker, FSM scanner & trace coverage engine (`unsafe_code = "forbid"`)
-- `crates/ilvm-cli/` — Thin CLI shell (`ledger-check`, `fsm-scan`, `trace-check`, `trace-coverage`, `check`, `diff`, `inspect`, `graph`, `traces`, `build`)
+- `spec/invariants.md` — ILVM's own compiler & verifier invariants (`INV-ILVM-1..16`)
+- `docs/roadmap.md` — Phased roadmap from zero-intrusion FVDD small tools (v0.1) → AST/CFG radar & trace mining (v0.2) → native distributed/liveness model checking & unbounded backends (v1.0)
+- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, BFS verifier, spec mutator, ledger checker, L1 scanner, trace validator/coverage & L5 trace miner (`unsafe_code = "forbid"`)
+- `crates/ilvm-scan/` — Real AST + intra-procedural CFG implicit state-machine radar for Rust (`syn`) and TypeScript (`oxc_parser`), with `.ilvm` scaffolding (`unsafe_code = "forbid"`)
+- `crates/ilvm-cli/` — Thin CLI shell (`fsm-scan`, `ledger-check`, `trace-check`, `trace-coverage`, `trace-mine`, `check`, `mutate`, `grammar`, `diff`, `inspect`, `graph`, `traces`, `build`)
 - `examples/` — Canonical safe, anti-vacuity buggy, v2 rolling-upgrade `.ilvm` flows, and runtime JSONL traces
 
 ## License
