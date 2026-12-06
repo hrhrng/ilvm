@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::{Target, emit_target};
-use ilvm_core::fsm_scan::scan_rust_files;
+use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::{
     check_source, compile_source, diff_sources, trace_coverage_from_source, traces_from_source,
@@ -45,7 +45,7 @@ fn print_usage() {
          \n\
          ZERO-INTRUSION FVDD SMALL TOOLS (run on any repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
-           ilvm fsm-scan       <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N]\n\
+           ilvm fsm-scan       <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
            ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
          \n\
@@ -672,7 +672,7 @@ fn cmd_ledger_check(args: &[String]) -> ExitCode {
 fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let Some(target_dir_str) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-scan <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N]"
+            "usage: ilvm fsm-scan <dir> [--core <pure_dir>] [--purity-check] [--max-suspects N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
@@ -680,6 +680,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut core_dir: Option<PathBuf> = None;
     let mut purity_check = false;
     let mut max_suspects: usize = 25;
+    let mut json_output = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -706,6 +707,22 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                     continue;
                 }
                 eprintln!("error: --max-suspects requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--format" => {
+                if let Some(fmt) = args.get(i + 1) {
+                    match fmt.as_str() {
+                        "json" => json_output = true,
+                        "text" => json_output = false,
+                        other => {
+                            eprintln!("error: unknown --format '{other}' (expected text or json)");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires 'text' or 'json'");
                 return ExitCode::FAILURE;
             }
             other => {
@@ -760,6 +777,14 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         .map(|(p, s, c)| (p.as_str(), s.as_str(), *c));
     let report = scan_rust_files(scan_input, purity_check);
 
+    if json_output {
+        print!("{}", format_fsm_scan_json(&report));
+        if purity_check && !report.purity_violations.is_empty() {
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
     println!(
         "fsm-scan `{}`: {} Rust prod file(s) scanned ({} in pure core)",
         target_dir.display(),
@@ -789,16 +814,44 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         .filter(|s| !s.in_core)
         .collect();
     println!(
-        "  implicit multi-flag struct suspects outside pure core: {}",
-        shell_suspects.len()
+        "  implicit state-machine suspects outside pure core: {} ({} HIGH confirmed-mutated)",
+        shell_suspects.len(),
+        report.shell_high_suspect_count()
     );
     for s in shell_suspects.iter().take(max_suspects) {
+        let clippy_tag = if s.suppressed_clippy_bools {
+            " [allow(struct_excessive_bools)]"
+        } else {
+            ""
+        };
+        let field_details: Vec<String> = s
+            .fields
+            .iter()
+            .map(|f| {
+                if f.write_lines.is_empty() {
+                    format!("{}: {}", f.name, f.ty)
+                } else {
+                    let preview: Vec<String> = f
+                        .write_lines
+                        .iter()
+                        .take(3)
+                        .map(|l| format!("L{l}"))
+                        .collect();
+                    let extra = if f.write_lines.len() > 3 { "+…" } else { "" };
+                    format!("{}: {} (writes:{}{})", f.name, f.ty, preview.join(","), extra)
+                }
+            })
+            .collect();
         println!(
-            "    - {}:{} struct `{}` [{}]",
+            "    - [{}] {}:{} struct `{}` (~{} states, {} mutated){} -> [{}]",
+            s.severity.as_str(),
             s.file,
             s.line,
             s.struct_name,
-            s.flag_fields.join(", ")
+            s.combo_states,
+            s.mutated_flag_count,
+            clippy_tag,
+            field_details.join("; ")
         );
     }
     if shell_suspects.len() > max_suspects {

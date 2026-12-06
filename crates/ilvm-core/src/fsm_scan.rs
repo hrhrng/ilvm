@@ -19,15 +19,71 @@ pub struct ExplicitFsmEnum {
     pub in_core: bool,
 }
 
-/// A production struct that carries multiple boolean/lifecycle flags outside the pure core
-/// (the classic "implicit state machine disguised as booleans" smell).
+/// Risk tier for an implicit state-machine suspect discovered outside the pure core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SuspectSeverity {
+    /// Confirmed runtime-mutated combination (>= 2 dynamically mutated bool/AtomicBool/Option fields).
+    High,
+    /// Multi-flag struct without confirmed in-file mutation (e.g., cross-file or suppressed clippy bools).
+    Medium,
+}
+
+impl SuspectSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+        }
+    }
+}
+
+/// One flag or optional-handle field participating in an implicit state machine.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StateFlagField {
+    pub name: String,
+    pub ty: String,
+    pub kind: String, // "bool" | "atomic_bool" | "option"
+    pub write_lines: Vec<usize>,
+}
+
+impl StateFlagField {
+    pub fn is_mutated(&self) -> bool {
+        !self.write_lines.is_empty()
+    }
+}
+
+/// A production struct that carries multiple boolean/Option lifecycle flags outside the pure core
+/// (the classic "implicit state machine disguised as booleans/Options" smell).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplicitFsmSuspect {
     pub file: String,
     pub line: usize,
     pub struct_name: String,
+    pub severity: SuspectSeverity,
+    pub suppressed_clippy_bools: bool,
+    pub mutated_flag_count: usize,
+    pub combo_states: u64,
+    pub fields: Vec<StateFlagField>,
     pub flag_fields: Vec<String>,
     pub in_core: bool,
+}
+
+impl Ord for ImplicitFsmSuspect {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.severity
+            .cmp(&other.severity)
+            .then_with(|| other.mutated_flag_count.cmp(&self.mutated_flag_count))
+            .then_with(|| other.combo_states.cmp(&self.combo_states))
+            .then_with(|| self.file.cmp(&other.file))
+            .then_with(|| self.line.cmp(&other.line))
+            .then_with(|| self.struct_name.cmp(&other.struct_name))
+    }
+}
+
+impl PartialOrd for ImplicitFsmSuspect {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Aggregated scan report across a set of Rust source files (pure / zero-I/O).
@@ -53,6 +109,118 @@ impl FsmScanReport {
     pub fn shell_suspect_count(&self) -> usize {
         self.implicit_suspects.iter().filter(|s| !s.in_core).count()
     }
+
+    pub fn shell_high_suspect_count(&self) -> usize {
+        self.implicit_suspects
+            .iter()
+            .filter(|s| !s.in_core && s.severity == SuspectSeverity::High)
+            .count()
+    }
+}
+
+/// Render a deterministic, zero-dependency JSON report of `FsmScanReport` for CI / AI pipelines.
+pub fn format_fsm_scan_json(report: &FsmScanReport) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!("  \"files_scanned\": {},\n", report.files_scanned));
+    out.push_str(&format!(
+        "  \"core_files_scanned\": {},\n",
+        report.core_files_scanned
+    ));
+    out.push_str(&format!(
+        "  \"explicit_enum_count\": {},\n",
+        report.explicit_enums.len()
+    ));
+    out.push_str(&format!(
+        "  \"core_enum_count\": {},\n",
+        report.core_enum_count()
+    ));
+    out.push_str(&format!(
+        "  \"shell_enum_count\": {},\n",
+        report.shell_enum_count()
+    ));
+    out.push_str(&format!(
+        "  \"purity_violation_count\": {},\n",
+        report.purity_violations.len()
+    ));
+
+    out.push_str("  \"implicit_suspects\": [\n");
+    let shell_suspects: Vec<&ImplicitFsmSuspect> = report
+        .implicit_suspects
+        .iter()
+        .filter(|s| !s.in_core)
+        .collect();
+    for (idx, s) in shell_suspects.iter().enumerate() {
+        out.push_str("    {\n");
+        out.push_str(&format!("      \"severity\": \"{}\",\n", s.severity.as_str()));
+        out.push_str(&format!("      \"file\": \"{}\",\n", json_escape(&s.file)));
+        out.push_str(&format!("      \"line\": {},\n", s.line));
+        out.push_str(&format!(
+            "      \"struct_name\": \"{}\",\n",
+            json_escape(&s.struct_name)
+        ));
+        out.push_str(&format!(
+            "      \"suppressed_clippy_bools\": {},\n",
+            s.suppressed_clippy_bools
+        ));
+        out.push_str(&format!(
+            "      \"mutated_flag_count\": {},\n",
+            s.mutated_flag_count
+        ));
+        out.push_str(&format!("      \"combo_states\": {},\n", s.combo_states));
+        out.push_str("      \"fields\": [\n");
+        for (fi, f) in s.fields.iter().enumerate() {
+            let lines_str: Vec<String> = f.write_lines.iter().map(ToString::to_string).collect();
+            out.push_str(&format!(
+                "        {{\"name\": \"{}\", \"type\": \"{}\", \"kind\": \"{}\", \"write_lines\": [{}]}}{}\n",
+                json_escape(&f.name),
+                json_escape(&f.ty),
+                f.kind,
+                lines_str.join(", "),
+                if fi + 1 < s.fields.len() { "," } else { "" }
+            ));
+        }
+        out.push_str("      ]\n");
+        out.push_str(&format!(
+            "    }}{}\n",
+            if idx + 1 < shell_suspects.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ],\n");
+
+    out.push_str("  \"purity_violations\": [\n");
+    for (idx, v) in report.purity_violations.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{\"file\": \"{}\", \"line\": {}, \"rule\": \"{}\", \"token\": \"{}\"}}{}\n",
+            json_escape(&v.file),
+            v.line,
+            json_escape(&v.rule),
+            json_escape(&v.token),
+            if idx + 1 < report.purity_violations.len() {
+                ","
+            } else {
+                ""
+            }
+        ));
+    }
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Scan a collection of `(relative_path, source_text, is_in_core)` Rust files.
@@ -529,15 +697,74 @@ fn discover_implicit_flag_structs(
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
         if let Some(struct_name) = parse_decl_name(trimmed, "struct") {
+            let suppressed_clippy_bools = has_clippy_excessive_bools_attr(&lines, i);
             // Skip config/options/args/request/response/summary/report/metrics/spec DTOs
             if !is_dto_or_config_name(&struct_name)
-                && let Some((body_end, flag_fields)) = collect_struct_state_flags(&lines, i)
+                && let Some((body_end, raw_fields)) = collect_candidate_state_fields(&lines, i)
             {
-                if flag_fields.len() >= 2 {
+                let mut analyzed: Vec<StateFlagField> = Vec::new();
+                for cand in raw_fields {
+                    let write_lines =
+                        find_field_write_sites(&lines, &cand.name, cand.kind, i, body_end);
+                    analyzed.push(StateFlagField {
+                        name: cand.name,
+                        ty: cand.ty,
+                        kind: cand.kind.to_string(),
+                        write_lines,
+                    });
+                }
+
+                // Keep all mutated fields (bool / atomic_bool / option) plus lifecycle-hinted bools.
+                // Unmutated Option<...> fields are dropped so static optional attributes never add noise.
+                let relevant: Vec<StateFlagField> = analyzed
+                    .into_iter()
+                    .filter(|f| {
+                        if f.kind == "option" {
+                            f.is_mutated()
+                        } else {
+                            f.is_mutated() || is_lifecycle_bool_name(&f.name)
+                        }
+                    })
+                    .collect();
+
+                let mutated_count = relevant.iter().filter(|f| f.is_mutated()).count();
+                let unmutated_bool_count = relevant
+                    .iter()
+                    .filter(|f| !f.is_mutated() && f.kind != "option")
+                    .count();
+
+                let severity = if mutated_count >= 2
+                    || (suppressed_clippy_bools && mutated_count >= 1 && relevant.len() >= 2)
+                {
+                    Some(SuspectSeverity::High)
+                } else if (suppressed_clippy_bools && relevant.len() >= 2)
+                    || (unmutated_bool_count >= 2 && !is_snapshot_or_meta_name(&struct_name))
+                {
+                    Some(SuspectSeverity::Medium)
+                } else {
+                    None
+                };
+
+                if let Some(sev) = severity {
+                    let effective_bits = if sev == SuspectSeverity::High {
+                        mutated_count.max(relevant.len())
+                    } else {
+                        relevant.len()
+                    };
+                    let combo_states = 1u64 << (effective_bits.min(30) as u32);
+                    let flag_fields = relevant
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, f.ty))
+                        .collect();
                     out.push(ImplicitFsmSuspect {
                         file: path.to_string(),
                         line: i + 1,
                         struct_name,
+                        severity: sev,
+                        suppressed_clippy_bools,
+                        mutated_flag_count: mutated_count,
+                        combo_states,
+                        fields: relevant,
                         flag_fields,
                         in_core,
                     });
@@ -550,6 +777,21 @@ fn discover_implicit_flag_structs(
     }
 
     out
+}
+
+fn has_clippy_excessive_bools_attr(lines: &[&str], struct_line: usize) -> bool {
+    let start = struct_line.saturating_sub(6);
+    for line in &lines[start..struct_line] {
+        if line.contains("struct_excessive_bools") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_snapshot_or_meta_name(name: &str) -> bool {
+    const META_SUFFIXES: &[&str] = &["Meta", "Metadata", "Snapshot", "StatusView", "Info"];
+    META_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
 fn is_dto_or_config_name(name: &str) -> bool {
@@ -583,10 +825,19 @@ fn is_dto_or_config_name(name: &str) -> bool {
     IGNORE_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
-fn collect_struct_state_flags(lines: &[&str], start_idx: usize) -> Option<(usize, Vec<String>)> {
+struct CandidateField {
+    name: String,
+    ty: String,
+    kind: &'static str,
+}
+
+fn collect_candidate_state_fields(
+    lines: &[&str],
+    start_idx: usize,
+) -> Option<(usize, Vec<CandidateField>)> {
     let mut depth = 0i32;
     let mut started = false;
-    let mut flags = Vec::new();
+    let mut fields = Vec::new();
 
     for (offset, line) in lines[start_idx..].iter().enumerate() {
         let line_idx = start_idx + offset;
@@ -606,12 +857,16 @@ fn collect_struct_state_flags(lines: &[&str], start_idx: usize) -> Option<(usize
         if started
             && prev_depth == 1
             && let Some((field_name, field_ty)) = parse_struct_field(line)
-            && is_implicit_state_flag_field(&field_name, &field_ty)
+            && let Some(kind) = classify_state_field_type(&field_name, &field_ty)
         {
-            flags.push(format!("{field_name}: {field_ty}"));
+            fields.push(CandidateField {
+                name: field_name,
+                ty: field_ty,
+                kind,
+            });
         }
         if started && depth <= 0 {
-            return Some((line_idx, flags));
+            return Some((line_idx, fields));
         }
     }
     None
@@ -642,12 +897,7 @@ fn parse_struct_field(line: &str) -> Option<(String, String)> {
     Some((name.to_string(), ty.to_string()))
 }
 
-fn is_implicit_state_flag_field(name: &str, ty: &str) -> bool {
-    let is_bool_like = ty == "bool" || ty == "AtomicBool" || ty.ends_with("::AtomicBool");
-    if !is_bool_like {
-        return false;
-    }
-    // Exclude static POSIX/inode/descriptor properties (not mutable lifecycle state)
+fn classify_state_field_type(name: &str, ty: &str) -> Option<&'static str> {
     const STATIC_ATTR_EXACT: &[&str] = &[
         "is_dir",
         "is_file",
@@ -665,8 +915,28 @@ fn is_implicit_state_flag_field(name: &str, ty: &str) -> bool {
         "is_websocket_upgrade",
     ];
     if STATIC_ATTR_EXACT.contains(&name) {
-        return false;
+        return None;
     }
+    if ty == "bool" {
+        return Some("bool");
+    }
+    if ty == "AtomicBool" || ty.ends_with("::AtomicBool") || ty.contains("AtomicBool>") {
+        return Some("atomic_bool");
+    }
+    if ty.starts_with("Option<") && ty.ends_with('>') {
+        // Ignore trivial scalar/text Option metadata; focus on resource handles, tasks, paths, slots, locks
+        let inner = &ty["Option<".len()..ty.len() - 1];
+        if !matches!(
+            inner,
+            "String" | "u8" | "u16" | "u32" | "u64" | "usize" | "i32" | "i64" | "f64" | "bool"
+        ) {
+            return Some("option");
+        }
+    }
+    None
+}
+
+fn is_lifecycle_bool_name(name: &str) -> bool {
     const STATE_HINTS: &[&str] = &[
         "is_",
         "has_",
@@ -699,8 +969,70 @@ fn is_implicit_state_flag_field(name: &str, ty: &str) -> bool {
         "alive",
         "initialized",
         "mounted",
+        "evicted",
+        "owns_",
     ];
     STATE_HINTS.iter().any(|h| name.contains(h))
+}
+
+/// Find production lines outside the struct definition itself where `.field` is mutated
+/// (`= ...`, `.store(`, `.swap(`, `.compare_exchange`, `.take()`, `.replace(`, `.insert(`, `.get_or_insert`).
+fn find_field_write_sites(
+    lines: &[&str],
+    field: &str,
+    kind: &str,
+    def_start: usize,
+    def_end: usize,
+) -> Vec<usize> {
+    let needle = format!(".{field}");
+    let mut write_lines = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if idx >= def_start && idx <= def_end {
+            continue;
+        }
+        let mut search_from = 0;
+        let mut matched_here = false;
+        while let Some(pos) = line[search_from..].find(&needle) {
+            let abs = search_from + pos;
+            let after_idx = abs + needle.len();
+            let rest = &line[after_idx..];
+            // Ensure exact field identifier boundary (not `.paused_at`)
+            if rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| is_ident_char(*b))
+            {
+                search_from = after_idx;
+                continue;
+            }
+            let rtrim = rest.trim_start();
+            let is_direct_assign = rtrim.starts_with('=')
+                && !rtrim.starts_with("==")
+                && !rtrim.starts_with("=>");
+            let is_atomic_mut = kind == "atomic_bool"
+                && (rtrim.starts_with(".store(")
+                    || rtrim.starts_with(".swap(")
+                    || rtrim.starts_with(".compare_exchange")
+                    || rtrim.starts_with(".fetch_"));
+            let is_option_mut = kind == "option"
+                && (rtrim.starts_with(".take(")
+                    || rtrim.starts_with(".replace(")
+                    || rtrim.starts_with(".insert(")
+                    || rtrim.starts_with(".get_or_insert"));
+
+            if is_direct_assign || is_atomic_mut || is_option_mut {
+                matched_here = true;
+                break;
+            }
+            search_from = after_idx;
+        }
+        if matched_here {
+            write_lines.push(idx + 1);
+        }
+    }
+
+    write_lines
 }
 
 fn group_key_for_path(path: &str) -> String {

@@ -5,7 +5,9 @@ use std::process::Command;
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::Target;
 use ilvm_core::emit::mermaid::emit_mermaid;
-use ilvm_core::fsm_scan::{check_rust_purity, scan_rust_files};
+use ilvm_core::fsm_scan::{
+    SuspectSeverity, check_rust_purity, format_fsm_scan_json, scan_rust_files,
+};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::{
     check_source, compile_source, diff_sources, emit_from_source, trace_coverage_from_source,
@@ -672,11 +674,28 @@ pub async fn bad_step() {
 "#;
     let shell_suspect = r#"
 pub enum WorkerLeasePhase { Idle, Leased, Expired }
+
+#[allow(clippy::struct_excessive_bools)]
 pub struct MigrationController {
     pub is_migrating: bool,
     pub is_fenced: bool,
-    pub draining: AtomicBool,
+    pub draining: Arc<AtomicBool>,
+    pub proxy_handle: Option<ProxyHandle>,
 }
+
+impl MigrationController {
+    pub fn fence(&mut self) {
+        self.is_fenced = true;
+        self.draining.store(true, Ordering::SeqCst);
+        let _ = self.proxy_handle.take();
+    }
+}
+
+pub struct ReadOnlyCheckpointMeta {
+    pub has_vmstate: bool,
+    pub has_data_disk: bool,
+}
+
 pub struct MigrationConfig {
     pub is_enabled: bool,
     pub has_tls: bool,
@@ -718,9 +737,19 @@ pub struct MigrationConfig {
     );
     assert_eq!(rep.explicit_enums.len(), 1);
     assert_eq!(rep.explicit_enums[0].name, "WorkerLeasePhase");
+    // ReadOnlyCheckpointMeta & MigrationConfig must be filtered out; only MigrationController remains!
     assert_eq!(rep.shell_suspect_count(), 1);
-    assert_eq!(rep.implicit_suspects[0].struct_name, "MigrationController");
-    assert_eq!(rep.implicit_suspects[0].flag_fields.len(), 3);
+    assert_eq!(rep.shell_high_suspect_count(), 1);
+    let top = &rep.implicit_suspects[0];
+    assert_eq!(top.struct_name, "MigrationController");
+    assert_eq!(top.severity, SuspectSeverity::High);
+    assert!(top.suppressed_clippy_bools);
+    assert_eq!(top.mutated_flag_count, 3); // is_fenced, draining (Arc<AtomicBool>), proxy_handle (Option)
+    assert_eq!(top.combo_states, 16); // 4 relevant fields => 2^4 = 16
+    let json = format_fsm_scan_json(&rep);
+    assert!(json.contains("\"severity\": \"HIGH\""));
+    assert!(json.contains("\"suppressed_clippy_bools\": true"));
+    assert!(json.contains("\"write_lines\":"));
 }
 
 #[test]
