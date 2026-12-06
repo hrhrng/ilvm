@@ -46,9 +46,12 @@ pub struct ScanOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FindingKind {
     /// Structural implicit state machine (patterns: `multi_flag`, `atomic_encoded`,
-    /// `coupled_collections`, `barrier_drain`). At most one per type.
+    /// `coupled_collections`, `barrier_drain`, `closure_flags`). At most one per type (or closure method).
     ImplicitFsm,
     AsymmetricCleanup,
+    /// Collection/Map field whose removed elements are passed to an effectful release call,
+    /// yet the owning type has neither `Drop`/destructor nor any bulk `.clear()`/`.drain()` teardown.
+    MissingTeardownCleanup,
     EarlyReturnStateTear,
     AsyncAwaitCancelUnsafe,
     /// FVDD boundary governance finding (only emitted when `--core` / `audit_outer_enums` is set).
@@ -60,6 +63,7 @@ impl FindingKind {
         match self {
             Self::ImplicitFsm => "IMPLICIT_FSM",
             Self::AsymmetricCleanup => "ASYMMETRIC_CLEANUP",
+            Self::MissingTeardownCleanup => "MISSING_TEARDOWN_CLEANUP",
             Self::EarlyReturnStateTear => "EARLY_RETURN_STATE_TEAR",
             Self::AsyncAwaitCancelUnsafe => "ASYNC_AWAIT_CANCEL_UNSAFE",
             Self::OuterStatefulEnum => "OUTER_STATEFUL_ENUM",
@@ -115,6 +119,7 @@ pub struct MethodFieldSummary {
     pub is_async: bool,
     pub is_constructor: bool,
     pub is_teardown: bool,
+    pub is_drop_teardown: bool,
     pub is_sink_return: bool,
     pub is_fluent_builder_step: bool,
     pub reads: BTreeSet<String>,
@@ -157,6 +162,8 @@ pub struct AstFinding {
     pub line: usize,
     pub type_name: String,
     pub method_name: Option<String>,
+    /// Lightweight intra-file caller reachability tag (`public` | `internal_only` | `drop_only` | `constructor_only`).
+    pub caller_scope: Option<String>,
     pub fields: Vec<String>,
     pub summary: String,
     pub fix_hint: String,
@@ -225,8 +232,12 @@ impl AstScanReport {
                 Some(m) => format!("\"{}\"", json_escape(m)),
                 None => "null".to_string(),
             };
+            let scope_json = match &f.caller_scope {
+                Some(s) => format!("\"{}\"", json_escape(s)),
+                None => "null".to_string(),
+            };
             out.push_str(&format!(
-                "    {{\n      \"severity\": \"{}\",\n      \"kind\": \"{}\",\n      \"patterns\": [{}],\n      \"language\": \"{}\",\n      \"file\": \"{}\",\n      \"line\": {},\n      \"type_name\": \"{}\",\n      \"method_name\": {},\n      \"fields\": [{}],\n      \"summary\": \"{}\",\n      \"fix_hint\": \"{}\"\n    }}{}\n",
+                "    {{\n      \"severity\": \"{}\",\n      \"kind\": \"{}\",\n      \"patterns\": [{}],\n      \"language\": \"{}\",\n      \"file\": \"{}\",\n      \"line\": {},\n      \"type_name\": \"{}\",\n      \"method_name\": {},\n      \"caller_scope\": {},\n      \"fields\": [{}],\n      \"summary\": \"{}\",\n      \"fix_hint\": \"{}\"\n    }}{}\n",
                 f.severity.as_str(),
                 f.kind.as_str(),
                 patterns_json.join(", "),
@@ -235,6 +246,7 @@ impl AstScanReport {
                 f.line,
                 json_escape(&f.type_name),
                 method_json,
+                scope_json,
                 fields_json.join(", "),
                 json_escape(&f.summary),
                 json_escape(&f.fix_hint),

@@ -986,10 +986,17 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 .as_deref()
                 .map(|m| format!("::{m}"))
                 .unwrap_or_default();
+            let scope = f
+                .caller_scope
+                .as_deref()
+                .filter(|s| *s != "public")
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
             println!(
-                "    - [{}][{}] {}:{} `{}{}` — {}",
+                "    - [{}][{}]{} {}:{} `{}{}` — {}",
                 f.severity.as_str(),
                 f.kind.as_str(),
+                scope,
                 f.file,
                 f.line,
                 f.type_name,

@@ -88,7 +88,9 @@ impl WorkerSession {
         let child = self.spawn_child();
         do_remote_rpc().await?;
         self.register_child(child);
-        self.pending_ops.remove(&id);
+        if let Some(op) = self.pending_ops.remove(&id) {
+            op.finish();
+        }
         self.in_flight = false;
         Ok(())
     }
@@ -746,5 +748,358 @@ class OpaquePyBuilder:
         !rep.findings.iter().any(|f| f.type_name == "OpaquePyBuilder"),
         "OpaquePyBuilder must produce 0 findings: {:?}",
         rep.findings
+    );
+}
+
+/// v0.2.4 comprehensive regression & alpha-invariance suite covering all 9 pure data-flow upgrades:
+/// 1. Rust MISSING_TEARDOWN_CLEANUP (opaque names + cleared when Drop is added)
+/// 2. Rust Drop ownership semantics (owned plain-data fields need no `.clear()` in Drop)
+/// 3. Rust by-value `mut self` & non-escaping constructor-scoped `&mut self` + `caller_scope`
+/// 4. Rust lazy-init Option cache with error-branch reset (0 tear FP)
+/// 5. TS closure / async-generator local-variable FSM (`closure_flags`) + sync loop 0 FP
+/// 6. TS & Python same-file subclass inheritance field merging
+/// 7. Python `except Exception:` `CancelledError` bypass detector + 1-hop `except BaseException:` rollback FP fix
+#[test]
+fn test_v024_upgrades_and_alpha_invariance() {
+    // 1–4. Rust upgrades (opaque identifiers prove zero-wordlist alpha-invariance!)
+    let rust_src = r#"
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+// (1a) Missing teardown cleanup: opaque names `T0`, `f0`, `fn1`, `fn2`
+pub struct T0 {
+    f0: Mutex<HashMap<u64, i32>>,
+}
+impl T0 {
+    pub fn m_add(&self, k: u64) {
+        let fd = fn1(k);
+        self.f0.lock().unwrap().insert(k, fd);
+    }
+    pub fn m_rem(&self, k: u64) {
+        if let Some(v) = self.f0.lock().unwrap().remove(&k) {
+            fn2(v);
+        }
+    }
+}
+
+// (1b) Same pattern WITH `impl Drop` -> must NOT trigger MissingTeardownCleanup
+pub struct T0Fixed {
+    f0: Mutex<HashMap<u64, i32>>,
+}
+impl T0Fixed {
+    pub fn m_add(&self, k: u64) {
+        self.f0.lock().unwrap().insert(k, fn1(k));
+    }
+    pub fn m_rem(&self, k: u64) {
+        if let Some(v) = self.f0.lock().unwrap().remove(&k) {
+            fn2(v);
+        }
+    }
+}
+impl Drop for T0Fixed {
+    fn drop(&mut self) {
+        for (_, v) in self.f0.lock().unwrap().drain() {
+            fn2(v);
+        }
+    }
+}
+
+// (2) Rust Drop ownership semantics: plain owned Option<PathBuf> & HashMap<String, String>
+//     need NOT be manually cleared in Drop; only handles / Arc / effectful maps matter.
+pub struct OwnedDropClean {
+    active: bool,
+    helper_bin: Option<PathBuf>,
+    telemetry: HashMap<String, String>,
+    child: Option<Child>,
+}
+impl OwnedDropClean {
+    pub fn run(&mut self) {
+        if !self.active {
+            self.active = true;
+            self.helper_bin = Some(PathBuf::from("/bin/true"));
+            self.telemetry.insert("k".into(), "v".into());
+            self.child = Some(spawn_child());
+        }
+    }
+}
+impl Drop for OwnedDropClean {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+        }
+    }
+}
+
+// (3a) By-value `mut self` consumes self on `?` -> 0 EARLY_RETURN_STATE_TEAR
+pub struct ByValueConsume {
+    sni: Option<Sni>,
+}
+impl ByValueConsume {
+    pub fn with_ver(mut self, s: Option<Sni>) -> Result<Self, Err> {
+        self.sni = s;
+        check_ver()?;
+        Ok(self)
+    }
+}
+
+// (3b) Non-escaping constructor-scoped `&mut self` helper -> 0 EARLY_RETURN_STATE_TEAR
+pub struct CtorOnlyCfg {
+    flag: bool,
+    policy: Option<Policy>,
+}
+impl CtorOnlyCfg {
+    pub fn from_env() -> Result<Self, Err> {
+        let mut cfg = Self { flag: false, policy: None };
+        cfg.apply_env()?;
+        Ok(cfg)
+    }
+    fn apply_env(&mut self) -> Result<(), Err> {
+        self.flag = true;
+        self.policy = Some(load_policy()?);
+        validate_other()?;
+        Ok(())
+    }
+}
+
+// (4) Lazy-init Option cache with explicit Err reset -> 0 EARLY_RETURN_STATE_TEAR
+pub struct LazyConn {
+    reader: Option<BufReader>,
+}
+impl LazyConn {
+    pub fn get_info(&mut self) -> Result<Info, Err> {
+        let reader = if let Some(r) = self.reader.as_mut() {
+            r
+        } else {
+            let s = connect()?;
+            self.reader.insert(s)
+        };
+        let resp = read_http(reader);
+        match resp {
+            Ok(r) => {
+                check_http(&r)?;
+                Ok(decode(&r))
+            }
+            Err(e) => {
+                self.reader = None;
+                Err(e)
+            }
+        }
+    }
+}
+"#;
+    let rrep = scan_sources([("v024.rs", rust_src)]);
+    assert!(rrep.parse_errors.is_empty(), "{:?}", rrep.parse_errors);
+    assert!(
+        rrep.findings
+            .iter()
+            .any(|f| f.type_name == "T0" && f.kind == FindingKind::MissingTeardownCleanup),
+        "must detect MissingTeardownCleanup on opaque T0: {:?}",
+        rrep.findings
+    );
+    assert!(
+        !rrep
+            .findings
+            .iter()
+            .any(|f| f.type_name == "T0Fixed" && f.kind == FindingKind::MissingTeardownCleanup),
+        "T0Fixed with Drop must NOT trigger MissingTeardownCleanup: {:?}",
+        rrep.findings
+    );
+    assert!(
+        !rrep
+            .findings
+            .iter()
+            .any(|f| f.type_name == "OwnedDropClean" && f.kind == FindingKind::AsymmetricCleanup),
+        "OwnedDropClean plain owned fields in Drop must NOT trigger AsymmetricCleanup: {:?}",
+        rrep.findings
+    );
+    for clean_ty in ["ByValueConsume", "CtorOnlyCfg", "LazyConn"] {
+        assert!(
+            !rrep.findings.iter().any(|f| {
+                f.type_name == clean_ty && f.kind == FindingKind::EarlyReturnStateTear
+            }),
+            "{clean_ty} must have 0 EarlyReturnStateTear FPs: {:?}",
+            rrep.findings
+        );
+    }
+
+    // 5–6. TypeScript closure/async-generator FSM + same-file inheritance + sync loop 0 FP
+    let ts_src = r#"
+class BaseTransport {
+    protected open = false;
+    protected draining = false;
+}
+class SubTransport extends BaseTransport {
+    finish(): void {
+        if (this.open && !this.draining) {
+            this.draining = true;
+            this.open = false;
+        }
+    }
+}
+class CallbackStream {
+    doWrite(stream: any, cb: () => void): void {
+        let f0 = false;
+        let f1 = false;
+        const finish = () => {
+            if (f1) return;
+            f1 = true;
+            cb();
+        };
+        stream.on('error', () => {
+            if (!f0) {
+                f0 = true;
+                finish();
+            }
+        });
+    }
+    syncHelper(items: number[]): boolean {
+        let found = false;
+        let stopped = false;
+        for (const x of items) {
+            if (!stopped && x > 0) {
+                found = true;
+                stopped = true;
+            }
+        }
+        return found;
+    }
+}
+class AsyncGenStream {
+    async *[Symbol.asyncIterator]() {
+        let g0 = false;
+        let g1 = false;
+        try {
+            for await (const chunk of source()) {
+                if (chunk === "END") {
+                    g1 = true;
+                    break;
+                }
+                yield chunk;
+            }
+            g0 = true;
+        } finally {
+            if (!g0 && !g1) {
+                abortAll();
+            }
+        }
+    }
+}
+class CleanSyncOnly {
+    compute(items: number[]): number {
+        let a = false;
+        let b = false;
+        for (const x of items) {
+            if (!a && x > 1) a = true;
+            if (!b && x > 2) b = true;
+        }
+        return (a && b) ? 1 : 0;
+    }
+}
+"#;
+    let trep = scan_sources([("v024.ts", ts_src)]);
+    assert!(trep.parse_errors.is_empty(), "{:?}", trep.parse_errors);
+    assert!(
+        trep.findings
+            .iter()
+            .any(|f| f.type_name == "SubTransport" && f.kind == FindingKind::ImplicitFsm),
+        "TS SubTransport must inherit parent fields for ImplicitFsm: {:?}",
+        trep.findings
+    );
+    assert!(
+        trep.findings.iter().any(|f| {
+            f.type_name == "CallbackStream"
+                && f.kind == FindingKind::ImplicitFsm
+                && f.patterns.contains(&"closure_flags".to_string())
+        }),
+        "TS CallbackStream must detect closure_flags FSM: {:?}",
+        trep.findings
+    );
+    assert!(
+        trep.findings.iter().any(|f| {
+            f.type_name == "AsyncGenStream"
+                && f.kind == FindingKind::ImplicitFsm
+                && f.patterns.contains(&"closure_flags".to_string())
+        }),
+        "TS AsyncGenStream [Symbol.asyncIterator] must detect closure_flags FSM: {:?}",
+        trep.findings
+    );
+    assert!(
+        !trep
+            .findings
+            .iter()
+            .any(|f| f.type_name == "CleanSyncOnly"),
+        "CleanSyncOnly without closures or await/yield must produce 0 FPs: {:?}",
+        trep.findings
+    );
+
+    // 7. Python: `except Exception:` CancelledError bypass + 1-hop `except BaseException:` rollback + subclass inheritance
+    let py_src = r#"
+class BaseResp:
+    def __init__(self):
+        self._written = False
+        self._eof = False
+
+class SubResp(BaseResp):
+    async def write_eof(self):
+        if not self._written:
+            self._written = True
+        if not self._eof:
+            self._eof = True
+
+class CancelBypassGroup:
+    async def connect(self):
+        stack = make_stack()
+        try:
+            await stack.enter_async_context(open_transport())
+            await do_handshake()
+        except Exception:
+            await stack.aclose()
+            raise
+
+class SafeBaseExcConnector:
+    def __init__(self):
+        self._acquired: set = set()
+
+    def _release(self, x):
+        self._acquired.discard(x)
+
+    async def connect(self, x):
+        self._acquired.add(x)
+        try:
+            proto = await create_conn()
+        except BaseException:
+            self._release(x)
+            raise
+        self._acquired.remove(x)
+        return proto
+"#;
+    let prep = scan_sources([("v024.py", py_src)]);
+    assert!(prep.parse_errors.is_empty(), "{:?}", prep.parse_errors);
+    assert!(
+        prep.findings
+            .iter()
+            .any(|f| f.type_name == "SubResp" && f.kind == FindingKind::ImplicitFsm),
+        "Python SubResp must inherit parent fields for ImplicitFsm: {:?}",
+        prep.findings
+    );
+    assert!(
+        prep.findings.iter().any(|f| {
+            f.type_name == "CancelBypassGroup"
+                && f.kind == FindingKind::AsyncAwaitCancelUnsafe
+        }),
+        "Python CancelBypassGroup must trigger AsyncAwaitCancelUnsafe on except Exception: aclose(): {:?}",
+        prep.findings
+    );
+    assert!(
+        !prep.findings.iter().any(|f| {
+            f.type_name == "SafeBaseExcConnector"
+                && matches!(
+                    f.kind,
+                    FindingKind::EarlyReturnStateTear | FindingKind::AsyncAwaitCancelUnsafe
+                )
+        }),
+        "SafeBaseExcConnector with 1-hop _release() inside except BaseException: must have 0 CFG FPs: {:?}",
+        prep.findings
     );
 }

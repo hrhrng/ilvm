@@ -12,6 +12,22 @@ use crate::model::{
     MethodFieldSummary, OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CallerKind {
+    FallibleCtor,
+    DropImpl,
+    Regular,
+}
+
+struct DeferredMethodFinding {
+    type_name: String,
+    method_name: String,
+    is_pub_or_trait: bool,
+    is_by_value_self: bool,
+    is_early_return_tear: bool,
+    finding: AstFinding,
+}
+
 struct RustStructInfo {
     line: usize,
     suppressed_clippy_bools: bool,
@@ -100,6 +116,9 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
     let mut struct_has_atomic_cas_or_arith: BTreeMap<String, bool> = BTreeMap::new();
     let mut struct_non_monotonic_atomics: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut struct_mutated_enum_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut struct_effectful_cols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut struct_method_callers: BTreeMap<(String, String), BTreeSet<CallerKind>> = BTreeMap::new();
+    let mut deferred_findings: Vec<DeferredMethodFinding> = Vec::new();
 
     for (sname, sinfo) in &structs {
         let mut fmap = BTreeMap::new();
@@ -192,15 +211,48 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             let mname = method.sig.ident.to_string();
             let mline = method.sig.ident.span().start().line;
             let is_async = method.sig.asyncness.is_some();
+            let is_pub_or_trait =
+                matches!(method.vis, syn::Visibility::Public(_)) || trait_name.is_some();
             // Pure AST signature: associated fn with no `self` receiver is a constructor/factory
             let is_ctor = !method_has_self_receiver(&method.sig);
+            let is_by_value_self = method_is_by_value_self(&method.sig);
+            let is_fallible_ctor = is_ctor && return_type_is_result_of_self(&method.sig, &type_name);
             // Pure AST signature: `(mut self, ...) -> Self` or `(&mut self, ...) -> &mut Self`
             let is_fluent = is_rust_fluent_builder_sig(&method.sig, &type_name);
             // Pure Sink-Return signature: returns `()` or `Result<(), _>` (NOT `Poll<...>`, `Option<...>`, or value)
             let is_sink_return = is_rust_sink_return_sig(&method.sig);
 
-            let mut cfg = MethodCfgAnalysis::new(&known_fields, &all_struct_fields);
+            let mut cfg = MethodCfgAnalysis::new(&known_fields, &all_struct_fields, &type_name);
             cfg.analyze_block(&method.block);
+            cfg.finalize_early_return_tears();
+
+            // Record intra-type call graph edges for caller reachability & constructor-only escape checks
+            for callee in &cfg.self_calls {
+                struct_method_callers
+                    .entry((type_name.clone(), callee.clone()))
+                    .or_default()
+                    .insert(if is_drop_impl {
+                        CallerKind::DropImpl
+                    } else {
+                        CallerKind::Regular
+                    });
+            }
+            for callee in &cfg.local_self_calls {
+                struct_method_callers
+                    .entry((type_name.clone(), callee.clone()))
+                    .or_default()
+                    .insert(if is_fallible_ctor {
+                        CallerKind::FallibleCtor
+                    } else {
+                        CallerKind::Regular
+                    });
+            }
+            if !cfg.effectful_removed_fields.is_empty() {
+                struct_effectful_cols
+                    .entry(type_name.clone())
+                    .or_default()
+                    .extend(cfg.effectful_removed_fields.iter().cloned());
+            }
 
             // 1-hop intra-file call graph: method executes CAS AND (shifts directly OR calls a shift helper)
             let calls_shift_helper = cfg
@@ -259,6 +311,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         is_async,
                         is_constructor: is_ctor,
                         is_teardown: is_drop_impl,
+                        is_drop_teardown: is_drop_impl,
                         is_sink_return,
                         is_fluent_builder_step: is_fluent,
                         reads: cfg.reads.clone(),
@@ -274,28 +327,34 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                 }
             }
 
-            // Emit Pass C: Path-sensitive early-return `?` state tear findings
-            // Filter torn fields later? Wait: only emit for fields that are mutated on a live
-            // reachable path before an unguarded `?` (already pruned across diverging `if`/`match` arms!)
+            // Defer Pass C & D method findings until intra-file caller reachability is resolved
             if !cfg.early_return_torn_fields.is_empty() && !is_ctor {
                 let fields: Vec<String> = cfg.early_return_torn_fields.iter().cloned().collect();
-                report.findings.push(AstFinding {
-                    severity: Severity::High,
-                    kind: FindingKind::EarlyReturnStateTear,
-                    patterns: Vec::new(),
-                    language: Language::Rust,
-                    file: file.to_string(),
-                    line: cfg.first_tear_line.unwrap_or(mline),
+                deferred_findings.push(DeferredMethodFinding {
                     type_name: type_name.clone(),
-                    method_name: Some(mname.clone()),
-                    fields: fields.clone(),
-                    summary: format!(
-                        "`{}::{}` mutates [{}] before an unguarded `?` early return without rollback/cleanup",
-                        type_name,
-                        mname,
-                        fields.join(", ")
-                    ),
-                    fix_hint: "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed.".to_string(),
+                    method_name: mname.clone(),
+                    is_pub_or_trait,
+                    is_by_value_self,
+                    is_early_return_tear: true,
+                    finding: AstFinding {
+                        severity: Severity::High,
+                        kind: FindingKind::EarlyReturnStateTear,
+                        patterns: Vec::new(),
+                        language: Language::Rust,
+                        file: file.to_string(),
+                        line: cfg.first_tear_line.unwrap_or(mline),
+                        type_name: type_name.clone(),
+                        method_name: Some(mname.clone()),
+                        caller_scope: None,
+                        fields: fields.clone(),
+                        summary: format!(
+                            "`{}::{}` mutates [{}] before an unguarded `?` early return without rollback/cleanup",
+                            type_name,
+                            mname,
+                            fields.join(", ")
+                        ),
+                        fix_hint: "Use an RAII guard, `.inspect_err(...)` cleanup, or defer state mutation until after fallible `?` calls succeed.".to_string(),
+                    },
                 });
             }
 
@@ -306,72 +365,123 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             if is_future_impl && mname == "poll" {
                 for (recv, try_line, call_name) in &cfg.unguarded_receiver_tries {
                     if cfg.error_handled_receivers.contains(recv) {
-                        report.findings.push(AstFinding {
-                            severity: Severity::High,
-                            kind: FindingKind::EarlyReturnStateTear,
-                            patterns: Vec::new(),
-                            language: Language::Rust,
-                            file: file.to_string(),
-                            line: *try_line,
+                        deferred_findings.push(DeferredMethodFinding {
                             type_name: type_name.clone(),
-                            method_name: Some(mname.clone()),
-                            fields: vec![call_name.clone()],
-                            summary: format!(
-                                "`Future::poll` on `{type_name}` propagates `{recv}.{call_name}(...)?` without cleanup, whereas sibling error branches explicitly handle `{recv}`"
-                            ),
-                            fix_hint: "Attach `.inspect_err(|_| { ...cleanup... })?` before propagating the error out of `poll`.".to_string(),
+                            method_name: mname.clone(),
+                            is_pub_or_trait: true,
+                            is_by_value_self: false,
+                            is_early_return_tear: false,
+                            finding: AstFinding {
+                                severity: Severity::High,
+                                kind: FindingKind::EarlyReturnStateTear,
+                                patterns: Vec::new(),
+                                language: Language::Rust,
+                                file: file.to_string(),
+                                line: *try_line,
+                                type_name: type_name.clone(),
+                                method_name: Some(mname.clone()),
+                                caller_scope: Some("public".to_string()),
+                                fields: vec![call_name.clone()],
+                                summary: format!(
+                                    "`Future::poll` on `{type_name}` propagates `{recv}.{call_name}(...)?` without cleanup, whereas sibling error branches explicitly handle `{recv}`"
+                                ),
+                                fix_hint: "Attach `.inspect_err(|_| { ...cleanup... })?` before propagating the error out of `poll`.".to_string(),
+                            },
                         });
                         break;
                     }
                 }
             }
 
-            // Emit Pass D: Intra-procedural async `.await` cancel-safety CFG findings
+            // Defer Pass D: Intra-procedural async `.await` cancel-safety CFG findings
             if is_async && !cfg.await_cancel_torn_fields.is_empty() {
                 let fields: Vec<String> = cfg.await_cancel_torn_fields.iter().cloned().collect();
-                report.findings.push(AstFinding {
-                    severity: Severity::High,
-                    kind: FindingKind::AsyncAwaitCancelUnsafe,
-                    patterns: Vec::new(),
-                    language: Language::Rust,
-                    file: file.to_string(),
-                    line: cfg.first_await_hazard_line.unwrap_or(mline),
+                deferred_findings.push(DeferredMethodFinding {
                     type_name: type_name.clone(),
-                    method_name: Some(mname.clone()),
-                    fields: fields.clone(),
-                    summary: format!(
-                        "async `{}::{}` mutates [{}] before `.await` and clears/finalizes after `.await` — dropping the Future at `.await` leaves torn/leaked state",
-                        type_name,
-                        mname,
-                        fields.join(", ")
-                    ),
-                    fix_hint: "Guard the pre-`.await` mutation with a `Drop` guard (RAII) or split into explicit persisted checkpoints (Begin -> Effect -> Commit).".to_string(),
+                    method_name: mname.clone(),
+                    is_pub_or_trait,
+                    is_by_value_self,
+                    is_early_return_tear: false,
+                    finding: AstFinding {
+                        severity: Severity::High,
+                        kind: FindingKind::AsyncAwaitCancelUnsafe,
+                        patterns: Vec::new(),
+                        language: Language::Rust,
+                        file: file.to_string(),
+                        line: cfg.first_await_hazard_line.unwrap_or(mline),
+                        type_name: type_name.clone(),
+                        method_name: Some(mname.clone()),
+                        caller_scope: None,
+                        fields: fields.clone(),
+                        summary: format!(
+                            "async `{}::{}` mutates [{}] before `.await` and clears/finalizes after `.await` — dropping the Future at `.await` leaves torn/leaked state",
+                            type_name,
+                            mname,
+                            fields.join(", ")
+                        ),
+                        fix_hint: "Guard the pre-`.await` mutation with a `Drop` guard (RAII) or split into explicit persisted checkpoints (Begin -> Effect -> Commit).".to_string(),
+                    },
                 });
             }
 
             // Pass D2: Async spawn/acquire before `.await`, published/registered only after `.await`
             if is_async && !cfg.async_unhanded_resources.is_empty() {
                 let vars: Vec<String> = cfg.async_unhanded_resources.iter().cloned().collect();
-                report.findings.push(AstFinding {
-                    severity: Severity::High,
-                    kind: FindingKind::AsyncAwaitCancelUnsafe,
-                    patterns: Vec::new(),
-                    language: Language::Rust,
-                    file: file.to_string(),
-                    line: cfg.first_await_hazard_line.unwrap_or(mline),
+                deferred_findings.push(DeferredMethodFinding {
                     type_name: type_name.clone(),
-                    method_name: Some(mname.clone()),
-                    fields: vars.clone(),
-                    summary: format!(
-                        "async `{}::{}` acquires [{}] before `.await` and inserts/stores it into `self` after `.await` — cancelling at `.await` can orphan the live resource",
-                        type_name,
-                        mname,
-                        vars.join(", ")
-                    ),
-                    fix_hint: "Encode explicit startup handoff state or register an abort guard before `.await`.".to_string(),
+                    method_name: mname.clone(),
+                    is_pub_or_trait,
+                    is_by_value_self,
+                    is_early_return_tear: false,
+                    finding: AstFinding {
+                        severity: Severity::High,
+                        kind: FindingKind::AsyncAwaitCancelUnsafe,
+                        patterns: Vec::new(),
+                        language: Language::Rust,
+                        file: file.to_string(),
+                        line: cfg.first_await_hazard_line.unwrap_or(mline),
+                        type_name: type_name.clone(),
+                        method_name: Some(mname.clone()),
+                        caller_scope: None,
+                        fields: vars.clone(),
+                        summary: format!(
+                            "async `{}::{}` acquires [{}] before `.await` and inserts/stores it into `self` after `.await` — cancelling at `.await` can orphan the live resource",
+                            type_name,
+                            mname,
+                            vars.join(", ")
+                        ),
+                        fix_hint: "Encode explicit startup handoff state or register an abort guard before `.await`.".to_string(),
+                    },
                 });
             }
         }
+    }
+
+    // Resolve deferred method findings with intra-file caller scope & escape-analysis suppression:
+    // - By-value `mut self` moves and drops `self` on `?` early return (cannot leak torn state).
+    // - Non-pub `&mut self` helpers called EXCLUSIVELY on a local stack variable inside a fallible
+    //   `Result<Self, _>` constructor drop the local on `Err` without escaping to any caller.
+    for mut df in deferred_findings {
+        let scope = if df.is_pub_or_trait {
+            "public"
+        } else if let Some(callers) =
+            struct_method_callers.get(&(df.type_name.clone(), df.method_name.clone()))
+        {
+            if !callers.is_empty() && callers.iter().all(|c| *c == CallerKind::FallibleCtor) {
+                "constructor_only"
+            } else if !callers.is_empty() && callers.iter().all(|c| *c == CallerKind::DropImpl) {
+                "drop_only"
+            } else {
+                "internal_only"
+            }
+        } else {
+            "internal_only"
+        };
+        if df.is_early_return_tear && (df.is_by_value_self || scope == "constructor_only") {
+            continue;
+        }
+        df.finding.caller_scope = Some(scope.to_string());
+        report.findings.push(df.finding);
     }
 
     // Rule 4: Outer Stateful Enum triage (only under `--core`, pure endomorphic transition check)
@@ -405,6 +515,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                     line: einfo.line,
                     type_name: ename.clone(),
                     method_name: None,
+                    caller_scope: None,
                     fields: fns.clone(),
                     summary: format!(
                         "outer enum `{ename}` ({} variants) has transition/validation logic outside `--core`: [{}]",
@@ -742,6 +853,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                 line: sinfo.line,
                 type_name: sname.clone(),
                 method_name: None,
+                caller_scope: None,
                 fields: field_list.clone(),
                 summary: format!(
                     "struct `{sname}` [{}]: {} [{}]",
@@ -775,10 +887,12 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             }
         }
 
-        // Pass B: Asymmetric Init/Teardown Cleanup (pure data-flow: only tracked lifecycle resources,
-        // i.e. populated AND (cleared somewhere OR guarded OR runtime handle), excluding write-only telemetry!)
+        // Pass B: Asymmetric Init/Teardown Cleanup (pure data-flow + Rust Drop ownership semantics)
         let teardown_methods: Vec<&MethodFieldSummary> =
             methods.iter().filter(|m| m.is_teardown).collect();
+        let drop_only_teardown =
+            !teardown_methods.is_empty() && teardown_methods.iter().all(|m| m.is_drop_teardown);
+        let effectful_cols = struct_effectful_cols.get(sname);
         if !teardown_methods.is_empty() && !pure_raii_handle {
             let mut cleared_in_teardown: BTreeSet<String> = BTreeSet::new();
             for tm in &teardown_methods {
@@ -787,11 +901,31 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             let tracked_resources: Vec<String> = fmap
                 .values()
                 .filter(|f| {
-                    matches!(f.kind.as_str(), "option" | "collection" | "handle")
+                    let basic = matches!(f.kind.as_str(), "option" | "collection" | "handle")
                         && !f.populated_in.is_empty()
                         && (f.kind == "handle"
                             || !f.cleared_in.is_empty()
-                            || !f.guarded_in.is_empty())
+                            || !f.guarded_in.is_empty());
+                    if !basic {
+                        return false;
+                    }
+                    // Rust ownership semantics: in `Drop::drop(&mut self)`, owned plain-data fields
+                    // (e.g. `Option<PathBuf>`, `HashMap<K, PlainSnapshot>`) are auto-dropped by rustc
+                    // without calling `.clear()`. Only handles, shared `Arc<...>`, or collections
+                    // whose elements require explicit release calls need manual cleanup in `Drop`.
+                    if drop_only_teardown {
+                        f.kind == "handle"
+                            || effectful_cols.is_some_and(|s| s.contains(&f.name))
+                            || f.ty.contains("Arc<")
+                            || f.ty.contains("JoinHandle")
+                            || f.ty.contains("AbortHandle")
+                            || f.ty.contains("Child")
+                            || f.ty.contains("Sender")
+                            || f.ty.contains("RawFd")
+                            || f.ty.contains("OwnedFd")
+                    } else {
+                        true
+                    }
                 })
                 .map(|f| f.name.clone())
                 .collect();
@@ -815,6 +949,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         line: sinfo.line,
                         type_name: sname.clone(),
                         method_name: Some(td_names.join(",")),
+                        caller_scope: None,
                         fields: uncleaned.clone(),
                         summary: format!(
                             "struct `{sname}` teardown [{}] clears some fields but never releases tracked resource(s) [{}]",
@@ -824,6 +959,43 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         fix_hint: "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks.".to_string(),
                     });
                 }
+            }
+        }
+
+        // Pass B3: Missing Teardown Cleanup (pure data-flow):
+        // Collection populated in one method and whose removed elements are passed to an effectful
+        // release call in another method, yet the struct has NEITHER `impl Drop` NOR any bulk
+        // `.drain()`/`.clear()` teardown path.
+        if !has_drop && !pure_raii_handle
+            && let Some(ecols) = effectful_cols
+        {
+            let missing_teardown: Vec<String> = ecols
+                .iter()
+                .filter(|col| {
+                    fmap.get(*col)
+                        .is_some_and(|sf| sf.kind == "collection" && !sf.populated_in.is_empty())
+                        && !methods.iter().any(|m| m.bulk_clears.contains(*col))
+                })
+                .cloned()
+                .collect();
+            if !missing_teardown.is_empty() {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::MissingTeardownCleanup,
+                    patterns: Vec::new(),
+                    language: Language::Rust,
+                    file: file.to_string(),
+                    line: sinfo.line,
+                    type_name: sname.clone(),
+                    method_name: None,
+                    caller_scope: None,
+                    fields: missing_teardown.clone(),
+                    summary: format!(
+                        "struct `{sname}` stores effectfully-released resources in [{}] (insert + remove-then-release) without `impl Drop` or any bulk `.drain()`/`.clear()` teardown",
+                        missing_teardown.join(", ")
+                    ),
+                    fix_hint: "Implement `Drop` or an explicit teardown method that drains the collection and releases every remaining resource.".to_string(),
+                });
             }
         }
 
@@ -855,6 +1027,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                     line: sinfo.line,
                     type_name: sname.clone(),
                     method_name: None,
+                    caller_scope: None,
                     fields: unguarded_joins.clone(),
                     summary: format!(
                         "struct `{sname}` owns JoinHandle [{}] alongside live channels/queues without `impl Drop` — dropping detaches the background task instead of aborting it",
@@ -967,6 +1140,21 @@ fn method_has_self_receiver(sig: &syn::Signature) -> bool {
     sig.inputs
         .first()
         .is_some_and(|arg| matches!(arg, FnArg::Receiver(_)))
+}
+
+fn method_is_by_value_self(sig: &syn::Signature) -> bool {
+    matches!(
+        sig.inputs.first(),
+        Some(FnArg::Receiver(recv)) if recv.reference.is_none()
+    )
+}
+
+fn return_type_is_result_of_self(sig: &syn::Signature, type_name: &str) -> bool {
+    let ret = return_type_compact(&sig.output);
+    ret.starts_with("Result<Self,")
+        || ret.starts_with(&format!("Result<{type_name},"))
+        || ret == "io::Result<Self>"
+        || ret == format!("io::Result<{type_name}>")
 }
 
 fn is_rust_sink_return_sig(sig: &syn::Signature) -> bool {
@@ -1326,6 +1514,7 @@ fn expr_definitely_diverges(expr: &Expr) -> bool {
 struct MethodCfgAnalysis<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     all_struct_fields: &'a BTreeMap<String, String>,
+    type_name: &'a str,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
     populates: BTreeSet<String>,
@@ -1333,12 +1522,18 @@ struct MethodCfgAnalysis<'a> {
     whole_clears: BTreeSet<String>,
     bulk_clears: BTreeSet<String>,
     self_calls: BTreeSet<String>,
+    /// Methods invoked on a local stack instance of `Self`/`TypeName` (e.g. inside `from_env() -> Result<Self>`).
+    local_self_calls: BTreeSet<String>,
+    local_self_vars: BTreeSet<String>,
     called_free_fns: BTreeSet<String>,
     await_points: usize,
     early_exits: usize,
 
     // 1-hop local alias map (`let x = self.f;` -> `x => f`)
     local_aliases: BTreeMap<String, String>,
+    // Local var bound to an element removed from a collection field (`let v = self.col.remove(...)`)
+    removed_col_vars: BTreeMap<String, String>,
+    effectful_removed_fields: BTreeSet<String>,
 
     // Atomic encoding / bit-packing / mutated explicit-FSM field signals
     has_atomic_cas: bool,
@@ -1349,6 +1544,12 @@ struct MethodCfgAnalysis<'a> {
 
     // Path-sensitive intra-procedural CFG tracking
     in_guard: bool,
+    in_lazy_option_guard: Option<String>,
+    in_error_branch: bool,
+    lazy_init_option_fields: BTreeSet<String>,
+    non_lazy_mutated_fields: BTreeSet<String>,
+    error_cleared_fields: BTreeSet<String>,
+    pending_tear_candidates: Vec<(String, usize, bool)>,
     currently_mutated: BTreeSet<String>,
     mutated_before_await: BTreeSet<String>,
     early_return_torn_fields: BTreeSet<String>,
@@ -1370,10 +1571,12 @@ impl<'a> MethodCfgAnalysis<'a> {
     fn new(
         known_fields: &'a BTreeMap<String, &'static str>,
         all_struct_fields: &'a BTreeMap<String, String>,
+        type_name: &'a str,
     ) -> Self {
         Self {
             known_fields,
             all_struct_fields,
+            type_name,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -1381,16 +1584,26 @@ impl<'a> MethodCfgAnalysis<'a> {
             whole_clears: BTreeSet::new(),
             bulk_clears: BTreeSet::new(),
             self_calls: BTreeSet::new(),
+            local_self_calls: BTreeSet::new(),
+            local_self_vars: BTreeSet::new(),
             called_free_fns: BTreeSet::new(),
             await_points: 0,
             early_exits: 0,
             local_aliases: BTreeMap::new(),
+            removed_col_vars: BTreeMap::new(),
+            effectful_removed_fields: BTreeSet::new(),
             has_atomic_cas: false,
             has_atomic_non_monotonic: false,
             has_bit_shift: false,
             non_monotonic_atomic_fields: BTreeSet::new(),
             mutated_non_std_fields: BTreeSet::new(),
             in_guard: false,
+            in_lazy_option_guard: None,
+            in_error_branch: false,
+            lazy_init_option_fields: BTreeSet::new(),
+            non_lazy_mutated_fields: BTreeSet::new(),
+            error_cleared_fields: BTreeSet::new(),
+            pending_tear_candidates: Vec::new(),
             currently_mutated: BTreeSet::new(),
             mutated_before_await: BTreeSet::new(),
             early_return_torn_fields: BTreeSet::new(),
@@ -1402,6 +1615,25 @@ impl<'a> MethodCfgAnalysis<'a> {
             seen_await: false,
             error_handled_receivers: BTreeSet::new(),
             unguarded_receiver_tries: Vec::new(),
+        }
+    }
+
+    fn finalize_early_return_tears(&mut self) {
+        for (field, line, inside_lazy) in &self.pending_tear_candidates {
+            // Pure data-flow Lazy-Init Cache filter:
+            // If an `Option` field was ONLY lazily initialized inside `is_none()` / `if let Some` `else` /
+            // `get_or_insert*`, AND the method explicitly resets `self.<f> = None` on error branches,
+            // downstream validation `?` after lazy-init succeeds is NOT state tear.
+            let is_clean_lazy_cache = !*inside_lazy
+                && self.lazy_init_option_fields.contains(field)
+                && !self.non_lazy_mutated_fields.contains(field)
+                && self.error_cleared_fields.contains(field);
+            if !is_clean_lazy_cache {
+                self.early_return_torn_fields.insert(field.clone());
+                if self.first_tear_line.is_none() {
+                    self.first_tear_line = Some(*line);
+                }
+            }
         }
     }
 
@@ -1419,9 +1651,22 @@ impl<'a> MethodCfgAnalysis<'a> {
                         if let Some(field) = extract_self_field_or_load(&init.expr) {
                             self.local_aliases.insert(var_name.clone(), field);
                         }
+                        if expr_constructs_type(&init.expr, self.type_name) {
+                            self.local_self_vars.insert(var_name.clone());
+                        }
+                        if let Some(col) = extract_self_col_remove_call(&init.expr)
+                            && self.known_fields.get(&col) == Some(&"collection")
+                        {
+                            self.removed_col_vars.insert(var_name.clone(), col);
+                        }
                         if !self.seen_await && expr_calls_constructor_or_fn(&init.expr) {
                             self.acquired_before_await.insert(var_name);
                         }
+                    } else if let Some(var_name) = extract_some_pat_ident(&local.pat)
+                        && let Some(col) = extract_self_col_remove_call(&init.expr)
+                        && self.known_fields.get(&col) == Some(&"collection")
+                    {
+                        self.removed_col_vars.insert(var_name, col);
                     }
                     self.analyze_expr(&init.expr);
                     if let Some((_, diverge)) = &init.diverge {
@@ -1442,9 +1687,14 @@ impl<'a> MethodCfgAnalysis<'a> {
     }
 
     fn record_populate(&mut self, field: &str) {
-        if self.known_fields.contains_key(field) {
+        if let Some(kind) = self.known_fields.get(field) {
             self.populates.insert(field.to_string());
             self.currently_mutated.insert(field.to_string());
+            if *kind == "option" && self.in_lazy_option_guard.as_deref() == Some(field) {
+                self.lazy_init_option_fields.insert(field.to_string());
+            } else {
+                self.non_lazy_mutated_fields.insert(field.to_string());
+            }
         }
     }
 
@@ -1462,6 +1712,9 @@ impl<'a> MethodCfgAnalysis<'a> {
             }
             if is_bulk_release {
                 self.bulk_clears.insert(field.to_string());
+            }
+            if self.in_error_branch {
+                self.error_cleared_fields.insert(field.to_string());
             }
             self.currently_mutated.remove(field);
             if self.mutated_before_await.contains(field) {
@@ -1502,10 +1755,9 @@ impl<'a> MethodCfgAnalysis<'a> {
 
         if !guarded_by_err_handler && !self.currently_mutated.is_empty() {
             for f in &self.currently_mutated {
-                self.early_return_torn_fields.insert(f.clone());
-            }
-            if self.first_tear_line.is_none() {
-                self.first_tear_line = Some(line);
+                let inside_lazy = self.in_lazy_option_guard.as_deref() == Some(f.as_str());
+                self.pending_tear_candidates
+                    .push((f.clone(), line, inside_lazy));
             }
         }
 
@@ -1531,8 +1783,26 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
         self.visit_expr(&node.cond);
         self.cfg.in_guard = prev_guard;
 
+        // Track `if let Some(v) = self.<col>.remove(...)` for effectful collection release
+        let mut bound_removed_var: Option<String> = None;
+        if let Expr::Let(el) = &*node.cond
+            && let Some(var) = extract_some_pat_ident(&el.pat)
+            && let Some(col) = extract_self_col_remove_call(&el.expr)
+            && self.cfg.known_fields.get(&col) == Some(&"collection")
+        {
+            self.cfg.removed_col_vars.insert(var.clone(), col);
+            bound_removed_var = Some(var);
+        }
+
+        // Detect lazy-init Option guards (`if self.f.is_none() { ... }` or `if let Some(_) = self.f... { } else { ... }`)
+        let is_none_field = extract_is_none_self_field(&node.cond)
+            .filter(|f| self.cfg.known_fields.get(f) == Some(&"option"));
+        let if_let_some_field = extract_if_let_some_self_field(&node.cond)
+            .filter(|f| self.cfg.known_fields.get(f) == Some(&"option"));
+        let is_err_cond = cond_looks_like_err_check(&node.cond);
+
         // Track if an error-checking `if` branch handles a receiver and returns early
-        if cond_looks_like_err_check(&node.cond) && block_definitely_diverges(&node.then_branch) {
+        if is_err_cond && block_definitely_diverges(&node.then_branch) {
             for recv in collect_mutated_receivers_in_block(&node.then_branch) {
                 self.cfg.error_handled_receivers.insert(recv);
             }
@@ -1540,13 +1810,30 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
 
         // Path-sensitive CFG join across then / else branches
         let before = self.cfg.currently_mutated.clone();
+        let prev_lazy = self.cfg.in_lazy_option_guard.clone();
+        let prev_err = self.cfg.in_error_branch;
+        if let Some(f) = is_none_field {
+            self.cfg.in_lazy_option_guard = Some(f);
+        }
+        if is_err_cond {
+            self.cfg.in_error_branch = true;
+        }
         self.cfg.analyze_block(&node.then_branch);
+        self.cfg.in_lazy_option_guard = prev_lazy.clone();
+        self.cfg.in_error_branch = prev_err;
+        if let Some(var) = bound_removed_var {
+            self.cfg.removed_col_vars.remove(&var);
+        }
         let then_after = self.cfg.currently_mutated.clone();
         let then_diverges = block_definitely_diverges(&node.then_branch);
 
         let (else_after, else_diverges) = if let Some((_, else_expr)) = &node.else_branch {
             self.cfg.currently_mutated = before.clone();
+            if let Some(f) = if_let_some_field {
+                self.cfg.in_lazy_option_guard = Some(f);
+            }
             self.visit_expr(else_expr);
+            self.cfg.in_lazy_option_guard = prev_lazy;
             (
                 self.cfg.currently_mutated.clone(),
                 expr_definitely_diverges(else_expr),
@@ -1577,6 +1864,9 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
         self.visit_expr(&node.expr);
         self.cfg.in_guard = prev_guard;
 
+        let match_removed_col = extract_self_col_remove_call(&node.expr)
+            .filter(|c| self.cfg.known_fields.get(c) == Some(&"collection"));
+
         let before = self.cfg.currently_mutated.clone();
         let mut joined: Option<BTreeSet<String>> = None;
 
@@ -1588,12 +1878,28 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                 self.visit_expr(guard);
                 self.cfg.in_guard = pg;
             }
-            if pat_is_err(&arm.pat) && expr_definitely_diverges(&arm.body) {
+            let arm_is_err = pat_is_err(&arm.pat);
+            if arm_is_err && expr_definitely_diverges(&arm.body) {
                 for recv in collect_mutated_receivers_in_expr(&arm.body) {
                     self.cfg.error_handled_receivers.insert(recv);
                 }
             }
+            let mut bound_var: Option<String> = None;
+            if let Some(col) = &match_removed_col
+                && let Some(var) = extract_some_pat_ident(&arm.pat)
+            {
+                self.cfg.removed_col_vars.insert(var.clone(), col.clone());
+                bound_var = Some(var);
+            }
+            let prev_err = self.cfg.in_error_branch;
+            if arm_is_err {
+                self.cfg.in_error_branch = true;
+            }
             self.visit_expr(&arm.body);
+            self.cfg.in_error_branch = prev_err;
+            if let Some(var) = bound_var {
+                self.cfg.removed_col_vars.remove(&var);
+            }
             if !expr_definitely_diverges(&arm.body) {
                 let arm_after = self.cfg.currently_mutated.clone();
                 joined = Some(match joined {
@@ -1630,10 +1936,31 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        let mut callee_name = String::new();
         if let Expr::Path(p) = &*node.func
             && let Some(seg) = p.path.segments.last()
         {
-            self.cfg.called_free_fns.insert(seg.ident.to_string());
+            callee_name = seg.ident.to_string();
+            self.cfg.called_free_fns.insert(callee_name.clone());
+        }
+        // Detect effectful calls consuming a removed collection element (e.g. `close_backing(v)` / `libc::close(fd)`)
+        let is_pure_wrapper = matches!(
+            callee_name.as_str(),
+            "Some" | "Ok" | "Err" | "new" | "from" | "into"
+        );
+        if !is_pure_wrapper {
+            for arg in &node.args {
+                if let Some(col) = extract_self_col_remove_call(arg)
+                    && self.cfg.known_fields.get(&col) == Some(&"collection")
+                {
+                    self.cfg.effectful_removed_fields.insert(col);
+                }
+                for ident in collect_expr_idents(arg) {
+                    if let Some(col) = self.cfg.removed_col_vars.get(&ident).cloned() {
+                        self.cfg.effectful_removed_fields.insert(col);
+                    }
+                }
+            }
         }
         visit::visit_expr_call(self, node);
     }
@@ -1680,6 +2007,42 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
 
         if is_self_expr(&node.receiver) {
             self.cfg.self_calls.insert(mname.clone());
+        } else if let Some(recv_id) = extract_root_ident(&node.receiver) {
+            if self.cfg.local_self_vars.contains(&recv_id) {
+                self.cfg.local_self_calls.insert(mname.clone());
+            }
+            // Removed collection element receiving an effectful method call (`v.close()`, `v.abort()`, `v.kill()`, ...)
+            if let Some(col) = self.cfg.removed_col_vars.get(&recv_id).cloned()
+                && !matches!(
+                    mname.as_str(),
+                    "clone"
+                        | "len"
+                        | "is_empty"
+                        | "as_ref"
+                        | "as_str"
+                        | "to_string"
+                        | "to_owned"
+                        | "deref"
+                        | "is_some"
+                        | "is_none"
+                        | "unwrap"
+                        | "expect"
+                        | "ok"
+                        | "map"
+                )
+            {
+                self.cfg.effectful_removed_fields.insert(col);
+            }
+        }
+        // Removed collection element passed as argument to a method call (`self.close_backing(v)`)
+        if !matches!(mname.as_str(), "push" | "push_back" | "insert" | "extend") {
+            for arg in &node.args {
+                for ident in collect_expr_idents(arg) {
+                    if let Some(col) = self.cfg.removed_col_vars.get(&ident).cloned() {
+                        self.cfg.effectful_removed_fields.insert(col);
+                    }
+                }
+            }
         }
 
         if matches!(
@@ -1746,8 +2109,19 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                     self.cfg.record_clear(&field, line, false, false);
                     return;
                 }
-                "insert" | "replace" | "get_or_insert" | "get_or_insert_with" | "push"
-                | "push_back" | "set" => {
+                "get_or_insert" | "get_or_insert_with" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    let prev_lazy = self.cfg.in_lazy_option_guard.clone();
+                    if self.cfg.known_fields.get(&field) == Some(&"option") {
+                        self.cfg.in_lazy_option_guard = Some(field.clone());
+                    }
+                    self.cfg.record_populate(&field);
+                    self.cfg.in_lazy_option_guard = prev_lazy;
+                    return;
+                }
+                "insert" | "replace" | "push" | "push_back" | "set" => {
                     for arg in &node.args {
                         self.visit_expr(arg);
                     }
@@ -2018,6 +2392,79 @@ fn extract_pat_ident(pat: &Pat) -> Option<String> {
     match pat {
         Pat::Ident(pi) => Some(pi.ident.to_string()),
         Pat::Type(pt) => extract_pat_ident(&pt.pat),
+        _ => None,
+    }
+}
+
+fn extract_some_pat_ident(pat: &Pat) -> Option<String> {
+    if let Pat::TupleStruct(ts) = pat
+        && ts
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Some" || s.ident == "Ok")
+        && let Some(first) = ts.elems.first()
+    {
+        return extract_pat_ident(first);
+    }
+    None
+}
+
+fn expr_constructs_type(expr: &Expr, type_name: &str) -> bool {
+    match expr {
+        Expr::Struct(es) => es
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Self" || s.ident == type_name),
+        Expr::Call(ec) => {
+            if let Expr::Path(ep) = &*ec.func {
+                ep.path
+                    .segments
+                    .iter()
+                    .any(|s| s.ident == "Self" || s.ident == type_name)
+            } else {
+                false
+            }
+        }
+        Expr::Try(et) => expr_constructs_type(&et.expr, type_name),
+        Expr::Await(aw) => expr_constructs_type(&aw.base, type_name),
+        _ => false,
+    }
+}
+
+fn extract_is_none_self_field(cond: &Expr) -> Option<String> {
+    if let Expr::MethodCall(mc) = cond
+        && mc.method == "is_none"
+    {
+        return extract_self_field(&mc.receiver);
+    }
+    None
+}
+
+fn extract_if_let_some_self_field(cond: &Expr) -> Option<String> {
+    if let Expr::Let(el) = cond
+        && extract_some_pat_ident(&el.pat).is_some()
+    {
+        if let Some(f) = extract_self_field(&el.expr) {
+            return Some(f);
+        }
+        if let Expr::MethodCall(mc) = &*el.expr
+            && matches!(mc.method.to_string().as_str(), "as_mut" | "as_ref")
+        {
+            return extract_self_field(&mc.receiver);
+        }
+    }
+    None
+}
+
+fn extract_self_col_remove_call(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::MethodCall(mc) if matches!(mc.method.to_string().as_str(), "remove" | "pop" | "pop_front" | "pop_back") => {
+            extract_self_field_through_lock(&mc.receiver)
+        }
+        Expr::Paren(p) => extract_self_col_remove_call(&p.expr),
+        Expr::Try(t) => extract_self_col_remove_call(&t.expr),
         _ => None,
     }
 }

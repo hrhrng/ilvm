@@ -30,9 +30,130 @@ pub fn scan_py_file(file: &str, src: &str, report: &mut AstScanReport) {
     let mut classes: Vec<&ast::StmtClassDef> = Vec::new();
     collect_classes(&parsed.body, &mut classes);
 
-    for cls in classes {
-        analyze_py_class(file, &lines, cls, report);
+    // Pre-collect same-file class fields and inheritance edges (zero wordlists)
+    let mut class_own_defs: BTreeMap<String, PyClassDefs> = BTreeMap::new();
+    let mut bases_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for cls in &classes {
+        let cname = cls.name.as_str().to_string();
+        let bases: Vec<String> = cls
+            .bases
+            .iter()
+            .filter_map(extract_py_base_class_name)
+            .collect();
+        bases_map.insert(cname.clone(), bases);
+        class_own_defs.insert(cname, collect_py_class_defs(cls));
     }
+
+    for cls in classes {
+        analyze_py_class(file, &lines, cls, &class_own_defs, &bases_map, report);
+    }
+}
+
+#[derive(Default, Clone)]
+struct PyClassDefs {
+    field_defs: BTreeMap<String, (String, &'static str)>,
+    sync_waiters: BTreeMap<String, String>,
+    sync_locks: BTreeMap<String, String>,
+}
+
+fn extract_py_base_class_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(n) => Some(n.id.as_str().to_string()),
+        Expr::Subscript(s) => extract_py_base_class_name(&s.value),
+        Expr::Attribute(a) => Some(a.attr.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn collect_py_class_defs(cls: &ast::StmtClassDef) -> PyClassDefs {
+    let mut defs = PyClassDefs::default();
+    for stmt in &cls.body {
+        match stmt {
+            Stmt::AnnAssign(aa) => {
+                if let Expr::Name(n) = &*aa.target {
+                    let fname = n.id.as_str().to_string();
+                    let ty_str = expr_type_summary(&aa.annotation);
+                    let init_ty = aa.value.as_deref().map(infer_py_expr_type);
+                    record_py_field(
+                        &fname,
+                        &ty_str,
+                        init_ty.as_deref(),
+                        &mut defs.field_defs,
+                        &mut defs.sync_waiters,
+                        &mut defs.sync_locks,
+                    );
+                }
+            }
+            Stmt::Assign(a) => {
+                let init_ty = infer_py_expr_type(&a.value);
+                for tgt in &a.targets {
+                    if let Expr::Name(n) = tgt {
+                        let fname = n.id.as_str().to_string();
+                        if !fname.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()) {
+                            record_py_field(
+                                &fname,
+                                &init_ty,
+                                None,
+                                &mut defs.field_defs,
+                                &mut defs.sync_waiters,
+                                &mut defs.sync_locks,
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionDef(f)
+                if matches!(f.name.as_str(), "__init__" | "__post_init__") =>
+            {
+                collect_init_self_fields(
+                    &f.body,
+                    &mut defs.field_defs,
+                    &mut defs.sync_waiters,
+                    &mut defs.sync_locks,
+                );
+            }
+            _ => {}
+        }
+    }
+    defs
+}
+
+fn resolve_py_inherited_defs(
+    class_name: &str,
+    class_own_defs: &BTreeMap<String, PyClassDefs>,
+    bases_map: &BTreeMap<String, Vec<String>>,
+) -> PyClassDefs {
+    fn dfs(
+        cname: &str,
+        class_own_defs: &BTreeMap<String, PyClassDefs>,
+        bases_map: &BTreeMap<String, Vec<String>>,
+        visited: &mut BTreeSet<String>,
+        out: &mut PyClassDefs,
+    ) {
+        if !visited.insert(cname.to_string()) {
+            return;
+        }
+        if let Some(bases) = bases_map.get(cname) {
+            for b in bases {
+                dfs(b, class_own_defs, bases_map, visited, out);
+            }
+        }
+        if let Some(own) = class_own_defs.get(cname) {
+            for (k, v) in &own.field_defs {
+                out.field_defs.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &own.sync_waiters {
+                out.sync_waiters.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &own.sync_locks {
+                out.sync_locks.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut out = PyClassDefs::default();
+    let mut visited = BTreeSet::new();
+    dfs(class_name, class_own_defs, bases_map, &mut visited, &mut out);
+    out
 }
 
 struct LineIndex {
@@ -73,54 +194,18 @@ fn analyze_py_class(
     file: &str,
     lines: &LineIndex,
     cls: &ast::StmtClassDef,
+    class_own_defs: &BTreeMap<String, PyClassDefs>,
+    bases_map: &BTreeMap<String, Vec<String>>,
     report: &mut AstScanReport,
 ) {
     let class_name = cls.name.as_str().to_string();
     let class_line = lines.line_of(cls.range().start().to_usize());
 
-    // 1. Collect class-level annotated fields + `__init__`/`__post_init__` `self.<attr>` fields
-    // Pure AST types / initializers only — zero field-name inspection!
-    let mut field_defs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
-    let mut sync_waiter_fields: BTreeMap<String, String> = BTreeMap::new();
-    let mut sync_lock_fields: BTreeMap<String, String> = BTreeMap::new();
-
-    for stmt in &cls.body {
-        if let Stmt::AnnAssign(aa) = stmt
-            && let Expr::Name(n) = &*aa.target
-        {
-            let fname = n.id.as_str().to_string();
-            let ty_str = expr_type_summary(&aa.annotation);
-            let init_ty = aa.value.as_deref().map(infer_py_expr_type);
-            record_py_field(
-                &fname,
-                &ty_str,
-                init_ty.as_deref(),
-                &mut field_defs,
-                &mut sync_waiter_fields,
-                &mut sync_lock_fields,
-            );
-        }
-    }
-
-    for stmt in &cls.body {
-        match stmt {
-            Stmt::FunctionDef(f)
-                if matches!(f.name.as_str(), "__init__" | "__post_init__") =>
-            {
-                collect_init_self_fields(
-                    &f.body,
-                    &mut field_defs,
-                    &mut sync_waiter_fields,
-                    &mut sync_lock_fields,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    if field_defs.is_empty() && sync_waiter_fields.is_empty() {
-        return;
-    }
+    // 1. Collect own + inherited same-file fields (pure AST types / initializers only)
+    let resolved = resolve_py_inherited_defs(&class_name, class_own_defs, bases_map);
+    let field_defs = resolved.field_defs;
+    let sync_waiter_fields = resolved.sync_waiters;
+    let sync_lock_fields = resolved.sync_locks;
 
     let known_fields: BTreeMap<String, &'static str> = field_defs
         .iter()
@@ -145,10 +230,38 @@ fn analyze_py_class(
         })
         .collect();
 
+    // Pass 1 (lightweight): pre-collect per-method direct clears + self_calls so Pass 2's
+    // `except` rollback handler can recognize 1-hop cleanup helpers (e.g. `self._release_acquired()`).
+    let empty_helpers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut raw_method_clears: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut raw_method_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for stmt in &cls.body {
+        let (mname, is_async, body) = match stmt {
+            Stmt::FunctionDef(f) => (f.name.as_str().to_string(), false, &f.body),
+            Stmt::AsyncFunctionDef(f) => (f.name.as_str().to_string(), true, &f.body),
+            _ => continue,
+        };
+        let mut pre = PyMethodCfg::new(&known_fields, &empty_helpers, lines, is_async);
+        pre.analyze_stmts(body, false, false);
+        raw_method_clears.insert(mname.clone(), pre.clears);
+        raw_method_calls.insert(mname, pre.self_calls);
+    }
+    let mut helper_clears_1hop: BTreeMap<String, BTreeSet<String>> = raw_method_clears.clone();
+    for (mname, calls) in &raw_method_calls {
+        let entry = helper_clears_1hop.entry(mname.clone()).or_default();
+        for callee in calls {
+            if let Some(c) = raw_method_clears.get(callee) {
+                entry.extend(c.iter().cloned());
+            }
+        }
+    }
+
     let mut methods: Vec<MethodFieldSummary> = Vec::new();
     let mut task_fields: BTreeSet<String> = BTreeSet::new();
+    let mut effectful_removed_cols: BTreeSet<String> = BTreeSet::new();
+    let mut has_dunder_teardown_any = false;
 
-    // 2. Analyze every method with path-sensitive CFG + Python `CancelledError` semantics
+    // 2. Analyze every method with path-sensitive CFG + 1-hop rollback + Python `CancelledError` semantics
     for stmt in &cls.body {
         let (mname, mline, is_async, body) = match stmt {
             Stmt::FunctionDef(f) => (
@@ -169,13 +282,17 @@ fn analyze_py_class(
         // Pure Python grammar dunders
         let is_ctor = matches!(mname.as_str(), "__init__" | "__post_init__");
         let is_dunder_teardown = matches!(mname.as_str(), "__del__" | "__exit__" | "__aexit__");
+        if is_dunder_teardown {
+            has_dunder_teardown_any = true;
+        }
         let is_fluent = !is_ctor && py_stmts_end_with_return_self(body);
         let is_sink_return = !is_ctor && !py_stmts_return_non_none_value(body);
 
-        let mut cfg = PyMethodCfg::new(&known_fields, lines);
+        let mut cfg = PyMethodCfg::new(&known_fields, &helper_clears_1hop, lines, is_async);
         cfg.analyze_stmts(body, false, false);
 
         task_fields.extend(cfg.assigned_task_fields.iter().cloned());
+        effectful_removed_cols.extend(cfg.effectful_removed_fields.iter().cloned());
 
         for f in &cfg.populates {
             if let Some(sf) = field_tracks.get_mut(f)
@@ -208,6 +325,7 @@ fn analyze_py_class(
             is_async,
             is_constructor: is_ctor,
             is_teardown: is_dunder_teardown,
+            is_drop_teardown: is_dunder_teardown,
             is_sink_return,
             is_fluent_builder_step: is_fluent,
             reads: cfg.reads.clone(),
@@ -233,6 +351,7 @@ fn analyze_py_class(
                 line: cfg.first_raise_line.unwrap_or(mline),
                 type_name: class_name.clone(),
                 method_name: Some(mname.clone()),
+                caller_scope: None,
                 fields: fields.clone(),
                 summary: format!(
                     "`{class_name}.{mname}()` mutates [{}] before an unguarded `raise` without `try/finally` rollback",
@@ -255,6 +374,7 @@ fn analyze_py_class(
                 line: cfg.first_await_hazard_line.unwrap_or(mline),
                 type_name: class_name.clone(),
                 method_name: Some(mname.clone()),
+                caller_scope: None,
                 fields: fields.clone(),
                 summary: format!(
                     "async `{class_name}.{mname}()` mutates [{}] before `await` and clears/restores after `await` without `finally` / `CancelledError` handler — task cancellation leaves torn/leaked state",
@@ -263,6 +383,31 @@ fn analyze_py_class(
                 fix_hint: "Move cleanup into a `finally:` block (not just `except Exception:`, which misses `asyncio.CancelledError`).".to_string(),
             });
         }
+
+        // Pass D2: Dedicated Python 3.8+ `except Exception:` cleanup bypassed by `asyncio.CancelledError`
+        if is_async && let Some((exc_line, resources)) = cfg.cancel_bypassed_cleanups.first() {
+            report.findings.push(AstFinding {
+                severity: Severity::High,
+                kind: FindingKind::AsyncAwaitCancelUnsafe,
+                patterns: Vec::new(),
+                language: Language::Python,
+                file: file.to_string(),
+                line: *exc_line,
+                type_name: class_name.clone(),
+                method_name: Some(mname.clone()),
+                caller_scope: None,
+                fields: resources.clone(),
+                summary: format!(
+                    "async `{class_name}.{mname}()` cleans up [{}] inside `except Exception:` across `await` without `finally:` or `except BaseException:` — Python 3.8+ `asyncio.CancelledError` bypasses cleanup",
+                    resources.join(", ")
+                ),
+                fix_hint: "Catch `BaseException` (and shield cleanup with `anyio.CancelScope(shield=True)` / `try/finally`) so task cancellation still releases resources.".to_string(),
+            });
+        }
+    }
+
+    if field_defs.is_empty() && sync_waiter_fields.is_empty() {
+        return;
     }
 
     // 3. 1-hop intra-class call-graph propagation + pure Sink-Teardown discovery
@@ -412,6 +557,7 @@ fn analyze_py_class(
             line: class_line,
             type_name: class_name.clone(),
             method_name: None,
+            caller_scope: None,
             fields: field_list.clone(),
             summary: format!(
                 "class `{class_name}` [{}]: {} [{}]",
@@ -480,6 +626,7 @@ fn analyze_py_class(
                     line: class_line,
                     type_name: class_name.clone(),
                     method_name: Some(td_names.join(",")),
+                    caller_scope: None,
                     fields: uncleaned.clone(),
                     summary: format!(
                         "class `{class_name}` teardown [{}] does not clear/cancel tracked resource(s) [{}]",
@@ -506,12 +653,44 @@ fn analyze_py_class(
                 line: class_line,
                 type_name: class_name.clone(),
                 method_name: None,
+                caller_scope: None,
                 fields: uncancelled.clone(),
                 summary: format!(
                     "class `{class_name}` spawns background task(s) [{}] without any `.cancel()` teardown path",
                     uncancelled.join(", ")
                 ),
                 fix_hint: "Cancel and await background tasks in `close()` / `__aexit__()` to prevent orphaned asyncio tasks.".to_string(),
+            });
+        }
+    } else if !has_dunder_teardown_any && !effectful_removed_cols.is_empty() {
+        // Pass B3: Missing Teardown Cleanup — dict/set/list holding effectfully-released items
+        // without any dunder teardown or bulk `.clear()` method.
+        let missing_teardown: Vec<String> = effectful_removed_cols
+            .into_iter()
+            .filter(|col| {
+                field_tracks
+                    .get(col)
+                    .is_some_and(|sf| sf.kind == "collection" && !sf.populated_in.is_empty())
+                    && !methods.iter().any(|m| m.bulk_clears.contains(col))
+            })
+            .collect();
+        if !missing_teardown.is_empty() {
+            report.findings.push(AstFinding {
+                severity: Severity::High,
+                kind: FindingKind::MissingTeardownCleanup,
+                patterns: Vec::new(),
+                language: Language::Python,
+                file: file.to_string(),
+                line: class_line,
+                type_name: class_name.clone(),
+                method_name: None,
+                caller_scope: None,
+                fields: missing_teardown.clone(),
+                summary: format!(
+                    "class `{class_name}` stores effectfully-released resources in [{}] without `__aexit__`/`__exit__` or any bulk `.clear()` teardown",
+                    missing_teardown.join(", ")
+                ),
+                fix_hint: "Add a teardown method (`close`/`__aexit__`) that releases every remaining resource and clears the collection.".to_string(),
             });
         }
     }
@@ -783,7 +962,9 @@ fn handler_catches_cancelled_error(eh: &ast::ExceptHandlerExceptHandler) -> bool
 
 struct PyMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
+    helper_clears: &'a BTreeMap<String, BTreeSet<String>>,
     lines: &'a LineIndex,
+    is_async: bool,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
     populates: BTreeSet<String>,
@@ -793,23 +974,35 @@ struct PyMethodCfg<'a> {
     self_calls: BTreeSet<String>,
     assigned_task_fields: BTreeSet<String>,
     local_aliases: BTreeMap<String, String>,
+    removed_col_vars: BTreeMap<String, String>,
+    effectful_removed_fields: BTreeSet<String>,
     await_points: usize,
     early_exits: usize,
 
     in_guard: bool,
+    in_except_rollback_handler: bool,
     currently_mutated: BTreeSet<String>,
     mutated_before_await: BTreeSet<String>,
     early_raise_torn_fields: BTreeSet<String>,
     first_raise_line: Option<usize>,
     await_cancel_torn_fields: BTreeSet<String>,
     first_await_hazard_line: Option<usize>,
+    /// Python 3.8+ `except Exception:` cleanup bypassed by `asyncio.CancelledError` (`BaseException`)
+    cancel_bypassed_cleanups: Vec<(usize, Vec<String>)>,
 }
 
 impl<'a> PyMethodCfg<'a> {
-    fn new(known_fields: &'a BTreeMap<String, &'static str>, lines: &'a LineIndex) -> Self {
+    fn new(
+        known_fields: &'a BTreeMap<String, &'static str>,
+        helper_clears: &'a BTreeMap<String, BTreeSet<String>>,
+        lines: &'a LineIndex,
+        is_async: bool,
+    ) -> Self {
         Self {
             known_fields,
+            helper_clears,
             lines,
+            is_async,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -819,15 +1012,19 @@ impl<'a> PyMethodCfg<'a> {
             self_calls: BTreeSet::new(),
             assigned_task_fields: BTreeSet::new(),
             local_aliases: BTreeMap::new(),
+            removed_col_vars: BTreeMap::new(),
+            effectful_removed_fields: BTreeSet::new(),
             await_points: 0,
             early_exits: 0,
             in_guard: false,
+            in_except_rollback_handler: false,
             currently_mutated: BTreeSet::new(),
             mutated_before_await: BTreeSet::new(),
             early_raise_torn_fields: BTreeSet::new(),
             first_raise_line: None,
             await_cancel_torn_fields: BTreeSet::new(),
             first_await_hazard_line: None,
+            cancel_bypassed_cleanups: Vec::new(),
         }
     }
 
@@ -853,10 +1050,15 @@ impl<'a> PyMethodCfg<'a> {
                 self.analyze_expr(&a.value, in_cancel_safe_try);
                 let is_task_spawn = expr_spawns_py_task(&a.value);
                 for tgt in &a.targets {
-                    if let Expr::Name(n) = tgt
-                        && let Some(field) = extract_self_attr(&a.value)
-                    {
-                        self.local_aliases.insert(n.id.as_str().to_string(), field);
+                    if let Expr::Name(n) = tgt {
+                        if let Some(field) = extract_self_attr(&a.value) {
+                            self.local_aliases.insert(n.id.as_str().to_string(), field);
+                        }
+                        if let Some(col) = extract_py_col_pop(&a.value)
+                            && self.known_fields.get(&col) == Some(&"collection")
+                        {
+                            self.removed_col_vars.insert(n.id.as_str().to_string(), col);
+                        }
                     }
                     if let Some(field) = extract_self_attr(tgt) {
                         if is_task_spawn {
@@ -926,7 +1128,9 @@ impl<'a> PyMethodCfg<'a> {
                 if let Some(exc) = &r.exc {
                     self.analyze_expr(exc, in_cancel_safe_try);
                 }
-                if !in_try_finally && !self.currently_mutated.is_empty() {
+                let is_bare_reraise_in_rollback =
+                    r.exc.is_none() && self.in_except_rollback_handler;
+                if !in_try_finally && !is_bare_reraise_in_rollback && !self.currently_mutated.is_empty() {
                     let line = self.lines.line_of(r.range().start().to_usize());
                     for f in &self.currently_mutated {
                         self.early_raise_torn_fields.insert(f.clone());
@@ -1044,36 +1248,106 @@ impl<'a> PyMethodCfg<'a> {
         // Python 3.8+ semantics: `except Exception:` does NOT catch `asyncio.CancelledError`!
         let mut cancel_safe_handler_clears = BTreeSet::new();
         let mut any_handler_clears = BTreeSet::new();
+        let mut any_handler_catches_cancelled = false;
+        let mut handler_teardown_targets: Vec<(usize, Vec<String>)> = Vec::new();
+
         for h in handlers {
             let ExceptHandler::ExceptHandler(eh) = h;
-            let mut sub = PyMethodCfg::new(self.known_fields, self.lines);
+            let mut sub = PyMethodCfg::new(
+                self.known_fields,
+                self.helper_clears,
+                self.lines,
+                self.is_async,
+            );
             sub.analyze_stmts(&eh.body, true, true);
-            any_handler_clears.extend(sub.clears.iter().cloned());
+            // Include 1-hop helper clears (`self._release_acquired()` / `self._close_binding_queues()`)
+            let mut effective_clears = sub.clears.clone();
+            for callee in &sub.self_calls {
+                if let Some(hc) = self.helper_clears.get(callee) {
+                    effective_clears.extend(hc.iter().cloned());
+                }
+            }
+            any_handler_clears.extend(effective_clears.iter().cloned());
             if handler_catches_cancelled_error(eh) {
-                cancel_safe_handler_clears.extend(sub.clears.iter().cloned());
+                any_handler_catches_cancelled = true;
+                cancel_safe_handler_clears.extend(effective_clears.iter().cloned());
+            } else {
+                let mut teardown_res = collect_py_handler_teardown_resources(&eh.body);
+                for f in &effective_clears {
+                    if !teardown_res.contains(f) {
+                        teardown_res.push(f.clone());
+                    }
+                }
+                if !teardown_res.is_empty() {
+                    let eh_line = self.lines.line_of(eh.range().start().to_usize());
+                    handler_teardown_targets.push((eh_line, teardown_res));
+                }
             }
         }
 
+        let awaits_before_body = self.await_points;
         self.analyze_stmts(
             body,
             in_try_finally || has_finally,
             in_cancel_safe_try || has_finally,
         );
+        let body_had_await = self.await_points > awaits_before_body;
+
+        // Dedicated Python 3.8+ `CancelledError` bypass detector:
+        // `async def` `try:` with `await` + resource teardown inside `except Exception:`
+        // without `finally:` or `except BaseException:` / `CancelledError`.
+        if self.is_async
+            && body_had_await
+            && !has_finally
+            && !in_cancel_safe_try
+            && !any_handler_catches_cancelled
+            && let Some((eh_line, resources)) = handler_teardown_targets.first()
+        {
+            self.cancel_bypassed_cleanups
+                .push((*eh_line, resources.clone()));
+        }
+
         // Rollback in any `except` clears `currently_mutated` for regular raises,
         // while ONLY `BaseException`/`CancelledError` or `finally:` clears `mutated_before_await`!
-        for f in &any_handler_clears {
-            self.currently_mutated.remove(f);
-        }
+        let after_body_mutated = self.currently_mutated.clone();
         for f in &cancel_safe_handler_clears {
             self.mutated_before_await.remove(f);
         }
+
         for h in handlers {
             let ExceptHandler::ExceptHandler(eh) = h;
+            // Inside each `except` handler, start from `after_body_mutated` and mark rollback state
+            self.currently_mutated = after_body_mutated.clone();
+            let prev_in_except = self.in_except_rollback_handler;
+            let mut sub = PyMethodCfg::new(
+                self.known_fields,
+                self.helper_clears,
+                self.lines,
+                self.is_async,
+            );
+            sub.analyze_stmts(&eh.body, true, true);
+            let mut eh_clears = sub.clears.clone();
+            for callee in &sub.self_calls {
+                if let Some(hc) = self.helper_clears.get(callee) {
+                    eh_clears.extend(hc.iter().cloned());
+                }
+            }
+            // Only mark as rollback handler if every currently mutated field is actually rolled back
+            // inside this handler (via direct clear or 1-hop helper clear).
+            self.in_except_rollback_handler = !after_body_mutated.is_empty()
+                && after_body_mutated.iter().all(|f| eh_clears.contains(f));
             self.analyze_stmts(
                 &eh.body,
                 in_try_finally || has_finally,
                 in_cancel_safe_try || has_finally,
             );
+            self.in_except_rollback_handler = prev_in_except;
+        }
+
+        // Restore normal-path mutated set for `orelse` (with handler-rolled-back fields still pruned for regular raises)
+        self.currently_mutated = after_body_mutated;
+        for f in &any_handler_clears {
+            self.currently_mutated.remove(f);
         }
         self.analyze_stmts(
             orelse,
@@ -1106,6 +1380,19 @@ impl<'a> PyMethodCfg<'a> {
                     let mname = attr.attr.as_str();
                     if matches!(&*attr.value, Expr::Name(n) if n.id.as_str() == "self") {
                         self.self_calls.insert(mname.to_string());
+                        if let Some(hc) = self.helper_clears.get(mname) {
+                            for f in hc {
+                                self.currently_mutated.remove(f);
+                            }
+                        }
+                    } else if let Expr::Name(n) = &*attr.value
+                        && let Some(col) = self.removed_col_vars.get(n.id.as_str()).cloned()
+                        && matches!(
+                            mname,
+                            "close" | "aclose" | "cancel" | "terminate" | "kill" | "shutdown" | "dispose"
+                        )
+                    {
+                        self.effectful_removed_fields.insert(col);
                     }
                     if let Some(field) = extract_self_attr(&attr.value) {
                         for arg in &call.args {
@@ -1281,4 +1568,69 @@ fn expr_spawns_py_task(expr: &Expr) -> bool {
         return callee.ends_with("create_task") || callee.ends_with("ensure_future");
     }
     false
+}
+
+fn extract_py_col_pop(expr: &Expr) -> Option<String> {
+    if let Expr::Call(call) = expr
+        && let Expr::Attribute(attr) = &*call.func
+        && matches!(attr.attr.as_str(), "pop" | "popleft" | "popitem")
+    {
+        return extract_self_attr(&attr.value);
+    }
+    None
+}
+
+fn collect_py_handler_teardown_resources(stmts: &[Stmt]) -> Vec<String> {
+    fn walk_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Await(aw) => walk_expr(&aw.value, out),
+            Expr::Call(call) => {
+                if let Expr::Attribute(attr) = &*call.func
+                    && matches!(
+                        attr.attr.as_str(),
+                        "aclose"
+                            | "close"
+                            | "cancel"
+                            | "terminate"
+                            | "kill"
+                            | "shutdown"
+                            | "release"
+                            | "dispose"
+                    )
+                {
+                    let target = expr_type_summary(&attr.value);
+                    if !target.is_empty() && target != "unknown" {
+                        out.insert(target);
+                    }
+                }
+                walk_expr(&call.func, out);
+                for arg in &call.args {
+                    walk_expr(arg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Expr(es) => walk_expr(&es.value, out),
+                Stmt::Assign(a) => walk_expr(&a.value, out),
+                Stmt::If(ifs) => {
+                    walk_stmts(&ifs.body, out);
+                    walk_stmts(&ifs.orelse, out);
+                }
+                Stmt::With(w) => walk_stmts(&w.body, out),
+                Stmt::AsyncWith(w) => walk_stmts(&w.body, out),
+                Stmt::Try(t) => {
+                    walk_stmts(&t.body, out);
+                    walk_stmts(&t.finalbody, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk_stmts(stmts, &mut out);
+    out.into_iter().collect()
 }
