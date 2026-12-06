@@ -26,6 +26,8 @@
    - Decoupled companions: protocol attack corpora (`fvdd-corpus`) and host runtime test suites (`Shuttle`, `Miri`, `Bolero`, `fast-check`, `cargo-mutants`).
 7. **Reuse Mature Engines — Never Reinvent `rustc`, CodeQL, or Z3**  
    Use `syn` (Rust AST), `oxc_parser` (pure-Rust TS/JS AST, compiled into the single `ilvm` binary), `Semgrep` (L4 taint/dominator rules), `Quint/TLC` (transitional/audit verifier), `Z3`/`cvc5` (SMT), and `Lean 4` (unbounded induction).
+8. **Occam's Razor — 7 Irreducible Core Primitives** *(stress-tested across mabox, MinIO, Hadoop, Ray, ClickHouse, vLLM, PyTorch, Codex, Linux, Temporal & Kubernetes)*  
+   Resist syntax bloat. All target control planes compose from **7 orthogonal primitives**: (1) pure value types (`enum`/`struct`/`set`/`map`) + `forall`/`exists`; (2) CALM `monotonic`; (3) durable `@checkpoint` + `migrate v1 ↔ v2`; (4) Fail-Closed `effects` (`Ambiguous`/`Cancel`/`StaleRead`/`requires_cap`); (5) structured concurrency (`parallel`/`quorum(k of n)`/`race`); (6) stateless `policy`; (7) `invariant` + `eventually` (with adversarial timers, network & stale-cache faults).
 
 ---
 
@@ -88,7 +90,7 @@ Explicit BFS alone cannot exhaustively enumerate large clusters or unbounded `ma
    - Value types: `struct`, `map<K, V>`, `Option<T>`, `Result<T, E>`, bounded `list<T>`, and **`secret<T>`** (compile-time non-leak taint boundary).
    - **Structured Concurrency & Quorum Primitives**: `parallel` fan-out, **`quorum(k of n)`** (MinIO EC / HDFS replication), and `race` / cancellation (Codex parallel tools / Ray gather).
    - **Stateless `policy` Declarations (Cedar-Style)**: pure decision functions sharing types with `flow`s (auth, RBAC, isolation, egress SSRF).
-   - **5-Class `IoOutcome` (`Ok | Conflict | Retryable | Rejected | Ambiguous`)** + `mutating idempotent(op_id)` vs. non-idempotent dual-track fallback + explicit **`ProviderCapabilities` (`requires_cap(...)`)**.
+   - **5-Class `IoOutcome` (`Ok | Conflict | Retryable | Rejected | Ambiguous`)** + `mutating idempotent(op_id)` vs. non-idempotent dual-track fallback + explicit **`ProviderCapabilities` (`requires_cap(...)`)** + **Adversarial `StaleRead` Fault Injection** on `readonly stale_allowed` effects (modeling K8s Informer stale caches, DB read-replica lag, Redis stale reads, and S3 eventual-consistency listings without new syntax).
    - **Timers, Leases & Clock Skew** *(Gray-Cheriton Leases + Lamport Real-Time boundary jumping + TrueTime `Valid | Expired | Uncertain(clock_skew)`)*.
    - External interrupts while parked at checkpoints (`on <event> while @label`) & **bidirectional canary rollback (`v1 ↔ v2`)** in `ilvm diff`.
 2. **Linux `kernel/trace/rv/`-Inspired Codegen & Runtime Hardening**:
@@ -112,7 +114,7 @@ Explicit BFS alone cannot exhaustively enumerate large clusters or unbounded `ma
 1. **Native Pure-Rust Distributed Model Checker (Retiring JVM/TLC from Main Path)**:
    - First-class `actor` / `cluster` topology over an adversarial network (reorder, duplicate, drop, partition, crash-restart);
    - Parallel BFS + canonical fingerprinting + **Symmetry Reduction** + **Partial-Order Reduction (POR)**;
-   - **Native Liveness (`eventually` / `leads_to`)**: Tarjan SCC + Weak (`WF`) / Strong (`SF`) Fairness directly on `FlowIR` (zero JVM, 10–100x faster than TLC);
+   - **Native Liveness (`eventually` / `leads_to`)**: Tarjan SCC + Weak (`WF`) / Strong (`SF`) Fairness directly on `FlowIR` (zero JVM, 10–100x faster than TLC), including **Anvil (OSDI 2024) ESR (Eventually Stable Reconciliation)** patterns for cluster controllers;
    - **Seed-Reproducible DST + Swarm Testing Fallback (`--seed N`)** when state spaces exceed BFS bounds.
 2. **Cross-Service Assume-Guarantee Verification**:
    - Compositional `contract` imports ($S_A + S_B$ complexity) + bounded joint verification for tightly coupled pairs (`control × worker`).
@@ -148,7 +150,7 @@ To keep ILVM grounded in real systems instead of synthetic demos, every mileston
 
 | Ecosystem | Target Open-Source Repos | Primary Bug Classes to Hunt |
 | :--- | :--- | :--- |
-| **Rust Systems & Infra** | `openma-ai/mabox`, `tikv/raft-rs`, `firecracker-microvm/firecracker`, `qdrant/qdrant`, `quinn-rs/quinn`, `hyperium/hyper`, `risingwavelabs/risingwave` | Multi-`bool`/`Option` implicit lifecycles, asymmetric init/teardown & `?` leaks, pooled-slot security resets, async `.await` cancel-safety |
+| **Rust Systems & Infra** | `openma-ai/mabox`, `temporalio/sdk-core`, `tikv/raft-rs`, `firecracker-microvm/firecracker`, `qdrant/qdrant`, `quinn-rs/quinn`, `hyperium/hyper`, `risingwavelabs/risingwave` | Multi-`bool`/`Option` implicit lifecycles, asymmetric init/teardown & `?` leaks, pooled-slot security resets, async `.await` cancel-safety |
 | **TypeScript Agents & Workflows** | `openai/codex` (TS/Rust harness), `temporalio/sdk-typescript`, `modelcontextprotocol/typescript-sdk`, `cline/cline` | Concurrent tool-call cancellation, approval/permission bypass, dangling pending-RPC maps, unguarded `AbortSignal` cleanup |
 
 ### B. End-to-End `.ilvm` Modeling & Codegen Benchmarks (v0.3–v1.0)
@@ -160,6 +162,7 @@ To keep ILVM grounded in real systems instead of synthetic demos, every mileston
 | **3. `Ray` Plasma Shared-Memory Object Lifecycle & Distributed Refcount** | `#![no_std]` zero-heap O(1) core, prevent premature eviction (`SIGBUS`), client-crash orphan cleanup, Small-Scope BFS + DST |
 | **4. `Codex` Coding Agent Harness** | TypeScript codegen, `parallel`/`race` tool calls, mid-turn `Cancel`, `policy` non-escalation, `secret<T>` non-leak |
 | **5. `ClickHouse` ReplicatedMergeTree Queue / `vLLM` KV-Block Scheduler / Linux `rv` Monitor** | Batched-WAL Group-Commit & Ephemeral high-TPS modes, O(1) table-driven online `Monitor × Reactor` (`Log \| FailFast`) |
+| **6. `Kubernetes` Controllers & `Temporal` Server (`Shard` / `MutableState`)** | `StaleRead` Informer fault injection, `resourceVersion`/`RangeID` CAS (`Conflict`), `Finalizer` & Anvil ESR Liveness, `map<Id, SubState>` + `forall` composition, multi-DB TCK |
 
 ### C. Explicit Negative Controls (Where ILVM Must NOT Over-Claim)
 
