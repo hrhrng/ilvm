@@ -93,6 +93,7 @@ cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,q
 ## Workspace Structure (Dogfooding FVDD)
 
 - `spec/invariants.md` — ILVM's own compiler & verifier invariants (`INV-ILVM-1..12`)
+- `docs/roadmap.md` — Phased roadmap from zero-intrusion FVDD small tools (v0.1) to native distributed/liveness model checking & host-language frontends (v1.0)
 - `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, BFS verifier, ledger checker, FSM scanner & trace coverage engine (`unsafe_code = "forbid"`)
 - `crates/ilvm-cli/` — Thin CLI shell (`ledger-check`, `fsm-scan`, `trace-check`, `trace-coverage`, `check`, `diff`, `inspect`, `graph`, `traces`, `build`)
 - `examples/` — Canonical safe, anti-vacuity buggy, v2 rolling-upgrade `.ilvm` flows, and runtime JSONL traces
