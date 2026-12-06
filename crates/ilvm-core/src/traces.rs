@@ -1,0 +1,570 @@
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use crate::ast::{Diagnostic, TypeExpr};
+use crate::checker::{
+    ActiveFrame, CheckConfig, MachineState, Value, build_initial_state, eval_expr,
+};
+use crate::ir::{IrAction, IrModule, to_pascal_case};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceInput {
+    StartFlow {
+        flow: String,
+        args: BTreeMap<String, Value>,
+    },
+    ResumeOk {
+        effect: String,
+        value: Option<Value>,
+    },
+    ResumeRejected,
+    ResumeAmbiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEffect {
+    pub kind: String,
+    pub args: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceFinished {
+    Ok,
+    Err(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceVectorStep {
+    pub input: TraceInput,
+    pub expected_effects: Vec<TraceEffect>,
+    pub expected_checkpoint: Option<String>,
+    pub expected_state: BTreeMap<String, Value>,
+    pub expected_finished: Option<TraceFinished>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceCase {
+    pub name: String,
+    pub steps: Vec<TraceVectorStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceSuite {
+    pub module: String,
+    pub version: u64,
+    pub initial_state: BTreeMap<String, Value>,
+    pub cases: Vec<TraceCase>,
+}
+
+/// Deterministically generate a language-agnostic differential replay test suite
+/// covering the full happy path plus `Rejected` and `Ambiguous` fault branches
+/// at every reachable `@label` checkpoint.
+pub fn generate_trace_suite(ir: &IrModule, cfg: &CheckConfig) -> Result<TraceSuite, Diagnostic> {
+    let init = build_initial_state(ir)?;
+    let mut cases = Vec::new();
+
+    for flow in &ir.flows {
+        let Some(first_args) = pick_valid_flow_args(ir, flow, &init)? else {
+            continue;
+        };
+
+        // 1. Happy path: step through every checkpoint with Ok outcomes
+        let mut state = init.clone();
+        let mut happy_steps = Vec::new();
+        let start_input = TraceInput::StartFlow {
+            flow: flow.name.clone(),
+            args: first_args.clone(),
+        };
+        let step0 = run_pure_step(ir, &mut state, &start_input)?;
+        happy_steps.push(step0);
+
+        let mut ok_prefixes: Vec<(String, MachineState, Vec<TraceVectorStep>)> = Vec::new();
+
+        for _ in 0..32 {
+            let Some(frame) = state.active_frame.clone() else {
+                break;
+            };
+            ok_prefixes.push((frame.checkpoint.clone(), state.clone(), happy_steps.clone()));
+
+            let eff = &ir.effects[&frame.pending_effect];
+            let ret_val = pick_ok_value(ir, eff, &frame.pending_args, cfg);
+            let input = TraceInput::ResumeOk {
+                effect: eff.name.clone(),
+                value: if eff.ret == TypeExpr::Unit {
+                    None
+                } else {
+                    Some(ret_val)
+                },
+            };
+            let step = run_pure_step(ir, &mut state, &input)?;
+            happy_steps.push(step);
+        }
+
+        cases.push(TraceCase {
+            name: format!("{}_happy_path", flow.name),
+            steps: happy_steps,
+        });
+
+        // 2. For every reached checkpoint, emit explicit Rejected and Ambiguous replay cases
+        for (cp_label, mut snap_state, prefix_steps) in ok_prefixes {
+            // Rejected branch
+            {
+                let mut rej_state = snap_state.clone();
+                let mut steps = prefix_steps.clone();
+                let step = run_pure_step(ir, &mut rej_state, &TraceInput::ResumeRejected)?;
+                steps.push(step);
+                cases.push(TraceCase {
+                    name: format!("{}_at_{}_rejected", flow.name, cp_label),
+                    steps,
+                });
+            }
+            // Ambiguous branch
+            {
+                let mut steps = prefix_steps;
+                let step = run_pure_step(ir, &mut snap_state, &TraceInput::ResumeAmbiguous)?;
+                steps.push(step);
+                cases.push(TraceCase {
+                    name: format!("{}_at_{}_ambiguous", flow.name, cp_label),
+                    steps,
+                });
+            }
+        }
+    }
+
+    Ok(TraceSuite {
+        module: ir.name.clone(),
+        version: ir.version,
+        initial_state: init.fields,
+        cases,
+    })
+}
+
+fn pick_valid_flow_args(
+    ir: &IrModule,
+    flow: &crate::ir::IrFlow,
+    init: &MachineState,
+) -> Result<Option<BTreeMap<String, Value>>, Diagnostic> {
+    let mut combos: Vec<Vec<Value>> = vec![Vec::new()];
+    for p in &flow.params {
+        let domain = match &p.ty {
+            TypeExpr::Bool => vec![Value::Bool(true), Value::Bool(false)],
+            TypeExpr::U64 => vec![Value::U64(1), Value::U64(2)],
+            TypeExpr::String => vec![Value::Str("s1".to_string())],
+            TypeExpr::Unit => vec![Value::Unit],
+            TypeExpr::Named(ename) => ir
+                .enums
+                .get(ename)
+                .map(|vs| {
+                    vs.iter()
+                        .map(|v| Value::Enum {
+                            enum_name: ename.clone(),
+                            variant: v.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            TypeExpr::Option(_) => vec![Value::None],
+            TypeExpr::Set(_) => vec![Value::Set(Default::default())],
+        };
+        let mut next = Vec::new();
+        for c in &combos {
+            for v in &domain {
+                let mut row = c.clone();
+                row.push(v.clone());
+                next.push(row);
+            }
+        }
+        combos = next;
+    }
+
+    for combo in combos {
+        let mut map = BTreeMap::new();
+        for (p, v) in flow.params.iter().zip(combo) {
+            map.insert(p.name.clone(), v);
+        }
+        if let Some(req) = &flow.requires {
+            let ok = eval_expr(req, ir, &init.fields, &map, Some(&TypeExpr::Bool))?;
+            if ok != Value::Bool(true) {
+                continue;
+            }
+        }
+        return Ok(Some(map));
+    }
+    Ok(None)
+}
+
+fn pick_ok_value(
+    ir: &IrModule,
+    eff: &crate::ast::EffectDecl,
+    args: &[Value],
+    cfg: &CheckConfig,
+) -> Value {
+    match &eff.ret {
+        TypeExpr::Unit => Value::Unit,
+        TypeExpr::Bool => Value::Bool(true),
+        TypeExpr::String => Value::Str("ok".to_string()),
+        TypeExpr::U64 => {
+            if let Some(Value::U64(n)) = args.first() {
+                Value::U64((*n).min(cfg.max_u64_bound))
+            } else {
+                Value::U64(1)
+            }
+        }
+        TypeExpr::Named(ename) => ir
+            .enums
+            .get(ename)
+            .and_then(|vs| vs.first())
+            .map(|v| Value::Enum {
+                enum_name: ename.clone(),
+                variant: v.clone(),
+            })
+            .unwrap_or(Value::Unit),
+        TypeExpr::Option(_) => Value::None,
+        TypeExpr::Set(_) => Value::Set(Default::default()),
+    }
+}
+
+fn run_pure_step(
+    ir: &IrModule,
+    state: &mut MachineState,
+    input: &TraceInput,
+) -> Result<TraceVectorStep, Diagnostic> {
+    let mut emitted_effects = Vec::new();
+    let mut finished = None;
+
+    match input {
+        TraceInput::StartFlow { flow, args } => {
+            let f = ir
+                .flows
+                .iter()
+                .find(|x| &x.name == flow)
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FLOW", format!("unknown flow '{flow}'")))?;
+            let mut locals = args.clone();
+            let frame = exec_pure_actions(
+                ir,
+                &f.name,
+                &f.start,
+                &mut state.fields,
+                &mut locals,
+                &mut emitted_effects,
+                &mut finished,
+            )?;
+            state.active_frame = frame;
+        }
+        TraceInput::ResumeOk { value, .. } => {
+            let frame = state
+                .active_frame
+                .take()
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FRAME", "no active frame"))?;
+            let (_, cp) = ir
+                .find_checkpoint(&frame.checkpoint)
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_CP", "unknown checkpoint"))?;
+            let mut locals = frame.locals;
+            if let (Some((bname, _)), Some(v)) = (&cp.bind, value) {
+                locals.insert(bname.clone(), v.clone());
+            }
+            let next_frame = exec_pure_actions(
+                ir,
+                &frame.flow,
+                &cp.on_ok,
+                &mut state.fields,
+                &mut locals,
+                &mut emitted_effects,
+                &mut finished,
+            )?;
+            state.active_frame = next_frame;
+        }
+        TraceInput::ResumeRejected => {
+            let frame = state
+                .active_frame
+                .take()
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FRAME", "no active frame"))?;
+            let (_, cp) = ir
+                .find_checkpoint(&frame.checkpoint)
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_CP", "unknown checkpoint"))?;
+            let mut locals = frame.locals;
+            let next_frame = exec_pure_actions(
+                ir,
+                &frame.flow,
+                &cp.on_rejected,
+                &mut state.fields,
+                &mut locals,
+                &mut emitted_effects,
+                &mut finished,
+            )?;
+            state.active_frame = next_frame;
+        }
+        TraceInput::ResumeAmbiguous => {
+            let frame = state
+                .active_frame
+                .take()
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FRAME", "no active frame"))?;
+            let (_, cp) = ir
+                .find_checkpoint(&frame.checkpoint)
+                .ok_or_else(|| Diagnostic::new(None, "E_TRACE_CP", "unknown checkpoint"))?;
+            let mut locals = frame.locals;
+            let next_frame = exec_pure_actions(
+                ir,
+                &frame.flow,
+                &cp.on_ambiguous,
+                &mut state.fields,
+                &mut locals,
+                &mut emitted_effects,
+                &mut finished,
+            )?;
+            state.active_frame = next_frame;
+        }
+    }
+
+    let expected_checkpoint = state
+        .active_frame
+        .as_ref()
+        .map(|f| format!("v{}_{}", ir.version, f.checkpoint));
+
+    Ok(TraceVectorStep {
+        input: input.clone(),
+        expected_effects: emitted_effects,
+        expected_checkpoint,
+        expected_state: state.fields.clone(),
+        expected_finished: finished,
+    })
+}
+
+fn exec_pure_actions(
+    ir: &IrModule,
+    flow_name: &str,
+    actions: &[IrAction],
+    fields: &mut BTreeMap<String, Value>,
+    locals: &mut BTreeMap<String, Value>,
+    emitted: &mut Vec<TraceEffect>,
+    finished: &mut Option<TraceFinished>,
+) -> Result<Option<ActiveFrame>, Diagnostic> {
+    for action in actions {
+        match action {
+            IrAction::Let { name, expr } => {
+                let v = eval_expr(expr, ir, fields, locals, None)?;
+                locals.insert(name.clone(), v);
+            }
+            IrAction::Assign { field, expr } => {
+                let expected = ir.fields.iter().find(|f| f.name == *field).map(|f| &f.ty);
+                let v = eval_expr(expr, ir, fields, locals, expected)?;
+                fields.insert(field.clone(), v);
+            }
+            IrAction::SetInsert { field, expr } => {
+                let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
+                    if let TypeExpr::Set(inner) = &f.ty {
+                        Some(inner.as_ref())
+                    } else {
+                        None
+                    }
+                });
+                let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
+                if let Some(Value::Set(set)) = fields.get_mut(field) {
+                    set.insert(v);
+                }
+            }
+            IrAction::SetRemove { field, expr } => {
+                let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
+                    if let TypeExpr::Set(inner) = &f.ty {
+                        Some(inner.as_ref())
+                    } else {
+                        None
+                    }
+                });
+                let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
+                if let Some(Value::Set(set)) = fields.get_mut(field) {
+                    set.remove(&v);
+                }
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                let c = eval_expr(cond, ir, fields, locals, Some(&TypeExpr::Bool))?;
+                let branch = if c == Value::Bool(true) {
+                    then_actions
+                } else {
+                    else_actions
+                };
+                if let Some(frame) =
+                    exec_pure_actions(ir, flow_name, branch, fields, locals, emitted, finished)?
+                {
+                    return Ok(Some(frame));
+                }
+            }
+            IrAction::ParkAt {
+                checkpoint,
+                captured_locals,
+                effect,
+                args,
+            } => {
+                let eff = &ir.effects[effect];
+                let mut arg_map = BTreeMap::new();
+                let mut eval_args = Vec::new();
+                for (p, a) in eff.params.iter().zip(args.iter()) {
+                    let v = eval_expr(a, ir, fields, locals, Some(&p.ty))?;
+                    arg_map.insert(p.name.clone(), v.clone());
+                    eval_args.push(v);
+                }
+                emitted.push(TraceEffect {
+                    kind: to_pascal_case(&eff.name),
+                    args: arg_map,
+                });
+                let mut captured = BTreeMap::new();
+                for name in captured_locals {
+                    if let Some(v) = locals.get(name) {
+                        captured.insert(name.clone(), v.clone());
+                    }
+                }
+                return Ok(Some(ActiveFrame {
+                    flow: flow_name.to_string(),
+                    checkpoint: checkpoint.clone(),
+                    locals: captured,
+                    pending_effect: effect.clone(),
+                    pending_args: eval_args,
+                }));
+            }
+            IrAction::ReturnOk(_) => {
+                *finished = Some(TraceFinished::Ok);
+                return Ok(None);
+            }
+            IrAction::ReturnErr(msg) => {
+                *finished = Some(TraceFinished::Err(msg.clone()));
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Zero-dependency deterministic JSON formatter for `TraceSuite`.
+pub fn format_trace_suite_json(suite: &TraceSuite) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"module\": {},", json_str(&suite.module));
+    let _ = writeln!(out, "  \"version\": {},", suite.version);
+    let _ = writeln!(
+        out,
+        "  \"initial_state\": {},",
+        json_value_map(&suite.initial_state)
+    );
+    let _ = writeln!(out, "  \"cases\": [");
+    for (ci, case) in suite.cases.iter().enumerate() {
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "      \"name\": {},", json_str(&case.name));
+        let _ = writeln!(out, "      \"steps\": [");
+        for (si, step) in case.steps.iter().enumerate() {
+            let _ = writeln!(out, "        {{");
+            let _ = writeln!(out, "          \"input\": {},", json_input(&step.input));
+            let effs: Vec<String> = step
+                .expected_effects
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"kind\": {}, \"args\": {}}}",
+                        json_str(&e.kind),
+                        json_value_map(&e.args)
+                    )
+                })
+                .collect();
+            let _ = writeln!(out, "          \"expected_effects\": [{}],", effs.join(", "));
+            let cp = match &step.expected_checkpoint {
+                Some(s) => json_str(s),
+                None => "null".to_string(),
+            };
+            let _ = writeln!(out, "          \"expected_checkpoint\": {cp},");
+            let _ = writeln!(
+                out,
+                "          \"expected_state\": {},",
+                json_value_map(&step.expected_state)
+            );
+            let fin = match &step.expected_finished {
+                None => "null".to_string(),
+                Some(TraceFinished::Ok) => "{\"ok\": true}".to_string(),
+                Some(TraceFinished::Err(msg)) => {
+                    format!("{{\"ok\": false, \"error\": {}}}", json_str(msg))
+                }
+            };
+            let _ = writeln!(out, "          \"expected_finished\": {fin}");
+            let comma = if si + 1 < case.steps.len() { "," } else { "" };
+            let _ = writeln!(out, "        }}{comma}");
+        }
+        let _ = writeln!(out, "      ]");
+        let comma = if ci + 1 < suite.cases.len() { "," } else { "" };
+        let _ = writeln!(out, "    }}{comma}");
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn json_input(input: &TraceInput) -> String {
+    match input {
+        TraceInput::StartFlow { flow, args } => format!(
+            "{{\"kind\": {}, \"args\": {}}}",
+            json_str(&format!("Start{}", to_pascal_case(flow))),
+            json_value_map(args)
+        ),
+        TraceInput::ResumeOk { effect, value } => {
+            let outcome = format!("{}Ok", to_pascal_case(effect));
+            match value {
+                Some(v) => format!(
+                    "{{\"kind\": \"Resume\", \"outcome\": {}, \"value\": {}}}",
+                    json_str(&outcome),
+                    json_value(v)
+                ),
+                None => format!(
+                    "{{\"kind\": \"Resume\", \"outcome\": {}}}",
+                    json_str(&outcome)
+                ),
+            }
+        }
+        TraceInput::ResumeRejected => {
+            "{\"kind\": \"Resume\", \"outcome\": \"Rejected\"}".to_string()
+        }
+        TraceInput::ResumeAmbiguous => {
+            "{\"kind\": \"Resume\", \"outcome\": \"Ambiguous\"}".to_string()
+        }
+    }
+}
+
+fn json_value_map(map: &BTreeMap<String, Value>) -> String {
+    let items: Vec<String> = map
+        .iter()
+        .map(|(k, v)| format!("{}: {}", json_str(k), json_value(v)))
+        .collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+fn json_value(v: &Value) -> String {
+    match v {
+        Value::Bool(b) => b.to_string(),
+        Value::U64(n) => n.to_string(),
+        Value::Str(s) => json_str(s),
+        Value::Unit | Value::None => "null".to_string(),
+        Value::Some(inner) => json_value(inner),
+        Value::Enum { variant, .. } => json_str(variant),
+        Value::Set(elems) => {
+            let items: Vec<String> = elems.iter().map(json_value).collect();
+            format!("[{}]", items.join(", "))
+        }
+    }
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

@@ -11,6 +11,7 @@ pub mod ir;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
+pub mod traces;
 pub mod upgrade;
 pub mod validate;
 
@@ -20,6 +21,7 @@ use crate::emit::{Target, emit_target};
 use crate::ir::IrModule;
 use crate::lower::lower_module;
 use crate::parser::parse_module;
+use crate::traces::{TraceSuite, format_trace_suite_json, generate_trace_suite};
 use crate::upgrade::{UpgradeReport, verify_upgrade};
 use crate::validate::validate_module;
 
@@ -55,4 +57,15 @@ pub fn emit_from_source(src: &str, target: Target) -> Result<(IrModule, String),
     let ir = compile_source(src)?;
     let code = emit_target(&ir, target);
     Ok((ir, code))
+}
+
+/// Compile a `.ilvm` source and generate language-agnostic JSON differential replay trace vectors.
+pub fn traces_from_source(
+    src: &str,
+    cfg: &CheckConfig,
+) -> Result<(IrModule, TraceSuite, String), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let suite = generate_trace_suite(&ir, cfg).map_err(|d| vec![d])?;
+    let json = format_trace_suite_json(&suite);
+    Ok((ir, suite, json))
 }

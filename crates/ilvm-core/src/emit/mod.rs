@@ -1,4 +1,5 @@
 pub mod lean;
+pub mod mermaid;
 pub mod quint;
 pub mod rust;
 pub mod typescript;
@@ -11,6 +12,7 @@ pub enum Target {
     TypeScript,
     Quint,
     Lean,
+    Mermaid,
 }
 
 impl Target {
@@ -20,6 +22,7 @@ impl Target {
             "ts" | "typescript" => Some(Self::TypeScript),
             "quint" | "qnt" => Some(Self::Quint),
             "lean" | "lean4" => Some(Self::Lean),
+            "mermaid" | "mmd" => Some(Self::Mermaid),
             _ => None,
         }
     }
@@ -30,6 +33,7 @@ impl Target {
             Self::TypeScript => "ts",
             Self::Quint => "qnt",
             Self::Lean => "lean",
+            Self::Mermaid => "mmd",
         }
     }
 }
@@ -40,5 +44,6 @@ pub fn emit_target(ir: &IrModule, target: Target) -> String {
         Target::TypeScript => typescript::emit_typescript(ir),
         Target::Quint => quint::emit_quint(ir),
         Target::Lean => lean::emit_lean(ir),
+        Target::Mermaid => mermaid::emit_mermaid(ir, None),
     }
 }

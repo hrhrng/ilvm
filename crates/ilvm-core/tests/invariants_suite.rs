@@ -4,7 +4,8 @@ use std::process::Command;
 
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::Target;
-use ilvm_core::{check_source, compile_source, diff_sources, emit_from_source};
+use ilvm_core::emit::mermaid::emit_mermaid;
+use ilvm_core::{check_source, compile_source, diff_sources, emit_from_source, traces_from_source};
 
 fn example_src(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -258,6 +259,220 @@ fn main() {{
         "compiled generated FSM panicked:\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_mermaid_visual_highlights_counterexample() {
+    let safe_src = example_src("sandbox_migrate_v1.ilvm");
+    let (ir_safe, rep_safe) = check_source(&safe_src, &CheckConfig::default()).unwrap();
+    let mmd_safe = emit_mermaid(&ir_safe, rep_safe.violation.as_ref());
+    assert!(mmd_safe.contains("flowchart TD"));
+    assert!(mmd_safe.contains("CP_fence_old"));
+    assert!(!mmd_safe.contains("VIOLATION:"));
+
+    let buggy_src = example_src("sandbox_migrate_v1_buggy.ilvm");
+    let (ir_buggy, rep_buggy) = check_source(&buggy_src, &CheckConfig::default()).unwrap();
+    let mmd_buggy = emit_mermaid(&ir_buggy, rep_buggy.violation.as_ref());
+    assert!(mmd_buggy.contains("VIOLATION: INV_S1"));
+    assert!(mmd_buggy.contains("style Violation"));
+}
+
+#[test]
+fn test_cross_language_json_trace_differential_replay_rust_vs_typescript() {
+    let src = example_src("sandbox_migrate_v1.ilvm");
+    let (_, suite, json) =
+        traces_from_source(&src, &CheckConfig::default()).expect("generate trace suite");
+    assert!(
+        suite.cases.len() >= 9,
+        "expected happy path + Rejected & Ambiguous for all 4 checkpoints, got {}",
+        suite.cases.len()
+    );
+
+    let (_, rs_code) = emit_from_source(&src, Target::Rust).expect("emit rust");
+    let (_, ts_code) = emit_from_source(&src, Target::TypeScript).expect("emit ts");
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ilvm_drt_cross_lang_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let traces_path = tmp_dir.join("traces.json");
+    let ts_path = tmp_dir.join("sandbox_migrate_v1.ts");
+    let ts_runner_path = tmp_dir.join("replay.ts");
+    let rs_runner_path = tmp_dir.join("replay.rs");
+    let rs_bin_path = tmp_dir.join("replay_bin");
+
+    fs::write(&traces_path, &json).expect("write traces.json");
+    fs::write(&ts_path, &ts_code).expect("write generated ts");
+
+    // 1. TypeScript differential replay runner (native Node 24 TypeScript execution!)
+    let ts_runner = r#"
+import fs from "node:fs";
+import assert from "node:assert/strict";
+import { initialState, step } from "./sandbox_migrate_v1.ts";
+
+const suite = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+let totalSteps = 0;
+
+for (const tc of suite.cases) {
+  let machine = { state: initialState(), activeFrame: null };
+  for (let i = 0; i < tc.steps.length; i++) {
+    const s = tc.steps[i];
+    let input;
+    if (s.input.kind === "StartMigrate") {
+      input = { kind: "StartMigrate", target: s.input.args.target };
+    } else if (s.input.kind === "Resume") {
+      if (s.input.outcome === "Rejected") input = { kind: "Resume", outcome: { kind: "Rejected" } };
+      else if (s.input.outcome === "Ambiguous") input = { kind: "Resume", outcome: { kind: "Ambiguous" } };
+      else if ("value" in s.input) input = { kind: "Resume", outcome: { kind: s.input.outcome, value: s.input.value } };
+      else input = { kind: "Resume", outcome: { kind: s.input.outcome } };
+    }
+    const res = step(machine, input);
+    machine = res.machine;
+
+    assert.equal(
+      machine.activeFrame ? machine.activeFrame.step : null,
+      s.expected_checkpoint,
+      `${tc.name} step ${i}: checkpoint mismatch`
+    );
+    assert.deepEqual(
+      res.effects.map((e) => {
+        const { kind, ...rest } = e;
+        return { kind, args: rest };
+      }),
+      s.expected_effects,
+      `${tc.name} step ${i}: effects mismatch`
+    );
+    assert.deepEqual(
+      machine.state,
+      s.expected_state,
+      `${tc.name} step ${i}: state mismatch`
+    );
+    assert.deepEqual(
+      res.finished ?? null,
+      s.expected_finished,
+      `${tc.name} step ${i}: finished mismatch`
+    );
+    totalSteps++;
+  }
+}
+console.log(`TS_DRT_OK cases=${suite.cases.length} steps=${totalSteps}`);
+"#;
+    fs::write(&ts_runner_path, ts_runner).expect("write ts replay runner");
+
+    // 2. Rust differential replay runner generated straight from the same TraceSuite
+    let mut rs_cases = String::new();
+    for tc in &suite.cases {
+        rs_cases.push_str("    {\n        let mut m = Machine::new();\n");
+        for step in &tc.steps {
+            let input_expr = match &step.input {
+                ilvm_core::traces::TraceInput::StartFlow { args, .. } => {
+                    let target = args.get("target").unwrap();
+                    format!("Input::StartMigrate {{ target: NodeId::{target} }}")
+                }
+                ilvm_core::traces::TraceInput::ResumeOk { effect, value } => {
+                    let vname = format!("{}Ok", ilvm_core::ir::to_pascal_case(effect));
+                    match value {
+                        Some(ilvm_core::checker::Value::U64(n)) => {
+                            format!("Input::Resume(EffectOutcome::{vname}({n}))")
+                        }
+                        Some(ilvm_core::checker::Value::Str(s)) => {
+                            format!("Input::Resume(EffectOutcome::{vname}(String::from({s:?})))")
+                        }
+                        _ => format!("Input::Resume(EffectOutcome::{vname})"),
+                    }
+                }
+                ilvm_core::traces::TraceInput::ResumeRejected => {
+                    "Input::Resume(EffectOutcome::Rejected)".to_string()
+                }
+                ilvm_core::traces::TraceInput::ResumeAmbiguous => {
+                    "Input::Resume(EffectOutcome::Ambiguous)".to_string()
+                }
+            };
+            let cp_check = match &step.expected_checkpoint {
+                None => "assert!(m.active_frame.is_none());".to_string(),
+                Some(tag) => {
+                    let variant = format!(
+                        "V{}_{}",
+                        suite.version,
+                        ilvm_core::ir::to_pascal_case(
+                            tag.trim_start_matches(&format!("v{}_", suite.version))
+                        )
+                    );
+                    format!("assert!(matches!(m.active_frame, Some(CheckpointFrame::{variant} {{ .. }})));")
+                }
+            };
+            let phase = step.expected_state.get("phase").unwrap();
+            let owner = step.expected_state.get("owner").unwrap();
+            let fence = step.expected_state.get("fence").unwrap();
+            let fin_check = match &step.expected_finished {
+                None => "assert_eq!(out.finished, None);".to_string(),
+                Some(ilvm_core::traces::TraceFinished::Ok) => {
+                    "assert_eq!(out.finished, Some(Ok(())));".to_string()
+                }
+                Some(ilvm_core::traces::TraceFinished::Err(e)) => {
+                    format!("assert_eq!(out.finished, Some(Err({e:?})));")
+                }
+            };
+            rs_cases.push_str(&format!(
+                "        let out = m.step({input_expr}).unwrap();\n\
+                 \x20       {cp_check}\n\
+                 \x20       assert_eq!(m.state.phase, Phase::{phase});\n\
+                 \x20       assert_eq!(m.state.owner, NodeId::{owner});\n\
+                 \x20       assert_eq!(m.state.fence, {fence});\n\
+                 \x20       assert_eq!(out.effects.len(), {});\n\
+                 \x20       {fin_check}\n\
+                 \x20       total_steps += 1;\n",
+                step.expected_effects.len()
+            ));
+        }
+        rs_cases.push_str("    }\n");
+    }
+
+    let rs_runner = format!(
+        "{rs_code}\n\nfn main() {{\n    let mut total_steps = 0usize;\n{rs_cases}    println!(\"RS_DRT_OK cases={} steps={{}}\", total_steps);\n}}\n",
+        suite.cases.len()
+    );
+    fs::write(&rs_runner_path, rs_runner).expect("write rs replay runner");
+
+    // Compile & run Rust replay
+    let rs_compile = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg(&rs_runner_path)
+        .arg("-o")
+        .arg(&rs_bin_path)
+        .output()
+        .expect("rustc replay");
+    assert!(
+        rs_compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&rs_compile.stderr)
+    );
+    let rs_run = Command::new(&rs_bin_path).output().expect("run rust replay");
+    assert!(
+        rs_run.status.success(),
+        "rust DRT replay failed:\n{}",
+        String::from_utf8_lossy(&rs_run.stderr)
+    );
+    let rs_stdout = String::from_utf8_lossy(&rs_run.stdout);
+    assert!(rs_stdout.contains("RS_DRT_OK"), "unexpected rust output: {rs_stdout}");
+
+    // Run TypeScript replay via Node 24 (skip gracefully only if node is absent)
+    if let Ok(ts_run) = Command::new("node")
+        .arg(&ts_runner_path)
+        .arg(&traces_path)
+        .output()
+    {
+        assert!(
+            ts_run.status.success(),
+            "TypeScript DRT replay failed:\n{}",
+            String::from_utf8_lossy(&ts_run.stderr)
+        );
+        let ts_stdout = String::from_utf8_lossy(&ts_run.stdout);
+        assert!(ts_stdout.contains("TS_DRT_OK"), "unexpected ts output: {ts_stdout}");
+    }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

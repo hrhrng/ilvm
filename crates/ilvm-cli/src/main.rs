@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ilvm_core::checker::CheckConfig;
+use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::{Target, emit_target};
-use ilvm_core::{check_source, compile_source, diff_sources};
+use ilvm_core::{check_source, compile_source, diff_sources, traces_from_source};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -18,6 +19,8 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "graph" => cmd_graph(&args[1..]),
+        "traces" => cmd_traces(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'\n");
@@ -32,10 +35,12 @@ fn print_usage() {
         "ILVM — Intent-Level Virtual Machine (v0.1.0)\n\
          \n\
          USAGE:\n\
-           ilvm check <file.ilvm> [--max-states N]\n\
-           ilvm diff  <v1.ilvm> <v2.ilvm>\n\
+           ilvm check   <file.ilvm> [--max-states N]\n\
+           ilvm diff    <v1.ilvm> <v2.ilvm>\n\
            ilvm inspect <file.ilvm>\n\
-           ilvm build <file.ilvm> --emit rust,ts,quint,lean [--out <dir>]"
+           ilvm graph   <file.ilvm> [--out <file.mmd>]\n\
+           ilvm traces  <file.ilvm> [--out <file.json>]\n\
+           ilvm build   <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
     );
 }
 
@@ -301,4 +306,94 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn cmd_graph(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: ilvm graph <file.ilvm> [--out <file.mmd>]");
+        return ExitCode::FAILURE;
+    };
+    let mut out_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--out"
+            && let Some(p) = args.get(i + 1)
+        {
+            out_path = Some(p.clone());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    match check_source(&src, &CheckConfig::default()) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok((ir, report)) => {
+            let mmd = emit_mermaid(&ir, report.violation.as_ref());
+            if let Some(dest) = out_path {
+                if let Err(e) = fs::write(&dest, mmd) {
+                    eprintln!("error: failed to write '{dest}': {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!("emitted Mermaid graph to {dest}");
+            } else {
+                print!("{mmd}");
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_traces(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: ilvm traces <file.ilvm> [--out <file.json>]");
+        return ExitCode::FAILURE;
+    };
+    let mut out_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--out"
+            && let Some(p) = args.get(i + 1)
+        {
+            out_path = Some(p.clone());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    match traces_from_source(&src, &CheckConfig::default()) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok((ir, suite, json)) => {
+            if let Some(dest) = out_path {
+                if let Err(e) = fs::write(&dest, json) {
+                    eprintln!("error: failed to write '{dest}': {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "emitted {} language-agnostic trace cases for `{}` v{} to {dest}",
+                    suite.cases.len(),
+                    ir.name,
+                    ir.version
+                );
+            } else {
+                print!("{json}");
+            }
+            ExitCode::SUCCESS
+        }
+    }
 }

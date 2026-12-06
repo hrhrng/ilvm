@@ -48,8 +48,14 @@ cargo run -p ilvm-cli -- diff examples/sandbox_migrate_v1.ilvm examples/sandbox_
 # 4. Inspect lowered versioned checkpoints
 cargo run -p ilvm-cli -- inspect examples/sandbox_migrate_v1.ilvm
 
-# 5. Emit Rust, TypeScript, Quint, and Lean 4 from a single source of truth
-cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,quint,lean --out out/
+# 5. Export Mermaid state graph (highlights counterexample path in red on violations!)
+cargo run -p ilvm-cli -- graph examples/sandbox_migrate_v1_buggy.ilvm
+
+# 6. Export language-agnostic JSON trace suite for cross-language differential replay (Rust / TS / Go / ...)
+cargo run -p ilvm-cli -- traces examples/sandbox_migrate_v1.ilvm --out out/traces.json
+
+# 7. Emit Rust, TypeScript, Quint, Lean 4, and Mermaid from a single source of truth
+cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,quint,lean,mermaid --out out/
 ```
 
 ## Workspace Structure (Dogfooding FVDD)
