@@ -120,7 +120,8 @@ def matches_target(finding: dict, target_type: str, target_method: str | None) -
 
 def cmd_eval(args: argparse.Namespace) -> int:
     ilvm_bin = ensure_ilvm_bin(args.ilvm_bin)
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest_path = Path(args.manifest).resolve() if args.manifest else MANIFEST_PATH
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     cases = manifest["cases"]
 
     rows = []
@@ -223,8 +224,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     hits = sum(1 for r in rows if r["pre_hit"])
     rust_rows = [r for r in rows if r["language"] == "rust"]
     ts_rows = [r for r in rows if r["language"] == "typescript"]
+    py_rows = [r for r in rows if r["language"] == "python"]
     rust_hits = sum(1 for r in rust_rows if r["pre_hit"])
     ts_hits = sum(1 for r in ts_rows if r["pre_hit"])
+    py_hits = sum(1 for r in py_rows if r["pre_hit"])
     l1_hits = sum(1 for r in rows if r["l1_ablation_hit"])
     cfg_rows = [r for r in rows if r["fix_status"] in ("CLEARED", "STILL_PRESENT")]
     cfg_cleared = sum(1 for r in cfg_rows if r["fix_status"] == "CLEARED")
@@ -241,6 +244,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "rust_total": len(rust_rows),
         "ts_hits": ts_hits,
         "ts_total": len(ts_rows),
+        "py_hits": py_hits,
+        "py_total": len(py_rows),
         "l1_lexer_ablation_hits": l1_hits,
         "l1_lexer_ablation_recall_pct": round(100.0 * l1_hits / max(1, total), 1),
         "localized_cfg_fix_cleared": cfg_cleared,
@@ -249,19 +254,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
     }
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    out_json = RESULTS_DIR / "latest_eval.json"
+    stem = args.out_prefix or "latest_eval"
+    out_json = RESULTS_DIR / f"{stem}.json"
     out_json.write_text(
         json.dumps({"summary": summary, "cases": rows}, indent=2) + "\n",
         encoding="utf-8",
     )
 
     md_lines = [
-        "# ILVM v0.2.2 Open-Source Historical Bug Evaluation (Pure Data-Flow & Path-Sensitive CFG)",
+        f"# ILVM v0.2.3 Open-Source Historical Bug Evaluation ({stem})",
         "",
         f"- **Repositories**: {summary['repos_covered']} ({', '.join(repos_covered)})",
-        f"- **Total Real Merged PRs**: {total} (Rust={len(rust_rows)}, TypeScript={len(ts_rows)})",
+        f"- **Total Real Merged PRs**: {total} (Rust={len(rust_rows)}, TypeScript={len(ts_rows)}, Python={len(py_rows)})",
         f"- **L2/L3 AST+CFG Recall**: **{hits}/{total} ({summary['ast_cfg_recall_pct']}%)** "
-        f"(Rust={rust_hits}/{len(rust_rows)}, TypeScript={ts_hits}/{len(ts_rows)})",
+        f"(Rust={rust_hits}/{len(rust_rows)}, TypeScript={ts_hits}/{len(ts_rows)}, Python={py_hits}/{len(py_rows)})",
         f"- **L1 Lexer Ablation Recall**: {l1_hits}/{total} ({summary['l1_lexer_ablation_recall_pct']}%)",
         f"- **Localized CFG/Cleanup Fix-Cleared Rate**: {cfg_cleared}/{len(cfg_rows)}",
         f"- **Average Scan Latency**: {summary['avg_scan_ms']} ms/file",
@@ -285,7 +291,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             f"| `{r['id']}` | `{r['repo']}` | #{r['pr']} | {r['language']} | {tgt} | "
             f"{','.join(r['expected_kinds'])} | {matched} | {r['fix_status']} | {l1} | {r['pre_ms']}ms |"
         )
-    out_md = RESULTS_DIR / "latest_eval.md"
+    out_md = RESULTS_DIR / f"{stem}.md"
     out_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     print("\n".join(md_lines))
@@ -311,6 +317,7 @@ def cmd_audit_repo(args: argparse.Namespace) -> int:
         "files_scanned": files_scanned,
         "rust_files": rep["rust_files"],
         "ts_files": rep["ts_files"],
+        "py_files": rep.get("py_files", 0),
         "parse_errors": len(rep["parse_errors"]),
         "elapsed_ms": round(elapsed_ms, 2),
         "files_per_sec": round(fps, 1),
@@ -328,7 +335,7 @@ def cmd_audit_repo(args: argparse.Namespace) -> int:
     )
 
     print(
-        f"[{args.name}] files={files_scanned} (rs={rep['rust_files']}, ts={rep['ts_files']}), "
+        f"[{args.name}] files={files_scanned} (rs={rep['rust_files']}, ts={rep['ts_files']}, py={rep.get('py_files', 0)}), "
         f"parse_err={len(rep['parse_errors'])}, time={audit['elapsed_ms']}ms ({audit['files_per_sec']} files/s), "
         f"findings={len(findings)} (HIGH={rep['high_finding_count']}), "
         f"by_kind={audit['by_kind']}, by_pattern={audit['by_pattern']}"
@@ -346,7 +353,9 @@ def main() -> int:
     parser.add_argument("--ilvm-bin", default=None, help="Path to compiled `ilvm` binary")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("eval", help="Evaluate pre-fix/post-fix historical PR corpus")
+    p_eval = sub.add_parser("eval", help="Evaluate pre-fix/post-fix historical PR corpus")
+    p_eval.add_argument("--manifest", default=None, help="Path to manifest JSON")
+    p_eval.add_argument("--out-prefix", default=None, help="Output filename prefix in results/")
 
     p_repo = sub.add_parser("audit-repo", help="Scan a full open-source repository checkout")
     p_repo.add_argument("repo_dir", help="Path to checked-out repo or src directory")

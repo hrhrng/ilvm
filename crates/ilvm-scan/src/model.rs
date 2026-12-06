@@ -1,9 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) type MethodClearSets = (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
+pub(crate) type HelperClearsMap = BTreeMap<String, MethodClearSets>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Language {
     Rust,
     TypeScript,
+    Python,
 }
 
 impl Language {
@@ -11,6 +15,7 @@ impl Language {
         match self {
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
+            Self::Python => "python",
         }
     }
 }
@@ -110,13 +115,17 @@ pub struct MethodFieldSummary {
     pub is_async: bool,
     pub is_constructor: bool,
     pub is_teardown: bool,
+    pub is_sink_return: bool,
     pub is_fluent_builder_step: bool,
     pub reads: BTreeSet<String>,
     pub guards: BTreeSet<String>,
     pub populates: BTreeSet<String>,
     pub clears: BTreeSet<String>,
-    /// Fields released as a whole (`clear()`, `drain()`, `take()`, `abort()`, `= None/undefined/null/new Map()`).
+    /// Fields released as a whole (`clear()`, `drain()`, `take()`, `abort()`, `cancel()`, `= None/undefined/null/new Map()`).
     pub whole_clears: BTreeSet<String>,
+    /// Fields released via bulk/terminal operations (`clear()`, `drain()`, `abort()`, `cancel()`, `close()`, `clearInterval`, `= new Map()`),
+    /// excluding single-element `Option::take()` consumption.
+    pub bulk_clears: BTreeSet<String>,
     /// Direct intra-type helper calls (`self.helper()` / `this.helper()`) for 1-hop teardown propagation.
     pub self_calls: BTreeSet<String>,
     pub await_points: usize,
@@ -176,6 +185,7 @@ pub struct AstScanReport {
     pub files_scanned: usize,
     pub rust_files: usize,
     pub ts_files: usize,
+    pub py_files: usize,
     pub matrices: Vec<TypeStateMatrix>,
     pub outer_stateful_enums: Vec<OuterEnumSummary>,
     pub findings: Vec<AstFinding>,
@@ -196,6 +206,7 @@ impl AstScanReport {
         out.push_str(&format!("  \"files_scanned\": {},\n", self.files_scanned));
         out.push_str(&format!("  \"rust_files\": {},\n", self.rust_files));
         out.push_str(&format!("  \"ts_files\": {},\n", self.ts_files));
+        out.push_str(&format!("  \"py_files\": {},\n", self.py_files));
         out.push_str(&format!("  \"finding_count\": {},\n", self.findings.len()));
         out.push_str(&format!("  \"high_finding_count\": {},\n", self.high_count()));
         out.push_str("  \"findings\": [\n");

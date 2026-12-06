@@ -624,3 +624,127 @@ export class B2 {
     assert!(c1_asym.fields.contains(&"x3".to_string()));
     assert!(!c1_asym.fields.contains(&"x4_write_only".to_string()));
 }
+
+/// Python 3 AST + Path-Sensitive CFG + `asyncio.CancelledError` (`BaseException`) + Alpha-Invariance Test:
+/// Proves Python catches `IMPLICIT_FSM`, `ASYMMETRIC_CLEANUP`, `EARLY_RETURN_STATE_TEAR`,
+/// `ASYNC_AWAIT_CANCEL_UNSAFE` (including `except Exception:` which misses `CancelledError`!),
+/// suppresses `finally:` safe code & opaque fluent builders, and is 100% alpha-invariant!
+#[test]
+fn test_python_cancelled_error_cfg_asymmetric_cleanup_and_alpha_invariance() {
+    let py_src = r#"
+import asyncio
+
+class P1:
+    def __init__(self):
+        self.a1 = False
+        self.a2 = {}
+        self.a3 = {}
+        self.a4_write_only = {}
+        self.a5 = None
+
+    async def f1(self, k):
+        if self.a1:
+            return
+        self.a1 = True
+        self.a2[k] = mk()
+        self.a3[k] = mk()
+        self.a4_write_only[k] = 1
+        try:
+            # BUG: Python 3.8+ asyncio.CancelledError is a BaseException, NOT caught by except Exception!
+            await io_call()
+        except Exception:
+            self.a3.pop(k, None)
+            self.a1 = False
+            raise
+        self.a3.pop(k, None)
+        self.a1 = False
+
+    def f2(self, k):
+        self.a2[k] = mk()
+        raise RuntimeError("boom")
+
+    # Opaque sink-teardown `f3`: clears a2 & a1, forgets tracked a3, ignores write-only a4_write_only!
+    def f3(self):
+        self.a2.clear()
+        self.a1 = False
+
+class SafePyClient:
+    def __init__(self):
+        self.busy = False
+        self.pending = {}
+
+    async def run(self, k):
+        try:
+            self.busy = True
+            self.pending[k] = mk()
+            await io_call()
+        finally:
+            self.pending.pop(k, None)
+            self.busy = False
+
+    def close(self):
+        self.pending.clear()
+        self.busy = False
+
+class OpaquePyBuilder:
+    def __init__(self):
+        self.x = False
+        self.y = None
+    def s1(self, v):
+        self.x = v
+        return self
+    def s2(self, o):
+        self.y = o
+        return self
+"#;
+
+    let rep = scan_sources([("worker.py", py_src)]);
+    assert_eq!(rep.py_files, 1);
+    assert!(rep.parse_errors.is_empty(), "parse errors: {:?}", rep.parse_errors);
+
+    // P1 MUST catch all 4 kinds even with opaque identifiers!
+    for expected in [
+        FindingKind::ImplicitFsm,
+        FindingKind::AsyncAwaitCancelUnsafe,
+        FindingKind::EarlyReturnStateTear,
+        FindingKind::AsymmetricCleanup,
+    ] {
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.type_name == "P1" && f.kind == expected && f.language == Language::Python),
+            "Python P1 must catch {expected:?}: {:?}",
+            rep.findings
+        );
+    }
+
+    let p1_asym = rep
+        .findings
+        .iter()
+        .find(|f| f.type_name == "P1" && f.kind == FindingKind::AsymmetricCleanup)
+        .unwrap();
+    assert!(p1_asym.fields.contains(&"a3".to_string()));
+    assert!(!p1_asym.fields.contains(&"a4_write_only".to_string()));
+
+    // SafePyClient must NOT trigger AsyncAwaitCancelUnsafe or AsymmetricCleanup
+    assert!(
+        !rep.findings.iter().any(|f| {
+            f.type_name == "SafePyClient"
+                && matches!(
+                    f.kind,
+                    FindingKind::AsyncAwaitCancelUnsafe
+                        | FindingKind::AsymmetricCleanup
+                        | FindingKind::EarlyReturnStateTear
+                )
+        }),
+        "SafePyClient with finally: and full close() must have 0 CFG/cleanup FPs: {:?}",
+        rep.findings
+    );
+
+    // OpaquePyBuilder must produce 0 findings!
+    assert!(
+        !rep.findings.iter().any(|f| f.type_name == "OpaquePyBuilder"),
+        "OpaquePyBuilder must produce 0 findings: {:?}",
+        rep.findings
+    );
+}

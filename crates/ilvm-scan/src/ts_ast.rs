@@ -10,8 +10,8 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 use crate::model::{
-    AstFinding, AstScanReport, AstStateField, FindingKind, Language, MethodFieldSummary, Severity,
-    TypeStateMatrix,
+    AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
+    MethodFieldSummary, Severity, TypeStateMatrix,
 };
 
 /// Pure, zero-I/O TypeScript / JavaScript AST + path-sensitive intra-procedural CFG + data-flow
@@ -177,6 +177,7 @@ fn analyze_ts_class(
         // Pure AST grammar kind: `constructor`
         let is_ctor = md.kind == MethodDefinitionKind::Constructor;
         let is_fluent = !is_ctor && stmts_end_with_return_this(&body.statements);
+        let is_sink_return = !is_ctor && !stmts_return_non_void_value(&body.statements);
 
         let mut cfg = TsMethodCfg::new(&known_fields, lines);
         cfg.analyze_stmts(&body.statements, false);
@@ -196,7 +197,9 @@ fn analyze_ts_class(
             }
         }
         for f in &cfg.clears {
-            if let Some(sf) = field_tracks.get_mut(f) {
+            if let Some(sf) = field_tracks.get_mut(f)
+                && !is_ctor
+            {
                 sf.cleared_in.insert(mname.clone());
             }
         }
@@ -217,12 +220,14 @@ fn analyze_ts_class(
             is_async,
             is_constructor: is_ctor,
             is_teardown: false,
+            is_sink_return,
             is_fluent_builder_step: is_fluent,
             reads: cfg.reads.clone(),
             guards: cfg.guards.clone(),
             populates: cfg.populates.clone(),
             clears: cfg.clears.clone(),
             whole_clears: cfg.whole_clears.clone(),
+            bulk_clears: cfg.bulk_clears.clone(),
             self_calls: cfg.this_calls.clone(),
             await_points: cfg.await_points,
             early_exits: cfg.early_exits,
@@ -271,24 +276,36 @@ fn analyze_ts_class(
         }
     }
 
-    // 4. 1-hop intra-class call-graph propagation + pure structural teardown discovery
-    let helper_clears: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = methods
+    // 4. 1-hop intra-class call-graph propagation + pure Sink-Teardown discovery
+    let helper_clears: HelperClearsMap = methods
         .iter()
-        .map(|m| (m.method_name.clone(), (m.clears.clone(), m.whole_clears.clone())))
+        .map(|m| {
+            (
+                m.method_name.clone(),
+                (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
+            )
+        })
         .collect();
     for m in &mut methods {
         let calls: Vec<String> = m.self_calls.iter().cloned().collect();
         for callee in calls {
-            if let Some((c, wc)) = helper_clears.get(&callee) {
+            if let Some((c, wc, bc)) = helper_clears.get(&callee) {
                 m.clears.extend(c.iter().cloned());
                 m.whole_clears.extend(wc.iter().cloned());
+                m.bulk_clears.extend(bc.iter().cloned());
             }
         }
-        // Pure whole-field contraction teardown (zero method-name matching):
-        // releases ≥1 resource field as a whole (`clear()`, `abort()`, `clearInterval`, `= undefined/null/new Map()`),
-        // and populates 0 resource fields.
-        if !m.is_constructor {
+        // Pure Sink-Teardown (zero method-name matching):
+        // void/Promise<void> method populating 0 resources, releasing ≥1 resource wholly,
+        // AND either executing a bulk release (`clear()`, `abort()`, `close()`, `clearInterval`, `= new Map()`)
+        // OR releasing/transitioning ≥2 distinct fields.
+        if !m.is_constructor && m.is_sink_return {
             let whole_clears_res = m.whole_clears.iter().any(|f| {
+                field_tracks.get(f).is_some_and(|sf| {
+                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                })
+            });
+            let bulk_clears_res = m.bulk_clears.iter().any(|f| {
                 field_tracks.get(f).is_some_and(|sf| {
                     matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
                 })
@@ -298,7 +315,12 @@ fn analyze_ts_class(
                     matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
                 })
             });
-            if whole_clears_res && !populates_res {
+            let multi_field_teardown = m.whole_clears.len() >= 2
+                || (whole_clears_res
+                    && m.populates.iter().any(|f| {
+                        field_tracks.get(f).is_some_and(|sf| sf.kind == "bool")
+                    }));
+            if whole_clears_res && !populates_res && (bulk_clears_res || multi_field_teardown) {
                 m.is_teardown = true;
             }
         }
@@ -463,6 +485,33 @@ fn collect_ctor_this_fields(
     }
 }
 
+fn stmts_return_non_void_value(stmts: &[Statement<'_>]) -> bool {
+    stmts.iter().any(stmt_returns_non_void)
+}
+
+fn stmt_returns_non_void(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(ret) => match &ret.argument {
+            None => false,
+            Some(Expression::Identifier(id)) if id.name.as_str() == "undefined" => false,
+            Some(_) => true,
+        },
+        Statement::BlockStatement(b) => stmts_return_non_void_value(&b.body),
+        Statement::IfStatement(ifs) => {
+            stmt_returns_non_void(&ifs.consequent)
+                || ifs.alternate.as_ref().is_some_and(|a| stmt_returns_non_void(a))
+        }
+        Statement::TryStatement(ts) => {
+            stmts_return_non_void_value(&ts.block.body)
+                || ts
+                    .handler
+                    .as_ref()
+                    .is_some_and(|h| stmts_return_non_void_value(&h.body.body))
+        }
+        _ => false,
+    }
+}
+
 fn stmts_end_with_return_this(stmts: &[Statement<'_>]) -> bool {
     matches!(
         stmts.last(),
@@ -504,6 +553,7 @@ struct TsMethodCfg<'a> {
     populates: BTreeSet<String>,
     clears: BTreeSet<String>,
     whole_clears: BTreeSet<String>,
+    bulk_clears: BTreeSet<String>,
     this_calls: BTreeSet<String>,
     local_aliases: BTreeMap<String, String>,
     await_points: usize,
@@ -530,6 +580,7 @@ impl<'a> TsMethodCfg<'a> {
             populates: BTreeSet::new(),
             clears: BTreeSet::new(),
             whole_clears: BTreeSet::new(),
+            bulk_clears: BTreeSet::new(),
             this_calls: BTreeSet::new(),
             local_aliases: BTreeMap::new(),
             await_points: 0,
@@ -681,7 +732,8 @@ impl<'a> TsMethodCfg<'a> {
                 if let Some(prop) = extract_this_assign_prop(&ae.left) {
                     let line = self.lines.line_of(ae.span.start);
                     if expr_is_ts_clear(&ae.right) {
-                        self.record_clear(&prop, line, in_try_finally, true);
+                        let is_bulk = matches!(&ae.right, Expression::NewExpression(_));
+                        self.record_clear(&prop, line, in_try_finally, true, is_bulk);
                     } else {
                         self.record_populate(&prop);
                     }
@@ -713,7 +765,7 @@ impl<'a> TsMethodCfg<'a> {
                             if let Some(expr_arg) = arg.as_expression()
                                 && let Some(prop) = extract_this_prop(expr_arg)
                             {
-                                self.record_clear(&prop, line, in_try_finally, true);
+                                self.record_clear(&prop, line, in_try_finally, true, true);
                             }
                         }
                     }
@@ -735,11 +787,11 @@ impl<'a> TsMethodCfg<'a> {
                                 return;
                             }
                             "clear" | "abort" | "close" | "cancel" | "dispose" => {
-                                self.record_clear(&prop, line, in_try_finally, true);
+                                self.record_clear(&prop, line, in_try_finally, true, true);
                                 return;
                             }
                             "delete" => {
-                                self.record_clear(&prop, line, in_try_finally, false);
+                                self.record_clear(&prop, line, in_try_finally, false, false);
                                 return;
                             }
                             _ => {
@@ -764,11 +816,11 @@ impl<'a> TsMethodCfg<'a> {
                         if let Some(prop) = extract_this_prop(obj) {
                             match method.as_str() {
                                 "clear" | "abort" | "close" | "cancel" | "dispose" => {
-                                    self.record_clear(&prop, line, in_try_finally, true);
+                                    self.record_clear(&prop, line, in_try_finally, true, true);
                                     return;
                                 }
                                 "delete" => {
-                                    self.record_clear(&prop, line, in_try_finally, false);
+                                    self.record_clear(&prop, line, in_try_finally, false, false);
                                     return;
                                 }
                                 _ => {}
@@ -861,11 +913,15 @@ impl<'a> TsMethodCfg<'a> {
         line: usize,
         in_try_finally: bool,
         is_whole_release: bool,
+        is_bulk_release: bool,
     ) {
         if self.known_fields.contains_key(field) {
             self.clears.insert(field.to_string());
             if is_whole_release {
                 self.whole_clears.insert(field.to_string());
+            }
+            if is_bulk_release {
+                self.bulk_clears.insert(field.to_string());
             }
             self.currently_mutated.remove(field);
             if !in_try_finally && self.mutated_before_await.contains(field) {

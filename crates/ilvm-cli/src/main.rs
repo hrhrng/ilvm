@@ -51,9 +51,9 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "ILVM — Intent-Level Virtual Machine (v0.2.2)\n\
+        "ILVM — Intent-Level Virtual Machine (v0.2.3)\n\
          \n\
-         ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS repo today):\n\
+         ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS/Python repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
            ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
@@ -853,10 +853,10 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         }
     }
 
-    // Automatically activate real AST+CFG mode when pointing directly at a TS/JS file
+    // Automatically activate real AST+CFG mode when pointing directly at a TS/JS or Python file
     if target_path.is_file()
         && let Some(ext) = target_path.extension().and_then(|e| e.to_str())
-        && matches!(ext, "ts" | "tsx" | "mts" | "js" | "mjs")
+        && matches!(ext, "ts" | "tsx" | "mts" | "js" | "mjs" | "py")
     {
         use_ast = true;
     }
@@ -967,11 +967,12 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         }
 
         println!(
-            "fsm-scan --ast `{}`: {} file(s) scanned (Rust={}, TypeScript={})",
+            "fsm-scan --ast `{}`: {} file(s) scanned (Rust={}, TypeScript={}, Python={})",
             target_path.display(),
             ast_report.files_scanned,
             ast_report.rust_files,
-            ast_report.ts_files
+            ast_report.ts_files,
+            ast_report.py_files
         );
         println!(
             "  AST+CFG findings: {} total ({} HIGH), {} state matrices",
@@ -1377,6 +1378,9 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
                     | "test-utils"
                     | "testing"
                     | "__tests__"
+                    | "__pycache__"
+                    | ".venv"
+                    | "venv"
                     | "benches"
                     | "examples"
                     | "node_modules"
@@ -1389,9 +1393,12 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if !name.ends_with(".test.ts")
             && !name.ends_with(".spec.ts")
             && !name.ends_with(".d.ts")
+            && !name.starts_with("test_")
+            && !name.ends_with("_test.py")
             && !name.contains("test-util")
             && !name.contains("test_util")
             && name != "testing.rs"
+            && name != "conftest.py"
             && detect_language(name).is_some()
         {
             out.push(path);

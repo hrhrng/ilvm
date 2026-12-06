@@ -8,8 +8,8 @@ use syn::{
 };
 
 use crate::model::{
-    AstFinding, AstScanReport, AstStateField, FindingKind, Language, MethodFieldSummary,
-    OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix,
+    AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
+    MethodFieldSummary, OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix,
 };
 
 struct RustStructInfo {
@@ -196,6 +196,8 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             let is_ctor = !method_has_self_receiver(&method.sig);
             // Pure AST signature: `(mut self, ...) -> Self` or `(&mut self, ...) -> &mut Self`
             let is_fluent = is_rust_fluent_builder_sig(&method.sig, &type_name);
+            // Pure Sink-Return signature: returns `()` or `Result<(), _>` (NOT `Poll<...>`, `Option<...>`, or value)
+            let is_sink_return = is_rust_sink_return_sig(&method.sig);
 
             let mut cfg = MethodCfgAnalysis::new(&known_fields, &all_struct_fields);
             cfg.analyze_block(&method.block);
@@ -234,7 +236,9 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                     }
                 }
                 for f in &cfg.clears {
-                    if let Some(sf) = fmap.get_mut(f) {
+                    if let Some(sf) = fmap.get_mut(f)
+                        && !is_ctor
+                    {
                         sf.cleared_in.insert(mname.clone());
                     }
                 }
@@ -255,12 +259,14 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         is_async,
                         is_constructor: is_ctor,
                         is_teardown: is_drop_impl,
+                        is_sink_return,
                         is_fluent_builder_step: is_fluent,
                         reads: cfg.reads.clone(),
                         guards: cfg.guards.clone(),
                         populates: cfg.populates.clone(),
                         clears: cfg.clears.clone(),
                         whole_clears: cfg.whole_clears.clone(),
+                        bulk_clears: cfg.bulk_clears.clone(),
                         self_calls: cfg.self_calls.clone(),
                         await_points: cfg.await_points,
                         early_exits: cfg.early_exits,
@@ -421,23 +427,35 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
         let mut methods = method_tracks.get(sname).cloned().unwrap_or_default();
         let has_drop = *has_drop_map.get(sname).unwrap_or(&false);
 
-        // 1-hop intra-type call-graph propagation for clears / whole_clears
-        let helper_clears: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = methods
+        // 1-hop intra-type call-graph propagation for clears / whole_clears / bulk_clears
+        let helper_clears: HelperClearsMap = methods
             .iter()
-            .map(|m| (m.method_name.clone(), (m.clears.clone(), m.whole_clears.clone())))
+            .map(|m| {
+                (
+                    m.method_name.clone(),
+                    (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
+                )
+            })
             .collect();
         for m in &mut methods {
             let calls: Vec<String> = m.self_calls.iter().cloned().collect();
             for callee in calls {
-                if let Some((c, wc)) = helper_clears.get(&callee) {
+                if let Some((c, wc, bc)) = helper_clears.get(&callee) {
                     m.clears.extend(c.iter().cloned());
                     m.whole_clears.extend(wc.iter().cloned());
+                    m.bulk_clears.extend(bc.iter().cloned());
                 }
             }
-            // Pure structural teardown discovery (zero method-name matching):
-            // `impl Drop` OR pure whole-field resource contraction (clears ≥1 resource wholly, populates 0 resources)
-            if !m.is_teardown && !m.is_constructor {
+            // Pure Sink-Teardown semantics (zero method-name matching):
+            // `impl Drop`, OR a Sink-returning (`()` / `Result<(), _>`) method that populates 0 resources,
+            // releases ≥1 resource wholly, AND either performs a bulk release (`.clear()`/`.drain()`/`.abort()`)
+            // OR releases/transitions ≥2 distinct fields (excludes single `Option::take()` step consumption!).
+            if !m.is_teardown && !m.is_constructor && m.is_sink_return {
                 let whole_clears_res = m.whole_clears.iter().any(|f| {
+                    fmap.get(f)
+                        .is_some_and(|sf| matches!(sf.kind.as_str(), "option" | "collection" | "handle"))
+                });
+                let bulk_clears_res = m.bulk_clears.iter().any(|f| {
                     fmap.get(f)
                         .is_some_and(|sf| matches!(sf.kind.as_str(), "option" | "collection" | "handle"))
                 });
@@ -445,7 +463,11 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                     fmap.get(f)
                         .is_some_and(|sf| matches!(sf.kind.as_str(), "option" | "collection" | "handle"))
                 });
-                if whole_clears_res && !populates_res {
+                let multi_field_teardown = m.whole_clears.len() >= 2
+                    || (whole_clears_res && m.populates.iter().any(|f| {
+                        fmap.get(f).is_some_and(|sf| matches!(sf.kind.as_str(), "bool" | "atomic_bool"))
+                    }));
+                if whole_clears_res && !populates_res && (bulk_clears_res || multi_field_teardown) {
                     m.is_teardown = true;
                 }
             }
@@ -617,15 +639,17 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                                 >= 2
                     });
                 // Criterion C (Structural Disjoint-Table Shape for external-impl inner structs):
-                // Set + Map/Deque, OR ≥2 concurrent/locked maps
+                // Set + Map/Deque ONLY if the struct has no own methods (external owner) AND has a
+                // VecDeque/concurrent map (excludes static immutable options/graph structs!),
+                // OR ≥2 concurrent/locked maps.
                 let has_set = collection_fields
                     .iter()
                     .any(|(_, ty)| ty.contains("HashSet") || ty.contains("BTreeSet"));
-                let has_map_or_deque = collection_fields.iter().any(|(_, ty)| {
-                    ty.contains("HashMap")
-                        || ty.contains("BTreeMap")
+                let has_queue_or_concurrent_map = collection_fields.iter().any(|(_, ty)| {
+                    ty.contains("VecDeque")
                         || ty.contains("DashMap")
-                        || ty.contains("VecDeque")
+                        || ty.contains("ConcurrentHashMap")
+                        || (ty.contains("Mutex<") && is_collection_type(ty))
                 });
                 let concurrent_maps = collection_fields
                     .iter()
@@ -638,7 +662,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
 
                 if has_transfer_edge
                     || has_active_comutation
-                    || (has_set && has_map_or_deque)
+                    || (methods.is_empty() && has_set && has_queue_or_concurrent_map)
                     || concurrent_maps >= 2
                 {
                     // Keep only active collections when methods exist; otherwise report the structural set
@@ -943,6 +967,21 @@ fn method_has_self_receiver(sig: &syn::Signature) -> bool {
     sig.inputs
         .first()
         .is_some_and(|arg| matches!(arg, FnArg::Receiver(_)))
+}
+
+fn is_rust_sink_return_sig(sig: &syn::Signature) -> bool {
+    match &sig.output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => {
+            let compact = compact_type(ty);
+            compact == "()"
+                || compact == "Other" // tuple `()` parses as Type::Tuple -> "Other"
+                || compact.starts_with("Result<Other,")
+                || compact.starts_with("Result<(),")
+                || compact.starts_with("io::Result<Other>")
+                || compact.starts_with("io::Result<()>")
+        }
+    }
 }
 
 fn is_rust_fluent_builder_sig(sig: &syn::Signature, type_name: &str) -> bool {
@@ -1292,6 +1331,7 @@ struct MethodCfgAnalysis<'a> {
     populates: BTreeSet<String>,
     clears: BTreeSet<String>,
     whole_clears: BTreeSet<String>,
+    bulk_clears: BTreeSet<String>,
     self_calls: BTreeSet<String>,
     called_free_fns: BTreeSet<String>,
     await_points: usize,
@@ -1339,6 +1379,7 @@ impl<'a> MethodCfgAnalysis<'a> {
             populates: BTreeSet::new(),
             clears: BTreeSet::new(),
             whole_clears: BTreeSet::new(),
+            bulk_clears: BTreeSet::new(),
             self_calls: BTreeSet::new(),
             called_free_fns: BTreeSet::new(),
             await_points: 0,
@@ -1407,11 +1448,20 @@ impl<'a> MethodCfgAnalysis<'a> {
         }
     }
 
-    fn record_clear(&mut self, field: &str, line: usize, is_whole_release: bool) {
+    fn record_clear(
+        &mut self,
+        field: &str,
+        line: usize,
+        is_whole_release: bool,
+        is_bulk_release: bool,
+    ) {
         if self.known_fields.contains_key(field) {
             self.clears.insert(field.to_string());
             if is_whole_release {
                 self.whole_clears.insert(field.to_string());
+            }
+            if is_bulk_release {
+                self.bulk_clears.insert(field.to_string());
             }
             self.currently_mutated.remove(field);
             if self.mutated_before_await.contains(field) {
@@ -1615,7 +1665,7 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
             }
             if expr_is_clear_value(&node.right) {
                 self.cfg
-                    .record_clear(&field, node.left.span().start().line, true);
+                    .record_clear(&field, node.left.span().start().line, true, false);
             } else {
                 self.cfg.record_populate(&field);
             }
@@ -1675,18 +1725,25 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
 
         if let Some(field) = extract_self_field_through_lock(&node.receiver) {
             match mname.as_str() {
-                "take" | "clear" | "drain" | "abort" => {
+                "clear" | "drain" | "abort" => {
                     for arg in &node.args {
                         self.visit_expr(arg);
                     }
-                    self.cfg.record_clear(&field, line, true);
+                    self.cfg.record_clear(&field, line, true, true);
+                    return;
+                }
+                "take" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg.record_clear(&field, line, true, false);
                     return;
                 }
                 "remove" => {
                     for arg in &node.args {
                         self.visit_expr(arg);
                     }
-                    self.cfg.record_clear(&field, line, false);
+                    self.cfg.record_clear(&field, line, false, false);
                     return;
                 }
                 "insert" | "replace" | "get_or_insert" | "get_or_insert_with" | "push"
@@ -1703,7 +1760,7 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                     }
                     let is_false = node.args.first().is_some_and(expr_is_clear_value);
                     if is_false {
-                        self.cfg.record_clear(&field, line, true);
+                        self.cfg.record_clear(&field, line, true, false);
                     } else {
                         self.cfg.record_populate(&field);
                     }
