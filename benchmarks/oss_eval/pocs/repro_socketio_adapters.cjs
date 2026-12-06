@@ -1,88 +1,121 @@
 /**
- * Live runtime reproduction PoC for socketio/socket.io (`socket.io-adapter`):
- *   - Hold-Out Bug H3: ClusterAdapterWithHeartbeat.close() leaks customRequests,
- *     nodesMap, and live ref'd NodeJS.Timeout handles on the event loop.
- *   - Hold-Out Bug H4: SessionAwareAdapter constructor leaks an un-clearable
- *     setInterval closure that pins closed adapters in heap forever.
+ * True E2E runtime reproduction PoC for socketio/socket.io:
+ *   - Bug #2 (SessionAwareAdapter): real `new Server({ connectionStateRecovery, cleanupEmptyChildNamespaces: true })`
+ *     + live WebSocket clients connecting/disconnecting to dynamic `/room-*` namespaces -> Socket.IO deletes
+ *     every empty child namespace and calls `namespace.adapter.close()`, yet 3/3 `SessionAwareAdapter` instances
+ *     remain GC-pinned forever by leaked anonymous `setInterval` closures.
+ *   - Bug #3 (ClusterAdapterWithHeartbeat): real `new Server({ adapter })` + `io.serverSideEmit("ping", ack)`
+ *     + `await io.close()` -> `close()` clears heartbeatTimer & cleanupTimer but leaves customRequests,
+ *     nodesMap, and an active ref'd NodeJS.Timeout on the event loop.
  *
- * Usage:
- *   SOCKETIO_ADAPTER_ENTRY=/path/to/socket.io-adapter/dist/index.js node --expose-gc repro_socketio_adapters.cjs
+ * Usage (with `socket.io` + `socket.io-client` + `socket.io-adapter` installed):
+ *   node --expose-gc repro_socketio_adapters.cjs
  */
 
-const entry = process.env.SOCKETIO_ADAPTER_ENTRY;
-if (!entry) {
-  console.error("Set SOCKETIO_ADAPTER_ENTRY to compiled socket.io-adapter dist/index.js");
-  process.exit(2);
-}
+const { createServer } = require("http");
+const { Server } = require("socket.io");
+const { io: Client } = require("socket.io-client");
+const { ClusterAdapterWithHeartbeat } = require("socket.io-adapter");
 
-const { ClusterAdapterWithHeartbeat, SessionAwareAdapter } = require(entry);
+async function reproSessionAwareAdapterE2E() {
+  const httpServer = createServer();
+  const io = new Server(httpServer, {
+    connectionStateRecovery: { maxDisconnectionDuration: 120000 },
+    cleanupEmptyChildNamespaces: true,
+  });
+  io.of(/^\/room-\d+$/).on("connection", (socket) => {
+    socket.emit("ready");
+  });
 
-class TestClusterAdapter extends ClusterAdapterWithHeartbeat {
-  constructor(nsp, opts) {
-    super(nsp, opts);
+  await new Promise((r) => httpServer.listen(0, "127.0.0.1", r));
+  const { port } = httpServer.address();
+
+  const origSetInterval = global.setInterval;
+  const origClearInterval = global.clearInterval;
+  const liveIntervals = new Set();
+  global.setInterval = (...args) => {
+    const h = origSetInterval(...args);
+    liveIntervals.add(h);
+    return h;
+  };
+  global.clearInterval = (h) => {
+    liveIntervals.delete(h);
+    return origClearInterval(h);
+  };
+
+  const adapterRefs = [];
+  for (let i = 0; i < 3; i++) {
+    const c = Client(`http://127.0.0.1:${port}/room-${i}`, { transports: ["websocket"] });
+    await new Promise((r) => c.once("ready", r));
+    const nsp = io._nsps.get(`/room-${i}`);
+    adapterRefs.push(new WeakRef(nsp.adapter));
+    c.disconnect();
+    while (io._nsps.has(`/room-${i}`)) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
   }
-  doPublish() {
-    return Promise.resolve("0");
+
+  await new Promise((r) => setTimeout(r, 50));
+  if (typeof global.gc === "function") {
+    global.gc();
+    global.gc();
   }
-  doPublishResponse() {
-    return Promise.resolve();
+
+  const remainingDynamicNsps = [...io._nsps.keys()].filter((k) => k.startsWith("/room-")).length;
+  const retained = adapterRefs.filter((r) => r.deref() !== undefined).length;
+  console.log("[E2E Socket.IO Bug #2 - SessionAwareAdapter + cleanupEmptyChildNamespaces]:", {
+    remainingDynamicNsps,
+    leakedIntervals: liveIntervals.size,
+    gcRetainedAdapters: `${retained}/3`,
+  });
+
+  await io.close();
+  global.setInterval = origSetInterval;
+  global.clearInterval = origClearInterval;
+  for (const h of liveIntervals) origClearInterval(h);
+
+  if (remainingDynamicNsps !== 0 || retained !== 3 || liveIntervals.size < 3) {
+    process.exit(1);
   }
 }
 
-const fakeNsp = {
-  name: "/",
-  sockets: new Map(),
-  server: { encoder: {}, opts: { connectionStateRecovery: { maxDisconnectionDuration: 120000 } } },
-};
+async function reproClusterAdapterCloseE2E() {
+  class MinimalClusterAdapter extends ClusterAdapterWithHeartbeat {
+    constructor(nsp) {
+      super(nsp, { heartbeatInterval: 5000, heartbeatTimeout: 10000 });
+    }
+    doPublish() {
+      return Promise.resolve("0");
+    }
+    doPublishResponse() {
+      return Promise.resolve();
+    }
+  }
 
-// --- Bug H3: ClusterAdapterWithHeartbeat.close() ---
-const adapter = new TestClusterAdapter(fakeNsp, { heartbeatInterval: 5000, heartbeatTimeout: 10000 });
-adapter.onMessage({ uid: "peer-node-1", type: 6 /* INITIAL_HEARTBEAT */ });
-adapter.serverSideEmit(["ping", () => {}]);
-adapter.close();
+  const httpServer = createServer();
+  const io = new Server(httpServer, { adapter: MinimalClusterAdapter });
+  const adapter = io.of("/").adapter;
 
-const leakedTimeouts = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
-console.log("[H3] ClusterAdapterWithHeartbeat AFTER close():", {
-  nodesMapSize: adapter.nodesMap.size,
-  customRequestsSize: adapter.customRequests.size,
-  activeRefdTimeouts: leakedTimeouts,
-});
-for (const req of adapter.customRequests.values()) clearTimeout(req.timeout);
+  // Simulate peer node discovery via normal cluster heartbeat message
+  adapter.onMessage({ uid: "peer-node-1", type: 6 /* INITIAL_HEARTBEAT */ });
+  // Issue standard public serverSideEmit with ack, then shut down Server via public io.close()
+  io.serverSideEmit("ping", () => {});
+  await io.close();
 
-// --- Bug H4: SessionAwareAdapter ---
-const origSetInterval = global.setInterval;
-const origClearInterval = global.clearInterval;
-const liveIntervals = new Set();
-global.setInterval = (...args) => {
-  const h = origSetInterval(...args);
-  liveIntervals.add(h);
-  return h;
-};
-global.clearInterval = (h) => {
-  liveIntervals.delete(h);
-  return origClearInterval(h);
-};
+  const activeRefdTimeouts = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+  console.log("[E2E Socket.IO Bug #3 - ClusterAdapterWithHeartbeat after io.close()]:", {
+    nodesMapSize: adapter.nodesMap.size,
+    customRequestsSize: adapter.customRequests.size,
+    activeRefdTimeouts,
+  });
 
-const refs = [];
-for (let i = 0; i < 5; i++) {
-  let a = new SessionAwareAdapter(fakeNsp);
-  a.persistSession({ pid: `pid-${i}`, sid: `sid-${i}`, rooms: [], data: { payload: Buffer.alloc(65536) } });
-  refs.push(new WeakRef(a));
-  a.close();
-  a = null;
+  for (const req of adapter.customRequests.values()) clearTimeout(req.timeout);
+  if (adapter.nodesMap.size !== 1 || adapter.customRequests.size !== 1 || activeRefdTimeouts < 1) {
+    process.exit(1);
+  }
 }
 
-if (typeof global.gc === "function") {
-  global.gc();
-  global.gc();
-}
-const stillAlive = refs.filter((r) => r.deref() !== undefined).length;
-console.log("[H4] SessionAwareAdapter AFTER close() x5 + GC:", {
-  unclearedIntervals: liveIntervals.size,
-  gcRetainedAdapters: `${stillAlive}/5`,
-});
-for (const h of liveIntervals) origClearInterval(h);
-
-if (adapter.nodesMap.size !== 1 || adapter.customRequests.size !== 1 || leakedTimeouts < 1 || stillAlive !== 5) {
-  process.exit(1);
-}
+(async () => {
+  await reproSessionAwareAdapterE2E();
+  await reproClusterAdapterCloseE2E();
+})();

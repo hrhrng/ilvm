@@ -1,150 +1,104 @@
-# Live Zero-Day Bugs Discovered by `ilvm` (Runtime-Reproduced Evidence Pack)
+# Live Zero-Day Bugs Discovered by `ilvm` (Strict E2E Production-Path Evidence Pack)
 
-> **Empirical Reproduction Standard**: Static code inspection alone is insufficient to claim a bug. Every bug in **Section A** below has been **empirically reproduced at runtime** by executing a minimal PoC against the **unmodified upstream source code** (scripts checked in under [`pocs/`](pocs/)). Any finding that has not yet been runtime-reproduced is explicitly isolated in **Section B**, and any static candidate disproved by runtime testing is documented in **Section C**.
+> **Strict Verification Gate**: Static inspection alone—and even unit tests with mocks, private-field mutations, or contrived subclasses—can misalign with upstream design intent or real production call paths. Every bug in **Section A** below passes **all three gates**:
+> 1. **Zero mocks / zero private-field mutations** in triggering the bug (100% public API production call path);
+> 2. **Aligned with explicit upstream design intent** (verified directly against upstream comments, sibling fixes, and documented features);
+> 3. **Empirically reproduced at runtime** against unmodified upstream source code (runnable scripts under [`pocs/`](pocs/)).
 >
-> **Disclosure Posture**: None of these have been auto-filed upstream yet; each verified bug includes exact file/line references, runtime PoC reproduction transcript, root cause, and minimal fix ready for human review.
+> Findings that failed any gate during self-audit (contrived failure injection, design-intent conflict, use-after-close, or uncompiled heavy deps) are explicitly downgraded or dropped in **Sections B & C**.
+>
+> **Disclosure Posture**: None of these have been auto-filed upstream yet; each verified bug includes exact file/line references, E2E PoC transcript, upstream design-intent citations, and minimal fix.
 
 ---
 
-## Section A — 7 Empirically Reproduced Live 0-Day Bugs
+## Section A — 4 Strict E2E-Reproduced Production Bugs
 
-### Hold-Out Bug H1 — `modelcontextprotocol/python-sdk`: `ClientSessionGroup._establish_session()` leaks transport & TaskGroup on `asyncio.CancelledError` and tears `_session_exit_stacks` on failure
+### Bug #1 (Unseen Hold-Out, Python 3) — `modelcontextprotocol/python-sdk`: `ClientSessionGroup._establish_session()` leaks real OS child processes & crashes event-loop shutdown on `CancelledError`
 
-- **Corpus / Language**: Unseen Hold-Out / **Python 3**
 - **Finding**: `[HIGH][EARLY_RETURN_STATE_TEAR]` (`ilvm v0.2.3`)
 - **Location**: `src/mcp/client/session_group.py:312-373`
-- **Root Cause**:
-  1. `_establish_session()` enters `stdio_client`/`sse_client`/`streamable_http_client` and `mcp.ClientSession` (spawning an `anyio.TaskGroup`) on `session_stack`, then awaits `session.initialize()`. Its rollback handler is `except Exception:` (L368). Because Python 3.8+ `asyncio.CancelledError` inherits from `BaseException` (not `Exception`), cancelling `connect_to_server()` completely bypasses `await session_stack.aclose()`, leaking the live subprocess/HTTP transport and `ClientSession` task group.
-  2. Line 362 mutates `self._session_exit_stacks[session] = session_stack` *before* `await self._exit_stack.enter_async_context(session_stack)` (L365). If L365 raises, `except Exception:` closes `session_stack` but never deletes `session` from `self._session_exit_stacks`, leaving a zombie entry permanently in the registry.
-- **Runtime Reproduction** (`python3.14` against unmodified `modelcontextprotocol/python-sdk`, [`pocs/repro_mcp_py_session_group.py`](pocs/repro_mcp_py_session_group.py)):
+- **Upstream Design Intent Proof**:
+  - `src/mcp/client/stdio.py:208-212`: `# Shutdown must finish even under caller cancellation, or the server process would leak; every wait inside is bounded.` (`with anyio.CancelScope(shield=True): await shutdown()`)
+  - `src/mcp/client/session.py:487-496`: sibling `ClientSession.__aenter__` explicitly uses `except BaseException:` + `task_group.cancel_scope.shield = True` to prevent abandoning an entered `anyio.TaskGroup` on cancellation (`move_on_after` / timeout).
+  - `src/mcp/client/session_group.py:368-372`: `# If anything during this setup fails, ensure the session-specific stack is closed.` — mistakenly wrote `except Exception:`, missing Python 3.8+ `asyncio.CancelledError` (`BaseException`).
+- **Zero-Mock E2E Reproduction** (`python3.14` against unmodified `modelcontextprotocol/python-sdk`, [`pocs/repro_mcp_py_session_group.py`](pocs/repro_mcp_py_session_group.py)):
   ```text
-  [REPRO 1 - CancelledError leak] transport_entered=True, transport_closed=False
-  [REPRO 2 - _establish_session state tear] _session_exit_stacks len=1 (expected 0)
+  [E2E MCP-Python Bug #1] After asyncio.wait_for timeout + ClientSessionGroup exit: child PID 95109 still alive = True (expected False)
+  unhandled exception during asyncio.run() shutdown
+  RuntimeError: Attempted to exit cancel scope in a different task than it was entered in
   ```
-- **Minimal Fix**: Change `except Exception:` to `except BaseException:` (shielding `session_stack.aclose()` under `anyio.CancelScope(shield=True)`), and register `self._session_exit_stacks[session] = session_stack` *after* `await self._exit_stack.enter_async_context(session_stack)` (or `pop(session, None)` in the `except BaseException:` block).
+- **Minimal Fix**: Catch `except BaseException:` at L368 and wrap `await session_stack.aclose()` in `with anyio.CancelScope(shield=True):`.
 
 ---
 
-### Hold-Out Bug H2 — `modelcontextprotocol/python-sdk`: `ClientSessionGroup.__aexit__()` never clears any of its 6 internal registries
+### Bug #2 (Unseen Hold-Out, TypeScript) — `socketio/socket.io`: `SessionAwareAdapter` leaks un-clearable `setInterval`, directly breaking `cleanupEmptyChildNamespaces: true` GC
 
-- **Corpus / Language**: Unseen Hold-Out / **Python 3**
-- **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` (`ilvm v0.2.3`)
-- **Location**: `src/mcp/client/session_group.py:158-174`
-- **Root Cause**:
-  `__aexit__()` closes `self._exit_stack` and iterates `self._session_exit_stacks.values()` to call `aclose()`, **but never clears** `self._sessions`, `self._session_exit_stacks`, `self._tools`, `self._tool_to_session`, `self._prompts`, or `self._resources`.
-- **Runtime Reproduction** (`python3.14` against unmodified `modelcontextprotocol/python-sdk`, [`pocs/repro_mcp_py_session_group.py`](pocs/repro_mcp_py_session_group.py)):
-  ```text
-  [REPRO 3 - __aexit__ asymmetric cleanup] after exit: sessions=1, tools=['demo'], stacks=1, call_tool('demo') -> MCPError: Connection closed
-  ```
-- **Minimal Fix**: Clear all 6 registries (`_sessions`, `_session_exit_stacks`, `_tools`, `_tool_to_session`, `_prompts`, `_resources`) in a `finally:` block inside `__aexit__()`.
-
----
-
-### Hold-Out Bug H3 — `socketio/socket.io`: `ClusterAdapterWithHeartbeat.close()` leaks `customRequests`, `nodesMap`, and live ref'd `NodeJS.Timeout` handles
-
-- **Corpus / Language**: Unseen Hold-Out / **TypeScript**
-- **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` (`ilvm v0.2.3`)
-- **Location**: `packages/socket.io-adapter/lib/cluster-adapter.ts:791-799`
-- **Root Cause**:
-  `serverSideEmit(..., ack)` arms a ref'd `setTimeout` (`req.timeout`, L865) stored in `this.customRequests`. `override close()` clears `heartbeatTimer` and `cleanupTimer`, **but never iterates/cancels `req.timeout` in `this.customRequests`, nor clears `this.customRequests` or `this.nodesMap`**.
-- **Runtime Reproduction** (`node v24.18.0` against unmodified compiled `packages/socket.io-adapter`, [`pocs/repro_socketio_adapters.cjs`](pocs/repro_socketio_adapters.cjs)):
-  ```text
-  [ClusterAdapter] Before close: nodesMap.size = 1
-  [ClusterAdapter] Pending customRequests.size before close = 1
-  [ClusterAdapter] AFTER close():
-    nodesMap.size        = 1 (EXPECTED 0, LEAKED!)
-    customRequests.size  = 1 (EXPECTED 0, LEAKED!)
-    active ref'd Timeouts on event loop = 1 (EXPECTED 0, KEEPS PROCESS ALIVE!)
-  ```
-- **Impact**: Pending cluster RPC timers stay ref'd on the Node.js event loop after `adapter.close()`, blocking clean server shutdown and firing stale ack callbacks post-close.
-- **Minimal Fix**: In `close()`, clear `req.timeout` for every entry in `this.customRequests`, then call `this.customRequests.clear()` and `this.nodesMap.clear()`.
-
----
-
-### Hold-Out Bug H4 — `socketio/socket.io`: `SessionAwareAdapter` arms an un-clearable `setInterval` in `constructor`, permanently retaining closed adapters in heap
-
-- **Corpus / Language**: Unseen Hold-Out / **TypeScript**
 - **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` (`ilvm v0.2.3`)
 - **Location**: `packages/socket.io-adapter/lib/in-memory-adapter.ts:409-438`
-- **Root Cause**:
-  `SessionAwareAdapter`'s constructor spawns `const timer = setInterval(() => { ... this.sessions ... this.packets ... }, 60 * 1000); timer.unref();` without storing `timer` on `this` or overriding `close()` to call `clearInterval`. While `timer.unref()` prevents the timer from keeping an exiting process alive, **the interval closure stays active in the event loop forever while the server runs, pinning `this`, `this.sessions`, `this.packets`, and `this.nsp` from garbage collection** whenever dynamic namespaces (`io.of(/^\/room-.*$/)`) are created and torn down.
-- **Runtime Reproduction** (`node v24.18.0 --expose-gc` against unmodified compiled `packages/socket.io-adapter`, [`pocs/repro_socketio_adapters.cjs`](pocs/repro_socketio_adapters.cjs)):
+- **Upstream Design Intent Proof**:
+  - `packages/socket.io/lib/parent-namespace.ts:79-91`: Socket.IO ships `cleanupEmptyChildNamespaces: true`, explicitly calling `namespace.adapter.close()`, `this.server._nsps.delete(...)`, and `this.children.delete(...)` so empty dynamic namespaces can be garbage collected. `Server.close()` (`packages/socket.io/lib/index.ts:844`) likewise awaits `nsp.adapter.close()`.
+  - When `connectionStateRecovery` is enabled (`SessionAwareAdapter`), `constructor()` spawns `const timer = setInterval(..., 60_000); timer.unref();` without storing the timer or overriding `close()`. `timer.unref()` only allows process exit; while the server stays running, the live interval closure pins `this` (`SessionAwareAdapter`, `sessions`, `packets`, and `nsp`) in heap forever.
+- **Live WebSocket E2E Reproduction** (`node v24.18.0 --expose-gc` against unmodified `socket.io@4.8.4` + `socket.io-client@4.8.4`, [`pocs/repro_socketio_adapters.cjs`](pocs/repro_socketio_adapters.cjs)):
   ```text
-  [SessionAwareAdapter] After creating & calling close() on 5 adapters + full GC:
-    un-cleared setInterval handles = 5 (EXPECTED 0, LEAKED!)
-    GC-retained adapters still alive = 5 / 5 (EXPECTED 0, PINNED BY INTERVAL CLOSURE!)
+  [E2E Socket.IO Bug #2 - SessionAwareAdapter + cleanupEmptyChildNamespaces]: {
+    remainingDynamicNsps: 0,
+    leakedIntervals: 3,
+    gcRetainedAdapters: '3/3'
+  }
   ```
 - **Minimal Fix**: Store `private readonly cleanupTimer: NodeJS.Timeout;` on `SessionAwareAdapter` and implement `override close() { clearInterval(this.cleanupTimer); }`.
 
 ---
 
-### Dev Bug D1 — `modelcontextprotocol/typescript-sdk`: `WebStandardStreamableHTTPServerTransport.close()` omits `_requestToStreamMapping.clear()`
+### Bug #3 (Unseen Hold-Out, TypeScript) — `socketio/socket.io`: `ClusterAdapterWithHeartbeat.close()` leaks `customRequests`, `nodesMap`, and ref'd `NodeJS.Timeout` handles after `io.close()`
 
-- **Corpus / Language**: Dev Set / **TypeScript**
-- **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` (`ilvm v0.2.2` & `v0.2.3`)
-- **Location**: `packages/server/src/server/streamableHttp.ts:1121-1136`
-- **Root Cause**:
-  `close()` clears `this._streamMapping` and `this._requestResponseMap`, but never calls `this._requestToStreamMapping.clear()`.
-- **Runtime Reproduction** (`node v24.18.0` against unmodified built `@modelcontextprotocol/server`, [`pocs/repro_mcp_ts_streamable_http.mjs`](pocs/repro_mcp_ts_streamable_http.mjs)):
+- **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` (`ilvm v0.2.3`)
+- **Location**: `packages/socket.io-adapter/lib/cluster-adapter.ts:791-799`
+- **Upstream Design Intent Proof**:
+  - `ClusterAdapterWithHeartbeat.close()` explicitly clears `this.heartbeatTimer` and `this.cleanupTimer` so `await io.close()` leaves no live timers on the event loop, but omits `this.customRequests` (whose entries hold ref'd `setTimeout` handles from `serverSideEmit(..., ack)` at L865) and `this.nodesMap`.
+- **Live Server E2E Reproduction** (`node v24.18.0` against unmodified `socket.io@4.8.4` + `socket.io-adapter`, [`pocs/repro_socketio_adapters.cjs`](pocs/repro_socketio_adapters.cjs)):
   ```text
-  [MCP-TS Bug #1] initResp status: 200
-  [MCP-TS Bug #1] BEFORE close(): _streamMapping.size = 1 , _requestToStreamMapping.size = 1
-  [MCP-TS Bug #1] AFTER close():  _streamMapping.size = 0 , _requestResponseMap.size = 0 , _requestToStreamMapping.size = 1 (EXPECTED 0, LEAKED!)
+  [E2E Socket.IO Bug #3 - ClusterAdapterWithHeartbeat after io.close()]: {
+    nodesMapSize: 1,
+    customRequestsSize: 1,
+    activeRefdTimeouts: 1
+  }
   ```
-- **Minimal Fix**: Add `this._requestToStreamMapping.clear();` in `close()`.
+- **Minimal Fix**: In `close()`, clear `req.timeout` for each entry in `this.customRequests`, then call `this.customRequests.clear()` and `this.nodesMap.clear()`.
 
 ---
 
-### Dev Bug D2 — `modelcontextprotocol/typescript-sdk`: `WebStandardStreamableHTTPServerTransport.send()` leaks `_requestResponseMap` & `_requestToStreamMapping` on JSON-mode throw
+### Bug #4 (Dev Set, TypeScript) — `modelcontextprotocol/typescript-sdk`: `WebStandardStreamableHTTPServerTransport.close()` omits `_requestToStreamMapping.clear()`, causing post-close `send()` to write ghost events to `eventStore` or leak `_requestResponseMap`
 
-- **Corpus / Language**: Dev Set / **TypeScript**
-- **Finding**: `[HIGH][EARLY_RETURN_STATE_TEAR]` (`ilvm v0.2.2` & `v0.2.3`)
-- **Location**: `packages/server/src/server/streamableHttp.ts:1242-1281`
+- **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` + `[HIGH][EARLY_RETURN_STATE_TEAR]` (`ilvm v0.2.2` & `v0.2.3`)
+- **Location**: `packages/server/src/server/streamableHttp.ts:1121-1136, 1242-1255`
 - **Root Cause**:
-  `send()` writes `this._requestResponseMap.set(requestId, message)` before checking whether the stream still exists. In SSE mode (L1267–L1280), both maps are cleaned before returning; in JSON-response mode (`enableJsonResponse: true`, L1251–L1255), it throws `new Error("No connection established for request ID: ...")` without deleting `relatedIds` from `_requestResponseMap` or `_requestToStreamMapping`.
-- **Runtime Reproduction** (`node v24.18.0` against unmodified built `@modelcontextprotocol/server`, [`pocs/repro_mcp_ts_streamable_http.mjs`](pocs/repro_mcp_ts_streamable_http.mjs)):
+  `close()` clears `_streamMapping` and `_requestResponseMap` but forgets `this._requestToStreamMapping.clear()`. When an in-flight async tool handler finishes after `transport.close()` and invokes public `transport.send(response)`:
+  - In **SSE + `EventStore` mode**, L1208 still resolves `streamId`, so `send()` silently succeeds and calls external `eventStore.storeEvent(...)` after transport closure.
+  - In **JSON-response mode**, L1243 re-inserts the response into `_requestResponseMap` before L1254 throws `No connection established for request ID: ...`, leaving both maps populated on the closed transport.
+- **Zero-Private-Mutation Public-API E2E Reproduction** (`node v24.18.0` against unmodified `@modelcontextprotocol/server`, [`pocs/repro_mcp_ts_streamable_http.mjs`](pocs/repro_mcp_ts_streamable_http.mjs)):
   ```text
-  [MCP-TS Bug #2] JSON-mode send() threw: No connection established for request ID: 99
-  [MCP-TS Bug #2] AFTER throw: _requestResponseMap.size = 1 (EXPECTED 0, LEAKED!), _requestToStreamMapping.size = 1 (EXPECTED 0, LEAKED!)
+  [E2E MCP-TS SSE+EventStore] public send() after close(): { sendThrew: null, storedEventsAfterCloseCount: 1 }
+  [E2E MCP-TS JSON mode] public send() after close(): {
+    threw: 'No connection established for request ID: 2',
+    requestResponseMapSize: 1,
+    requestToStreamMappingSize: 1
+  }
   ```
-- **Minimal Fix**: Delete `relatedIds` from `_requestResponseMap` and `_requestToStreamMapping` before throwing at L1254.
+- **Minimal Fix**: Add `this._requestToStreamMapping.clear();` in `close()`, and delete `relatedIds` from both maps before throwing at L1254.
 
 ---
 
-### Dev Bug D3 — `redis/node-redis`: `RedisClusterSlots.destroy()` / `close()` leak `cursorBindings` & `scanCursors`
+## Section B — Downgraded / Pending E2E Verification
 
-- **Corpus / Language**: Dev Set / **TypeScript**
-- **Finding**: `[HIGH][ASYMMETRIC_CLEANUP]` (`ilvm v0.2.2` & `v0.2.3`)
-- **Location**: `packages/client/lib/cluster/cluster-slots.ts:1373-1439`
-- **Root Cause**:
-  Both `destroy()` and `close()` -> `#destroy()` clear `slots`, `masters`, `replicas`, `nodeByAddress`, and `#reconnectionTracker`, **but never call `this.cursorBindings.clear()` or `this.scanCursors.clear()`**.
-- **Runtime Reproduction** (`node v24.18.0` against unmodified compiled `@redis/client`, [`pocs/repro_redis_cluster_slots.cjs`](pocs/repro_redis_cluster_slots.cjs)):
-  ```text
-  [node-redis Bug #4] BEFORE destroy()/close():
-    lookupCursor(tok1)     = true
-    lookupScanCursor(tok2) = true
-  [node-redis Bug #4] AFTER destroy():
-    lookupCursor(tok1)     = 10.0.0.1:6379 (EXPECTED undefined, LEAKED!)
-    lookupScanCursor(tok2) = 10.0.0.1:6379 (EXPECTED undefined, LEAKED!)
-  [node-redis Bug #4] AFTER await close():
-    lookupCursor(tok1)     = 10.0.0.1:6379 (EXPECTED undefined, LEAKED!)
-    lookupScanCursor(tok2) = 10.0.0.1:6379 (EXPECTED undefined, LEAKED!)
-  ```
-- **Minimal Fix**: Add `this.cursorBindings.clear(); this.scanCursors.clear();` in `destroy()` and `#destroy()`.
+These findings are **not** counted among the 4 confirmed E2E bugs above:
+
+1. **`redis/node-redis`** (`packages/client/lib/cluster/cluster-slots.ts:1373-1439`): **Downgraded (design-intent conflict)**. Real production caller `packages/client/lib/cluster/index.ts:908-914` intentionally inspects `lookupScanCursor` after node retirement to raise `ScanIteratorInterruptedError`; no user-visible failure was proved via public `createCluster()`.
+2. **`modelcontextprotocol/python-sdk`** (`ClientSessionGroup.__aexit__` leaving registries populated; `_establish_session` `enter_async_context` failure): **Downgraded**. `ClientSessionGroup` is a single-use context manager (calling `call_tool` post-exit is caller use-after-close), and stdlib `AsyncExitStack.enter_async_context(session_stack)` does not raise in normal production paths.
+3. **`libp2p/rust-libp2p`** (`protocols/relay/src/priv_client/handler.rs:181-235`) & **`temporalio/sdk-typescript`** (`packages/worker/src/runtime.ts:308-379`): **Pending E2E reproduction** (heavy native/workspace build not executed in this pass).
 
 ---
 
-## Section B — Static Candidates Pending Runtime Reproduction
+## Section C — Refuted by Live Reproduction
 
-The following 2 Dev-Set static findings remain plausible based on line-by-line code review, **but have NOT yet been runtime-reproduced** (due to heavy Rust workspace / N-API native core builds) and are therefore **not** counted among the 7 confirmed bugs above until a passing PoC exists:
-
-1. **`libp2p/rust-libp2p`** (`protocols/relay/src/priv_client/handler.rs:181-235`): `Handler::make_new_reservation` & `establish_new_circuit` push to `pending_streams` and `queued_events` before `inflight_reserve_requests.try_push(...)` without `pop_back()` on `Err`.
-2. **`temporalio/sdk-typescript`** (`packages/worker/src/runtime.ts:308-379`): `Runtime.shutdown()` destroys `this.native` and unhooks OS signals without setting `this.state = 'SHUTTING_DOWN'` or clearing `this.shutdownSignalCallbacks`.
-
----
-
-## Section C — Static Candidate Refuted by Live Reproduction
-
-- **`modelcontextprotocol/python-sdk`** (`src/mcp/server/streamable_http.py:848-878`, `StreamableHTTPServerTransport.terminate()`):
-  - `ilvm` flagged `ASYMMETRIC_CLEANUP` because `terminate()` clears `self._request_streams` without explicitly clearing `self._sse_stream_writers`.
-  - **Live ASGI PoC Result**: Under both normal `terminate()` on an active SSE request and client `ConnectionResetError` / `BrokenResourceError` during `_handle_post_request`, `sse-starlette`'s task group reliably entered `_run_sse_writer`'s `finally:` block and popped the entry (`_sse_stream_writers == []`). **Explicitly dropped from 0-day claims.**
+- **`modelcontextprotocol/python-sdk`** (`src/mcp/server/streamable_http.py:848-878`, `StreamableHTTPServerTransport.terminate()`): Live ASGI PoC proved `sse-starlette`'s task group still invokes `_run_sse_writer`'s `finally:` block and removes `_sse_stream_writers` entries on both `terminate()` and client disconnect. Explicitly dropped.

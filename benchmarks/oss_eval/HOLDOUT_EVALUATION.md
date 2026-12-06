@@ -107,6 +107,6 @@ Sampling up to 4 evenly spaced `IMPLICIT_FSM` findings per unseen repo (`n = 22`
 
 ---
 
-## 3. Live Hold-Out Zero-Day Bugs (Empirically Reproduced at Runtime)
+## 3. Live Hold-Out Zero-Day Bugs (Strict Zero-Mock E2E Reproduced)
 
-Out of the blind Hold-Out sweep, **4 live bugs across `modelcontextprotocol/python-sdk` (Python) and `socketio/socket.io` (TypeScript)** were **100% reproduced by running real PoCs against unmodified upstream source code**, while 1 additional candidate (`StreamableHTTPServerTransport._sse_stream_writers`) was **refuted by live PoC** and explicitly dropped. Full PoC commands and runtime outputs are recorded in [`ZERO_DAY_CANDIDATES.md`](ZERO_DAY_CANDIDATES.md) and [`pocs/`](pocs/).
+Out of the blind Hold-Out sweep, **3 live bugs across `modelcontextprotocol/python-sdk` (Python) and `socketio/socket.io` (TypeScript)** passed our strict **zero-mock / public-API / upstream-design-intent E2E reproduction gate** against unmodified upstream code (plus 1 coupled Dev-Set bug in `modelcontextprotocol/typescript-sdk`, 4 total). Earlier weaker/contrived PoCs (`FailingStack`, post-exit `ClientSessionGroup.__aexit__`, `redis/node-redis` internal `RedisClusterSlots`) were explicitly audited and downgraded, and 1 Hold-Out candidate (`StreamableHTTPServerTransport._sse_stream_writers`) was refuted by live ASGI testing. Full E2E scripts and transcripts are recorded in [`ZERO_DAY_CANDIDATES.md`](ZERO_DAY_CANDIDATES.md) and [`pocs/`](pocs/).
