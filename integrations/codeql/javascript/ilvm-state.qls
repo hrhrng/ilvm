@@ -1,0 +1,5 @@
+- description: ILVM state-machine lifecycle queries for TypeScript and JavaScript
+- queries: queries
+- include:
+    tags contain:
+      - state-machine

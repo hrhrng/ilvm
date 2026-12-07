@@ -187,12 +187,35 @@ impl PartialOrd for AstFinding {
     }
 }
 
+/// Lightweight multi-file AST workspace index metrics (zero compilation).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceIndexStats {
+    /// Rust `impl` blocks resolved to a `struct` declared in another file.
+    pub cross_file_impls: usize,
+    /// Rust wrapper fields (`Arc<Mutex<Inner>>`, `Box<Inner>`, etc.) resolved to an inner struct.
+    pub wrapper_inner_links: usize,
+    /// TypeScript / Python subclasses linked to a superclass declared in another file.
+    pub cross_file_superclasses: usize,
+    /// TypeScript / Python `super.<method>()` / inherited helper teardown calls resolved across files.
+    pub cross_file_super_calls: usize,
+}
+
+impl WorkspaceIndexStats {
+    pub fn total_links(&self) -> usize {
+        self.cross_file_impls
+            + self.wrapper_inner_links
+            + self.cross_file_superclasses
+            + self.cross_file_super_calls
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AstScanReport {
     pub files_scanned: usize,
     pub rust_files: usize,
     pub ts_files: usize,
     pub py_files: usize,
+    pub workspace_links: WorkspaceIndexStats,
     pub matrices: Vec<TypeStateMatrix>,
     pub outer_stateful_enums: Vec<OuterEnumSummary>,
     pub findings: Vec<AstFinding>,
@@ -214,6 +237,13 @@ impl AstScanReport {
         out.push_str(&format!("  \"rust_files\": {},\n", self.rust_files));
         out.push_str(&format!("  \"ts_files\": {},\n", self.ts_files));
         out.push_str(&format!("  \"py_files\": {},\n", self.py_files));
+        out.push_str(&format!(
+            "  \"workspace_links\": {{\"cross_file_impls\": {}, \"wrapper_inner_links\": {}, \"cross_file_superclasses\": {}, \"cross_file_super_calls\": {}}},\n",
+            self.workspace_links.cross_file_impls,
+            self.workspace_links.wrapper_inner_links,
+            self.workspace_links.cross_file_superclasses,
+            self.workspace_links.cross_file_super_calls,
+        ));
         out.push_str(&format!("  \"finding_count\": {},\n", self.findings.len()));
         out.push_str(&format!("  \"high_finding_count\": {},\n", self.high_count()));
         out.push_str("  \"findings\": [\n");

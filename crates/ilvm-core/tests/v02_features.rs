@@ -144,3 +144,100 @@ flow unreachable() requires phase == B {
     assert!(card.contains("monotonic"));
     assert!(card.contains("Ambiguous"));
 }
+
+#[test]
+fn test_graph_lint_implicit_state_discovery_mutex_groups_deadlock_and_complexity() {
+    use ilvm_core::graph_lint::{GraphLintConfig, GraphLintKind, TraceConfidence};
+    use ilvm_core::{lint_graph_source, sync_contract_sources};
+
+    // 4 booleans = 16 Cartesian states, where {connecting, open, closing} are mutually exclusive
+    // and reaching `open=true, has_timer=true` with no further transition out creates a deadlock!
+    let src = r#"
+module conn_fsm version 1
+
+state Conn {
+  connecting: bool = false,
+  open: bool = false,
+  closing: bool = false,
+  has_timer: bool = false,
+}
+
+effects {
+}
+
+flow start() requires !connecting && !open && !closing {
+  connecting = true;
+  has_timer = true;
+}
+
+flow on_open() requires connecting {
+  connecting = false;
+  open = true;
+}
+
+flow close() requires connecting {
+  connecting = false;
+  closing = true;
+  has_timer = false;
+}
+"#;
+
+    let cfg = GraphLintConfig {
+        max_states: 1024,
+        max_u64_bound: 4,
+        max_reachable_states: 2, // intentionally tight to verify STATE_SPACE_EXPLOSION
+        max_ghost_ratio: 0.70,   // 16 cartesian vs 4 reachable = 75% ghost -> fires GHOST_STATE_RATIO
+    };
+
+    let (_, analysis) = lint_graph_source(src, &cfg).expect("graph lint succeeds");
+    assert_eq!(analysis.cartesian_states, 16);
+    assert_eq!(analysis.reachable_idle_states, 4);
+    assert!(analysis.ghost_state_ratio >= 0.74);
+
+    // Must discover {closing, connecting, open} as a mutually exclusive flag clique -> enum folding!
+    assert!(
+        analysis
+            .mutually_exclusive_groups
+            .iter()
+            .any(|g| g.contains(&"closing".to_string())
+                && g.contains(&"connecting".to_string())
+                && g.contains(&"open".to_string())),
+        "expected mutex flag clique {{closing, connecting, open}}, got: {:?}",
+        analysis.mutually_exclusive_groups
+    );
+
+    // Must emit STATE_SPACE_EXPLOSION, GHOST_STATE_RATIO, and EXACT DEADLOCK on open=true,has_timer=true
+    assert!(
+        analysis
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::StateSpaceExplosion)
+    );
+    assert!(
+        analysis
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::GhostStateRatio)
+    );
+    let dl = analysis
+        .violations
+        .iter()
+        .find(|v| v.kind == GraphLintKind::Deadlock)
+        .expect("expected deadlock on wedged active state");
+    assert_eq!(dl.confidence, TraceConfidence::Exact);
+    assert!(dl.trace.len() >= 3);
+
+    // Contract sync: identical passes with 0 drifts; adding a field triggers drift!
+    let no_drift = sync_contract_sources(src, src).expect("sync same");
+    assert!(no_drift.is_empty());
+
+    let drifted_src = src.replace(
+        "  has_timer: bool = false,",
+        "  has_timer: bool = false,\n  extra_flag: bool = false,",
+    );
+    let drifts = sync_contract_sources(src, &drifted_src).expect("sync drifted");
+    assert!(
+        drifts.iter().any(|d| d.contains("extra_flag")),
+        "expected drift mentioning extra_flag, got: {drifts:?}"
+    );
+}

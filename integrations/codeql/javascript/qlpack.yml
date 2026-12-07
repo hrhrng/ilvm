@@ -1,0 +1,9 @@
+name: hrhrng/ilvm-javascript-queries
+version: 0.2.5
+groups:
+  - javascript
+  - queries
+suites: ilvm-state.qls
+defaultSuiteFile: ilvm-state.qls
+dependencies:
+  codeql/javascript-all: "*"

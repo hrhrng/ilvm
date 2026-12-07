@@ -8,6 +8,7 @@ pub mod ast;
 pub mod checker;
 pub mod emit;
 pub mod fsm_scan;
+pub mod graph_lint;
 pub mod ir;
 pub mod ledger;
 pub mod lexer;
@@ -23,6 +24,7 @@ pub mod validate;
 use crate::ast::Diagnostic;
 use crate::checker::{CheckConfig, CheckReport, check_module};
 use crate::emit::{Target, emit_target};
+use crate::graph_lint::{GraphLintConfig, StateGraphAnalysis, analyze_state_graph, compare_contract_sync};
 use crate::ir::IrModule;
 use crate::lower::lower_module;
 use crate::mutate::{MutationReport, mutate_module};
@@ -49,6 +51,24 @@ pub fn check_source(src: &str, cfg: &CheckConfig) -> Result<(IrModule, CheckRepo
     let ir = compile_source(src)?;
     let report = check_module(&ir, cfg).map_err(|d| vec![d])?;
     Ok((ir, report))
+}
+
+/// Compile and run full state-graph semantic lint + implicit-state discovery + complexity gates
+/// (`STATE_SPACE_EXPLOSION`, `GHOST_STATE_RATIO`, `DEADLOCK`, `TERMINAL_RESURRECTION`).
+pub fn lint_graph_source(
+    src: &str,
+    cfg: &GraphLintConfig,
+) -> Result<(IrModule, StateGraphAnalysis), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let report = analyze_state_graph(&ir, cfg).map_err(|d| vec![d])?;
+    Ok((ir, report))
+}
+
+/// Compare an expected checked-in `.ilvm` contract against a freshly extracted `.ilvm` source.
+pub fn sync_contract_sources(expected_src: &str, actual_src: &str) -> Result<Vec<String>, Vec<Diagnostic>> {
+    let expected = compile_source(expected_src)?;
+    let actual = compile_source(actual_src)?;
+    Ok(compare_contract_sync(&expected, &actual))
 }
 
 /// Compile two versions and verify rolling-upgrade checkpoint compatibility & invariant preservation.

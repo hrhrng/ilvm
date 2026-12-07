@@ -7,46 +7,264 @@ use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, Severity, TypeStateMatrix,
 };
+use crate::workspace::{MethodClearSummary, py_file_stem, resolve_py_import_file};
 
-/// Pure, zero-I/O Python 3 AST + path-sensitive intra-procedural CFG + data-flow analyzer
-/// powered by `rustpython-parser`. Uses zero user-identifier wordlists and models Python 3.8+
-/// `asyncio.CancelledError` (`BaseException`, NOT caught by `except Exception:`).
+type PyClassKey = (usize, String);
+
+/// Pure, zero-I/O single-file Python 3 AST + CFG + data-flow analyzer (`rustpython-parser`).
 pub fn scan_py_file(file: &str, src: &str, report: &mut AstScanReport) {
-    report.files_scanned += 1;
-    report.py_files += 1;
+    scan_py_workspace(&[(file, src)], report);
+}
 
-    let parsed = match parse(src, Mode::Module, file) {
-        Ok(Mod::Module(m)) => m,
-        Ok(_) => return,
-        Err(err) => {
-            report
-                .parse_errors
-                .push(format!("{file}: python parse error: {err}"));
+/// Pure, zero-I/O workspace-level multi-file Python 3 AST + CFG + data-flow analyzer.
+/// Pass 1 parses every `.py` file once and resolves cross-file `from ... import ...` base classes
+/// and ancestor method clear summaries so subclasses inherit parent fields/waiters/locks and
+/// `super().<method>()` / inherited helper cleanup semantics across files without running mypy/pyright.
+pub fn scan_py_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
+    if files.is_empty() {
+        return;
+    }
+
+    let mut stem_to_file: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, &(file, _)) in files.iter().enumerate() {
+        stem_to_file.insert(py_file_stem(file), idx);
+    }
+
+    // Pass 1: Parse each Python file once
+    let mut parsed_modules: Vec<Option<ast::ModModule>> = Vec::with_capacity(files.len());
+    let mut line_indices: Vec<LineIndex> = Vec::with_capacity(files.len());
+    for &(file, src) in files {
+        report.files_scanned += 1;
+        report.py_files += 1;
+        line_indices.push(LineIndex::new(src));
+        match parse(src, Mode::Module, file) {
+            Ok(Mod::Module(m)) => parsed_modules.push(Some(m)),
+            Ok(_) => parsed_modules.push(None),
+            Err(err) => {
+                report
+                    .parse_errors
+                    .push(format!("{file}: python parse error: {err}"));
+                parsed_modules.push(None);
+            }
+        }
+    }
+
+    // Collect per-file imports, class definitions, and raw base class names
+    let mut file_imports: Vec<BTreeMap<String, (usize, String)>> =
+        vec![BTreeMap::new(); files.len()];
+    let mut file_classes: Vec<Vec<&ast::StmtClassDef>> = vec![Vec::new(); files.len()];
+    let mut class_own_defs: BTreeMap<PyClassKey, PyClassDefs> = BTreeMap::new();
+    let mut classes_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut raw_bases: BTreeMap<PyClassKey, Vec<String>> = BTreeMap::new();
+
+    for (file_idx, mod_opt) in parsed_modules.iter().enumerate() {
+        let Some(m) = mod_opt.as_ref() else {
+            continue;
+        };
+        let file = files[file_idx].0;
+        for stmt in &m.body {
+            if let Stmt::ImportFrom(imp) = stmt {
+                let level = imp
+                    .level
+                    .as_ref()
+                    .map(|l| l.to_u32() as usize)
+                    .unwrap_or(0);
+                let mod_name = imp.module.as_ref().map(|id| id.as_str());
+                if let Some(target_idx) =
+                    resolve_py_import_file(file, level, mod_name, &stem_to_file)
+                {
+                    for alias in &imp.names {
+                        let orig = alias.name.as_str().to_string();
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str().to_string())
+                            .unwrap_or_else(|| orig.clone());
+                        file_imports[file_idx].insert(local, (target_idx, orig));
+                    }
+                }
+            }
+        }
+
+        let mut classes: Vec<&ast::StmtClassDef> = Vec::new();
+        collect_classes(&m.body, &mut classes);
+        for cls in &classes {
+            let cname = cls.name.as_str().to_string();
+            let ckey = (file_idx, cname.clone());
+            let bases: Vec<String> = cls
+                .bases
+                .iter()
+                .filter_map(extract_py_base_class_name)
+                .collect();
+            raw_bases.insert(ckey.clone(), bases);
+            classes_by_name.entry(cname).or_default().push(file_idx);
+            class_own_defs.insert(ckey, collect_py_class_defs(cls));
+        }
+        file_classes[file_idx] = classes;
+    }
+
+    // Resolve cross-file base class DAG: same file -> `from ... import ...` -> globally unique class
+    let mut bases_key_map: BTreeMap<PyClassKey, Vec<PyClassKey>> = BTreeMap::new();
+    let mut needed_ancestors: BTreeSet<PyClassKey> = BTreeSet::new();
+    for (ckey, raw_list) in &raw_bases {
+        let (file_idx, _) = ckey;
+        let mut resolved_list = Vec::new();
+        for base in raw_list {
+            let resolved = if class_own_defs.contains_key(&(*file_idx, base.clone())) {
+                Some((*file_idx, base.clone()))
+            } else if let Some((target_idx, orig)) = file_imports[*file_idx].get(base)
+                && class_own_defs.contains_key(&(*target_idx, orig.clone()))
+            {
+                Some((*target_idx, orig.clone()))
+            } else if let Some(cands) = classes_by_name.get(base)
+                && cands.len() == 1
+            {
+                Some((cands[0], base.clone()))
+            } else {
+                None
+            };
+            if let Some(parent_key) = resolved
+                && parent_key != *ckey
+            {
+                if parent_key.0 != *file_idx {
+                    report.workspace_links.cross_file_superclasses += 1;
+                }
+                needed_ancestors.insert(parent_key.clone());
+                resolved_list.push(parent_key);
+            }
+        }
+        bases_key_map.insert(ckey.clone(), resolved_list);
+    }
+
+    // Resolve transitive inherited PyClassDefs for every class
+    let mut resolved_defs_by_class: BTreeMap<PyClassKey, PyClassDefs> = BTreeMap::new();
+    for ckey in class_own_defs.keys() {
+        resolved_defs_by_class.insert(
+            ckey.clone(),
+            resolve_py_inherited_defs(ckey, &class_own_defs, &bases_key_map),
+        );
+    }
+
+    // Pass 1b: For parent classes referenced by subclasses, collect per-method clear summaries
+    let mut class_method_clears: BTreeMap<PyClassKey, BTreeMap<String, MethodClearSummary>> =
+        BTreeMap::new();
+    for (file_idx, classes) in file_classes.iter().enumerate() {
+        for cls in classes {
+            let ckey = (file_idx, cls.name.as_str().to_string());
+            if !needed_ancestors.contains(&ckey) {
+                continue;
+            }
+            let Some(defs) = resolved_defs_by_class.get(&ckey) else {
+                continue;
+            };
+            let known: BTreeMap<String, &'static str> = defs
+                .field_defs
+                .iter()
+                .map(|(k, (_, kind))| (k.clone(), *kind))
+                .collect();
+            class_method_clears.insert(
+                ckey,
+                collect_py_class_method_clears(cls, &known, &line_indices[file_idx]),
+            );
+        }
+    }
+
+    // Pass 2: Full path-sensitive analysis per class using resolved workspace fields & ancestor clears
+    for (file_idx, classes) in file_classes.iter().enumerate() {
+        let file = files[file_idx].0;
+        let lines = &line_indices[file_idx];
+        for cls in classes {
+            let ckey = (file_idx, cls.name.as_str().to_string());
+            let resolved = resolved_defs_by_class
+                .get(&ckey)
+                .cloned()
+                .unwrap_or_default();
+            let ancestor_clears =
+                collect_py_ancestor_method_clears(&ckey, &bases_key_map, &class_method_clears);
+            analyze_py_class(file, file_idx, lines, cls, resolved, &ancestor_clears, report);
+        }
+    }
+}
+
+fn collect_py_class_method_clears(
+    cls: &ast::StmtClassDef,
+    known_fields: &BTreeMap<String, &'static str>,
+    lines: &LineIndex,
+) -> BTreeMap<String, MethodClearSummary> {
+    let empty_helpers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
+    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for stmt in &cls.body {
+        let (mname, is_async, body) = match stmt {
+            Stmt::FunctionDef(f) => (f.name.as_str().to_string(), false, &f.body),
+            Stmt::AsyncFunctionDef(f) => (f.name.as_str().to_string(), true, &f.body),
+            _ => continue,
+        };
+        if matches!(mname.as_str(), "__init__" | "__post_init__") {
+            continue;
+        }
+        let mut cfg = PyMethodCfg::new(known_fields, &empty_helpers, lines, is_async);
+        cfg.analyze_stmts(body, false, false);
+        raw.insert(
+            mname.clone(),
+            MethodClearSummary {
+                clears: cfg.clears,
+                whole_clears: cfg.whole_clears,
+                bulk_clears: cfg.bulk_clears,
+            },
+        );
+        calls.insert(mname, cfg.self_calls);
+    }
+    let snapshot = raw.clone();
+    for (mname, mcalls) in calls {
+        if let Some(entry) = raw.get_mut(&mname) {
+            for callee in mcalls {
+                if let Some(sub) = snapshot.get(&callee) {
+                    entry.clears.extend(sub.clears.iter().cloned());
+                    entry.whole_clears.extend(sub.whole_clears.iter().cloned());
+                    entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                }
+            }
+        }
+    }
+    raw
+}
+
+fn collect_py_ancestor_method_clears(
+    ckey: &PyClassKey,
+    bases_map: &BTreeMap<PyClassKey, Vec<PyClassKey>>,
+    class_method_clears: &BTreeMap<PyClassKey, BTreeMap<String, MethodClearSummary>>,
+) -> BTreeMap<String, (usize, MethodClearSummary)> {
+    fn dfs(
+        cur: &PyClassKey,
+        bases_map: &BTreeMap<PyClassKey, Vec<PyClassKey>>,
+        class_method_clears: &BTreeMap<PyClassKey, BTreeMap<String, MethodClearSummary>>,
+        visited: &mut BTreeSet<PyClassKey>,
+        out: &mut BTreeMap<String, (usize, MethodClearSummary)>,
+    ) {
+        if !visited.insert(cur.clone()) {
             return;
         }
-    };
-
-    let lines = LineIndex::new(src);
-    let mut classes: Vec<&ast::StmtClassDef> = Vec::new();
-    collect_classes(&parsed.body, &mut classes);
-
-    // Pre-collect same-file class fields and inheritance edges (zero wordlists)
-    let mut class_own_defs: BTreeMap<String, PyClassDefs> = BTreeMap::new();
-    let mut bases_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for cls in &classes {
-        let cname = cls.name.as_str().to_string();
-        let bases: Vec<String> = cls
-            .bases
-            .iter()
-            .filter_map(extract_py_base_class_name)
-            .collect();
-        bases_map.insert(cname.clone(), bases);
-        class_own_defs.insert(cname, collect_py_class_defs(cls));
+        if let Some(bases) = bases_map.get(cur) {
+            for b in bases {
+                dfs(b, bases_map, class_method_clears, visited, out);
+            }
+        }
+        if let Some(cmap) = class_method_clears.get(cur) {
+            for (mname, summary) in cmap {
+                out.insert(mname.clone(), (cur.0, summary.clone()));
+            }
+        }
     }
-
-    for cls in classes {
-        analyze_py_class(file, &lines, cls, &class_own_defs, &bases_map, report);
+    let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(ckey.clone());
+    if let Some(bases) = bases_map.get(ckey) {
+        for b in bases {
+            dfs(b, bases_map, class_method_clears, &mut visited, &mut out);
+        }
     }
+    out
 }
 
 #[derive(Default, Clone)]
@@ -119,26 +337,26 @@ fn collect_py_class_defs(cls: &ast::StmtClassDef) -> PyClassDefs {
 }
 
 fn resolve_py_inherited_defs(
-    class_name: &str,
-    class_own_defs: &BTreeMap<String, PyClassDefs>,
-    bases_map: &BTreeMap<String, Vec<String>>,
+    class_key: &PyClassKey,
+    class_own_defs: &BTreeMap<PyClassKey, PyClassDefs>,
+    bases_map: &BTreeMap<PyClassKey, Vec<PyClassKey>>,
 ) -> PyClassDefs {
     fn dfs(
-        cname: &str,
-        class_own_defs: &BTreeMap<String, PyClassDefs>,
-        bases_map: &BTreeMap<String, Vec<String>>,
-        visited: &mut BTreeSet<String>,
+        ckey: &PyClassKey,
+        class_own_defs: &BTreeMap<PyClassKey, PyClassDefs>,
+        bases_map: &BTreeMap<PyClassKey, Vec<PyClassKey>>,
+        visited: &mut BTreeSet<PyClassKey>,
         out: &mut PyClassDefs,
     ) {
-        if !visited.insert(cname.to_string()) {
+        if !visited.insert(ckey.clone()) {
             return;
         }
-        if let Some(bases) = bases_map.get(cname) {
+        if let Some(bases) = bases_map.get(ckey) {
             for b in bases {
                 dfs(b, class_own_defs, bases_map, visited, out);
             }
         }
-        if let Some(own) = class_own_defs.get(cname) {
+        if let Some(own) = class_own_defs.get(ckey) {
             for (k, v) in &own.field_defs {
                 out.field_defs.insert(k.clone(), v.clone());
             }
@@ -152,7 +370,7 @@ fn resolve_py_inherited_defs(
     }
     let mut out = PyClassDefs::default();
     let mut visited = BTreeSet::new();
-    dfs(class_name, class_own_defs, bases_map, &mut visited, &mut out);
+    dfs(class_key, class_own_defs, bases_map, &mut visited, &mut out);
     out
 }
 
@@ -192,17 +410,17 @@ fn collect_classes<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a ast::StmtClassDef>) 
 
 fn analyze_py_class(
     file: &str,
+    file_idx: usize,
     lines: &LineIndex,
     cls: &ast::StmtClassDef,
-    class_own_defs: &BTreeMap<String, PyClassDefs>,
-    bases_map: &BTreeMap<String, Vec<String>>,
+    resolved: PyClassDefs,
+    ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
     report: &mut AstScanReport,
 ) {
     let class_name = cls.name.as_str().to_string();
     let class_line = lines.line_of(cls.range().start().to_usize());
 
-    // 1. Collect own + inherited same-file fields (pure AST types / initializers only)
-    let resolved = resolve_py_inherited_defs(&class_name, class_own_defs, bases_map);
+    // 1. Use resolved workspace own + inherited fields (pure AST types / initializers only)
     let field_defs = resolved.field_defs;
     let sync_waiter_fields = resolved.sync_waiters;
     let sync_lock_fields = resolved.sync_locks;
@@ -246,17 +464,26 @@ fn analyze_py_class(
         raw_method_clears.insert(mname.clone(), pre.clears);
         raw_method_calls.insert(mname, pre.self_calls);
     }
-    let mut helper_clears_1hop: BTreeMap<String, BTreeSet<String>> = raw_method_clears.clone();
+    let mut helper_clears_1hop: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (mname, (_, summary)) in ancestor_clears {
+        helper_clears_1hop.insert(mname.clone(), summary.clears.clone());
+    }
+    for (mname, clears) in &raw_method_clears {
+        helper_clears_1hop.insert(mname.clone(), clears.clone());
+    }
     for (mname, calls) in &raw_method_calls {
         let entry = helper_clears_1hop.entry(mname.clone()).or_default();
         for callee in calls {
             if let Some(c) = raw_method_clears.get(callee) {
                 entry.extend(c.iter().cloned());
+            } else if let Some((_, sub)) = ancestor_clears.get(callee) {
+                entry.extend(sub.clears.iter().cloned());
             }
         }
     }
 
     let mut methods: Vec<MethodFieldSummary> = Vec::new();
+    let mut method_super_calls: Vec<BTreeSet<String>> = Vec::new();
     let mut task_fields: BTreeSet<String> = BTreeSet::new();
     let mut effectful_removed_cols: BTreeSet<String> = BTreeSet::new();
     let mut has_dunder_teardown_any = false;
@@ -319,6 +546,7 @@ fn analyze_py_class(
             }
         }
 
+        method_super_calls.push(cfg.super_calls.clone());
         methods.push(MethodFieldSummary {
             method_name: mname.clone(),
             line: mline,
@@ -420,13 +648,30 @@ fn analyze_py_class(
             )
         })
         .collect();
-    for m in &mut methods {
+    for (m, super_calls) in methods.iter_mut().zip(method_super_calls.iter()) {
         let calls: Vec<String> = m.self_calls.iter().cloned().collect();
         for callee in calls {
             if let Some((c, wc, bc)) = helper_clears.get(&callee) {
                 m.clears.extend(c.iter().cloned());
                 m.whole_clears.extend(wc.iter().cloned());
                 m.bulk_clears.extend(bc.iter().cloned());
+            } else if let Some((anc_file_idx, sub)) = ancestor_clears.get(&callee) {
+                m.clears.extend(sub.clears.iter().cloned());
+                m.whole_clears.extend(sub.whole_clears.iter().cloned());
+                m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                if *anc_file_idx != file_idx {
+                    report.workspace_links.cross_file_super_calls += 1;
+                }
+            }
+        }
+        for sup_callee in super_calls {
+            if let Some((anc_file_idx, sub)) = ancestor_clears.get(sup_callee) {
+                m.clears.extend(sub.clears.iter().cloned());
+                m.whole_clears.extend(sub.whole_clears.iter().cloned());
+                m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                if *anc_file_idx != file_idx {
+                    report.workspace_links.cross_file_super_calls += 1;
+                }
             }
         }
         if !m.is_teardown && !m.is_constructor && m.is_sink_return {
@@ -972,6 +1217,7 @@ struct PyMethodCfg<'a> {
     whole_clears: BTreeSet<String>,
     bulk_clears: BTreeSet<String>,
     self_calls: BTreeSet<String>,
+    super_calls: BTreeSet<String>,
     assigned_task_fields: BTreeSet<String>,
     local_aliases: BTreeMap<String, String>,
     removed_col_vars: BTreeMap<String, String>,
@@ -1010,6 +1256,7 @@ impl<'a> PyMethodCfg<'a> {
             whole_clears: BTreeSet::new(),
             bulk_clears: BTreeSet::new(),
             self_calls: BTreeSet::new(),
+            super_calls: BTreeSet::new(),
             assigned_task_fields: BTreeSet::new(),
             local_aliases: BTreeMap::new(),
             removed_col_vars: BTreeMap::new(),
@@ -1385,6 +1632,13 @@ impl<'a> PyMethodCfg<'a> {
                                 self.currently_mutated.remove(f);
                             }
                         }
+                    } else if is_py_super_call(&attr.value) {
+                        self.super_calls.insert(mname.to_string());
+                        if let Some(hc) = self.helper_clears.get(mname) {
+                            for f in hc {
+                                self.currently_mutated.remove(f);
+                            }
+                        }
                     } else if let Expr::Name(n) = &*attr.value
                         && let Some(col) = self.removed_col_vars.get(n.id.as_str()).cloned()
                         && matches!(
@@ -1633,4 +1887,11 @@ fn collect_py_handler_teardown_resources(stmts: &[Stmt]) -> Vec<String> {
     let mut out = BTreeSet::new();
     walk_stmts(stmts, &mut out);
     out.into_iter().collect()
+}
+
+fn is_py_super_call(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Call(c) if matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "super")
+    )
 }

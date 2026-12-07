@@ -1103,3 +1103,413 @@ class SafeBaseExcConnector:
         prep.findings
     );
 }
+
+#[test]
+fn test_workspace_multifile_ast_index_rust_ts_python_and_alpha_invariance() {
+    // 1. Rust: split-file struct + impl + Drop across same module family AND cross-module disambiguation
+    let rs_state = r#"
+use std::collections::HashMap;
+pub struct ConnState {
+    pub active: bool,
+    pub draining: bool,
+    pub streams: HashMap<u64, i32>,
+    pub timers: HashMap<u64, i32>,
+}
+"#;
+    let rs_ops = r#"
+impl ConnState {
+    pub fn open(&mut self, id: u64, fd: i32) -> Result<(), String> {
+        if self.draining {
+            return Err("draining".into());
+        }
+        self.active = true;
+        self.streams.insert(id, fd);
+        self.timers.insert(id, fd);
+        send_frame()?;
+        Ok(())
+    }
+
+    pub fn close_stream(&mut self, id: u64) {
+        if let Some(fd) = self.streams.remove(&id) {
+            close_raw_fd(fd);
+        }
+        self.timers.remove(&id);
+        self.draining = true;
+        self.active = false;
+    }
+}
+"#;
+    let rs_drop = r#"
+impl Drop for ConnState {
+    fn drop(&mut self) {
+        self.timers.clear();
+    }
+}
+"#;
+    // Separate module with identically named `State` structs to prove zero cross-module bleed
+    let rs_mod_a_state = r#"
+pub struct State {
+    pub a: bool,
+    pub b: bool,
+}
+"#;
+    let rs_mod_a_ops = r#"
+impl State {
+    pub fn step(&mut self) {
+        if !self.a { self.a = true; }
+        if !self.b { self.b = true; }
+    }
+}
+"#;
+    let rs_mod_b_state = r#"
+#[derive(serde::Deserialize)]
+pub struct State {
+    pub a: bool,
+    pub b: bool,
+}
+"#;
+    let rs_rep = scan_sources([
+        ("src/conn/state.rs", rs_state),
+        ("src/conn/ops.rs", rs_ops),
+        ("src/conn/drop.rs", rs_drop),
+        ("src/mod_a/state.rs", rs_mod_a_state),
+        ("src/mod_a/ops.rs", rs_mod_a_ops),
+        ("src/mod_b/state.rs", rs_mod_b_state),
+    ]);
+    assert!(rs_rep.parse_errors.is_empty(), "{:?}", rs_rep.parse_errors);
+    assert!(
+        rs_rep.workspace_links.cross_file_impls >= 3,
+        "expected >=3 cross-file impl links, got {:?}",
+        rs_rep.workspace_links
+    );
+    assert!(
+        rs_rep.findings.iter().any(|f| {
+            f.file == "src/conn/state.rs"
+                && f.type_name == "ConnState"
+                && f.kind == FindingKind::ImplicitFsm
+        }),
+        "split-file ConnState must emit ImplicitFsm on state.rs: {:?}",
+        rs_rep.findings
+    );
+    assert!(
+        rs_rep.findings.iter().any(|f| {
+            f.file == "src/conn/ops.rs"
+                && f.type_name == "ConnState"
+                && f.method_name.as_deref() == Some("open")
+                && f.kind == FindingKind::EarlyReturnStateTear
+        }),
+        "split-file ConnState::open must emit EarlyReturnStateTear on ops.rs: {:?}",
+        rs_rep.findings
+    );
+    assert!(
+        rs_rep.findings.iter().any(|f| {
+            f.type_name == "ConnState"
+                && f.kind == FindingKind::AsymmetricCleanup
+                && f.fields.contains(&"streams".to_string())
+        }),
+        "split-file Drop forgetting effectful `streams` while clearing `timers` must emit AsymmetricCleanup: {:?}",
+        rs_rep.findings
+    );
+    assert!(
+        !rs_rep
+            .findings
+            .iter()
+            .any(|f| f.file == "src/mod_b/state.rs"),
+        "ambiguous struct `State` in mod_b must NOT be contaminated by mod_a/ops.rs: {:?}",
+        rs_rep.findings
+    );
+
+    // 2. Rust: cross-file `Arc<Mutex<Inner>>` wrapper-inner resolution + alpha invariance
+    let rs_inner = r#"
+use std::collections::HashMap;
+pub struct InnerHub {
+    pub busy: bool,
+    pub pending: HashMap<u64, i32>,
+    pub leaked: HashMap<u64, i32>,
+}
+"#;
+    let rs_outer = r#"
+use std::sync::{Arc, Mutex};
+pub struct OuterClient {
+    inner: Arc<Mutex<InnerHub>>,
+}
+impl OuterClient {
+    pub async fn run(&self, id: u64, fd: i32) -> Result<(), String> {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy {
+                return Err("busy".into());
+            }
+            g.busy = true;
+            g.pending.insert(id, fd);
+            g.leaked.insert(id, fd);
+        }
+        send_rpc().await?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.busy = false;
+            if g.leaked.contains_key(&id) {
+                g.leaked.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.pending.clear();
+        g.busy = false;
+    }
+}
+"#;
+    let wrap_rep = scan_sources([("src/hub/inner.rs", rs_inner), ("src/hub/client.rs", rs_outer)]);
+    assert!(wrap_rep.parse_errors.is_empty(), "{:?}", wrap_rep.parse_errors);
+    assert_eq!(wrap_rep.workspace_links.wrapper_inner_links, 1);
+    assert!(
+        wrap_rep.findings.iter().any(|f| {
+            f.type_name == "OuterClient"
+                && f.kind == FindingKind::EarlyReturnStateTear
+                && f.fields.iter().any(|x| x == "inner.busy")
+        }),
+        "Arc<Mutex<Inner>> mutation before `?` must emit EarlyReturnStateTear: {:?}",
+        wrap_rep.findings
+    );
+    assert!(
+        wrap_rep.findings.iter().any(|f| {
+            f.type_name == "OuterClient"
+                && f.kind == FindingKind::AsyncAwaitCancelUnsafe
+                && f.fields.iter().any(|x| x == "inner.busy")
+        }),
+        "Arc<Mutex<Inner>> mutation before `.await` + clear after `.await` must emit AsyncAwaitCancelUnsafe: {:?}",
+        wrap_rep.findings
+    );
+    assert!(
+        wrap_rep.findings.iter().any(|f| {
+            f.type_name == "InnerHub"
+                && f.kind == FindingKind::AsymmetricCleanup
+                && f.fields.contains(&"leaked".to_string())
+        }),
+        "OuterClient::shutdown clearing inner.pending but forgetting inner.leaked must flag InnerHub: {:?}",
+        wrap_rep.findings
+    );
+
+    // Alpha-invariance check on wrapper-inner resolution
+    let rs_inner_alpha = rs_inner
+        .replace("InnerHub", "Z0")
+        .replace("busy", "q0")
+        .replace("pending", "q1")
+        .replace("leaked", "q2");
+    let rs_outer_alpha = rs_outer
+        .replace("InnerHub", "Z0")
+        .replace("OuterClient", "Z1")
+        .replace("inner", "w0")
+        .replace("busy", "q0")
+        .replace("pending", "q1")
+        .replace("leaked", "q2")
+        .replace("shutdown", "m1");
+    let wrap_alpha = scan_sources([
+        ("src/hub/z0.rs", rs_inner_alpha.as_str()),
+        ("src/hub/z1.rs", rs_outer_alpha.as_str()),
+    ]);
+    let orig_kinds: Vec<FindingKind> = wrap_rep.findings.iter().map(|f| f.kind).collect();
+    let alpha_kinds: Vec<FindingKind> = wrap_alpha.findings.iter().map(|f| f.kind).collect();
+    assert_eq!(orig_kinds, alpha_kinds, "wrapper-inner index must be alpha-invariant");
+
+    // 3. TypeScript: cross-file `extends` via ES import + `super.close()` teardown propagation
+    let ts_base = r#"
+export class BaseTransport {
+    protected _open: boolean = false;
+    protected _pending: Map<string, number> = new Map();
+
+    close(): void {
+        this._open = false;
+        this._pending.clear();
+    }
+}
+"#;
+    let ts_sub_clean = r#"
+import { BaseTransport } from './base.js';
+
+export class CleanSubTransport extends BaseTransport {
+    private _extra: Map<string, number> = new Map();
+
+    start(id: string): void {
+        if (this._open) return;
+        this._open = true;
+        this._pending.set(id, 1);
+        this._extra.set(id, 2);
+    }
+
+    close(): void {
+        super.close();
+        this._extra.clear();
+    }
+}
+"#;
+    let ts_sub_leaky = r#"
+import { BaseTransport } from './base.js';
+
+export class LeakySubTransport extends BaseTransport {
+    private _leaked: Map<string, number> = new Map();
+
+    start(id: string): void {
+        this._open = true;
+        this._pending.set(id, 1);
+        this._leaked.set(id, 2);
+        if (!id) {
+            throw new Error("bad id");
+        }
+    }
+
+    finish(id: string): void {
+        if (this._leaked.has(id)) {
+            this._leaked.delete(id);
+        }
+    }
+
+    close(): void {
+        super.close();
+    }
+}
+"#;
+    let ts_rep = scan_sources([
+        ("src/base.ts", ts_base),
+        ("src/clean_sub.ts", ts_sub_clean),
+        ("src/leaky_sub.ts", ts_sub_leaky),
+    ]);
+    assert!(ts_rep.parse_errors.is_empty(), "{:?}", ts_rep.parse_errors);
+    assert_eq!(ts_rep.workspace_links.cross_file_superclasses, 2);
+    assert!(
+        ts_rep.workspace_links.cross_file_super_calls >= 2,
+        "expected >=2 cross-file super.close() links: {:?}",
+        ts_rep.workspace_links
+    );
+    assert!(
+        !ts_rep.findings.iter().any(|f| {
+            f.type_name == "CleanSubTransport" && f.kind == FindingKind::AsymmetricCleanup
+        }),
+        "CleanSubTransport delegating to super.close() + clearing _extra must NOT trigger AsymmetricCleanup: {:?}",
+        ts_rep.findings
+    );
+    assert!(
+        ts_rep.findings.iter().any(|f| {
+            f.type_name == "LeakySubTransport"
+                && f.kind == FindingKind::AsymmetricCleanup
+                && f.fields == vec!["_leaked".to_string()]
+        }),
+        "LeakySubTransport calling super.close() must flag ONLY `_leaked` (not `_pending`): {:?}",
+        ts_rep.findings
+    );
+    assert!(
+        ts_rep.findings.iter().any(|f| {
+            f.type_name == "LeakySubTransport"
+                && f.kind == FindingKind::EarlyReturnStateTear
+                && f.fields.contains(&"_open".to_string())
+        }),
+        "LeakySubTransport mutating inherited `_open` before unguarded throw must emit EarlyReturnStateTear: {:?}",
+        ts_rep.findings
+    );
+
+    // 4. Python: cross-file `from .base import BaseProto` + `super().reset()` rollback & teardown
+    let py_base = r#"
+class BaseProto:
+    def __init__(self):
+        self._active = False
+        self._pending: dict = {}
+
+    def _reset(self):
+        self._active = False
+        self._pending.clear()
+"#;
+    let py_sub_clean = r#"
+from .base import BaseProto
+
+class CleanSubProto(BaseProto):
+    def __init__(self):
+        super().__init__()
+        self._extra: dict = {}
+
+    async def start(self, k):
+        self._active = True
+        self._pending[k] = 1
+        self._extra[k] = 2
+        try:
+            await connect_remote()
+        except BaseException:
+            super()._reset()
+            self._extra.clear()
+            raise
+
+    def finish(self, k):
+        if k in self._orphan:
+            self._orphan.pop(k, None)
+
+    def close(self):
+        super()._reset()
+        self._extra.clear()
+"#;
+    let py_sub_leaky = r#"
+from .base import BaseProto
+
+class LeakySubProto(BaseProto):
+    def __init__(self):
+        super().__init__()
+        self._orphan: dict = {}
+
+    def start(self, k):
+        if not self._active:
+            self._active = True
+        self._pending[k] = 1
+        self._orphan[k] = 2
+        if not k:
+            raise ValueError("empty")
+
+    def finish(self, k):
+        if k in self._orphan:
+            self._orphan.pop(k, None)
+
+    def close(self):
+        super()._reset()
+"#;
+    let py_rep = scan_sources([
+        ("pkg/base.py", py_base),
+        ("pkg/clean_sub.py", py_sub_clean),
+        ("pkg/leaky_sub.py", py_sub_leaky),
+    ]);
+    assert!(py_rep.parse_errors.is_empty(), "{:?}", py_rep.parse_errors);
+    assert_eq!(py_rep.workspace_links.cross_file_superclasses, 2);
+    assert!(
+        py_rep.workspace_links.cross_file_super_calls >= 2,
+        "expected >=2 cross-file Python super()._reset() links: {:?}",
+        py_rep.workspace_links
+    );
+    assert!(
+        !py_rep.findings.iter().any(|f| {
+            f.type_name == "CleanSubProto"
+                && matches!(
+                    f.kind,
+                    FindingKind::AsymmetricCleanup | FindingKind::EarlyReturnStateTear
+                )
+        }),
+        "CleanSubProto with cross-file super()._reset() in close & except BaseException must have 0 cleanup/tear FPs: {:?}",
+        py_rep.findings
+    );
+    assert!(
+        py_rep.findings.iter().any(|f| {
+            f.type_name == "LeakySubProto"
+                && f.kind == FindingKind::AsymmetricCleanup
+                && f.fields == vec!["_orphan".to_string()]
+        }),
+        "LeakySubProto calling super()._reset() must flag ONLY `_orphan`: {:?}",
+        py_rep.findings
+    );
+    assert!(
+        py_rep.findings.iter().any(|f| {
+            f.type_name == "LeakySubProto"
+                && f.kind == FindingKind::EarlyReturnStateTear
+                && f.fields.contains(&"_active".to_string())
+        }),
+        "LeakySubProto mutating inherited `_active` before unguarded raise must emit EarlyReturnStateTear: {:?}",
+        py_rep.findings
+    );
+}

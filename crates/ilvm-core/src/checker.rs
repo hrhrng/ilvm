@@ -290,7 +290,7 @@ fn format_bfs_val_as_json(raw: &str) -> String {
     }
 }
 
-fn json_esc(s: &str) -> String {
+pub(crate) fn json_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -467,7 +467,7 @@ pub fn check_all_invariants(
     Ok(None)
 }
 
-fn check_monotonicity(ir: &IrModule, prev: &MachineState, next: &MachineState) -> Option<String> {
+pub(crate) fn check_monotonicity(ir: &IrModule, prev: &MachineState, next: &MachineState) -> Option<String> {
     for sf in &ir.fields {
         if sf.monotonic
             && let (Some(Value::U64(a)), Some(Value::U64(b))) =
@@ -483,7 +483,7 @@ fn check_monotonicity(ir: &IrModule, prev: &MachineState, next: &MachineState) -
     None
 }
 
-fn reconstruct_trace(
+pub(crate) fn reconstruct_trace(
     parents: &BTreeMap<MachineState, (Option<MachineState>, String)>,
     target: &MachineState,
 ) -> Vec<TraceStep> {
@@ -503,7 +503,7 @@ fn reconstruct_trace(
     rev
 }
 
-fn next_transitions(
+pub(crate) fn next_transitions(
     ir: &IrModule,
     state: &MachineState,
     cfg: &CheckConfig,

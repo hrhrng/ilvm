@@ -11,6 +11,14 @@ use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix,
 };
+use crate::workspace::{peel_rust_wrapper_inner_type, rust_same_module_family};
+
+/// Canonical workspace-scoped Rust struct identifier: `(file_idx, struct_name)`.
+type StructKey = (usize, String);
+/// Canonical workspace-scoped Rust enum identifier: `(file_idx, enum_name)`.
+type EnumKey = (usize, String);
+/// Wrapper field map on an outer struct: `wrapper_field_name -> (target_struct_key, target_known_fields)`.
+type WrapperTargetsMap = BTreeMap<String, (StructKey, BTreeMap<String, &'static str>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CallerKind {
@@ -20,7 +28,7 @@ enum CallerKind {
 }
 
 struct DeferredMethodFinding {
-    type_name: String,
+    struct_key: StructKey,
     method_name: String,
     is_pub_or_trait: bool,
     is_by_value_self: bool,
@@ -45,50 +53,154 @@ struct RustEnumInfo {
     is_error_enum: bool,
 }
 
-/// Pure, zero-I/O Rust AST + path-sensitive intra-procedural CFG + data-flow analyzer (`syn`).
-/// Uses zero user-identifier wordlists: classification is driven by AST types, control-flow guard
-/// participation, non-monotone mutate/clear lifecycles, method signatures, and 1-hop call graphs.
+fn resolve_rust_key(
+    from_file_idx: usize,
+    name: &str,
+    files: &[(&str, &str)],
+    by_name: &BTreeMap<String, Vec<usize>>,
+) -> Option<(usize, String)> {
+    let candidates = by_name.get(name)?;
+    if candidates.contains(&from_file_idx) {
+        return Some((from_file_idx, name.to_string()));
+    }
+    let family_matches: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&c| rust_same_module_family(files[from_file_idx].0, files[c].0))
+        .collect();
+    if family_matches.len() == 1 {
+        return Some((family_matches[0], name.to_string()));
+    }
+    if candidates.len() == 1 {
+        return Some((candidates[0], name.to_string()));
+    }
+    None
+}
+
+/// Pure, zero-I/O single-file Rust AST + path-sensitive intra-procedural CFG + data-flow analyzer (`syn`).
 pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut AstScanReport) {
-    report.files_scanned += 1;
-    report.rust_files += 1;
+    scan_rust_workspace(&[(file, src)], options, report);
+}
 
-    let parsed = match syn::parse_file(src) {
-        Ok(f) => f,
-        Err(err) => {
-            report
-                .parse_errors
-                .push(format!("{file}: rust parse error: {err}"));
-            return;
+/// Pure, zero-I/O workspace-level multi-file Rust AST + CFG + data-flow analyzer (`syn`).
+/// Pass 1 parses every `.rs` file once and builds a lightweight cross-file index linking:
+/// - split-file `struct` declarations with cross-file `impl` / `impl Drop` / `impl Future` blocks;
+/// - `Arc<Mutex<Inner>>` / `RwLock<Inner>` / `Box<Inner>` wrapper fields to their target inner structs;
+/// - cross-file bit-shift helpers and `impl Error` enums.
+///
+/// Uses zero user-identifier wordlists and zero compilation.
+pub fn scan_rust_workspace(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    report: &mut AstScanReport,
+) {
+    if files.is_empty() {
+        return;
+    }
+
+    // Pass 1: Parse each Rust file once and collect all production structs, enums, impls, and free fns
+    let mut parsed_files: Vec<Option<syn::File>> = Vec::with_capacity(files.len());
+    for &(file, src) in files {
+        report.files_scanned += 1;
+        report.rust_files += 1;
+        match syn::parse_file(src) {
+            Ok(f) => parsed_files.push(Some(f)),
+            Err(err) => {
+                report
+                    .parse_errors
+                    .push(format!("{file}: rust parse error: {err}"));
+                parsed_files.push(None);
+            }
         }
-    };
+    }
 
-    let mut structs: BTreeMap<String, RustStructInfo> = BTreeMap::new();
-    let mut enums: BTreeMap<String, RustEnumInfo> = BTreeMap::new();
-    let mut impls: Vec<&ItemImpl> = Vec::new();
-    let mut free_fns: Vec<&ItemFn> = Vec::new();
-    let mut has_small_int_consts = false;
+    let mut structs_by_key: BTreeMap<StructKey, RustStructInfo> = BTreeMap::new();
+    let mut structs_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut enums_by_key: BTreeMap<EnumKey, RustEnumInfo> = BTreeMap::new();
+    let mut enums_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut file_impls: Vec<(usize, &ItemImpl)> = Vec::new();
+    let mut file_free_fns: Vec<(usize, &ItemFn)> = Vec::new();
+    let mut file_has_small_int_consts: Vec<bool> = vec![false; files.len()];
 
-    collect_prod_items(
-        &parsed.items,
-        &mut structs,
-        &mut enums,
-        &mut impls,
-        &mut free_fns,
-        &mut has_small_int_consts,
-    );
+    for (file_idx, parsed_opt) in parsed_files.iter().enumerate() {
+        let Some(parsed) = parsed_opt.as_ref() else {
+            continue;
+        };
+        let mut local_structs = BTreeMap::new();
+        let mut local_enums = BTreeMap::new();
+        let mut local_impls = Vec::new();
+        let mut local_free_fns = Vec::new();
+        let mut has_small_int = false;
+        collect_prod_items(
+            &parsed.items,
+            &mut local_structs,
+            &mut local_enums,
+            &mut local_impls,
+            &mut local_free_fns,
+            &mut has_small_int,
+        );
+        file_has_small_int_consts[file_idx] = has_small_int;
+        for (sname, sinfo) in local_structs {
+            structs_by_name
+                .entry(sname.clone())
+                .or_default()
+                .push(file_idx);
+            structs_by_key.insert((file_idx, sname), sinfo);
+        }
+        for (ename, einfo) in local_enums {
+            enums_by_name
+                .entry(ename.clone())
+                .or_default()
+                .push(file_idx);
+            enums_by_key.insert((file_idx, ename), einfo);
+        }
+        for imp in local_impls {
+            file_impls.push((file_idx, imp));
+        }
+        for func in local_free_fns {
+            file_free_fns.push((file_idx, func));
+        }
+    }
 
-    // 1-hop intra-file call graph: which free functions execute bit-shifts (`<<` / `>>`)
+    // Resolve wrapper-inner links (`Arc<Mutex<Inner>>`, `RwLock<Inner>`, `Box<Inner>`, etc.)
+    let mut wrapper_targets_by_struct: BTreeMap<StructKey, WrapperTargetsMap> = BTreeMap::new();
+    for (owner_key, sinfo) in &structs_by_key {
+        let mut wmap: WrapperTargetsMap = BTreeMap::new();
+        for (fname, fty) in &sinfo.all_fields {
+            if let Some(inner_name) = peel_rust_wrapper_inner_type(fty)
+                && let Some(target_key) =
+                    resolve_rust_key(owner_key.0, &inner_name, files, &structs_by_name)
+                && target_key != *owner_key
+                && let Some(target_info) = structs_by_key.get(&target_key)
+                && !target_info.fields.is_empty()
+            {
+                let target_known: BTreeMap<String, &'static str> = target_info
+                    .fields
+                    .iter()
+                    .map(|(k, (_, kind))| (k.clone(), *kind))
+                    .collect();
+                wmap.insert(fname.clone(), (target_key, target_known));
+                report.workspace_links.wrapper_inner_links += 1;
+            }
+        }
+        if !wmap.is_empty() {
+            wrapper_targets_by_struct.insert(owner_key.clone(), wmap);
+        }
+    }
+    let empty_wrappers: WrapperTargetsMap = BTreeMap::new();
+
+    // 1-hop workspace call graph: which free functions execute bit-shifts (`<<` / `>>`)
     let mut shift_helper_fns: BTreeSet<String> = BTreeSet::new();
-    let mut enum_methods_or_fns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut enum_delegates_to_other_enum: BTreeSet<String> = BTreeSet::new();
-    let mut error_enums: BTreeSet<String> = BTreeSet::new();
+    let mut enum_methods_or_fns: BTreeMap<EnumKey, BTreeSet<String>> = BTreeMap::new();
+    let mut enum_delegates_to_other_enum: BTreeSet<EnumKey> = BTreeSet::new();
+    let mut error_enums: BTreeSet<EnumKey> = BTreeSet::new();
 
-    for func in &free_fns {
+    for (file_idx, func) in &file_free_fns {
         let fname = func.sig.ident.to_string();
         if block_has_bit_shift(&func.block) {
             shift_helper_fns.insert(fname.clone());
         }
-        // Under `--core`, identify free functions taking a local enum and matching on it
+        // Under `--core`, identify free functions taking a local/resolved enum and matching on it
         if options.audit_outer_enums && block_has_match_or_matches(&func.block) {
             let mut param_types = BTreeSet::new();
             for input in &func.sig.inputs {
@@ -96,10 +208,10 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                     collect_type_idents(&pt.ty, &mut param_types);
                 }
             }
-            for ename in enums.keys() {
-                if param_types.contains(ename) {
+            for pty in &param_types {
+                if let Some(ekey) = resolve_rust_key(*file_idx, pty, files, &enums_by_name) {
                     enum_methods_or_fns
-                        .entry(ename.clone())
+                        .entry(ekey)
                         .or_default()
                         .insert(fname.clone());
                 }
@@ -107,20 +219,22 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
         }
     }
 
-    // Per-struct analysis state
-    let mut field_tracks: BTreeMap<String, BTreeMap<String, AstStateField>> = BTreeMap::new();
-    let mut method_tracks: BTreeMap<String, Vec<MethodFieldSummary>> = BTreeMap::new();
-    let mut has_drop_map: BTreeMap<String, bool> = BTreeMap::new();
-    let mut is_future_driver: BTreeMap<String, bool> = BTreeMap::new();
-    let mut struct_has_bit_packed_cas: BTreeMap<String, bool> = BTreeMap::new();
-    let mut struct_has_atomic_cas_or_arith: BTreeMap<String, bool> = BTreeMap::new();
-    let mut struct_non_monotonic_atomics: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut struct_mutated_enum_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut struct_effectful_cols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut struct_method_callers: BTreeMap<(String, String), BTreeSet<CallerKind>> = BTreeMap::new();
+    // Per-struct analysis state keyed by canonical `StructKey = (owner_file_idx, struct_name)`
+    let mut field_tracks: BTreeMap<StructKey, BTreeMap<String, AstStateField>> = BTreeMap::new();
+    let mut method_tracks: BTreeMap<StructKey, Vec<MethodFieldSummary>> = BTreeMap::new();
+    let mut has_drop_map: BTreeMap<StructKey, bool> = BTreeMap::new();
+    let mut is_future_driver: BTreeMap<StructKey, bool> = BTreeMap::new();
+    let mut struct_has_bit_packed_cas: BTreeMap<StructKey, bool> = BTreeMap::new();
+    let mut struct_has_atomic_cas_or_arith: BTreeMap<StructKey, bool> = BTreeMap::new();
+    let mut struct_has_small_int_consts: BTreeMap<StructKey, bool> = BTreeMap::new();
+    let mut struct_non_monotonic_atomics: BTreeMap<StructKey, BTreeSet<String>> = BTreeMap::new();
+    let mut struct_mutated_enum_fields: BTreeMap<StructKey, BTreeSet<String>> = BTreeMap::new();
+    let mut struct_effectful_cols: BTreeMap<StructKey, BTreeSet<String>> = BTreeMap::new();
+    let mut struct_method_callers: BTreeMap<(StructKey, String), BTreeSet<CallerKind>> =
+        BTreeMap::new();
     let mut deferred_findings: Vec<DeferredMethodFinding> = Vec::new();
 
-    for (sname, sinfo) in &structs {
+    for (skey, sinfo) in &structs_by_key {
         let mut fmap = BTreeMap::new();
         for (fname, (fty, fkind)) in &sinfo.fields {
             fmap.insert(
@@ -136,12 +250,16 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                 },
             );
         }
-        field_tracks.insert(sname.clone(), fmap);
-        method_tracks.insert(sname.clone(), Vec::new());
+        field_tracks.insert(skey.clone(), fmap);
+        method_tracks.insert(skey.clone(), Vec::new());
+        if file_has_small_int_consts[skey.0] {
+            struct_has_small_int_consts.insert(skey.clone(), true);
+        }
     }
 
-    // Walk every impl block and perform path-sensitive intra-procedural CFG + data-flow analysis
-    for item_impl in &impls {
+    // Pass 2: Walk every impl block across the workspace and perform path-sensitive CFG + data-flow analysis
+    for (impl_file_idx, item_impl) in &file_impls {
+        let file = files[*impl_file_idx].0;
         let Some(type_name) = extract_impl_type_name(&item_impl.self_ty) else {
             continue;
         };
@@ -151,12 +269,19 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             .and_then(|(_, path, _)| path.segments.last().map(|s| s.ident.to_string()));
         let is_drop_impl = trait_name.as_deref() == Some("Drop");
         let is_future_impl = trait_name.as_deref() == Some("Future");
-        if matches!(trait_name.as_deref(), Some("Error")) {
-            error_enums.insert(type_name.clone());
+
+        let resolved_enum = resolve_rust_key(*impl_file_idx, &type_name, files, &enums_by_name);
+        if matches!(trait_name.as_deref(), Some("Error"))
+            && let Some(ekey) = &resolved_enum
+        {
+            error_enums.insert(ekey.clone());
         }
 
-        // Under `--core`, classify inherent methods on local enums purely by type-theoretic transition signatures
-        if options.audit_outer_enums && enums.contains_key(&type_name) && trait_name.is_none() {
+        // Under `--core`, classify inherent methods on enums purely by type-theoretic transition signatures
+        if options.audit_outer_enums
+            && let Some(ekey) = &resolved_enum
+            && trait_name.is_none()
+        {
             for impl_item in &item_impl.items {
                 if let ImplItem::Fn(m) = impl_item
                     && !has_cfg_test(&m.attrs)
@@ -167,12 +292,12 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         && m.sig.inputs.len() == 1
                         && block_is_pure_match_mapping(&m.block);
                     if is_conversion_to_other_enum {
-                        enum_delegates_to_other_enum.insert(type_name.clone());
+                        enum_delegates_to_other_enum.insert(ekey.clone());
                     } else if is_enum_endomorphic_transition_sig(&m.sig, &type_name)
                         && block_has_match_or_matches(&m.block)
                     {
                         enum_methods_or_fns
-                            .entry(type_name.clone())
+                            .entry(ekey.clone())
                             .or_default()
                             .insert(mname);
                     }
@@ -180,15 +305,29 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             }
         }
 
+        let resolved_struct = resolve_rust_key(*impl_file_idx, &type_name, files, &structs_by_name);
+        if let Some((owner_file_idx, _)) = &resolved_struct
+            && *owner_file_idx != *impl_file_idx
+        {
+            report.workspace_links.cross_file_impls += 1;
+        }
+        let owner_key = resolved_struct
+            .clone()
+            .unwrap_or_else(|| (*impl_file_idx, type_name.clone()));
+
+        if file_has_small_int_consts[*impl_file_idx] {
+            struct_has_small_int_consts.insert(owner_key.clone(), true);
+        }
         if is_drop_impl {
-            has_drop_map.insert(type_name.clone(), true);
+            has_drop_map.insert(owner_key.clone(), true);
         }
         if is_future_impl {
-            is_future_driver.insert(type_name.clone(), true);
+            is_future_driver.insert(owner_key.clone(), true);
         }
 
-        let known_fields: BTreeMap<String, &'static str> = structs
-            .get(&type_name)
+        let known_fields: BTreeMap<String, &'static str> = resolved_struct
+            .as_ref()
+            .and_then(|k| structs_by_key.get(k))
             .map(|s| {
                 s.fields
                     .iter()
@@ -196,10 +335,15 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                     .collect()
             })
             .unwrap_or_default();
-        let all_struct_fields: BTreeMap<String, String> = structs
-            .get(&type_name)
+        let all_struct_fields: BTreeMap<String, String> = resolved_struct
+            .as_ref()
+            .and_then(|k| structs_by_key.get(k))
             .map(|s| s.all_fields.clone())
             .unwrap_or_default();
+        let wrapper_targets = resolved_struct
+            .as_ref()
+            .and_then(|k| wrapper_targets_by_struct.get(k))
+            .unwrap_or(&empty_wrappers);
 
         for impl_item in &item_impl.items {
             let ImplItem::Fn(method) = impl_item else {
@@ -222,14 +366,19 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             // Pure Sink-Return signature: returns `()` or `Result<(), _>` (NOT `Poll<...>`, `Option<...>`, or value)
             let is_sink_return = is_rust_sink_return_sig(&method.sig);
 
-            let mut cfg = MethodCfgAnalysis::new(&known_fields, &all_struct_fields, &type_name);
+            let mut cfg = MethodCfgAnalysis::new(
+                &known_fields,
+                &all_struct_fields,
+                &type_name,
+                wrapper_targets,
+            );
             cfg.analyze_block(&method.block);
             cfg.finalize_early_return_tears();
 
-            // Record intra-type call graph edges for caller reachability & constructor-only escape checks
+            // Record intra-type & cross-file call graph edges for caller reachability & constructor-only escape checks
             for callee in &cfg.self_calls {
                 struct_method_callers
-                    .entry((type_name.clone(), callee.clone()))
+                    .entry((owner_key.clone(), callee.clone()))
                     .or_default()
                     .insert(if is_drop_impl {
                         CallerKind::DropImpl
@@ -239,7 +388,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             }
             for callee in &cfg.local_self_calls {
                 struct_method_callers
-                    .entry((type_name.clone(), callee.clone()))
+                    .entry((owner_key.clone(), callee.clone()))
                     .or_default()
                     .insert(if is_fallible_ctor {
                         CallerKind::FallibleCtor
@@ -247,39 +396,54 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         CallerKind::Regular
                     });
             }
+            // Record 1-hop wrapper -> inner struct method calls (`self.inner.lock().cleanup()`)
+            for (tkey, callees) in &cfg.wrapper_method_calls {
+                for callee in callees {
+                    struct_method_callers
+                        .entry((tkey.clone(), callee.clone()))
+                        .or_default()
+                        .insert(if is_drop_impl {
+                            CallerKind::DropImpl
+                        } else if is_fallible_ctor {
+                            CallerKind::FallibleCtor
+                        } else {
+                            CallerKind::Regular
+                        });
+                }
+            }
             if !cfg.effectful_removed_fields.is_empty() {
                 struct_effectful_cols
-                    .entry(type_name.clone())
+                    .entry(owner_key.clone())
                     .or_default()
                     .extend(cfg.effectful_removed_fields.iter().cloned());
             }
 
-            // 1-hop intra-file call graph: method executes CAS AND (shifts directly OR calls a shift helper)
+            // 1-hop workspace call graph: method executes CAS AND (shifts directly OR calls a shift helper)
             let calls_shift_helper = cfg
                 .called_free_fns
                 .iter()
                 .any(|f| shift_helper_fns.contains(f));
             if cfg.has_atomic_cas && (cfg.has_bit_shift || calls_shift_helper) {
-                struct_has_bit_packed_cas.insert(type_name.clone(), true);
+                struct_has_bit_packed_cas.insert(owner_key.clone(), true);
             }
             if cfg.has_atomic_cas || cfg.has_atomic_non_monotonic {
-                struct_has_atomic_cas_or_arith.insert(type_name.clone(), true);
+                struct_has_atomic_cas_or_arith.insert(owner_key.clone(), true);
             }
             if !cfg.non_monotonic_atomic_fields.is_empty() {
                 struct_non_monotonic_atomics
-                    .entry(type_name.clone())
+                    .entry(owner_key.clone())
                     .or_default()
                     .extend(cfg.non_monotonic_atomic_fields.iter().cloned());
             }
             if !cfg.mutated_non_std_fields.is_empty() {
                 struct_mutated_enum_fields
-                    .entry(type_name.clone())
+                    .entry(owner_key.clone())
                     .or_default()
                     .extend(cfg.mutated_non_std_fields.iter().cloned());
             }
 
-            // Update struct-level matrices
-            if let Some(fmap) = field_tracks.get_mut(&type_name) {
+            // Update owning struct's matrices
+            if let Some(fmap) = field_tracks.get_mut(&owner_key) {
                 for f in &cfg.populates {
                     if let Some(sf) = fmap.get_mut(f)
                         && !is_ctor
@@ -304,7 +468,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                         sf.guarded_in.insert(mname.clone());
                     }
                 }
-                if let Some(mlist) = method_tracks.get_mut(&type_name) {
+                if let Some(mlist) = method_tracks.get_mut(&owner_key) {
                     mlist.push(MethodFieldSummary {
                         method_name: mname.clone(),
                         line: mline,
@@ -327,11 +491,89 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                 }
             }
 
-            // Defer Pass C & D method findings until intra-file caller reachability is resolved
+            // Propagate wrapper-inner field operations (`self.inner.lock().flag = ...`) onto each touched inner struct
+            let mut touched_inners: BTreeSet<StructKey> = BTreeSet::new();
+            touched_inners.extend(cfg.inner_reads.keys().cloned());
+            touched_inners.extend(cfg.inner_guards.keys().cloned());
+            touched_inners.extend(cfg.inner_populates.keys().cloned());
+            touched_inners.extend(cfg.inner_clears.keys().cloned());
+            touched_inners.extend(cfg.inner_effectful_removed.keys().cloned());
+            for tkey in touched_inners {
+                let outer_label = format!("{type_name}::{mname}");
+                let i_reads = cfg.inner_reads.get(&tkey).cloned().unwrap_or_default();
+                let i_guards = cfg.inner_guards.get(&tkey).cloned().unwrap_or_default();
+                let i_pops = cfg.inner_populates.get(&tkey).cloned().unwrap_or_default();
+                let i_clears = cfg.inner_clears.get(&tkey).cloned().unwrap_or_default();
+                let i_whole = cfg.inner_whole_clears.get(&tkey).cloned().unwrap_or_default();
+                let i_bulk = cfg.inner_bulk_clears.get(&tkey).cloned().unwrap_or_default();
+
+                if let Some(ef) = cfg.inner_effectful_removed.get(&tkey) {
+                    struct_effectful_cols
+                        .entry(tkey.clone())
+                        .or_default()
+                        .extend(ef.iter().cloned());
+                }
+                if is_drop_impl && !i_clears.is_empty() {
+                    has_drop_map.insert(tkey.clone(), true);
+                }
+                if let Some(fmap) = field_tracks.get_mut(&tkey) {
+                    for f in &i_pops {
+                        if let Some(sf) = fmap.get_mut(f)
+                            && !is_ctor
+                        {
+                            sf.populated_in.insert(outer_label.clone());
+                        }
+                    }
+                    for f in &i_clears {
+                        if let Some(sf) = fmap.get_mut(f)
+                            && !is_ctor
+                        {
+                            sf.cleared_in.insert(outer_label.clone());
+                        }
+                    }
+                    for f in &i_reads {
+                        if let Some(sf) = fmap.get_mut(f) {
+                            sf.read_in.insert(outer_label.clone());
+                        }
+                    }
+                    for f in &i_guards {
+                        if let Some(sf) = fmap.get_mut(f) {
+                            sf.guarded_in.insert(outer_label.clone());
+                        }
+                    }
+                    if let Some(mlist) = method_tracks.get_mut(&tkey) {
+                        mlist.push(MethodFieldSummary {
+                            method_name: outer_label,
+                            line: mline,
+                            is_async,
+                            is_constructor: is_ctor,
+                            is_teardown: is_drop_impl && !i_clears.is_empty(),
+                            is_drop_teardown: is_drop_impl && !i_clears.is_empty(),
+                            is_sink_return,
+                            is_fluent_builder_step: is_fluent,
+                            reads: i_reads,
+                            guards: i_guards,
+                            populates: i_pops,
+                            clears: i_clears,
+                            whole_clears: i_whole,
+                            bulk_clears: i_bulk,
+                            self_calls: cfg
+                                .wrapper_method_calls
+                                .get(&tkey)
+                                .cloned()
+                                .unwrap_or_default(),
+                            await_points: cfg.await_points,
+                            early_exits: cfg.early_exits,
+                        });
+                    }
+                }
+            }
+
+            // Defer Pass C & D method findings until workspace caller reachability is resolved
             if !cfg.early_return_torn_fields.is_empty() && !is_ctor {
                 let fields: Vec<String> = cfg.early_return_torn_fields.iter().cloned().collect();
                 deferred_findings.push(DeferredMethodFinding {
-                    type_name: type_name.clone(),
+                    struct_key: owner_key.clone(),
                     method_name: mname.clone(),
                     is_pub_or_trait,
                     is_by_value_self,
@@ -359,14 +601,11 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             }
 
             // Pass C2 (Pure receiver-based Future::poll error-handling asymmetry):
-            // Inside `impl Future for T { fn poll(...) }`, if an error branch explicitly invokes a
-            // method on receiver `r` before returning `Poll::Ready`, yet a sibling statement in `poll`
-            // propagates `r.<method>(...)?` WITHOUT `.inspect_err`/`.map_err`, flag state tear.
             if is_future_impl && mname == "poll" {
                 for (recv, try_line, call_name) in &cfg.unguarded_receiver_tries {
                     if cfg.error_handled_receivers.contains(recv) {
                         deferred_findings.push(DeferredMethodFinding {
-                            type_name: type_name.clone(),
+                            struct_key: owner_key.clone(),
                             method_name: mname.clone(),
                             is_pub_or_trait: true,
                             is_by_value_self: false,
@@ -397,7 +636,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             if is_async && !cfg.await_cancel_torn_fields.is_empty() {
                 let fields: Vec<String> = cfg.await_cancel_torn_fields.iter().cloned().collect();
                 deferred_findings.push(DeferredMethodFinding {
-                    type_name: type_name.clone(),
+                    struct_key: owner_key.clone(),
                     method_name: mname.clone(),
                     is_pub_or_trait,
                     is_by_value_self,
@@ -428,7 +667,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             if is_async && !cfg.async_unhanded_resources.is_empty() {
                 let vars: Vec<String> = cfg.async_unhanded_resources.iter().cloned().collect();
                 deferred_findings.push(DeferredMethodFinding {
-                    type_name: type_name.clone(),
+                    struct_key: owner_key.clone(),
                     method_name: mname.clone(),
                     is_pub_or_trait,
                     is_by_value_self,
@@ -457,15 +696,12 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
         }
     }
 
-    // Resolve deferred method findings with intra-file caller scope & escape-analysis suppression:
-    // - By-value `mut self` moves and drops `self` on `?` early return (cannot leak torn state).
-    // - Non-pub `&mut self` helpers called EXCLUSIVELY on a local stack variable inside a fallible
-    //   `Result<Self, _>` constructor drop the local on `Err` without escaping to any caller.
+    // Resolve deferred method findings with workspace caller scope & escape-analysis suppression
     for mut df in deferred_findings {
         let scope = if df.is_pub_or_trait {
             "public"
         } else if let Some(callers) =
-            struct_method_callers.get(&(df.type_name.clone(), df.method_name.clone()))
+            struct_method_callers.get(&(df.struct_key.clone(), df.method_name.clone()))
         {
             if !callers.is_empty() && callers.iter().all(|c| *c == CallerKind::FallibleCtor) {
                 "constructor_only"
@@ -486,13 +722,15 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
 
     // Rule 4: Outer Stateful Enum triage (only under `--core`, pure endomorphic transition check)
     if options.audit_outer_enums {
-        for (ename, einfo) in &enums {
-            if einfo.variant_count < 2 || einfo.is_error_enum || error_enums.contains(ename) {
+        for (ekey, einfo) in &enums_by_key {
+            let (e_file_idx, ename) = ekey;
+            let file = files[*e_file_idx].0;
+            if einfo.variant_count < 2 || einfo.is_error_enum || error_enums.contains(ekey) {
                 continue;
             }
-            let delegated = enum_delegates_to_other_enum.contains(ename);
+            let delegated = enum_delegates_to_other_enum.contains(ekey);
             let fns: Vec<String> = enum_methods_or_fns
-                .get(ename)
+                .get(ekey)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default();
             let has_logic = !delegated && !fns.is_empty();
@@ -531,12 +769,15 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
     }
 
     // Build per-struct matrices & emit unified IMPLICIT_FSM + ASYMMETRIC_CLEANUP (pure data-flow)
-    for (sname, sinfo) in &structs {
-        let Some(fmap) = field_tracks.get(sname) else {
+    for (skey, sinfo) in &structs_by_key {
+        let (s_file_idx, sname) = skey;
+        let file = files[*s_file_idx].0;
+        let has_small_int_consts = *struct_has_small_int_consts.get(skey).unwrap_or(&false);
+        let Some(fmap) = field_tracks.get(skey) else {
             continue;
         };
-        let mut methods = method_tracks.get(sname).cloned().unwrap_or_default();
-        let has_drop = *has_drop_map.get(sname).unwrap_or(&false);
+        let mut methods = method_tracks.get(skey).cloned().unwrap_or_default();
+        let has_drop = *has_drop_map.get(skey).unwrap_or(&false);
 
         // 1-hop intra-type call-graph propagation for clears / whole_clears / bulk_clears
         let helper_clears: HelperClearsMap = methods
@@ -616,7 +857,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
         // Only a *mutated* non-primitive/non-std field (e.g. `self.phase = ...` / `self.lifecycle.commit(...)`)
         // counts as an active governing FSM — NOT an immutable resource variant enum like `ProcessHandle`.
         let has_mutated_fsm_field = struct_mutated_enum_fields
-            .get(sname)
+            .get(skey)
             .is_some_and(|s| !s.is_empty());
 
         let governed_and_clean = has_mutated_fsm_field && active_fields.len() < 2;
@@ -680,7 +921,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                 .filter(|(n, ty)| {
                     (ty.contains("AtomicU32") || ty.contains("AtomicU64") || ty.contains("AtomicU8"))
                         && (struct_non_monotonic_atomics
-                            .get(sname)
+                            .get(skey)
                             .is_some_and(|s| s.contains(*n))
                             || fmap.get(*n).is_some_and(|sf| !sf.guarded_in.is_empty()))
                 })
@@ -688,8 +929,8 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
                 .collect();
             let has_waiter = has_sync_waiter_field(&sinfo.all_fields);
             let has_bool_atomic = sinfo.all_fields.values().any(|ty| ty.contains("AtomicBool"));
-            let bit_packed = *struct_has_bit_packed_cas.get(sname).unwrap_or(&false);
-            let has_cas_or_arith = *struct_has_atomic_cas_or_arith.get(sname).unwrap_or(&false);
+            let bit_packed = *struct_has_bit_packed_cas.get(skey).unwrap_or(&false);
+            let has_cas_or_arith = *struct_has_atomic_cas_or_arith.get(skey).unwrap_or(&false);
 
             if !small_atomics.is_empty() && (has_waiter || has_small_int_consts || has_cas_or_arith)
             {
@@ -892,7 +1133,7 @@ pub fn scan_rust_file(file: &str, src: &str, options: ScanOptions, report: &mut 
             methods.iter().filter(|m| m.is_teardown).collect();
         let drop_only_teardown =
             !teardown_methods.is_empty() && teardown_methods.iter().all(|m| m.is_drop_teardown);
-        let effectful_cols = struct_effectful_cols.get(sname);
+        let effectful_cols = struct_effectful_cols.get(skey);
         if !teardown_methods.is_empty() && !pure_raii_handle {
             let mut cleared_in_teardown: BTreeSet<String> = BTreeSet::new();
             for tm in &teardown_methods {
@@ -1515,6 +1756,7 @@ struct MethodCfgAnalysis<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     all_struct_fields: &'a BTreeMap<String, String>,
     type_name: &'a str,
+    wrapper_targets: &'a WrapperTargetsMap,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
     populates: BTreeSet<String>,
@@ -1534,6 +1776,19 @@ struct MethodCfgAnalysis<'a> {
     // Local var bound to an element removed from a collection field (`let v = self.col.remove(...)`)
     removed_col_vars: BTreeMap<String, String>,
     effectful_removed_fields: BTreeSet<String>,
+
+    // Wrapper-Inner tracking (`let mut g = self.inner.lock(); g.flag = true;`)
+    wrapper_guard_aliases: BTreeMap<String, String>,
+    inner_local_aliases: BTreeMap<String, (StructKey, String)>,
+    inner_removed_col_vars: BTreeMap<String, (StructKey, String)>,
+    inner_reads: BTreeMap<StructKey, BTreeSet<String>>,
+    inner_guards: BTreeMap<StructKey, BTreeSet<String>>,
+    inner_populates: BTreeMap<StructKey, BTreeSet<String>>,
+    inner_clears: BTreeMap<StructKey, BTreeSet<String>>,
+    inner_whole_clears: BTreeMap<StructKey, BTreeSet<String>>,
+    inner_bulk_clears: BTreeMap<StructKey, BTreeSet<String>>,
+    inner_effectful_removed: BTreeMap<StructKey, BTreeSet<String>>,
+    wrapper_method_calls: BTreeMap<StructKey, BTreeSet<String>>,
 
     // Atomic encoding / bit-packing / mutated explicit-FSM field signals
     has_atomic_cas: bool,
@@ -1572,11 +1827,13 @@ impl<'a> MethodCfgAnalysis<'a> {
         known_fields: &'a BTreeMap<String, &'static str>,
         all_struct_fields: &'a BTreeMap<String, String>,
         type_name: &'a str,
+        wrapper_targets: &'a WrapperTargetsMap,
     ) -> Self {
         Self {
             known_fields,
             all_struct_fields,
             type_name,
+            wrapper_targets,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -1592,6 +1849,17 @@ impl<'a> MethodCfgAnalysis<'a> {
             local_aliases: BTreeMap::new(),
             removed_col_vars: BTreeMap::new(),
             effectful_removed_fields: BTreeSet::new(),
+            wrapper_guard_aliases: BTreeMap::new(),
+            inner_local_aliases: BTreeMap::new(),
+            inner_removed_col_vars: BTreeMap::new(),
+            inner_reads: BTreeMap::new(),
+            inner_guards: BTreeMap::new(),
+            inner_populates: BTreeMap::new(),
+            inner_clears: BTreeMap::new(),
+            inner_whole_clears: BTreeMap::new(),
+            inner_bulk_clears: BTreeMap::new(),
+            inner_effectful_removed: BTreeMap::new(),
+            wrapper_method_calls: BTreeMap::new(),
             has_atomic_cas: false,
             has_atomic_non_monotonic: false,
             has_bit_shift: false,
@@ -1651,6 +1919,14 @@ impl<'a> MethodCfgAnalysis<'a> {
                         if let Some(field) = extract_self_field_or_load(&init.expr) {
                             self.local_aliases.insert(var_name.clone(), field);
                         }
+                        if let Some(wfield) = self.extract_wrapper_base(&init.expr) {
+                            self.wrapper_guard_aliases.insert(var_name.clone(), wfield);
+                        } else if let Some((_, tkey, ifield)) =
+                            self.extract_wrapper_inner_field_or_load(&init.expr)
+                        {
+                            self.inner_local_aliases
+                                .insert(var_name.clone(), (tkey, ifield));
+                        }
                         if expr_constructs_type(&init.expr, self.type_name) {
                             self.local_self_vars.insert(var_name.clone());
                         }
@@ -1658,15 +1934,25 @@ impl<'a> MethodCfgAnalysis<'a> {
                             && self.known_fields.get(&col) == Some(&"collection")
                         {
                             self.removed_col_vars.insert(var_name.clone(), col);
+                        } else if let Some((tkey, col)) =
+                            self.extract_wrapper_col_remove_call(&init.expr)
+                        {
+                            self.inner_removed_col_vars
+                                .insert(var_name.clone(), (tkey, col));
                         }
                         if !self.seen_await && expr_calls_constructor_or_fn(&init.expr) {
                             self.acquired_before_await.insert(var_name);
                         }
-                    } else if let Some(var_name) = extract_some_pat_ident(&local.pat)
-                        && let Some(col) = extract_self_col_remove_call(&init.expr)
-                        && self.known_fields.get(&col) == Some(&"collection")
-                    {
-                        self.removed_col_vars.insert(var_name, col);
+                    } else if let Some(var_name) = extract_some_pat_ident(&local.pat) {
+                        if let Some(col) = extract_self_col_remove_call(&init.expr)
+                            && self.known_fields.get(&col) == Some(&"collection")
+                        {
+                            self.removed_col_vars.insert(var_name, col);
+                        } else if let Some((tkey, col)) =
+                            self.extract_wrapper_col_remove_call(&init.expr)
+                        {
+                            self.inner_removed_col_vars.insert(var_name, (tkey, col));
+                        }
                     }
                     self.analyze_expr(&init.expr);
                     if let Some((_, diverge)) = &init.diverge {
@@ -1735,6 +2021,216 @@ impl<'a> MethodCfgAnalysis<'a> {
         }
     }
 
+    fn extract_wrapper_base(&self, expr: &Expr) -> Option<String> {
+        if self.wrapper_targets.is_empty() {
+            return None;
+        }
+        match expr {
+            Expr::Field(ef) => {
+                if let syn::Member::Named(ident) = &ef.member
+                    && is_self_expr(&ef.base)
+                {
+                    let name = ident.to_string();
+                    if self.wrapper_targets.contains_key(&name) {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+            Expr::Path(p) => {
+                let id = p.path.get_ident()?.to_string();
+                self.wrapper_guard_aliases.get(&id).cloned()
+            }
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if matches!(
+                    m.as_str(),
+                    "lock"
+                        | "read"
+                        | "write"
+                        | "try_lock"
+                        | "unwrap"
+                        | "expect"
+                        | "as_mut"
+                        | "as_ref"
+                        | "borrow"
+                        | "borrow_mut"
+                        | "deref"
+                        | "deref_mut"
+                        | "clone"
+                ) {
+                    self.extract_wrapper_base(&mc.receiver)
+                } else {
+                    None
+                }
+            }
+            Expr::Await(aw) => self.extract_wrapper_base(&aw.base),
+            Expr::Try(tr) => self.extract_wrapper_base(&tr.expr),
+            Expr::Reference(r) => self.extract_wrapper_base(&r.expr),
+            Expr::Unary(u) => self.extract_wrapper_base(&u.expr),
+            Expr::Paren(p) => self.extract_wrapper_base(&p.expr),
+            _ => None,
+        }
+    }
+
+    fn extract_wrapper_inner_field(&self, expr: &Expr) -> Option<(String, StructKey, String)> {
+        if self.wrapper_targets.is_empty() {
+            return None;
+        }
+        let Expr::Field(ef) = expr else {
+            return None;
+        };
+        let syn::Member::Named(ident) = &ef.member else {
+            return None;
+        };
+        let wrapper_field = self.extract_wrapper_base(&ef.base)?;
+        let (tkey, target_known) = self.wrapper_targets.get(&wrapper_field)?;
+        let ifield = ident.to_string();
+        if target_known.contains_key(&ifield) {
+            Some((wrapper_field, tkey.clone(), ifield))
+        } else {
+            None
+        }
+    }
+
+    fn extract_wrapper_inner_field_through_lock(
+        &self,
+        expr: &Expr,
+    ) -> Option<(String, StructKey, String)> {
+        if let Some(found) = self.extract_wrapper_inner_field(expr) {
+            return Some(found);
+        }
+        match expr {
+            Expr::MethodCall(mc)
+                if matches!(
+                    mc.method.to_string().as_str(),
+                    "lock" | "read" | "write" | "unwrap" | "expect" | "as_mut" | "borrow_mut"
+                ) =>
+            {
+                self.extract_wrapper_inner_field_through_lock(&mc.receiver)
+            }
+            Expr::Await(aw) => self.extract_wrapper_inner_field_through_lock(&aw.base),
+            Expr::Try(tr) => self.extract_wrapper_inner_field_through_lock(&tr.expr),
+            Expr::Paren(p) => self.extract_wrapper_inner_field_through_lock(&p.expr),
+            _ => None,
+        }
+    }
+
+    fn extract_wrapper_inner_field_or_load(
+        &self,
+        expr: &Expr,
+    ) -> Option<(String, StructKey, String)> {
+        if let Some(found) = self.extract_wrapper_inner_field(expr) {
+            return Some(found);
+        }
+        if let Expr::MethodCall(mc) = expr
+            && matches!(
+                mc.method.to_string().as_str(),
+                "load" | "is_some" | "is_none" | "is_empty" | "len" | "contains_key" | "contains"
+            )
+        {
+            return self.extract_wrapper_inner_field_through_lock(&mc.receiver);
+        }
+        None
+    }
+
+    fn extract_wrapper_col_remove_call(&self, expr: &Expr) -> Option<(StructKey, String)> {
+        match expr {
+            Expr::MethodCall(mc)
+                if matches!(
+                    mc.method.to_string().as_str(),
+                    "remove" | "pop" | "pop_front" | "pop_back"
+                ) =>
+            {
+                let (wfield, tkey, ifield) =
+                    self.extract_wrapper_inner_field_through_lock(&mc.receiver)?;
+                if self
+                    .wrapper_targets
+                    .get(&wfield)
+                    .and_then(|(_, known)| known.get(&ifield))
+                    == Some(&"collection")
+                {
+                    Some((tkey, ifield))
+                } else {
+                    None
+                }
+            }
+            Expr::Paren(p) => self.extract_wrapper_col_remove_call(&p.expr),
+            Expr::Try(tr) => self.extract_wrapper_col_remove_call(&tr.expr),
+            _ => None,
+        }
+    }
+
+    fn record_inner_populate(&mut self, wfield: &str, tkey: StructKey, ifield: &str) {
+        let qualified = format!("{wfield}.{ifield}");
+        self.inner_populates
+            .entry(tkey)
+            .or_default()
+            .insert(ifield.to_string());
+        self.currently_mutated.insert(qualified.clone());
+        let is_opt = self
+            .wrapper_targets
+            .get(wfield)
+            .and_then(|(_, known)| known.get(ifield))
+            == Some(&"option");
+        if is_opt && self.in_lazy_option_guard.as_deref() == Some(qualified.as_str()) {
+            self.lazy_init_option_fields.insert(qualified);
+        } else {
+            self.non_lazy_mutated_fields.insert(qualified);
+        }
+    }
+
+    fn record_inner_clear(
+        &mut self,
+        wfield: &str,
+        tkey: StructKey,
+        ifield: &str,
+        line: usize,
+        is_whole_release: bool,
+        is_bulk_release: bool,
+    ) {
+        let qualified = format!("{wfield}.{ifield}");
+        self.inner_clears
+            .entry(tkey.clone())
+            .or_default()
+            .insert(ifield.to_string());
+        if is_whole_release {
+            self.inner_whole_clears
+                .entry(tkey.clone())
+                .or_default()
+                .insert(ifield.to_string());
+        }
+        if is_bulk_release {
+            self.inner_bulk_clears
+                .entry(tkey)
+                .or_default()
+                .insert(ifield.to_string());
+        }
+        if self.in_error_branch {
+            self.error_cleared_fields.insert(qualified.clone());
+        }
+        self.currently_mutated.remove(&qualified);
+        if self.mutated_before_await.contains(&qualified) {
+            self.await_cancel_torn_fields.insert(qualified);
+            if self.first_await_hazard_line.is_none() {
+                self.first_await_hazard_line = Some(line);
+            }
+        }
+    }
+
+    fn record_inner_read(&mut self, tkey: StructKey, ifield: &str) {
+        self.inner_reads
+            .entry(tkey.clone())
+            .or_default()
+            .insert(ifield.to_string());
+        if self.in_guard {
+            self.inner_guards
+                .entry(tkey)
+                .or_default()
+                .insert(ifield.to_string());
+        }
+    }
+
     fn on_await_point(&mut self, line: usize) {
         self.await_points += 1;
         self.seen_await = true;
@@ -1776,6 +2272,10 @@ struct StmtOrderVisitor<'a, 'b> {
 }
 
 impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
+    fn visit_block(&mut self, node: &'ast Block) {
+        self.cfg.analyze_block(node);
+    }
+
     fn visit_expr_if(&mut self, node: &'ast ExprIf) {
         // Analyze condition in guard context
         let prev_guard = self.cfg.in_guard;
@@ -1783,15 +2283,21 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
         self.visit_expr(&node.cond);
         self.cfg.in_guard = prev_guard;
 
-        // Track `if let Some(v) = self.<col>.remove(...)` for effectful collection release
+        // Track `if let Some(v) = self.<col>.remove(...)` or `guard.<col>.remove(...)` for effectful collection release
         let mut bound_removed_var: Option<String> = None;
+        let mut bound_inner_removed_var: Option<String> = None;
         if let Expr::Let(el) = &*node.cond
             && let Some(var) = extract_some_pat_ident(&el.pat)
-            && let Some(col) = extract_self_col_remove_call(&el.expr)
-            && self.cfg.known_fields.get(&col) == Some(&"collection")
         {
-            self.cfg.removed_col_vars.insert(var.clone(), col);
-            bound_removed_var = Some(var);
+            if let Some(col) = extract_self_col_remove_call(&el.expr)
+                && self.cfg.known_fields.get(&col) == Some(&"collection")
+            {
+                self.cfg.removed_col_vars.insert(var.clone(), col);
+                bound_removed_var = Some(var);
+            } else if let Some((tkey, col)) = self.cfg.extract_wrapper_col_remove_call(&el.expr) {
+                self.cfg.inner_removed_col_vars.insert(var.clone(), (tkey, col));
+                bound_inner_removed_var = Some(var);
+            }
         }
 
         // Detect lazy-init Option guards (`if self.f.is_none() { ... }` or `if let Some(_) = self.f... { } else { ... }`)
@@ -1823,6 +2329,9 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
         self.cfg.in_error_branch = prev_err;
         if let Some(var) = bound_removed_var {
             self.cfg.removed_col_vars.remove(&var);
+        }
+        if let Some(var) = bound_inner_removed_var {
+            self.cfg.inner_removed_col_vars.remove(&var);
         }
         let then_after = self.cfg.currently_mutated.clone();
         let then_diverges = block_definitely_diverges(&node.then_branch);
@@ -1954,10 +2463,24 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                     && self.cfg.known_fields.get(&col) == Some(&"collection")
                 {
                     self.cfg.effectful_removed_fields.insert(col);
+                } else if let Some((tkey, col)) = self.cfg.extract_wrapper_col_remove_call(arg) {
+                    self.cfg
+                        .inner_effectful_removed
+                        .entry(tkey)
+                        .or_default()
+                        .insert(col);
                 }
                 for ident in collect_expr_idents(arg) {
                     if let Some(col) = self.cfg.removed_col_vars.get(&ident).cloned() {
                         self.cfg.effectful_removed_fields.insert(col);
+                    }
+                    if let Some((tkey, col)) = self.cfg.inner_removed_col_vars.get(&ident).cloned()
+                    {
+                        self.cfg
+                            .inner_effectful_removed
+                            .entry(tkey)
+                            .or_default()
+                            .insert(col);
                     }
                 }
             }
@@ -1996,6 +2519,21 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
             } else {
                 self.cfg.record_populate(&field);
             }
+        } else if let Some((wfield, tkey, ifield)) =
+            self.cfg.extract_wrapper_inner_field(&node.left)
+        {
+            if expr_is_clear_value(&node.right) {
+                self.cfg.record_inner_clear(
+                    &wfield,
+                    tkey,
+                    &ifield,
+                    node.left.span().start().line,
+                    true,
+                    false,
+                );
+            } else {
+                self.cfg.record_inner_populate(&wfield, tkey, &ifield);
+            }
         } else {
             self.visit_expr(&node.left);
         }
@@ -2033,6 +2571,57 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
             {
                 self.cfg.effectful_removed_fields.insert(col);
             }
+            if let Some((tkey, col)) = self.cfg.inner_removed_col_vars.get(&recv_id).cloned()
+                && !matches!(
+                    mname.as_str(),
+                    "clone"
+                        | "len"
+                        | "is_empty"
+                        | "as_ref"
+                        | "as_str"
+                        | "to_string"
+                        | "to_owned"
+                        | "deref"
+                        | "is_some"
+                        | "is_none"
+                        | "unwrap"
+                        | "expect"
+                        | "ok"
+                        | "map"
+                )
+            {
+                self.cfg
+                    .inner_effectful_removed
+                    .entry(tkey)
+                    .or_default()
+                    .insert(col);
+            }
+        }
+        // Track 1-hop wrapper method delegation (`self.inner.lock().clear_all()`, `guard.reset()`)
+        if let Some(wfield) = self.cfg.extract_wrapper_base(&node.receiver)
+            && !matches!(
+                mname.as_str(),
+                "lock"
+                    | "read"
+                    | "write"
+                    | "try_lock"
+                    | "unwrap"
+                    | "expect"
+                    | "as_mut"
+                    | "as_ref"
+                    | "borrow"
+                    | "borrow_mut"
+                    | "deref"
+                    | "deref_mut"
+                    | "clone"
+            )
+            && let Some((tkey, _)) = self.cfg.wrapper_targets.get(&wfield)
+        {
+            self.cfg
+                .wrapper_method_calls
+                .entry(tkey.clone())
+                .or_default()
+                .insert(mname.clone());
         }
         // Removed collection element passed as argument to a method call (`self.close_backing(v)`)
         if !matches!(mname.as_str(), "push" | "push_back" | "insert" | "extend") {
@@ -2040,6 +2629,15 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                 for ident in collect_expr_idents(arg) {
                     if let Some(col) = self.cfg.removed_col_vars.get(&ident).cloned() {
                         self.cfg.effectful_removed_fields.insert(col);
+                    }
+                    if let Some((tkey, col)) =
+                        self.cfg.inner_removed_col_vars.get(&ident).cloned()
+                    {
+                        self.cfg
+                            .inner_effectful_removed
+                            .entry(tkey)
+                            .or_default()
+                            .insert(col);
                     }
                 }
             }
@@ -2144,14 +2742,70 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                     self.cfg.record_read(&field);
                 }
             }
+        } else if let Some((wfield, tkey, ifield)) =
+            self.cfg.extract_wrapper_inner_field_through_lock(&node.receiver)
+        {
+            match mname.as_str() {
+                "clear" | "drain" | "abort" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg
+                        .record_inner_clear(&wfield, tkey, &ifield, line, true, true);
+                    return;
+                }
+                "take" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg
+                        .record_inner_clear(&wfield, tkey, &ifield, line, true, false);
+                    return;
+                }
+                "remove" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg
+                        .record_inner_clear(&wfield, tkey, &ifield, line, false, false);
+                    return;
+                }
+                "insert" | "replace" | "push" | "push_back" | "set" | "get_or_insert"
+                | "get_or_insert_with" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg.record_inner_populate(&wfield, tkey, &ifield);
+                    return;
+                }
+                "store" | "swap" => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    let is_false = node.args.first().is_some_and(expr_is_clear_value);
+                    if is_false {
+                        self.cfg
+                            .record_inner_clear(&wfield, tkey, &ifield, line, true, false);
+                    } else {
+                        self.cfg.record_inner_populate(&wfield, tkey, &ifield);
+                    }
+                    return;
+                }
+                _ => {
+                    self.cfg.record_inner_read(tkey, &ifield);
+                }
+            }
         }
 
         visit::visit_expr_method_call(self, node);
     }
 
     fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
-        if let Some(field) = extract_self_field(&Expr::Field(node.clone())) {
+        let field_expr = Expr::Field(node.clone());
+        if let Some(field) = extract_self_field(&field_expr) {
             self.cfg.record_read(&field);
+        } else if let Some((_, tkey, ifield)) = self.cfg.extract_wrapper_inner_field(&field_expr) {
+            self.cfg.record_inner_read(tkey, &ifield);
         }
         visit::visit_expr_field(self, node);
     }
@@ -2159,9 +2813,14 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
         if self.cfg.in_guard
             && let Some(id) = node.path.get_ident()
-            && let Some(field) = self.cfg.local_aliases.get(&id.to_string()).cloned()
         {
-            self.cfg.record_read(&field);
+            let name = id.to_string();
+            if let Some(field) = self.cfg.local_aliases.get(&name).cloned() {
+                self.cfg.record_read(&field);
+            }
+            if let Some((tkey, ifield)) = self.cfg.inner_local_aliases.get(&name).cloned() {
+                self.cfg.record_inner_read(tkey, &ifield);
+            }
         }
         visit::visit_expr_path(self, node);
     }

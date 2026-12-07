@@ -9,13 +9,15 @@ use ilvm_core::checker::{
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::{Target, emit_target};
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
+use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::mutate::MutantStatus;
 use ilvm_core::{
-    check_source, compact_grammar_card, compile_source, diff_sources, mutate_source,
-    trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
-    validate_trace_from_source,
+    check_source, compact_grammar_card, compile_source, diff_sources, lint_graph_source,
+    mutate_source, sync_contract_sources, trace_coverage_from_source, trace_mine_from_traces,
+    traces_from_source, validate_trace_from_source,
 };
+use ilvm_scan::extract::{extract_all_stateful_fsms, extract_fsm_from_sources};
 use ilvm_scan::model::ScanOptions;
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::{detect_language, scan_sources_with_options};
@@ -38,6 +40,8 @@ fn main() -> ExitCode {
         "trace-mine" => cmd_trace_mine(&args[1..]),
         "ledger-check" => cmd_ledger_check(&args[1..]),
         "fsm-scan" => cmd_fsm_scan(&args[1..]),
+        "fsm-extract" => cmd_fsm_extract(&args[1..]),
+        "fsm-check" => cmd_fsm_check(&args[1..]),
         "mutate" => cmd_mutate(&args[1..]),
         "grammar" => cmd_grammar(),
         "build" => cmd_build(&args[1..]),
@@ -50,12 +54,15 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
+    let ver = env!("CARGO_PKG_VERSION");
     eprintln!(
-        "ILVM — Intent-Level Virtual Machine (v0.2.3)\n\
+        "ILVM — Intent-Level Virtual Machine (v{ver})\n\
          \n\
          ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS/Python repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
            ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
+           ilvm fsm-extract    <file_or_dir> --type <Type> [--out <file.ilvm>]\n\
+           ilvm fsm-check      <file_or_dir> [--type <Type>] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
            ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
            ilvm trace-mine     <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]\n\
@@ -980,6 +987,17 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             ast_report.high_count(),
             ast_report.matrices.len()
         );
+        let wl = &ast_report.workspace_links;
+        if wl.total_links() > 0 {
+            println!(
+                "  workspace index links: {} total (rust_cross_impls={}, rust_wrapper_inners={}, cross_file_superclasses={}, cross_file_super_calls={})",
+                wl.total_links(),
+                wl.cross_file_impls,
+                wl.wrapper_inner_links,
+                wl.cross_file_superclasses,
+                wl.cross_file_super_calls,
+            );
+        }
         for f in ast_report.findings.iter().take(max_suspects) {
             let meth = f
                 .method_name
@@ -1361,6 +1379,422 @@ fn cmd_mutate(args: &[String]) -> ExitCode {
 fn cmd_grammar() -> ExitCode {
     print!("{}", compact_grammar_card());
     ExitCode::SUCCESS
+}
+
+fn load_workspace_sources(target: &str) -> Result<Vec<(String, String)>, ExitCode> {
+    let target_path = Path::new(target);
+    let mut paths = Vec::new();
+    if target_path.is_file() {
+        paths.push(target_path.to_path_buf());
+    } else if target_path.is_dir() {
+        collect_rust_and_ts_prod_files(target_path, &mut paths);
+    } else {
+        eprintln!("error: path '{target}' does not exist");
+        return Err(ExitCode::FAILURE);
+    }
+
+    let mut loaded = Vec::new();
+    for p in paths {
+        if let Ok(content) = fs::read_to_string(&p) {
+            let rel = p
+                .strip_prefix(target_path)
+                .ok()
+                .filter(|r| !r.as_os_str().is_empty())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| p.to_string_lossy().replace('\\', "/"));
+            loaded.push((rel, content));
+        }
+    }
+    Ok(loaded)
+}
+
+fn cmd_fsm_extract(args: &[String]) -> ExitCode {
+    let Some(target) = args.first() else {
+        eprintln!("usage: ilvm fsm-extract <file_or_dir> --type <Type> [--out <file.ilvm>]");
+        return ExitCode::FAILURE;
+    };
+    let mut target_type: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--type" => {
+                if let Some(v) = args.get(i + 1) {
+                    target_type = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --type requires a struct or class name");
+                return ExitCode::FAILURE;
+            }
+            "--out" => {
+                if let Some(v) = args.get(i + 1) {
+                    out_path = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --out requires a file path");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown fsm-extract option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(tname) = target_type else {
+        eprintln!("error: --type <Type> is required for `ilvm fsm-extract`");
+        return ExitCode::FAILURE;
+    };
+
+    let Ok(loaded) = load_workspace_sources(target) else {
+        return ExitCode::FAILURE;
+    };
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+
+    let fsm = match extract_fsm_from_sources(refs, &tname) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Soundness check: verify extracted `.ilvm` parses and validates cleanly via `ilvm-core`
+    if let Err(diags) = compile_source(&fsm.ilvm_source) {
+        eprintln!("error: extracted `.ilvm` failed internal validation:");
+        for d in diags {
+            eprintln!("  {d}");
+        }
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dest) = out_path {
+        if let Err(e) = fs::write(&dest, &fsm.ilvm_source) {
+            eprintln!("error: failed to write '{dest}': {e}");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "extracted `{}` ({}, {} fields, {} flows) -> {}",
+            fsm.type_name,
+            fsm.language.as_str(),
+            fsm.fields.len(),
+            fsm.flows.len(),
+            dest
+        );
+    } else {
+        print!("{}", fsm.ilvm_source);
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_fsm_check(args: &[String]) -> ExitCode {
+    let Some(target) = args.first() else {
+        eprintln!(
+            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--format text|json]"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let mut target_type: Option<String> = None;
+    let mut sync_path: Option<String> = None;
+    let mut update_sync = false;
+    let mut json_output = false;
+    let mut cfg = GraphLintConfig::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--type" => {
+                if let Some(v) = args.get(i + 1) {
+                    target_type = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --type requires a struct or class name");
+                return ExitCode::FAILURE;
+            }
+            "--max-reachable-states" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.max_reachable_states = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-reachable-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--max-ghost-ratio" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(p) = v.parse::<f64>()
+                {
+                    cfg.max_ghost_ratio = if p > 1.0 { p / 100.0 } else { p };
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-ghost-ratio requires a number (e.g. 0.90 or 90)");
+                return ExitCode::FAILURE;
+            }
+            "--max-states" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.max_states = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--sync" => {
+                if let Some(v) = args.get(i + 1) {
+                    sync_path = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --sync requires a `.ilvm` contract path");
+                return ExitCode::FAILURE;
+            }
+            "--update-sync" => {
+                update_sync = true;
+                i += 1;
+            }
+            "--format" => {
+                if let Some(fmt) = args.get(i + 1) {
+                    match fmt.as_str() {
+                        "json" => json_output = true,
+                        "text" => json_output = false,
+                        other => {
+                            eprintln!("error: unknown --format '{other}' (expected text or json)");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires 'text' or 'json'");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown fsm-check option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Ok(loaded) = load_workspace_sources(target) else {
+        return ExitCode::FAILURE;
+    };
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+
+    let fsms = if let Some(tname) = target_type {
+        match extract_fsm_from_sources(refs, &tname) {
+            Ok(f) => vec![f],
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        if sync_path.is_some() {
+            eprintln!("error: --sync requires --type <Type>");
+            return ExitCode::FAILURE;
+        }
+        extract_all_stateful_fsms(refs)
+    };
+
+    if fsms.is_empty() {
+        if json_output {
+            println!("{{\"types_checked\": 0, \"results\": []}}");
+        } else {
+            println!("fsm-check: 0 stateful types extracted from '{target}'");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut any_blocking = false;
+    let mut json_entries = Vec::new();
+
+    for fsm in &fsms {
+        // Optional Code <-> .ilvm contract sync gate
+        let mut sync_drifts = Vec::new();
+        if let Some(ref sp) = sync_path {
+            if update_sync {
+                if let Err(e) = fs::write(sp, &fsm.ilvm_source) {
+                    eprintln!("error: failed to write sync contract '{sp}': {e}");
+                    return ExitCode::FAILURE;
+                }
+                if !json_output {
+                    println!("synced `{}` -> {sp}", fsm.type_name);
+                }
+            } else {
+                let Ok(expected_src) = read_src(sp) else {
+                    return ExitCode::FAILURE;
+                };
+                match sync_contract_sources(&expected_src, &fsm.ilvm_source) {
+                    Ok(drifts) => sync_drifts = drifts,
+                    Err(diags) => {
+                        eprintln!("error: failed to compile contract '{sp}':");
+                        for d in diags {
+                            eprintln!("  {d}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+
+        let (_, mut analysis) = match lint_graph_source(&fsm.ilvm_source, &cfg) {
+            Ok(r) => r,
+            Err(diags) => {
+                eprintln!(
+                    "warn: skipped `{}` ({}:{}) — extracted `.ilvm` validation failed: {}",
+                    fsm.type_name,
+                    fsm.file,
+                    fsm.line,
+                    diags
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                continue;
+            }
+        };
+
+        for drift in sync_drifts {
+            analysis
+                .violations
+                .push(ilvm_core::graph_lint::GraphLintViolation {
+                    kind: ilvm_core::graph_lint::GraphLintKind::ContractDrift,
+                    id: "CONTRACT_DRIFT".to_string(),
+                    confidence: ilvm_core::graph_lint::TraceConfidence::Exact,
+                    message: drift,
+                    fix_hint: "Re-sync contract with `ilvm fsm-check ... --sync <file> --update-sync` after reviewing intentional state transitions."
+                        .to_string(),
+                    trace: Vec::new(),
+                });
+        }
+
+        if analysis.has_blocking_violations() {
+            any_blocking = true;
+        }
+
+        if json_output {
+            json_entries.push(format_graph_analysis_json(&analysis));
+        } else {
+            let status = if analysis.has_blocking_violations() {
+                "FAIL"
+            } else if !analysis.violations.is_empty() {
+                "WARN"
+            } else {
+                "OK"
+            };
+            println!(
+                "=== [{status}] `{}` ({}, {}:{}) ===",
+                fsm.type_name,
+                fsm.language.as_str(),
+                fsm.file,
+                fsm.line
+            );
+            println!(
+                "  states: cartesian={} | reachable_idle={} | frames_explored={} | edges={} | ghost_ratio={:.1}%{}",
+                analysis.cartesian_states,
+                analysis.reachable_idle_states,
+                analysis.states_explored,
+                analysis.edges_explored,
+                analysis.ghost_state_ratio * 100.0,
+                if analysis.truncated { " [TRUNCATED]" } else { "" }
+            );
+            if !analysis.mutually_exclusive_groups.is_empty() {
+                let groups: Vec<String> = analysis
+                    .mutually_exclusive_groups
+                    .iter()
+                    .map(|g| format!("{{{}}}", g.join(", ")))
+                    .collect();
+                println!("  mutex_enum_candidates: {}", groups.join(", "));
+            }
+            if !analysis.implied_invariants.is_empty() {
+                let imps: Vec<String> = analysis
+                    .implied_invariants
+                    .iter()
+                    .take(6)
+                    .map(|(a, b)| format!("{a} => {b}"))
+                    .collect();
+                println!("  observed_implications: {}", imps.join(", "));
+            }
+            println!(
+                "  discovered_implicit_states ({}):",
+                analysis.discovered_states.len()
+            );
+            for st in analysis.discovered_states.iter().take(12) {
+                let mut tags = Vec::new();
+                if st.is_init {
+                    tags.push("INIT");
+                }
+                if st.is_terminal {
+                    tags.push("TERMINAL");
+                }
+                if st.is_deadlock {
+                    tags.push("DEADLOCK");
+                }
+                if st.fault_only {
+                    tags.push("FAULT-ONLY");
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(","))
+                };
+                println!("    S{}{}: ({})", st.id, tag_str, st.summary);
+            }
+            if analysis.discovered_states.len() > 12 {
+                println!(
+                    "    ... ({} more reachable states)",
+                    analysis.discovered_states.len() - 12
+                );
+            }
+            for v in &analysis.violations {
+                println!(
+                    "  [{} | {}] {}: {}",
+                    v.kind.as_str(),
+                    v.confidence.as_str(),
+                    v.id,
+                    v.message
+                );
+                println!("    hint: {}", v.fix_hint);
+                if !v.trace.is_empty() {
+                    println!("    counterexample ({} steps):", v.trace.len());
+                    for (idx, step) in v.trace.iter().enumerate() {
+                        println!("      {idx}. {} => {}", step.event, step.state_summary);
+                    }
+                }
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{{\n  \"types_checked\": {},\n  \"blocking_violations\": {},\n  \"results\": [\n{}\n  ]\n}}",
+            json_entries.len(),
+            any_blocking,
+            json_entries.join(",\n")
+        );
+    }
+
+    if any_blocking {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {

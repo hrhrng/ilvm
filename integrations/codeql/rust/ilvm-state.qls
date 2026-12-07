@@ -1,0 +1,5 @@
+- description: ILVM state-machine lifecycle queries for Rust
+- queries: queries
+- include:
+    tags contain:
+      - state-machine

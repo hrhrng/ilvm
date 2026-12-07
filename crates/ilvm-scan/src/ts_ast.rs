@@ -4,7 +4,7 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentTarget, Class, ClassElement, Declaration, ExportDefaultDeclarationKind,
-    Expression, MethodDefinitionKind, PropertyKey, Statement, TSType,
+    Expression, ImportDeclarationSpecifier, MethodDefinitionKind, PropertyKey, Statement, TSType,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -13,56 +13,303 @@ use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, Severity, TypeStateMatrix,
 };
+use crate::workspace::{
+    MethodClearSummary, lookup_ts_stem, resolve_ts_relative_import, ts_file_stem,
+};
 
-/// Pure, zero-I/O TypeScript / JavaScript AST + path-sensitive intra-procedural CFG + data-flow
-/// analyzer powered by `oxc_parser`. Uses zero user-identifier wordlists.
+type TsClassKey = (usize, String);
+type TsFieldMap = BTreeMap<String, (String, &'static str)>;
+
+/// Pure, zero-I/O single-file TypeScript / JavaScript AST + CFG + data-flow analyzer (`oxc_parser`).
 pub fn scan_ts_file(file: &str, src: &str, report: &mut AstScanReport) {
-    report.files_scanned += 1;
-    report.ts_files += 1;
+    scan_ts_workspace(&[(file, src)], report);
+}
 
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::ts());
-    let ret = Parser::new(&allocator, src, source_type).parse();
-
-    if !ret.diagnostics.is_empty() && ret.program.body.is_empty() {
-        report.parse_errors.push(format!(
-            "{file}: oxc_parser failed with {} diagnostic(s)",
-            ret.diagnostics.len()
-        ));
+/// Pure, zero-I/O workspace-level multi-file TypeScript / JavaScript AST + CFG + data-flow analyzer.
+/// Pass 1 collects class field definitions, relative ES `import` bindings, and `extends` edges across
+/// all files so subclasses inherit parent state fields and `super.<method>()` / inherited helper
+/// teardown summaries across files without invoking `tsc`.
+pub fn scan_ts_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
+    if files.is_empty() {
         return;
     }
 
-    let line_index = LineIndex::new(src);
-    let mut classes: Vec<&Class<'_>> = Vec::new();
-    collect_classes(&ret.program.body, &mut classes);
-
-    // Pre-collect same-file class fields and `extends` inheritance edges (zero wordlists)
-    let mut class_own_fields: BTreeMap<String, BTreeMap<String, (String, &'static str)>> =
-        BTreeMap::new();
-    let mut super_map: BTreeMap<String, String> = BTreeMap::new();
-    for class in &classes {
-        let Some(id) = &class.id else {
-            continue;
-        };
-        let cname = id.name.as_str().to_string();
-        if let Some(heritage) = &class.heritage
-            && let Expression::Identifier(sup) = &heritage.expression
-        {
-            super_map.insert(cname.clone(), sup.name.as_str().to_string());
-        }
-        class_own_fields.insert(cname, collect_ts_class_fields(src, class));
+    let mut stem_to_file: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, &(file, _)) in files.iter().enumerate() {
+        stem_to_file.insert(ts_file_stem(file), idx);
     }
 
-    for class in classes {
-        analyze_ts_class(
-            file,
-            &line_index,
-            class,
-            &class_own_fields,
-            &super_map,
-            report,
+    // Pass 1: Lightweight AST index of class fields, relative imports, and raw `extends` edges
+    let mut class_own_fields: BTreeMap<TsClassKey, TsFieldMap> = BTreeMap::new();
+    let mut classes_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut default_export_class: BTreeMap<usize, String> = BTreeMap::new();
+    let mut file_imports: Vec<BTreeMap<String, (usize, String)>> = vec![BTreeMap::new(); files.len()];
+    let mut raw_supers: BTreeMap<TsClassKey, String> = BTreeMap::new();
+    let mut parse_failed: Vec<bool> = vec![false; files.len()];
+
+    for (file_idx, &(file, src)) in files.iter().enumerate() {
+        report.files_scanned += 1;
+        report.ts_files += 1;
+
+        let allocator = Allocator::default();
+        let source_type =
+            SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::ts());
+        let ret = Parser::new(&allocator, src, source_type).parse();
+
+        if !ret.diagnostics.is_empty() && ret.program.body.is_empty() {
+            report.parse_errors.push(format!(
+                "{file}: oxc_parser failed with {} diagnostic(s)",
+                ret.diagnostics.len()
+            ));
+            parse_failed[file_idx] = true;
+            continue;
+        }
+
+        // Collect relative ES import bindings (`import { Base } from './base.js'`)
+        for stmt in &ret.program.body {
+            if let Statement::ImportDeclaration(imp) = stmt
+                && let Some(spec_str) = imp.source.value.as_str()
+                && let Some(resolved_stem) = resolve_ts_relative_import(file, spec_str)
+                && let Some(target_idx) = lookup_ts_stem(&stem_to_file, &resolved_stem)
+                && let Some(specs) = &imp.specifiers
+            {
+                for spec in specs {
+                    match spec {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            file_imports[file_idx].insert(
+                                s.local.name.as_str().to_string(),
+                                (target_idx, s.imported.name().as_str().to_string()),
+                            );
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            file_imports[file_idx].insert(
+                                s.local.name.as_str().to_string(),
+                                (target_idx, "default".to_string()),
+                            );
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+                    }
+                }
+            }
+            if let Statement::ExportDefaultDeclaration(exp) = stmt
+                && let ExportDefaultDeclarationKind::ClassDeclaration(c) = &exp.declaration
+                && let Some(id) = &c.id
+            {
+                default_export_class.insert(file_idx, id.name.as_str().to_string());
+            }
+        }
+
+        let mut classes: Vec<&Class<'_>> = Vec::new();
+        collect_classes(&ret.program.body, &mut classes);
+        for class in classes {
+            let Some(id) = &class.id else {
+                continue;
+            };
+            let cname = id.name.as_str().to_string();
+            let ckey = (file_idx, cname.clone());
+            if let Some(sup_name) = extract_ts_super_name(class) {
+                raw_supers.insert(ckey.clone(), sup_name);
+            }
+            classes_by_name.entry(cname).or_default().push(file_idx);
+            class_own_fields.insert(ckey, collect_ts_class_fields(src, class));
+        }
+    }
+
+    // Resolve cross-file superclass edges: same file -> explicit import -> globally unique class
+    let mut super_key_map: BTreeMap<TsClassKey, TsClassKey> = BTreeMap::new();
+    let mut needed_ancestor_files: BTreeSet<usize> = BTreeSet::new();
+    for (ckey, raw_sup) in &raw_supers {
+        let (file_idx, _) = ckey;
+        let resolved_parent = if class_own_fields.contains_key(&(*file_idx, raw_sup.clone())) {
+            Some((*file_idx, raw_sup.clone()))
+        } else if let Some((target_idx, exported)) = file_imports[*file_idx].get(raw_sup) {
+            if exported == "default" {
+                default_export_class
+                    .get(target_idx)
+                    .map(|dc| (*target_idx, dc.clone()))
+            } else if class_own_fields.contains_key(&(*target_idx, exported.clone())) {
+                Some((*target_idx, exported.clone()))
+            } else {
+                None
+            }
+        } else if let Some(cands) = classes_by_name.get(raw_sup)
+            && cands.len() == 1
+        {
+            Some((cands[0], raw_sup.clone()))
+        } else {
+            None
+        };
+
+        if let Some(parent_key) = resolved_parent
+            && parent_key != *ckey
+        {
+            if parent_key.0 != *file_idx {
+                report.workspace_links.cross_file_superclasses += 1;
+            }
+            needed_ancestor_files.insert(parent_key.0);
+            super_key_map.insert(ckey.clone(), parent_key);
+        }
+    }
+
+    // Resolve transitive inherited fields for every class in the workspace
+    let mut resolved_fields_by_class: BTreeMap<TsClassKey, TsFieldMap> = BTreeMap::new();
+    for ckey in class_own_fields.keys() {
+        resolved_fields_by_class.insert(
+            ckey.clone(),
+            resolve_ts_inherited_fields(ckey, &class_own_fields, &super_key_map),
         );
     }
+
+    // Pass 1b: For parent classes referenced by subclasses, collect per-method clear summaries
+    // so `super.close()` and inherited teardown helpers propagate cleanly across files.
+    let mut class_method_clears: BTreeMap<TsClassKey, BTreeMap<String, MethodClearSummary>> =
+        BTreeMap::new();
+    for &file_idx in &needed_ancestor_files {
+        if parse_failed[file_idx] {
+            continue;
+        }
+        let (file, src) = files[file_idx];
+        let allocator = Allocator::default();
+        let source_type =
+            SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::ts());
+        let ret = Parser::new(&allocator, src, source_type).parse();
+        let line_index = LineIndex::new(src);
+        let mut classes: Vec<&Class<'_>> = Vec::new();
+        collect_classes(&ret.program.body, &mut classes);
+        for class in classes {
+            let Some(id) = &class.id else {
+                continue;
+            };
+            let ckey = (file_idx, id.name.as_str().to_string());
+            let Some(fdefs) = resolved_fields_by_class.get(&ckey) else {
+                continue;
+            };
+            let known: BTreeMap<String, &'static str> =
+                fdefs.iter().map(|(k, (_, kind))| (k.clone(), *kind)).collect();
+            class_method_clears.insert(ckey, collect_ts_class_method_clears(class, &known, &line_index));
+        }
+    }
+
+    // Pass 2: Full path-sensitive analysis per file using resolved workspace fields & ancestor clears
+    for (file_idx, &(file, src)) in files.iter().enumerate() {
+        if parse_failed[file_idx] {
+            continue;
+        }
+        let allocator = Allocator::default();
+        let source_type =
+            SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::ts());
+        let ret = Parser::new(&allocator, src, source_type).parse();
+        let line_index = LineIndex::new(src);
+        let mut classes: Vec<&Class<'_>> = Vec::new();
+        collect_classes(&ret.program.body, &mut classes);
+
+        for class in classes {
+            let Some(id) = &class.id else {
+                continue;
+            };
+            let ckey = (file_idx, id.name.as_str().to_string());
+            let field_defs = resolved_fields_by_class
+                .get(&ckey)
+                .cloned()
+                .unwrap_or_default();
+            let ancestor_clears =
+                collect_ts_ancestor_method_clears(&ckey, &super_key_map, &class_method_clears);
+            analyze_ts_class(
+                file,
+                file_idx,
+                &line_index,
+                class,
+                field_defs,
+                &ancestor_clears,
+                report,
+            );
+        }
+    }
+}
+
+fn extract_ts_super_name(class: &Class<'_>) -> Option<String> {
+    let heritage = class.heritage.as_ref()?;
+    match &heritage.expression {
+        Expression::Identifier(sup) => Some(sup.name.as_str().to_string()),
+        Expression::StaticMemberExpression(sm) => Some(sm.property.name.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn collect_ts_class_method_clears(
+    class: &Class<'_>,
+    known_fields: &BTreeMap<String, &'static str>,
+    lines: &LineIndex,
+) -> BTreeMap<String, MethodClearSummary> {
+    let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
+    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for elem in &class.body.body {
+        let ClassElement::MethodDefinition(md) = elem else {
+            continue;
+        };
+        if md.kind == MethodDefinitionKind::Constructor {
+            continue;
+        }
+        let Some(mname) = property_key_name(&md.key) else {
+            continue;
+        };
+        let Some(body) = &md.value.body else {
+            continue;
+        };
+        let mut cfg = TsMethodCfg::new(known_fields, lines);
+        cfg.analyze_stmts(&body.statements, false);
+        raw.insert(
+            mname.clone(),
+            MethodClearSummary {
+                clears: cfg.clears,
+                whole_clears: cfg.whole_clears,
+                bulk_clears: cfg.bulk_clears,
+            },
+        );
+        calls.insert(mname, cfg.this_calls);
+    }
+    let snapshot = raw.clone();
+    for (mname, mcalls) in calls {
+        if let Some(entry) = raw.get_mut(&mname) {
+            for callee in mcalls {
+                if let Some(sub) = snapshot.get(&callee) {
+                    entry.clears.extend(sub.clears.iter().cloned());
+                    entry.whole_clears.extend(sub.whole_clears.iter().cloned());
+                    entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                }
+            }
+        }
+    }
+    raw
+}
+
+/// Collect method clear summaries from strict ancestors `(method_name -> (ancestor_file_idx, summary))`.
+fn collect_ts_ancestor_method_clears(
+    ckey: &TsClassKey,
+    super_key_map: &BTreeMap<TsClassKey, TsClassKey>,
+    class_method_clears: &BTreeMap<TsClassKey, BTreeMap<String, MethodClearSummary>>,
+) -> BTreeMap<String, (usize, MethodClearSummary)> {
+    let mut chain = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cur = ckey.clone();
+    seen.insert(cur.clone());
+    while let Some(parent) = super_key_map.get(&cur) {
+        if !seen.insert(parent.clone()) {
+            break;
+        }
+        chain.push(parent.clone());
+        cur = parent.clone();
+    }
+    let mut merged: BTreeMap<String, (usize, MethodClearSummary)> = BTreeMap::new();
+    // Apply from furthest ancestor down to immediate parent so closer overrides win
+    for anc in chain.into_iter().rev() {
+        if let Some(cmap) = class_method_clears.get(&anc) {
+            for (mname, summary) in cmap {
+                merged.insert(mname.clone(), (anc.0, summary.clone()));
+            }
+        }
+    }
+    merged
 }
 
 struct LineIndex {
@@ -145,14 +392,14 @@ fn collect_ts_class_fields(
 }
 
 fn resolve_ts_inherited_fields(
-    class_name: &str,
-    class_own_fields: &BTreeMap<String, BTreeMap<String, (String, &'static str)>>,
-    super_map: &BTreeMap<String, String>,
-) -> BTreeMap<String, (String, &'static str)> {
-    let mut merged: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
-    let mut chain: Vec<String> = Vec::new();
-    let mut cur = class_name.to_string();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    class_key: &TsClassKey,
+    class_own_fields: &BTreeMap<TsClassKey, TsFieldMap>,
+    super_map: &BTreeMap<TsClassKey, TsClassKey>,
+) -> TsFieldMap {
+    let mut merged: TsFieldMap = BTreeMap::new();
+    let mut chain: Vec<TsClassKey> = Vec::new();
+    let mut cur = class_key.clone();
+    let mut seen: BTreeSet<TsClassKey> = BTreeSet::new();
     while seen.insert(cur.clone()) {
         chain.push(cur.clone());
         match super_map.get(&cur) {
@@ -172,10 +419,11 @@ fn resolve_ts_inherited_fields(
 
 fn analyze_ts_class(
     file: &str,
+    file_idx: usize,
     lines: &LineIndex,
     class: &Class<'_>,
-    class_own_fields: &BTreeMap<String, BTreeMap<String, (String, &'static str)>>,
-    super_map: &BTreeMap<String, String>,
+    field_defs: TsFieldMap,
+    ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
     report: &mut AstScanReport,
 ) {
     let Some(id) = &class.id else {
@@ -183,9 +431,6 @@ fn analyze_ts_class(
     };
     let class_name = id.name.as_str().to_string();
     let class_line = lines.line_of(class.span.start);
-
-    // 1. Collect own + inherited same-file state properties (pure AST types / initializers only)
-    let field_defs = resolve_ts_inherited_fields(&class_name, class_own_fields, super_map);
 
     // Even if a class has 0 `this.*` state fields, its methods may still host closure / async-generator local FSMs!
     let known_fields: BTreeMap<String, &'static str> = field_defs
@@ -212,6 +457,7 @@ fn analyze_ts_class(
         .collect();
 
     let mut methods: Vec<MethodFieldSummary> = Vec::new();
+    let mut method_super_calls: Vec<BTreeSet<String>> = Vec::new();
     let mut armed_local_timers_in: BTreeSet<String> = BTreeSet::new();
     let mut cleared_timers_anywhere = false;
     let mut effectful_removed_cols: BTreeSet<String> = BTreeSet::new();
@@ -289,6 +535,7 @@ fn analyze_ts_class(
             }
         }
 
+        method_super_calls.push(cfg.super_calls.clone());
         methods.push(MethodFieldSummary {
             method_name: mname.clone(),
             line: mline,
@@ -364,13 +611,30 @@ fn analyze_ts_class(
             )
         })
         .collect();
-    for m in &mut methods {
+    for (m, super_calls) in methods.iter_mut().zip(method_super_calls.iter()) {
         let calls: Vec<String> = m.self_calls.iter().cloned().collect();
         for callee in calls {
             if let Some((c, wc, bc)) = helper_clears.get(&callee) {
                 m.clears.extend(c.iter().cloned());
                 m.whole_clears.extend(wc.iter().cloned());
                 m.bulk_clears.extend(bc.iter().cloned());
+            } else if let Some((anc_file_idx, sub)) = ancestor_clears.get(&callee) {
+                m.clears.extend(sub.clears.iter().cloned());
+                m.whole_clears.extend(sub.whole_clears.iter().cloned());
+                m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                if *anc_file_idx != file_idx {
+                    report.workspace_links.cross_file_super_calls += 1;
+                }
+            }
+        }
+        for sup_callee in super_calls {
+            if let Some((anc_file_idx, sub)) = ancestor_clears.get(sup_callee) {
+                m.clears.extend(sub.clears.iter().cloned());
+                m.whole_clears.extend(sub.whole_clears.iter().cloned());
+                m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                if *anc_file_idx != file_idx {
+                    report.workspace_links.cross_file_super_calls += 1;
+                }
             }
         }
         // Pure Sink-Teardown (zero method-name matching):
@@ -689,6 +953,7 @@ struct TsMethodCfg<'a> {
     whole_clears: BTreeSet<String>,
     bulk_clears: BTreeSet<String>,
     this_calls: BTreeSet<String>,
+    super_calls: BTreeSet<String>,
     local_aliases: BTreeMap<String, String>,
     fetched_col_vars: BTreeMap<String, String>,
     effectful_removed_fields: BTreeSet<String>,
@@ -718,6 +983,7 @@ impl<'a> TsMethodCfg<'a> {
             whole_clears: BTreeSet::new(),
             bulk_clears: BTreeSet::new(),
             this_calls: BTreeSet::new(),
+            super_calls: BTreeSet::new(),
             local_aliases: BTreeMap::new(),
             fetched_col_vars: BTreeMap::new(),
             effectful_removed_fields: BTreeSet::new(),
@@ -919,10 +1185,12 @@ impl<'a> TsMethodCfg<'a> {
                     }
                 }
 
-                // Direct `this.helper(...)` call for 1-hop intra-class teardown propagation
+                // Direct `this.helper(...)` and `super.helper(...)` calls for 1-hop teardown propagation
                 if let Some((obj, method)) = extract_member_call(&call.callee) {
                     if matches!(obj, Expression::ThisExpression(_)) {
                         self.this_calls.insert(method.clone());
+                    } else if matches!(obj, Expression::Super(_)) {
+                        self.super_calls.insert(method.clone());
                     }
                     if let Some(vname) = extract_ts_root_ident(obj)
                         && let Some(col) = self.fetched_col_vars.get(&vname).cloned()
@@ -969,6 +1237,8 @@ impl<'a> TsMethodCfg<'a> {
                     if let Some((obj, method)) = extract_member_call(&call.callee) {
                         if matches!(obj, Expression::ThisExpression(_)) {
                             self.this_calls.insert(method.clone());
+                        } else if matches!(obj, Expression::Super(_)) {
+                            self.super_calls.insert(method.clone());
                         }
                         if let Some(prop) = extract_this_prop(obj) {
                             match method.as_str() {

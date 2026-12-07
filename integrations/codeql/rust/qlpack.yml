@@ -1,0 +1,9 @@
+name: hrhrng/ilvm-rust-queries
+version: 0.2.5
+groups:
+  - rust
+  - queries
+suites: ilvm-state.qls
+defaultSuiteFile: ilvm-state.qls
+dependencies:
+  codeql/rust-all: "*"
