@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use crate::ast::{BinOp, Diagnostic, EffectKind, Expr, Stmt, TypeExpr, UnaryOp};
+use crate::ast::{
+    BinOp, Diagnostic, EffectKind, Expr, QuantifierDomain, QuantifierKind, Stmt, TypeExpr, UnaryOp,
+};
 use crate::ir::{IrAction, IrModule};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -12,8 +14,14 @@ pub enum Value {
     Unit,
     None,
     Some(Box<Value>),
+    Secret(Box<Value>),
     Enum { enum_name: String, variant: String },
     Set(BTreeSet<Value>),
+    Map(BTreeMap<Value, Value>),
+    Struct {
+        struct_name: String,
+        fields: BTreeMap<String, Value>,
+    },
 }
 
 impl fmt::Display for Value {
@@ -25,6 +33,7 @@ impl fmt::Display for Value {
             Self::Unit => write!(f, "()"),
             Self::None => write!(f, "None"),
             Self::Some(v) => write!(f, "Some({v})"),
+            Self::Secret(_) => write!(f, "<REDACTED>"),
             Self::Enum { variant, .. } => write!(f, "{variant}"),
             Self::Set(elems) => {
                 write!(f, "{{")?;
@@ -36,8 +45,46 @@ impl fmt::Display for Value {
                 }
                 write!(f, "}}")
             }
+            Self::Map(entries) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, "}}")
+            }
+            Self::Struct {
+                struct_name,
+                fields,
+            } => {
+                write!(f, "{struct_name}{{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}={v}")?;
+                }
+                write!(f, "}}")
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QuorumBranchStatus {
+    Pending,
+    Ok,
+    Rejected,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QuorumBranchFrame {
+    pub effect: String,
+    pub args: Vec<Value>,
+    pub status: QuorumBranchStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -47,26 +94,71 @@ pub struct ActiveFrame {
     pub locals: BTreeMap<String, Value>,
     pub pending_effect: String,
     pub pending_args: Vec<Value>,
+    /// Empty for single-effect checkpoints; populated for `quorum(k of n)` checkpoints.
+    pub quorum_branches: Vec<QuorumBranchFrame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MachineState {
     pub fields: BTreeMap<String, Value>,
-    pub active_frame: Option<ActiveFrame>,
+    /// Canonically sorted concurrent active frames (built-in task-ID symmetry reduction).
+    /// Empty when Idle; length <= `CheckConfig::max_concurrent_frames`.
+    pub active_frames: Vec<ActiveFrame>,
+    /// Tracks `(effect_name, key_value)` pairs already applied remotely for `mutating idempotent(key)`.
+    pub applied_idempotent_ops: BTreeSet<(String, Value)>,
 }
 
 impl MachineState {
+    pub fn is_idle(&self) -> bool {
+        self.active_frames.is_empty()
+    }
+
+    pub fn primary_frame(&self) -> Option<&ActiveFrame> {
+        self.active_frames.first()
+    }
+
     pub fn format_summary(&self) -> String {
         let mut parts = Vec::new();
         for (k, v) in &self.fields {
             parts.push(format!("{k}={v}"));
         }
-        if let Some(frame) = &self.active_frame {
-            parts.push(format!("at=@{}({})", frame.checkpoint, frame.pending_effect));
-        } else {
+        if self.active_frames.is_empty() {
             parts.push("at=Idle".to_string());
+        } else if self.active_frames.len() == 1 {
+            let frame = &self.active_frames[0];
+            parts.push(format!("at={}", format_frame_brief(frame)));
+        } else {
+            let frames: Vec<String> = self
+                .active_frames
+                .iter()
+                .map(format_frame_brief)
+                .collect();
+            parts.push(format!("at=[{}]", frames.join(", ")));
         }
         parts.join(", ")
+    }
+}
+
+fn format_frame_brief(frame: &ActiveFrame) -> String {
+    if frame.quorum_branches.is_empty() {
+        format!("@{}({})", frame.checkpoint, frame.pending_effect)
+    } else {
+        let mut ok = 0usize;
+        let mut rej = 0usize;
+        let mut amb = 0usize;
+        let mut pend = 0usize;
+        for b in &frame.quorum_branches {
+            match b.status {
+                QuorumBranchStatus::Ok => ok += 1,
+                QuorumBranchStatus::Rejected => rej += 1,
+                QuorumBranchStatus::Ambiguous => amb += 1,
+                QuorumBranchStatus::Pending => pend += 1,
+            }
+        }
+        format!(
+            "@{}(quorum ok={ok}/rej={rej}/amb={amb}/pend={pend})",
+            frame.checkpoint
+        )
     }
 }
 
@@ -88,6 +180,19 @@ pub struct Counterexample {
 pub struct CheckConfig {
     pub max_states: usize,
     pub max_u64_bound: u64,
+    /// Maximum concurrent active frames allowed to interleave across `@checkpoint` points.
+    /// Default = 1 (sequential). Set >= 2 to verify async re-entrancy & concurrent races.
+    pub max_concurrent_frames: usize,
+    /// Enable sound conflict-based Partial-Order Reduction (POR) when spawning concurrent frames
+    /// (`max_concurrent_frames >= 2`): skips launching flows whose read/write/invariant footprints
+    /// are provably independent of every currently suspended frame.
+    pub concurrent_por: bool,
+    /// Optional deterministic SplitMix64 seed for native DST exploration (especially after BFS truncation).
+    pub dst_seed: Option<u64>,
+    /// Number of DST trajectories when `dst_seed` is set.
+    pub dst_trials: usize,
+    /// Maximum steps per DST trajectory.
+    pub dst_max_steps: usize,
 }
 
 impl Default for CheckConfig {
@@ -95,8 +200,22 @@ impl Default for CheckConfig {
         Self {
             max_states: 50_000,
             max_u64_bound: 4,
+            max_concurrent_frames: 1,
+            concurrent_por: false,
+            dst_seed: None,
+            dst_trials: 128,
+            dst_max_steps: 32,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivenessViolation {
+    pub property_id: String,
+    pub business_description: String,
+    pub kind: String,
+    pub stem: Vec<TraceStep>,
+    pub cycle: Vec<TraceStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,12 +226,15 @@ pub struct CheckReport {
     pub reachable_outcomes: BTreeSet<(String, String)>,
     pub reachable_states: Vec<MachineState>,
     pub violation: Option<Counterexample>,
+    pub liveness_violation: Option<LivenessViolation>,
+    pub dst_runs: usize,
+    pub dst_steps: usize,
     pub truncated: bool,
 }
 
 impl CheckReport {
     pub fn is_ok(&self) -> bool {
-        self.violation.is_none()
+        self.violation.is_none() && self.liveness_violation.is_none()
     }
 
     /// Return all declared `@checkpoints` in `ir` that were never reached during BFS
@@ -143,6 +265,8 @@ pub fn format_check_report_json(ir: &IrModule, report: &CheckReport) -> String {
     out.push_str(&format!("  \"version\": {},\n", ir.version));
     out.push_str(&format!("  \"states_explored\": {},\n", report.states_explored));
     out.push_str(&format!("  \"edges_explored\": {},\n", report.edges_explored));
+    out.push_str(&format!("  \"dst_runs\": {},\n", report.dst_runs));
+    out.push_str(&format!("  \"dst_steps\": {},\n", report.dst_steps));
     out.push_str(&format!("  \"truncated\": {},\n", report.truncated));
     let cps: Vec<String> = report
         .reachable_checkpoints
@@ -174,6 +298,8 @@ pub fn format_check_report_json(ir: &IrModule, report: &CheckReport) -> String {
         ));
         let hint = if cex.trace.iter().any(|s| s.event.contains("Ambiguous(applied=true)")) {
             "A mutating effect may have applied remotely before timing out (`Ambiguous(applied=true)`). Fence or reconcile before falling back."
+        } else if cex.trace.iter().any(|s| s.event.contains("-> StaleRead(")) {
+            "A `readonly stale_allowed` effect returned a stale cached value (`StaleRead`). Guard the downstream write with a monotonic fence / CAS / authoritative check."
         } else if cex.invariant_id == "CALM_MONOTONIC" {
             "A `monotonic` field decreased. Ensure monotonic tokens/counters only advance."
         } else {
@@ -189,9 +315,42 @@ pub fn format_check_report_json(ir: &IrModule, report: &CheckReport) -> String {
                 if i + 1 < cex.trace.len() { "," } else { "" }
             ));
         }
+        out.push_str("    ]\n  },\n");
+    } else {
+        out.push_str("  \"violation\": null,\n");
+    }
+    if let Some(lv) = &report.liveness_violation {
+        out.push_str("  \"liveness_violation\": {\n");
+        out.push_str(&format!(
+            "    \"property_id\": \"{}\",\n",
+            json_esc(&lv.property_id)
+        ));
+        out.push_str(&format!("    \"kind\": \"{}\",\n", json_esc(&lv.kind)));
+        out.push_str(&format!(
+            "    \"business_description\": \"{}\",\n",
+            json_esc(&lv.business_description)
+        ));
+        out.push_str("    \"stem\": [\n");
+        for (i, step) in lv.stem.iter().enumerate() {
+            out.push_str(&format!(
+                "      {{\"step\": {i}, \"event\": \"{}\", \"state\": \"{}\"}}{}\n",
+                json_esc(&step.event),
+                json_esc(&step.state_summary),
+                if i + 1 < lv.stem.len() { "," } else { "" }
+            ));
+        }
+        out.push_str("    ],\n    \"cycle\": [\n");
+        for (i, step) in lv.cycle.iter().enumerate() {
+            out.push_str(&format!(
+                "      {{\"step\": {i}, \"event\": \"{}\", \"state\": \"{}\"}}{}\n",
+                json_esc(&step.event),
+                json_esc(&step.state_summary),
+                if i + 1 < lv.cycle.len() { "," } else { "" }
+            ));
+        }
         out.push_str("    ]\n  }\n");
     } else {
-        out.push_str("  \"violation\": null\n");
+        out.push_str("  \"liveness_violation\": null\n");
     }
     out.push_str("}\n");
     out
@@ -324,12 +483,17 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                 }],
                 violating_state: init,
             }),
+            liveness_violation: None,
+            dst_runs: 0,
+            dst_steps: 0,
             truncated: false,
         });
     }
 
     let mut visited: BTreeSet<MachineState> = BTreeSet::new();
     let mut parents: BTreeMap<MachineState, (Option<MachineState>, String)> = BTreeMap::new();
+    let mut state_index: BTreeMap<MachineState, usize> = BTreeMap::new();
+    let mut adj: Vec<Vec<(String, usize)>> = Vec::new();
     let mut queue: VecDeque<MachineState> = VecDeque::new();
     let mut reachable_checkpoints = BTreeSet::new();
     let mut reachable_outcomes = BTreeSet::new();
@@ -339,13 +503,16 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
 
     visited.insert(init.clone());
     parents.insert(init.clone(), (None, "Init".to_string()));
-    queue.push_back(init);
+    state_index.insert(init.clone(), 0);
+    reachable_states.push(init.clone());
+    adj.push(Vec::new());
+    queue.push_back(init.clone());
 
     while let Some(state) = queue.pop_front() {
-        if let Some(frame) = &state.active_frame {
+        let u_idx = state_index[&state];
+        for frame in &state.active_frames {
             reachable_checkpoints.insert(frame.checkpoint.clone());
         }
-        reachable_states.push(state.clone());
 
         if visited.len() >= cfg.max_states {
             truncated = true;
@@ -355,8 +522,8 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
         let transitions = next_transitions(ir, &state, cfg)?;
         for (event, outcome_tag, next_state) in transitions {
             edges_explored += 1;
-            if let (Some(frame), Some(tag)) = (&state.active_frame, outcome_tag) {
-                reachable_outcomes.insert((frame.checkpoint.clone(), tag));
+            if let Some((cp_label, tag)) = outcome_tag {
+                reachable_outcomes.insert((cp_label, tag));
             }
 
             // Check CALM monotonic fields on every single transition
@@ -378,6 +545,9 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                         trace,
                         violating_state: next_state,
                     }),
+                    liveness_violation: None,
+                    dst_runs: 0,
+                    dst_steps: 0,
                     truncated: false,
                 });
             }
@@ -401,16 +571,52 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                         trace,
                         violating_state: next_state,
                     }),
+                    liveness_violation: None,
+                    dst_runs: 0,
+                    dst_steps: 0,
                     truncated: false,
                 });
             }
 
-            if !visited.contains(&next_state) && visited.len() < cfg.max_states {
+            let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                Some(existing)
+            } else if visited.len() < cfg.max_states {
+                let new_idx = reachable_states.len();
                 visited.insert(next_state.clone());
-                parents.insert(next_state.clone(), (Some(state.clone()), event));
+                parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
+                state_index.insert(next_state.clone(), new_idx);
+                reachable_states.push(next_state.clone());
+                adj.push(Vec::new());
                 queue.push_back(next_state);
+                Some(new_idx)
+            } else {
+                truncated = true;
+                None
+            };
+            if let Some(v_idx) = v_idx_opt {
+                adj[u_idx].push((event, v_idx));
             }
         }
+    }
+
+    // Native Tarjan SCC Liveness check (only on complete, non-truncated state graphs)
+    let liveness_violation = if !truncated && !ir.liveness.is_empty() {
+        crate::liveness::check_liveness_properties(ir, &reachable_states, &adj, &parents)?
+    } else {
+        None
+    };
+
+    // Native deterministic seeded DST exploration (complements BFS when truncated or requested via --seed)
+    let mut dst_runs = 0usize;
+    let mut dst_steps = 0usize;
+    let mut dst_violation = None;
+    if liveness_violation.is_none()
+        && let Some(seed) = cfg.dst_seed
+    {
+        let (runs, steps, found) = run_seeded_dst(ir, &init, cfg, seed)?;
+        dst_runs = runs;
+        dst_steps = steps;
+        dst_violation = found;
     }
 
     Ok(CheckReport {
@@ -419,9 +625,79 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
         reachable_checkpoints,
         reachable_outcomes,
         reachable_states,
-        violation: None,
+        violation: dst_violation,
+        liveness_violation,
+        dst_runs,
+        dst_steps,
         truncated,
     })
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn run_seeded_dst(
+    ir: &IrModule,
+    init: &MachineState,
+    cfg: &CheckConfig,
+    seed: u64,
+) -> Result<(usize, usize, Option<Counterexample>), Diagnostic> {
+    let mut rng = seed;
+    let mut total_steps = 0usize;
+    let trials = cfg.dst_trials.max(1);
+    let max_steps = cfg.dst_max_steps.max(1);
+
+    for run_idx in 0..trials {
+        let mut cur = init.clone();
+        let mut trace = vec![TraceStep {
+            event: format!("Init (DST seed={seed} trial={run_idx})"),
+            state_summary: cur.format_summary(),
+        }];
+        for _ in 0..max_steps {
+            let transitions = next_transitions(ir, &cur, cfg)?;
+            if transitions.is_empty() {
+                break;
+            }
+            let pick = (splitmix64(&mut rng) as usize) % transitions.len();
+            let (event, _, next_state) = transitions.into_iter().nth(pick).unwrap();
+            total_steps += 1;
+            trace.push(TraceStep {
+                event: event.clone(),
+                state_summary: next_state.format_summary(),
+            });
+            if let Some(mono) = check_monotonicity(ir, &cur, &next_state) {
+                return Ok((
+                    run_idx + 1,
+                    total_steps,
+                    Some(Counterexample {
+                        invariant_id: "CALM_MONOTONIC".to_string(),
+                        business_description: mono,
+                        trace,
+                        violating_state: next_state,
+                    }),
+                ));
+            }
+            if let Some((inv_id, desc)) = check_all_invariants(ir, &next_state)? {
+                return Ok((
+                    run_idx + 1,
+                    total_steps,
+                    Some(Counterexample {
+                        invariant_id: inv_id,
+                        business_description: desc,
+                        trace,
+                        violating_state: next_state,
+                    }),
+                ));
+            }
+            cur = next_state;
+        }
+    }
+    Ok((trials, total_steps, None))
 }
 
 pub fn build_initial_state(ir: &IrModule) -> Result<MachineState, Diagnostic> {
@@ -433,7 +709,8 @@ pub fn build_initial_state(ir: &IrModule) -> Result<MachineState, Diagnostic> {
     }
     Ok(MachineState {
         fields,
-        active_frame: None,
+        active_frames: Vec::new(),
+        applied_idempotent_ops: BTreeSet::new(),
     })
 }
 
@@ -503,95 +780,675 @@ pub(crate) fn reconstruct_trace(
     rev
 }
 
+fn canonical_frames(base: &[ActiveFrame], extra: Option<ActiveFrame>) -> Vec<ActiveFrame> {
+    let mut v = Vec::with_capacity(base.len() + usize::from(extra.is_some()));
+    v.extend_from_slice(base);
+    if let Some(f) = extra {
+        v.push(f);
+    }
+    v.sort();
+    v
+}
+
+pub(crate) type TransitionStep = (String, Option<(String, String)>, MachineState);
+
+/// Static read/write/invariant footprints per flow for sound conflict-based Partial-Order
+/// Reduction (POR) and targeted concurrent race probing (`--concurrency >= 2`).
+#[derive(Debug, Clone)]
+pub(crate) struct ConcurrencyFootprints {
+    pub flow_reads: BTreeMap<String, BTreeSet<String>>,
+    pub flow_writes: BTreeMap<String, BTreeSet<String>>,
+    pub teardown_flows: BTreeSet<String>,
+    pub invariant_fields: BTreeSet<String>,
+}
+
+impl ConcurrencyFootprints {
+    pub fn compute(ir: &IrModule) -> Self {
+        let state_field_names: BTreeSet<String> =
+            ir.fields.iter().map(|f| f.name.clone()).collect();
+        let mut invariant_fields = BTreeSet::new();
+        for inv in &ir.invariants {
+            collect_expr_state_reads(&inv.expr, &state_field_names, &mut invariant_fields);
+        }
+
+        let mut flow_reads = BTreeMap::new();
+        let mut flow_writes = BTreeMap::new();
+        let mut teardown_flows = BTreeSet::new();
+
+        for flow in &ir.flows {
+            let mut reads = BTreeSet::new();
+            let mut writes = BTreeSet::new();
+            if let Some(req) = &flow.requires {
+                collect_expr_state_reads(req, &state_field_names, &mut reads);
+            }
+            collect_actions_rw(ir, &flow.start, &state_field_names, &mut reads, &mut writes);
+            for cp in &flow.checkpoints {
+                for arg in &cp.args {
+                    collect_expr_state_reads(arg, &state_field_names, &mut reads);
+                }
+                if let Some(eff) = ir.effects.get(&cp.effect) {
+                    collect_stmts_rw(&eff.apply, &state_field_names, &mut reads, &mut writes);
+                }
+                if let Some(q) = &cp.quorum {
+                    for br in &q.branches {
+                        for arg in &br.args {
+                            collect_expr_state_reads(arg, &state_field_names, &mut reads);
+                        }
+                        if let Some(eff) = ir.effects.get(&br.effect) {
+                            collect_stmts_rw(
+                                &eff.apply,
+                                &state_field_names,
+                                &mut reads,
+                                &mut writes,
+                            );
+                        }
+                    }
+                }
+                for intr in &cp.interrupts {
+                    collect_actions_rw(
+                        ir,
+                        &intr.actions,
+                        &state_field_names,
+                        &mut reads,
+                        &mut writes,
+                    );
+                }
+                collect_actions_rw(ir, &cp.on_ok, &state_field_names, &mut reads, &mut writes);
+                collect_actions_rw(
+                    ir,
+                    &cp.on_rejected,
+                    &state_field_names,
+                    &mut reads,
+                    &mut writes,
+                );
+                collect_actions_rw(
+                    ir,
+                    &cp.on_ambiguous,
+                    &state_field_names,
+                    &mut reads,
+                    &mut writes,
+                );
+            }
+            if writes.contains("torn_down")
+                || flow.name == "drop"
+                || flow.name.starts_with("teardown_")
+            {
+                teardown_flows.insert(flow.name.clone());
+            }
+            flow_reads.insert(flow.name.clone(), reads);
+            flow_writes.insert(flow.name.clone(), writes);
+        }
+
+        Self {
+            flow_reads,
+            flow_writes,
+            teardown_flows,
+            invariant_fields,
+        }
+    }
+
+    pub fn is_teardown(&self, flow_name: &str) -> bool {
+        self.teardown_flows.contains(flow_name)
+    }
+
+    pub fn is_mutating_flow(&self, flow_name: &str) -> bool {
+        self.flow_writes
+            .get(flow_name)
+            .is_some_and(|w| !w.is_empty())
+    }
+
+    /// Sound Mazurkiewicz conflict predicate: returns `true` iff concurrently launching
+    /// `candidate_flow` while `active_frames` are suspended may interact with any active frame's
+    /// reads, writes, teardown lifecycle, or shared invariant.
+    pub fn conflicts_with_active(
+        &self,
+        active_frames: &[ActiveFrame],
+        candidate_flow: &str,
+    ) -> bool {
+        if active_frames.is_empty() || self.is_teardown(candidate_flow) {
+            return true;
+        }
+        let empty = BTreeSet::new();
+        let cand_r = self.flow_reads.get(candidate_flow).unwrap_or(&empty);
+        let cand_w = self.flow_writes.get(candidate_flow).unwrap_or(&empty);
+        if cand_w.is_empty() {
+            for f in active_frames {
+                let act_w = self.flow_writes.get(&f.flow).unwrap_or(&empty);
+                if !cand_r.is_disjoint(act_w) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let cand_touches_inv = !cand_w.is_disjoint(&self.invariant_fields);
+        for f in active_frames {
+            if f.flow == candidate_flow {
+                return true;
+            }
+            let act_r = self.flow_reads.get(&f.flow).unwrap_or(&empty);
+            let act_w = self.flow_writes.get(&f.flow).unwrap_or(&empty);
+            if !cand_w.is_disjoint(act_r)
+                || !cand_w.is_disjoint(act_w)
+                || !cand_r.is_disjoint(act_w)
+            {
+                return true;
+            }
+            if cand_touches_inv && !act_w.is_disjoint(&self.invariant_fields) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn collect_expr_state_reads(
+    expr: &Expr,
+    state_fields: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::Str(_)
+        | Expr::Unit
+        | Expr::None
+        | Expr::EnumVariant { .. } => {}
+        Expr::Ident(name) => {
+            if state_fields.contains(name) {
+                out.insert(name.clone());
+            }
+        }
+        Expr::Some(inner) | Expr::Secret(inner) | Expr::Unary { expr: inner, .. } => {
+            collect_expr_state_reads(inner, state_fields, out);
+        }
+        Expr::FieldAccess { receiver, .. } => {
+            collect_expr_state_reads(receiver, state_fields, out);
+        }
+        Expr::SetLit(items) => {
+            for e in items {
+                collect_expr_state_reads(e, state_fields, out);
+            }
+        }
+        Expr::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_expr_state_reads(k, state_fields, out);
+                collect_expr_state_reads(v, state_fields, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_state_reads(v, state_fields, out);
+            }
+        }
+        Expr::FnCall { args, .. } => {
+            for a in args {
+                collect_expr_state_reads(a, state_fields, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_state_reads(cond, state_fields, out);
+            collect_expr_state_reads(then_expr, state_fields, out);
+            collect_expr_state_reads(else_expr, state_fields, out);
+        }
+        Expr::Quantifier { domain, body, .. } => {
+            if let QuantifierDomain::Expr(de) = domain {
+                collect_expr_state_reads(de, state_fields, out);
+            }
+            collect_expr_state_reads(body, state_fields, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_state_reads(left, state_fields, out);
+            collect_expr_state_reads(right, state_fields, out);
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_state_reads(receiver, state_fields, out);
+            for a in args {
+                collect_expr_state_reads(a, state_fields, out);
+            }
+        }
+    }
+}
+
+fn collect_stmts_rw(
+    stmts: &[Stmt],
+    state_fields: &BTreeSet<String>,
+    reads: &mut BTreeSet<String>,
+    writes: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { expr, .. } => collect_expr_state_reads(expr, state_fields, reads),
+            Stmt::Assign { field, expr, .. } => {
+                if state_fields.contains(field) {
+                    writes.insert(field.clone());
+                }
+                collect_expr_state_reads(expr, state_fields, reads);
+            }
+            Stmt::SetInsert { field, expr, .. } | Stmt::SetRemove { field, expr, .. } => {
+                if state_fields.contains(field) {
+                    writes.insert(field.clone());
+                    reads.insert(field.clone());
+                }
+                collect_expr_state_reads(expr, state_fields, reads);
+            }
+            Stmt::MapInsert {
+                field, key, value, ..
+            } => {
+                if state_fields.contains(field) {
+                    writes.insert(field.clone());
+                    reads.insert(field.clone());
+                }
+                collect_expr_state_reads(key, state_fields, reads);
+                collect_expr_state_reads(value, state_fields, reads);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_state_reads(cond, state_fields, reads);
+                collect_stmts_rw(then_body, state_fields, reads, writes);
+                collect_stmts_rw(else_body, state_fields, reads, writes);
+            }
+            Stmt::Return {
+                value: crate::ast::ReturnValue::OkExpr(e),
+                ..
+            } => {
+                collect_expr_state_reads(e, state_fields, reads);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_actions_rw(
+    ir: &IrModule,
+    actions: &[IrAction],
+    state_fields: &BTreeSet<String>,
+    reads: &mut BTreeSet<String>,
+    writes: &mut BTreeSet<String>,
+) {
+    for act in actions {
+        match act {
+            IrAction::Let { expr, .. } => collect_expr_state_reads(expr, state_fields, reads),
+            IrAction::Assign { field, expr } => {
+                if state_fields.contains(field) {
+                    writes.insert(field.clone());
+                }
+                collect_expr_state_reads(expr, state_fields, reads);
+            }
+            IrAction::SetInsert { field, expr } | IrAction::SetRemove { field, expr } => {
+                if state_fields.contains(field) {
+                    writes.insert(field.clone());
+                    reads.insert(field.clone());
+                }
+                collect_expr_state_reads(expr, state_fields, reads);
+            }
+            IrAction::MapInsert { field, key, value } => {
+                if state_fields.contains(field) {
+                    writes.insert(field.clone());
+                    reads.insert(field.clone());
+                }
+                collect_expr_state_reads(key, state_fields, reads);
+                collect_expr_state_reads(value, state_fields, reads);
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                collect_expr_state_reads(cond, state_fields, reads);
+                collect_actions_rw(ir, then_actions, state_fields, reads, writes);
+                collect_actions_rw(ir, else_actions, state_fields, reads, writes);
+            }
+            IrAction::ParkAt { effect, args, .. } => {
+                for a in args {
+                    collect_expr_state_reads(a, state_fields, reads);
+                }
+                if let Some(eff) = ir.effects.get(effect) {
+                    collect_stmts_rw(&eff.apply, state_fields, reads, writes);
+                }
+            }
+            IrAction::ParkQuorum { branches, .. } => {
+                for br in branches {
+                    for a in &br.args {
+                        collect_expr_state_reads(a, state_fields, reads);
+                    }
+                    if let Some(eff) = ir.effects.get(&br.effect) {
+                        collect_stmts_rw(&eff.apply, state_fields, reads, writes);
+                    }
+                }
+            }
+            IrAction::ReturnOk(Some(e)) => collect_expr_state_reads(e, state_fields, reads),
+            IrAction::ReturnOk(None) | IrAction::ReturnErr(_) => {}
+        }
+    }
+}
+
 pub(crate) fn next_transitions(
     ir: &IrModule,
     state: &MachineState,
     cfg: &CheckConfig,
-) -> Result<Vec<(String, Option<String>, MachineState)>, Diagnostic> {
-    let mut out = Vec::new();
+) -> Result<Vec<TransitionStep>, Diagnostic> {
+    next_transitions_inner(ir, state, cfg, None, true, true)
+}
 
-    match &state.active_frame {
-        None => {
-            for flow in &ir.flows {
-                let param_tuples = enumerate_params(ir, &flow.params);
-                for args in param_tuples {
-                    let mut locals = BTreeMap::new();
-                    let mut arg_strs = Vec::new();
-                    for (p, v) in flow.params.iter().zip(args.iter()) {
-                        locals.insert(p.name.clone(), v.clone());
-                        arg_strs.push(format!("{v}"));
-                    }
-                    if let Some(req) = &flow.requires {
-                        let ok = eval_expr(req, ir, &state.fields, &locals, Some(&TypeExpr::Bool))?;
-                        if ok != Value::Bool(true) {
-                            continue;
-                        }
-                    }
-                    let mut fields = state.fields.clone();
-                    let next_frame = exec_actions(
-                        ir,
-                        &flow.name,
-                        &flow.start,
-                        &mut fields,
-                        &mut locals,
-                    )?;
-                    if exceeds_u64_bound(&fields, cfg.max_u64_bound) {
-                        continue;
-                    }
-                    out.push((
-                        format!("call {}({})", flow.name, arg_strs.join(", ")),
-                        None,
-                        MachineState {
-                            fields,
-                            active_frame: next_frame,
-                        },
-                    ));
+pub(crate) fn next_transitions_with_por(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+    footprints: &ConcurrencyFootprints,
+) -> Result<Vec<TransitionStep>, Diagnostic> {
+    next_transitions_inner(ir, state, cfg, Some(footprints), true, true)
+}
+
+/// Targeted concurrent interleaving transitions from a suspended state (`!state.is_idle()`):
+/// prioritizes teardown flows first, then conflicting mutators — never spawning independent flows.
+pub(crate) fn targeted_concurrent_spawns(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+    footprints: &ConcurrencyFootprints,
+) -> Result<Vec<TransitionStep>, Diagnostic> {
+    if state.active_frames.is_empty() || state.active_frames.len() >= cfg.max_concurrent_frames {
+        return Ok(Vec::new());
+    }
+    let mut teardown_steps = Vec::new();
+    let mut conflict_steps = Vec::new();
+    for flow in &ir.flows {
+        let is_td = footprints.is_teardown(&flow.name);
+        if !is_td
+            && (!footprints.is_mutating_flow(&flow.name)
+                || !footprints.conflicts_with_active(&state.active_frames, &flow.name))
+        {
+            continue;
+        }
+        let param_tuples = enumerate_params(ir, &flow.params);
+        for args in param_tuples {
+            let mut locals = BTreeMap::new();
+            let mut arg_strs = Vec::new();
+            for (p, v) in flow.params.iter().zip(args.iter()) {
+                locals.insert(p.name.clone(), v.clone());
+                arg_strs.push(format!("{v}"));
+            }
+            if let Some(req) = &flow.requires {
+                let ok = eval_expr(req, ir, &state.fields, &locals, Some(&TypeExpr::Bool))?;
+                if ok != Value::Bool(true) {
+                    continue;
                 }
             }
+            let mut fields = state.fields.clone();
+            let next_frame =
+                exec_actions(ir, &flow.name, &flow.start, &mut fields, &mut locals)?;
+            if exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                continue;
+            }
+            if next_frame.is_none() && fields == state.fields {
+                continue;
+            }
+            let step = (
+                format!("concurrent call {}({})", flow.name, arg_strs.join(", ")),
+                None,
+                MachineState {
+                    fields,
+                    active_frames: canonical_frames(&state.active_frames, next_frame),
+                    applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+                },
+            );
+            if is_td {
+                teardown_steps.push(step);
+            } else {
+                conflict_steps.push(step);
+            }
         }
-        Some(frame) => {
-            let Some((_, cp)) = ir.find_checkpoint(&frame.checkpoint) else {
-                return Err(Diagnostic::new(
-                    None,
-                    "E_CHECK_FRAME",
-                    format!("unknown active checkpoint '@{}'", frame.checkpoint),
-                ));
-            };
-            let Some(eff) = ir.effects.get(&frame.pending_effect) else {
-                return Err(Diagnostic::new(
-                    None,
-                    "E_CHECK_EFFECT",
-                    format!("unknown pending effect '{}'", frame.pending_effect),
-                ));
-            };
+    }
+    teardown_steps.extend(conflict_steps);
+    Ok(teardown_steps)
+}
 
-            // 1. Outcome::Ok (remote applied + response received)
-            let ok_values = sample_effect_return(ir, eff, &frame.pending_args, cfg);
-            for ret_val in ok_values {
+/// Step ONLY the currently parked frame(s) without launching new concurrent calls
+/// (used in the targeted race probe to resume suspended frames right after concurrent teardown/mutation).
+pub(crate) fn step_active_frames_only(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+) -> Result<Vec<TransitionStep>, Diagnostic> {
+    next_transitions_inner(ir, state, cfg, None, false, true)
+}
+
+fn next_transitions_inner(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+    footprints: Option<&ConcurrencyFootprints>,
+    allow_launch: bool,
+    allow_step_frames: bool,
+) -> Result<Vec<TransitionStep>, Diagnostic> {
+    let mut out = Vec::new();
+    let max_c = cfg.max_concurrent_frames.max(1);
+
+    // 0. TrueTime 3-state `lease` adversarial clock-drift transitions (`Valid -> Uncertain -> Expired`)
+    for sf in &ir.fields {
+        if sf.lease
+            && let Some(Value::Enum { enum_name, variant }) = state.fields.get(&sf.name)
+        {
+            let next_variants: &[&str] = match variant.as_str() {
+                "Valid" => &["Uncertain", "Expired"],
+                "Uncertain" => &["Expired"],
+                _ => &[],
+            };
+            for &nv in next_variants {
+                let mut fields = state.fields.clone();
+                fields.insert(
+                    sf.name.clone(),
+                    Value::Enum {
+                        enum_name: enum_name.clone(),
+                        variant: nv.to_string(),
+                    },
+                );
+                out.push((
+                    format!("@clock {}: {variant} -> {nv}", sf.name),
+                    None,
+                    MachineState {
+                        fields,
+                        active_frames: state.active_frames.clone(),
+                        applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
+    // 1. Launch any enabled flow if concurrent frame budget permits
+    if allow_launch && state.active_frames.len() < max_c {
+        let is_concurrent_spawn = !state.active_frames.is_empty();
+        let prefix = if is_concurrent_spawn {
+            "concurrent call"
+        } else {
+            "call"
+        };
+        for flow in &ir.flows {
+            if is_concurrent_spawn
+                && cfg.concurrent_por
+                && let Some(fp) = footprints
+                && !fp.conflicts_with_active(&state.active_frames, &flow.name)
+            {
+                continue;
+            }
+            let param_tuples = enumerate_params(ir, &flow.params);
+            for args in param_tuples {
+                let mut locals = BTreeMap::new();
+                let mut arg_strs = Vec::new();
+                for (p, v) in flow.params.iter().zip(args.iter()) {
+                    locals.insert(p.name.clone(), v.clone());
+                    arg_strs.push(format!("{v}"));
+                }
+                if let Some(req) = &flow.requires {
+                    let ok = eval_expr(req, ir, &state.fields, &locals, Some(&TypeExpr::Bool))?;
+                    if ok != Value::Bool(true) {
+                        continue;
+                    }
+                }
+                let mut fields = state.fields.clone();
+                let next_frame = exec_actions(
+                    ir,
+                    &flow.name,
+                    &flow.start,
+                    &mut fields,
+                    &mut locals,
+                )?;
+                if exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                    continue;
+                }
+                // Sound self-loop pruning: a concurrent call that neither suspends nor mutates state
+                // cannot create any new interleaving or state transition.
+                if is_concurrent_spawn && next_frame.is_none() && fields == state.fields {
+                    continue;
+                }
+                out.push((
+                    format!("{prefix} {}({})", flow.name, arg_strs.join(", ")),
+                    None,
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&state.active_frames, next_frame),
+                        applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
+    if !allow_step_frames {
+        return Ok(out);
+    }
+
+    // 2. Step each distinct parked frame (canonical-order symmetry deduplication)
+    for (frame_idx, frame) in state.active_frames.iter().enumerate() {
+        if frame_idx > 0 && state.active_frames[frame_idx - 1] == *frame {
+            continue;
+        }
+        let mut other_frames = state.active_frames.clone();
+        other_frames.remove(frame_idx);
+
+        let Some((_, cp)) = ir.find_checkpoint(&frame.checkpoint) else {
+            return Err(Diagnostic::new(
+                None,
+                "E_CHECK_FRAME",
+                format!("unknown active checkpoint '@{}'", frame.checkpoint),
+            ));
+        };
+
+        // 2-I. Checkpoint interrupts (`on <signal> while @<label>`)
+        for intr in &cp.interrupts {
+            let mut fields = state.fields.clone();
+            let mut locals = frame.locals.clone();
+            let next_frame = exec_actions(ir, &frame.flow, &intr.actions, &mut fields, &mut locals)?;
+            if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                out.push((
+                    format!("@{} interrupt {}", cp.label, intr.name),
+                    Some((cp.label.clone(), format!("Interrupt({})", intr.name))),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&other_frames, next_frame),
+                        applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+                    },
+                ));
+            }
+        }
+
+        // 2-Q. Structured concurrency `quorum(k of n)` checkpoint
+        if !frame.quorum_branches.is_empty() {
+            let Some(qspec) = &cp.quorum else {
+                return Err(Diagnostic::new(
+                    None,
+                    "E_CHECK_QUORUM",
+                    format!("checkpoint '@{}' missing quorum specification", cp.label),
+                ));
+            };
+            step_quorum_frame(ir, state, frame, cp, qspec.required, &other_frames, cfg, &mut out)?;
+            continue;
+        }
+
+        let Some(eff) = ir.effects.get(&frame.pending_effect) else {
+            return Err(Diagnostic::new(
+                None,
+                "E_CHECK_EFFECT",
+                format!("unknown pending effect '{}'", frame.pending_effect),
+            ));
+        };
+
+        // 2a. Outcome::Ok (remote applied + response received; respects `idempotent(key)`)
+        let ok_values = sample_effect_return(ir, eff, &frame.pending_args, cfg);
+        for ret_val in &ok_values {
+            let mut fields = state.fields.clone();
+            let mut locals = frame.locals.clone();
+            let mut idemp = state.applied_idempotent_ops.clone();
+            run_effect_apply_tracked(ir, eff, &frame.pending_args, &mut fields, &mut idemp)?;
+            if let Some((bname, _)) = &cp.bind {
+                locals.insert(bname.clone(), ret_val.clone());
+            }
+            let next_frame =
+                exec_actions(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
+            if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                out.push((
+                    format!("@{} {} -> Ok({})", cp.label, eff.name, ret_val),
+                    Some((cp.label.clone(), "Ok".to_string())),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&other_frames, next_frame),
+                        applied_idempotent_ops: idemp,
+                    },
+                ));
+            }
+        }
+
+        // 2a-stale. Adversarial `StaleRead` on `readonly stale_allowed` effects
+        if eff.kind == EffectKind::ReadOnly && eff.stale_allowed {
+            let stale_values =
+                sample_stale_returns(ir, eff, &ok_values, cfg);
+            for stale_val in stale_values {
                 let mut fields = state.fields.clone();
                 let mut locals = frame.locals.clone();
-                run_effect_apply(ir, eff, &frame.pending_args, &mut fields)?;
                 if let Some((bname, _)) = &cp.bind {
-                    locals.insert(bname.clone(), ret_val.clone());
+                    locals.insert(bname.clone(), stale_val.clone());
                 }
                 let next_frame =
                     exec_actions(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
-                        format!("@{} {} -> Ok({})", cp.label, eff.name, ret_val),
-                        Some("Ok".to_string()),
+                        format!("@{} {} -> StaleRead({})", cp.label, eff.name, stale_val),
+                        Some((cp.label.clone(), "StaleRead".to_string())),
                         MachineState {
                             fields,
-                            active_frame: next_frame,
+                            active_frames: canonical_frames(&other_frames, next_frame),
+                            applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                         },
                     ));
                 }
             }
+        }
 
-            // 2. Outcome::Rejected (guaranteed not applied)
-            {
+        // 2b. Outcome::Rejected (guaranteed not applied; forks typed error enum variants if `rejects E`)
+        if let Some(TypeExpr::Named(err_enum)) = &eff.rejects
+            && let Some(variants) = ir.enums.get(err_enum)
+        {
+            for variant in variants {
                 let mut fields = state.fields.clone();
                 let mut locals = frame.locals.clone();
+                if let Some((err_var, _)) = &cp.rejected_bind {
+                    locals.insert(
+                        err_var.clone(),
+                        Value::Enum {
+                            enum_name: err_enum.clone(),
+                            variant: variant.clone(),
+                        },
+                    );
+                }
                 let next_frame = exec_actions(
                     ir,
                     &frame.flow,
@@ -601,77 +1458,106 @@ pub(crate) fn next_transitions(
                 )?;
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
-                        format!("@{} {} -> Rejected", cp.label, eff.name),
-                        Some("Rejected".to_string()),
+                        format!("@{} {} -> Rejected({variant})", cp.label, eff.name),
+                        Some((cp.label.clone(), format!("Rejected({variant})"))),
                         MachineState {
                             fields,
-                            active_frame: next_frame,
+                            active_frames: canonical_frames(&other_frames, next_frame),
+                            applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                         },
                     ));
                 }
             }
+        } else {
+            let mut fields = state.fields.clone();
+            let mut locals = frame.locals.clone();
+            let next_frame = exec_actions(
+                ir,
+                &frame.flow,
+                &cp.on_rejected,
+                &mut fields,
+                &mut locals,
+            )?;
+            if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                out.push((
+                    format!("@{} {} -> Rejected", cp.label, eff.name),
+                    Some((cp.label.clone(), "Rejected".to_string())),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&other_frames, next_frame),
+                        applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+                    },
+                ));
+            }
+        }
 
-            // 3a. Outcome::Ambiguous (dropped before remote applied)
+        // 2c. Outcome::Ambiguous (dropped before remote applied)
+        {
+            let mut fields = state.fields.clone();
+            let mut locals = frame.locals.clone();
+            let next_frame = exec_actions(
+                ir,
+                &frame.flow,
+                &cp.on_ambiguous,
+                &mut fields,
+                &mut locals,
+            )?;
+            if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                out.push((
+                    format!("@{} {} -> Ambiguous(applied=false)", cp.label, eff.name),
+                    Some((cp.label.clone(), "Ambiguous(applied=false)".to_string())),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&other_frames, next_frame),
+                        applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+                    },
+                ));
+            }
+        }
+
+        // 2d. Outcome::Ambiguous (remote APPLIED, response lost!) — mutating effects only
+        if eff.kind == EffectKind::Mutating && !eff.apply.is_empty() {
+            let mut fields = state.fields.clone();
+            let mut locals = frame.locals.clone();
+            let mut idemp = state.applied_idempotent_ops.clone();
+            run_effect_apply_tracked(ir, eff, &frame.pending_args, &mut fields, &mut idemp)?;
+            let next_frame = exec_actions(
+                ir,
+                &frame.flow,
+                &cp.on_ambiguous,
+                &mut fields,
+                &mut locals,
+            )?;
+            if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                out.push((
+                    format!("@{} {} -> Ambiguous(applied=true)", cp.label, eff.name),
+                    Some((cp.label.clone(), "Ambiguous(applied=true)".to_string())),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&other_frames, next_frame),
+                        applied_idempotent_ops: idemp,
+                    },
+                ));
+            }
+        }
+
+        // 2e. Cancel / Crash after remote applied (frame stays parked in durable Outbox)
+        if eff.kind == EffectKind::Mutating && !eff.apply.is_empty() {
+            let mut fields = state.fields.clone();
+            let mut idemp = state.applied_idempotent_ops.clone();
+            run_effect_apply_tracked(ir, eff, &frame.pending_args, &mut fields, &mut idemp)?;
+            if (fields != state.fields || idemp != state.applied_idempotent_ops)
+                && !exceeds_u64_bound(&fields, cfg.max_u64_bound)
             {
-                let mut fields = state.fields.clone();
-                let mut locals = frame.locals.clone();
-                let next_frame = exec_actions(
-                    ir,
-                    &frame.flow,
-                    &cp.on_ambiguous,
-                    &mut fields,
-                    &mut locals,
-                )?;
-                if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
-                    out.push((
-                        format!("@{} {} -> Ambiguous(applied=false)", cp.label, eff.name),
-                        Some("Ambiguous(applied=false)".to_string()),
-                        MachineState {
-                            fields,
-                            active_frame: next_frame,
-                        },
-                    ));
-                }
-            }
-
-            // 3b. Outcome::Ambiguous (remote APPLIED, response lost!) — mutating effects only
-            if eff.kind == EffectKind::Mutating && !eff.apply.is_empty() {
-                let mut fields = state.fields.clone();
-                let mut locals = frame.locals.clone();
-                run_effect_apply(ir, eff, &frame.pending_args, &mut fields)?;
-                let next_frame = exec_actions(
-                    ir,
-                    &frame.flow,
-                    &cp.on_ambiguous,
-                    &mut fields,
-                    &mut locals,
-                )?;
-                if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
-                    out.push((
-                        format!("@{} {} -> Ambiguous(applied=true)", cp.label, eff.name),
-                        Some("Ambiguous(applied=true)".to_string()),
-                        MachineState {
-                            fields,
-                            active_frame: next_frame,
-                        },
-                    ));
-                }
-            }
-
-            // 4. Cancel / Crash after remote applied (frame stays parked in durable Outbox)
-            if eff.kind == EffectKind::Mutating && !eff.apply.is_empty() {
-                let mut fields = state.fields.clone();
-                run_effect_apply(ir, eff, &frame.pending_args, &mut fields)?;
-                if fields != state.fields && !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
-                    out.push((
-                        format!("@{} {} -> Cancel(applied=true)", cp.label, eff.name),
-                        Some("Cancel(applied=true)".to_string()),
-                        MachineState {
-                            fields,
-                            active_frame: Some(frame.clone()),
-                        },
-                    ));
-                }
+                out.push((
+                    format!("@{} {} -> Cancel(applied=true)", cp.label, eff.name),
+                    Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(&other_frames, Some(frame.clone())),
+                        applied_idempotent_ops: idemp,
+                    },
+                ));
             }
         }
     }
@@ -679,10 +1565,169 @@ pub(crate) fn next_transitions(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_quorum_frame(
+    ir: &IrModule,
+    state: &MachineState,
+    frame: &ActiveFrame,
+    cp: &crate::ir::IrCheckpoint,
+    required: usize,
+    other_frames: &[ActiveFrame],
+    cfg: &CheckConfig,
+    out: &mut Vec<TransitionStep>,
+) -> Result<(), Diagnostic> {
+    for (bi, branch) in frame.quorum_branches.iter().enumerate() {
+        if branch.status != QuorumBranchStatus::Pending {
+            continue;
+        }
+        // Symmetry deduplication for identical pending branches within the same quorum
+        if frame.quorum_branches[..bi].iter().any(|prev| prev == branch) {
+            continue;
+        }
+        let Some(eff) = ir.effects.get(&branch.effect) else {
+            return Err(Diagnostic::new(
+                None,
+                "E_CHECK_EFFECT",
+                format!("unknown quorum branch effect '{}'", branch.effect),
+            ));
+        };
+
+        // Candidate branch outcomes: (new_status, run_apply, event_label)
+        let mut outcomes: Vec<(QuorumBranchStatus, bool, &'static str)> = vec![
+            (QuorumBranchStatus::Ok, true, "Ok"),
+            (QuorumBranchStatus::Rejected, false, "Rejected"),
+            (QuorumBranchStatus::Ambiguous, false, "Ambiguous(applied=false)"),
+        ];
+        if eff.kind == EffectKind::Mutating && !eff.apply.is_empty() {
+            outcomes.push((QuorumBranchStatus::Ambiguous, true, "Ambiguous(applied=true)"));
+        }
+
+        for (new_status, do_apply, ev_label) in outcomes {
+            let mut fields = state.fields.clone();
+            let mut idemp = state.applied_idempotent_ops.clone();
+            if do_apply {
+                run_effect_apply_tracked(ir, eff, &branch.args, &mut fields, &mut idemp)?;
+            }
+            let mut next_branches = frame.quorum_branches.clone();
+            next_branches[bi].status = new_status;
+
+            let mut ok_cnt = 0usize;
+            let mut amb_cnt = 0usize;
+            let mut pend_cnt = 0usize;
+            for b in &next_branches {
+                match b.status {
+                    QuorumBranchStatus::Ok => ok_cnt += 1,
+                    QuorumBranchStatus::Ambiguous => amb_cnt += 1,
+                    QuorumBranchStatus::Pending => pend_cnt += 1,
+                    QuorumBranchStatus::Rejected => {}
+                }
+            }
+
+            if ok_cnt >= required {
+                let mut locals = frame.locals.clone();
+                let next_frame =
+                    exec_actions(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
+                if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                    out.push((
+                        format!("@{}[{bi}] {} -> {ev_label} => QuorumMet", cp.label, eff.name),
+                        Some((cp.label.clone(), "QuorumMet".to_string())),
+                        MachineState {
+                            fields,
+                            active_frames: canonical_frames(other_frames, next_frame),
+                            applied_idempotent_ops: idemp,
+                        },
+                    ));
+                }
+            } else if ok_cnt + pend_cnt < required {
+                let mut locals = frame.locals.clone();
+                let (actions, tag) = if amb_cnt > 0 {
+                    (&cp.on_ambiguous, "Ambiguous")
+                } else {
+                    (&cp.on_rejected, "QuorumFailed")
+                };
+                let next_frame =
+                    exec_actions(ir, &frame.flow, actions, &mut fields, &mut locals)?;
+                if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                    out.push((
+                        format!("@{}[{bi}] {} -> {ev_label} => {tag}", cp.label, eff.name),
+                        Some((cp.label.clone(), tag.to_string())),
+                        MachineState {
+                            fields,
+                            active_frames: canonical_frames(other_frames, next_frame),
+                            applied_idempotent_ops: idemp,
+                        },
+                    ));
+                }
+            } else if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                let mut updated = frame.clone();
+                updated.quorum_branches = next_branches;
+                out.push((
+                    format!("@{}[{bi}] {} -> {ev_label}", cp.label, eff.name),
+                    None,
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(other_frames, Some(updated)),
+                        applied_idempotent_ops: idemp,
+                    },
+                ));
+            }
+        }
+
+        // Crash/Cancel after remote applied on a mutating pending branch (durable outbox stays parked)
+        if eff.kind == EffectKind::Mutating && !eff.apply.is_empty() {
+            let mut fields = state.fields.clone();
+            let mut idemp = state.applied_idempotent_ops.clone();
+            run_effect_apply_tracked(ir, eff, &branch.args, &mut fields, &mut idemp)?;
+            if (fields != state.fields || idemp != state.applied_idempotent_ops)
+                && !exceeds_u64_bound(&fields, cfg.max_u64_bound)
+            {
+                out.push((
+                    format!("@{}[{bi}] {} -> Cancel(applied=true)", cp.label, eff.name),
+                    Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
+                    MachineState {
+                        fields,
+                        active_frames: canonical_frames(other_frames, Some(frame.clone())),
+                        applied_idempotent_ops: idemp,
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn exceeds_u64_bound(fields: &BTreeMap<String, Value>, max_u64: u64) -> bool {
-    fields
-        .values()
-        .any(|v| matches!(v, Value::U64(n) if *n > max_u64))
+    fields.values().any(|v| value_exceeds_u64(v, max_u64))
+}
+
+fn value_exceeds_u64(v: &Value, max_u64: u64) -> bool {
+    match v {
+        Value::U64(n) => *n > max_u64,
+        Value::Some(inner) | Value::Secret(inner) => value_exceeds_u64(inner, max_u64),
+        Value::Struct { fields, .. } => fields.values().any(|f| value_exceeds_u64(f, max_u64)),
+        Value::Map(m) => m
+            .iter()
+            .any(|(k, val)| value_exceeds_u64(k, max_u64) || value_exceeds_u64(val, max_u64)),
+        _ => false,
+    }
+}
+
+fn run_effect_apply_tracked(
+    ir: &IrModule,
+    eff: &crate::ast::EffectDecl,
+    args: &[Value],
+    fields: &mut BTreeMap<String, Value>,
+    applied_idempotent_ops: &mut BTreeSet<(String, Value)>,
+) -> Result<(), Diagnostic> {
+    if let Some(ref key_name) = eff.idempotent_key
+        && let Some(idx) = eff.params.iter().position(|p| &p.name == key_name)
+        && let Some(key_val) = args.get(idx)
+        && !applied_idempotent_ops.insert((eff.name.clone(), key_val.clone()))
+    {
+        // Idempotent effect with this key was already applied remotely — skip duplicate side effect!
+        return Ok(());
+    }
+    run_effect_apply(ir, eff, args, fields)
 }
 
 fn run_effect_apply(
@@ -731,17 +1776,44 @@ fn exec_raw_stmts(
                     set.insert(v);
                 }
             }
+            Stmt::MapInsert {
+                field, key, value, ..
+            } => {
+                let (k_ty, v_ty) = ir
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .and_then(|f| {
+                        if let TypeExpr::Map(k, v) = &f.ty {
+                            Some((Some(k.as_ref()), Some(v.as_ref())))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, None));
+                let kv = eval_expr(key, ir, fields, locals, k_ty)?;
+                let vv = eval_expr(value, ir, fields, locals, v_ty)?;
+                if let Some(Value::Map(map)) = fields.get_mut(field) {
+                    map.insert(kv, vv);
+                }
+            }
             Stmt::SetRemove { field, expr, .. } => {
                 let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
-                    if let TypeExpr::Set(inner) = &f.ty {
-                        Some(inner.as_ref())
-                    } else {
-                        None
+                    match &f.ty {
+                        TypeExpr::Set(inner) => Some(inner.as_ref()),
+                        TypeExpr::Map(k, _) => Some(k.as_ref()),
+                        _ => None,
                     }
                 });
                 let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
-                if let Some(Value::Set(set)) = fields.get_mut(field) {
-                    set.remove(&v);
+                match fields.get_mut(field) {
+                    Some(Value::Set(set)) => {
+                        set.remove(&v);
+                    }
+                    Some(Value::Map(map)) => {
+                        map.remove(&v);
+                    }
+                    _ => {}
                 }
             }
             Stmt::If {
@@ -757,10 +1829,16 @@ fn exec_raw_stmts(
                     exec_raw_stmts(ir, else_body, fields, locals)?;
                 }
             }
-            Stmt::Perform { .. } | Stmt::Return { .. } => {}
+            Stmt::Perform { .. } | Stmt::Quorum { .. } | Stmt::Return { .. } => {}
         }
     }
     Ok(())
+}
+
+enum ExecControl {
+    Continue,
+    Returned,
+    Parked(ActiveFrame),
 }
 
 fn exec_actions(
@@ -770,6 +1848,19 @@ fn exec_actions(
     fields: &mut BTreeMap<String, Value>,
     locals: &mut BTreeMap<String, Value>,
 ) -> Result<Option<ActiveFrame>, Diagnostic> {
+    match exec_actions_inner(ir, flow_name, actions, fields, locals)? {
+        ExecControl::Parked(frame) => Ok(Some(frame)),
+        ExecControl::Continue | ExecControl::Returned => Ok(None),
+    }
+}
+
+fn exec_actions_inner(
+    ir: &IrModule,
+    flow_name: &str,
+    actions: &[IrAction],
+    fields: &mut BTreeMap<String, Value>,
+    locals: &mut BTreeMap<String, Value>,
+) -> Result<ExecControl, Diagnostic> {
     for action in actions {
         match action {
             IrAction::Let { name, expr } => {
@@ -794,17 +1885,42 @@ fn exec_actions(
                     set.insert(v);
                 }
             }
+            IrAction::MapInsert { field, key, value } => {
+                let (k_ty, v_ty) = ir
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .and_then(|f| {
+                        if let TypeExpr::Map(k, v) = &f.ty {
+                            Some((Some(k.as_ref()), Some(v.as_ref())))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, None));
+                let kv = eval_expr(key, ir, fields, locals, k_ty)?;
+                let vv = eval_expr(value, ir, fields, locals, v_ty)?;
+                if let Some(Value::Map(map)) = fields.get_mut(field) {
+                    map.insert(kv, vv);
+                }
+            }
             IrAction::SetRemove { field, expr } => {
                 let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
-                    if let TypeExpr::Set(inner) = &f.ty {
-                        Some(inner.as_ref())
-                    } else {
-                        None
+                    match &f.ty {
+                        TypeExpr::Set(inner) => Some(inner.as_ref()),
+                        TypeExpr::Map(k, _) => Some(k.as_ref()),
+                        _ => None,
                     }
                 });
                 let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
-                if let Some(Value::Set(set)) = fields.get_mut(field) {
-                    set.remove(&v);
+                match fields.get_mut(field) {
+                    Some(Value::Set(set)) => {
+                        set.remove(&v);
+                    }
+                    Some(Value::Map(map)) => {
+                        map.remove(&v);
+                    }
+                    _ => {}
                 }
             }
             IrAction::If {
@@ -818,8 +1934,10 @@ fn exec_actions(
                 } else {
                     else_actions
                 };
-                if let Some(frame) = exec_actions(ir, flow_name, branch, fields, locals)? {
-                    return Ok(Some(frame));
+                match exec_actions_inner(ir, flow_name, branch, fields, locals)? {
+                    ExecControl::Continue => {}
+                    ExecControl::Returned => return Ok(ExecControl::Returned),
+                    ExecControl::Parked(frame) => return Ok(ExecControl::Parked(frame)),
                 }
             }
             IrAction::ParkAt {
@@ -840,20 +1958,64 @@ fn exec_actions(
                         captured.insert(name.clone(), v.clone());
                     }
                 }
-                return Ok(Some(ActiveFrame {
+                return Ok(ExecControl::Parked(ActiveFrame {
                     flow: flow_name.to_string(),
                     checkpoint: checkpoint.clone(),
                     locals: captured,
                     pending_effect: effect.clone(),
                     pending_args: eval_args,
+                    quorum_branches: Vec::new(),
+                }));
+            }
+            IrAction::ParkQuorum {
+                checkpoint,
+                captured_locals,
+                branches,
+                ..
+            } => {
+                let mut q_branches = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let eff = ir.effects.get(&b.effect);
+                    let mut eval_args = Vec::with_capacity(b.args.len());
+                    for (i, arg) in b.args.iter().enumerate() {
+                        let expected = eff.and_then(|e| e.params.get(i)).map(|p| &p.ty);
+                        eval_args.push(eval_expr(arg, ir, fields, locals, expected)?);
+                    }
+                    q_branches.push(QuorumBranchFrame {
+                        effect: b.effect.clone(),
+                        args: eval_args,
+                        status: QuorumBranchStatus::Pending,
+                    });
+                }
+                let mut captured = BTreeMap::new();
+                for name in captured_locals {
+                    if let Some(v) = locals.get(name) {
+                        captured.insert(name.clone(), v.clone());
+                    }
+                }
+                let first_eff = q_branches
+                    .first()
+                    .map(|b| b.effect.clone())
+                    .unwrap_or_default();
+                let first_args = q_branches
+                    .first()
+                    .map(|b| b.args.clone())
+                    .unwrap_or_default();
+                return Ok(ExecControl::Parked(ActiveFrame {
+                    flow: flow_name.to_string(),
+                    checkpoint: checkpoint.clone(),
+                    locals: captured,
+                    pending_effect: first_eff,
+                    pending_args: first_args,
+                    quorum_branches: q_branches,
                 }));
             }
             IrAction::ReturnOk(_) | IrAction::ReturnErr(_) => {
-                return Ok(None);
+                return Ok(ExecControl::Returned);
             }
         }
     }
-    Ok(None)
+    Ok(ExecControl::Continue)
 }
 
 fn sample_effect_return(
@@ -864,11 +2026,17 @@ fn sample_effect_return(
 ) -> Vec<Value> {
     match &eff.ret {
         TypeExpr::Unit => vec![Value::Unit],
-        TypeExpr::Bool => vec![Value::Bool(true), Value::Bool(false)],
+        TypeExpr::Bool => {
+            if let Some(Value::Bool(b)) = args.first() {
+                vec![Value::Bool(*b)]
+            } else {
+                vec![Value::Bool(true), Value::Bool(false)]
+            }
+        }
         TypeExpr::String => vec![Value::Str("ok".to_string())],
         TypeExpr::U64 => {
-            // If the effect's first argument is u64 (e.g., bump_fence(fence + 1) -> u64),
-            // return that exact value so model checking stays precise and bounded.
+            // If the effect's first argument is u64 (e.g., bump_fence(fence + 1) -> u64
+            // or read_epoch(current_epoch) -> u64), return that exact value for fresh Ok.
             if let Some(Value::U64(n)) = args.first() {
                 vec![Value::U64((*n).min(cfg.max_u64_bound))]
             } else {
@@ -876,6 +2044,11 @@ fn sample_effect_return(
             }
         }
         TypeExpr::Named(ename) => {
+            if let Some(v @ Value::Enum { enum_name, .. }) = args.first()
+                && enum_name == ename
+            {
+                return vec![v.clone()];
+            }
             if let Some(variants) = ir.enums.get(ename) {
                 variants
                     .iter()
@@ -888,9 +2061,108 @@ fn sample_effect_return(
                 vec![Value::Unit]
             }
         }
-        TypeExpr::Option(_) => vec![Value::None],
+        TypeExpr::Option(_) => {
+            if let Some(v @ (Value::None | Value::Some(_))) = args.first() {
+                vec![v.clone()]
+            } else {
+                vec![Value::None]
+            }
+        }
+        TypeExpr::Secret(inner) => vec![Value::Secret(Box::new(default_value_for_type(ir, inner)))],
         TypeExpr::Set(_) => vec![Value::Set(BTreeSet::new())],
+        TypeExpr::Map(_, _) => vec![Value::Map(BTreeMap::new())],
     }
+}
+
+fn default_value_for_type(ir: &IrModule, ty: &TypeExpr) -> Value {
+    match ty {
+        TypeExpr::Bool => Value::Bool(false),
+        TypeExpr::U64 => Value::U64(1),
+        TypeExpr::String => Value::Str("s1".to_string()),
+        TypeExpr::Unit => Value::Unit,
+        TypeExpr::Option(_) => Value::None,
+        TypeExpr::Secret(inner) => Value::Secret(Box::new(default_value_for_type(ir, inner))),
+        TypeExpr::Set(_) => Value::Set(BTreeSet::new()),
+        TypeExpr::Map(_, _) => Value::Map(BTreeMap::new()),
+        TypeExpr::Named(name) => {
+            if let Some(vs) = ir.enums.get(name)
+                && let Some(v0) = vs.first()
+            {
+                Value::Enum {
+                    enum_name: name.clone(),
+                    variant: v0.clone(),
+                }
+            } else if let Some(sfields) = ir.structs.get(name) {
+                let mut fields = BTreeMap::new();
+                for f in sfields {
+                    fields.insert(f.name.clone(), default_value_for_type(ir, &f.ty));
+                }
+                Value::Struct {
+                    struct_name: name.clone(),
+                    fields,
+                }
+            } else {
+                Value::Unit
+            }
+        }
+    }
+}
+
+/// Adversarial stale values returned by a `readonly stale_allowed` effect
+/// (modeling Informer caches, read replicas, or lagging local views).
+fn sample_stale_returns(
+    ir: &IrModule,
+    eff: &crate::ast::EffectDecl,
+    fresh_values: &[Value],
+    cfg: &CheckConfig,
+) -> Vec<Value> {
+    let domain: Vec<Value> = match &eff.ret {
+        TypeExpr::Bool => vec![Value::Bool(false), Value::Bool(true)],
+        TypeExpr::U64 => (0..=cfg.max_u64_bound).map(Value::U64).collect(),
+        TypeExpr::Named(ename) => ir
+            .enums
+            .get(ename)
+            .map(|vs| {
+                vs.iter()
+                    .map(|v| Value::Enum {
+                        enum_name: ename.clone(),
+                        variant: v.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        TypeExpr::Option(inner) => {
+            let mut vals = vec![Value::None];
+            match inner.as_ref() {
+                TypeExpr::Bool => {
+                    vals.push(Value::Some(Box::new(Value::Bool(false))));
+                    vals.push(Value::Some(Box::new(Value::Bool(true))));
+                }
+                TypeExpr::U64 => {
+                    for n in 0..=cfg.max_u64_bound {
+                        vals.push(Value::Some(Box::new(Value::U64(n))));
+                    }
+                }
+                TypeExpr::Named(ename) => {
+                    if let Some(vs) = ir.enums.get(ename) {
+                        for v in vs {
+                            vals.push(Value::Some(Box::new(Value::Enum {
+                                enum_name: ename.clone(),
+                                variant: v.clone(),
+                            })));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            vals
+        }
+        _ => Vec::new(),
+    };
+    domain
+        .into_iter()
+        .filter(|v| !fresh_values.contains(v))
+        .collect()
 }
 
 fn enumerate_params(ir: &IrModule, params: &[crate::ast::Param]) -> Vec<Vec<Value>> {
@@ -901,20 +2173,24 @@ fn enumerate_params(ir: &IrModule, params: &[crate::ast::Param]) -> Vec<Vec<Valu
             TypeExpr::U64 => vec![Value::U64(1), Value::U64(2)],
             TypeExpr::String => vec![Value::Str("s1".to_string())],
             TypeExpr::Unit => vec![Value::Unit],
-            TypeExpr::Named(ename) => ir
-                .enums
-                .get(ename)
-                .map(|vs| {
+            TypeExpr::Named(ename) => {
+                if let Some(vs) = ir.enums.get(ename) {
                     vs.iter()
                         .map(|v| Value::Enum {
                             enum_name: ename.clone(),
                             variant: v.clone(),
                         })
                         .collect()
-                })
-                .unwrap_or_default(),
+                } else {
+                    vec![default_value_for_type(ir, &p.ty)]
+                }
+            }
             TypeExpr::Option(_) => vec![Value::None],
+            TypeExpr::Secret(inner) => {
+                vec![Value::Secret(Box::new(default_value_for_type(ir, inner)))]
+            }
             TypeExpr::Set(_) => vec![Value::Set(BTreeSet::new())],
+            TypeExpr::Map(_, _) => vec![Value::Map(BTreeMap::new())],
         };
         let mut next_acc = Vec::new();
         for prefix in &acc {
@@ -951,7 +2227,19 @@ pub fn eval_expr(
                 inner, ir, fields, locals, exp_inner,
             )?)))
         }
+        Expr::Secret(inner) => {
+            let exp_inner = match expected {
+                Some(TypeExpr::Secret(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            Ok(Value::Secret(Box::new(eval_expr(
+                inner, ir, fields, locals, exp_inner,
+            )?)))
+        }
         Expr::SetLit(elems) => {
+            if elems.is_empty() && matches!(expected, Some(TypeExpr::Map(_, _))) {
+                return Ok(Value::Map(BTreeMap::new()));
+            }
             let exp_elem = match expected {
                 Some(TypeExpr::Set(t)) => Some(t.as_ref()),
                 _ => None,
@@ -961,6 +2249,144 @@ pub fn eval_expr(
                 set.insert(eval_expr(e, ir, fields, locals, exp_elem)?);
             }
             Ok(Value::Set(set))
+        }
+        Expr::MapLit(entries) => {
+            let (exp_k, exp_v) = match expected {
+                Some(TypeExpr::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                _ => (None, None),
+            };
+            let mut map = BTreeMap::new();
+            for (k, v) in entries {
+                let kv = eval_expr(k, ir, fields, locals, exp_k)?;
+                let vv = eval_expr(v, ir, fields, locals, exp_v)?;
+                map.insert(kv, vv);
+            }
+            Ok(Value::Map(map))
+        }
+        Expr::StructLit {
+            struct_name,
+            fields: lit_fields,
+        } => {
+            let decl = ir.structs.get(struct_name);
+            let mut out_fields = BTreeMap::new();
+            for (fname, fexpr) in lit_fields {
+                let fty = decl
+                    .and_then(|ds| ds.iter().find(|p| p.name == *fname))
+                    .map(|p| &p.ty);
+                let val = eval_expr(fexpr, ir, fields, locals, fty)?;
+                out_fields.insert(fname.clone(), val);
+            }
+            Ok(Value::Struct {
+                struct_name: struct_name.clone(),
+                fields: out_fields,
+            })
+        }
+        Expr::FieldAccess { receiver, field } => {
+            let recv = eval_expr(receiver, ir, fields, locals, None)?;
+            match recv {
+                Value::Struct {
+                    struct_name,
+                    fields: sfields,
+                } => sfields.get(field).cloned().ok_or_else(|| {
+                    Diagnostic::new(
+                        None,
+                        "E_EVAL_FIELD",
+                        format!("struct '{struct_name}' has no field '{field}'"),
+                    )
+                }),
+                other => Err(Diagnostic::new(
+                    None,
+                    "E_EVAL_FIELD",
+                    format!("cannot access field '.{field}' on {other}"),
+                )),
+            }
+        }
+        Expr::FnCall { name, args } => {
+            let Some(fdecl) = ir.functions.get(name) else {
+                return Err(Diagnostic::new(
+                    None,
+                    "E_EVAL_FN",
+                    format!("unknown pure function '{name}'"),
+                ));
+            };
+            let mut fn_locals = BTreeMap::new();
+            for (p, a) in fdecl.params.iter().zip(args.iter()) {
+                let val = eval_expr(a, ir, fields, locals, Some(&p.ty))?;
+                fn_locals.insert(p.name.clone(), val);
+            }
+            let empty_fields = BTreeMap::new();
+            eval_expr(&fdecl.body, ir, &empty_fields, &fn_locals, Some(&fdecl.ret))
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let c = eval_expr(cond, ir, fields, locals, Some(&TypeExpr::Bool))?;
+            if c == Value::Bool(true) {
+                eval_expr(then_expr, ir, fields, locals, expected)
+            } else {
+                eval_expr(else_expr, ir, fields, locals, expected)
+            }
+        }
+        Expr::Quantifier {
+            kind,
+            var,
+            domain,
+            body,
+        } => {
+            let elements: Vec<Value> = match domain {
+                QuantifierDomain::EnumType(ename) => ir
+                    .enums
+                    .get(ename)
+                    .map(|vs| {
+                        vs.iter()
+                            .map(|v| Value::Enum {
+                                enum_name: ename.clone(),
+                                variant: v.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                QuantifierDomain::Expr(dom_expr) => {
+                    match eval_expr(dom_expr, ir, fields, locals, None)? {
+                        Value::Set(s) => s.into_iter().collect(),
+                        Value::Map(m) => m.into_keys().collect(),
+                        other => {
+                            return Err(Diagnostic::new(
+                                None,
+                                "E_EVAL_QUANT",
+                                format!("cannot quantify over {other}"),
+                            ));
+                        }
+                    }
+                }
+            };
+            let mut q_locals = locals.clone();
+            match kind {
+                QuantifierKind::ForAll => {
+                    for elem in elements {
+                        q_locals.insert(var.clone(), elem);
+                        if eval_expr(body, ir, fields, &q_locals, Some(&TypeExpr::Bool))?
+                            != Value::Bool(true)
+                        {
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                    Ok(Value::Bool(true))
+                }
+                QuantifierKind::Exists => {
+                    for elem in elements {
+                        q_locals.insert(var.clone(), elem);
+                        if eval_expr(body, ir, fields, &q_locals, Some(&TypeExpr::Bool))?
+                            == Value::Bool(true)
+                        {
+                            return Ok(Value::Bool(true));
+                        }
+                    }
+                    Ok(Value::Bool(false))
+                }
+            }
         }
         Expr::Ident(name) => {
             if let Some(v) = locals.get(name) {
@@ -1078,10 +2504,24 @@ pub fn eval_expr(
             let recv = eval_expr(receiver, ir, fields, locals, None)?;
             match (recv, method.as_str()) {
                 (Value::Set(set), "len") => Ok(Value::U64(set.len() as u64)),
+                (Value::Map(map), "len") => Ok(Value::U64(map.len() as u64)),
                 (Value::Set(set), "contains") => {
                     let elem_ty = set.iter().next().and_then(value_type);
                     let target = eval_expr(&args[0], ir, fields, locals, elem_ty.as_ref())?;
                     Ok(Value::Bool(set.contains(&target)))
+                }
+                (Value::Map(map), "contains_key") => {
+                    let key_ty = map.keys().next().and_then(value_type);
+                    let target = eval_expr(&args[0], ir, fields, locals, key_ty.as_ref())?;
+                    Ok(Value::Bool(map.contains_key(&target)))
+                }
+                (Value::Map(map), "get") => {
+                    let key_ty = map.keys().next().and_then(value_type);
+                    let target = eval_expr(&args[0], ir, fields, locals, key_ty.as_ref())?;
+                    Ok(match map.get(&target) {
+                        Some(v) => Value::Some(Box::new(v.clone())),
+                        None => Value::None,
+                    })
                 }
                 (other, m) => Err(Diagnostic::new(
                     None,
@@ -1100,6 +2540,8 @@ fn value_type(v: &Value) -> Option<TypeExpr> {
         Value::Str(_) => Some(TypeExpr::String),
         Value::Unit => Some(TypeExpr::Unit),
         Value::Enum { enum_name, .. } => Some(TypeExpr::Named(enum_name.clone())),
+        Value::Struct { struct_name, .. } => Some(TypeExpr::Named(struct_name.clone())),
+        Value::Secret(inner) => value_type(inner).map(|t| TypeExpr::Secret(Box::new(t))),
         _ => None,
     }
 }

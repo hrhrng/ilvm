@@ -12,6 +12,7 @@ pub mod graph_lint;
 pub mod ir;
 pub mod ledger;
 pub mod lexer;
+pub mod liveness;
 pub mod lower;
 pub mod mutate;
 pub mod parser;
@@ -34,7 +35,9 @@ use crate::trace_check::{
 };
 use crate::trace_mine::{TraceMineReport, mine_jsonl_traces};
 use crate::traces::{TraceSuite, format_trace_suite_json, generate_trace_suite};
-use crate::upgrade::{UpgradeReport, verify_upgrade};
+use crate::upgrade::{
+    BidirectionalUpgradeReport, UpgradeReport, verify_bidirectional_upgrade, verify_upgrade,
+};
 use crate::validate::validate_module;
 
 /// Parse, statically validate (Fail-Closed + CALM monotonicity + Effect whitelist),
@@ -82,11 +85,64 @@ pub fn diff_sources(
     verify_upgrade(&v1, &v2, cfg).map_err(|d| vec![d])
 }
 
+/// Compile two versions and verify bidirectional canary upgrade AND rollback safety (`v1 ↔ v2`).
+pub fn diff_bidirectional_sources(
+    v1_src: &str,
+    v2_src: &str,
+    cfg: &CheckConfig,
+) -> Result<BidirectionalUpgradeReport, Vec<Diagnostic>> {
+    let v1 = compile_source(v1_src)?;
+    let v2 = compile_source(v2_src)?;
+    verify_bidirectional_upgrade(&v1, &v2, cfg).map_err(|d| vec![d])
+}
+
 /// Compile a `.ilvm` source and emit code for a target backend.
 pub fn emit_from_source(src: &str, target: Target) -> Result<(IrModule, String), Vec<Diagnostic>> {
     let ir = compile_source(src)?;
     let code = emit_target(&ir, target);
     Ok((ir, code))
+}
+
+/// Compile a `.ilvm` source and emit Rust with explicit options (`no_std`, bitmasks, `step_into`, `observe`, `Port`).
+pub fn emit_rust_from_source(
+    src: &str,
+    opts: crate::emit::rust::RustEmitOptions,
+) -> Result<(IrModule, String), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let code = crate::emit::rust::emit_rust_with_options(&ir, opts);
+    Ok((ir, code))
+}
+
+pub type EmittedFiles = Vec<(String, String)>;
+
+/// Compile a `.ilvm` source and emit the canonical 5-file FVDD Rust pure-core layout
+/// (`mod.rs`, `state.rs`, `input.rs`, `invariants.rs`, `transition.rs`, `effect.rs`).
+pub fn emit_rust_fvdd_from_source(
+    src: &str,
+    opts: crate::emit::rust::RustEmitOptions,
+) -> Result<(IrModule, EmittedFiles), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let files = crate::emit::rust::emit_rust_fvdd_layout(&ir, opts);
+    Ok((ir, files))
+}
+
+/// Compile a `.ilvm` source and generate runnable Differential TCK + Outbox Crash-Point Simulator
+/// + Counterexample regression harness files for Rust or TypeScript (`ilvm test-harness`).
+pub fn test_harness_from_source(
+    src: &str,
+    lang: crate::emit::test_harness::HarnessLang,
+    cfg: &CheckConfig,
+) -> Result<(IrModule, EmittedFiles, Option<crate::checker::Counterexample>), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let report = check_module(&ir, cfg).map_err(|d| vec![d])?;
+    let suite = generate_trace_suite(&ir, cfg).map_err(|d| vec![d])?;
+    let files = crate::emit::test_harness::emit_test_harness_files(
+        &ir,
+        &suite,
+        report.violation.as_ref(),
+        lang,
+    );
+    Ok((ir, files, report.violation))
 }
 
 /// Compile a `.ilvm` source and generate language-agnostic JSON differential replay trace vectors.
@@ -148,47 +204,46 @@ pub fn mutate_source(
 
 /// Compact (< 400-token) `.ilvm` syntax & 6-primitive reference card for AI coding agents (`ilvm grammar`).
 pub fn compact_grammar_card() -> &'static str {
-    r#"# ILVM Compact Grammar Card (v0.2 — 6 Irreducible Core Primitives)
+    r#"# ILVM Compact Grammar Card (v0.3 — 6 Irreducible Core Primitives)
 
 module <name> version <u64>
-
-type <EnumName> = enum { VariantA, VariantB }
+type <Enum> = enum { VariantA, VariantB }
 
 state <StateName> {
   <field>: <Type> = <init_expr>,
   monotonic <fence>: u64 = 1,          // CALM: statically & BFS non-decreasing
-  <set_field>: set<EnumName> = {VariantA},
+  <set_field>: set<Enum> = {VariantA},
 }
 
 effects {
-  readonly  <read_op>(arg: Type) -> RetType;
-  mutating  <write_op>(arg: Type) -> RetType
-    apply { <state_field>.insert(arg); }; // remote side-effect model for BFS
+  readonly <read_op>(arg: Type) -> RetType;
+  readonly stale_allowed <cache_read>(auth: Type) -> Type; // injects StaleRead
+  mutating <write_op>(arg: Type) -> RetType apply { <state>.insert(arg); };
 }
 
-invariant <INV_ID> "<plain-language business rule>" {
-  <bool_expr>   // supports: == != < <= > >= && || ! => .len() .contains(x)
-}
+invariant <INV_ID> "<rule>" { <bool_expr> }                // == != < <= > >= && || ! => .len() .contains(x)
+eventually <LIVE_ID> "<progress>" { <trigger> ~> <goal> }  // or `<goal>` (Tarjan SCC Liveness)
 
-flow <flow_name>(param: Type) requires <bool_expr> {
-  let local_var = <expr>;
-  <state_field> = <expr>;
-  @<checkpoint_label>
-  let res = perform <effect_name>(args...) on {
-    Rejected  => { <stmts>; return Err("reason"); }
-    Ambiguous => { <stmts>; return Err("reconcile"); } // REQUIRED on mutating!
+flow <name>(param: Type) requires <bool_expr> {
+  let v = <expr>;
+  <field> = <expr>;
+  @<cp> let r = perform <eff>(args...) on {
+    Rejected  => { return Err("rej"); }
+    Ambiguous => { return Err("amb"); } // REQUIRED on mutating
+  };
+  @<qcp> quorum(2 of 3) {               // 1/N=race, N/N=parallel, k/N=quorum
+    perform <write_op>(A); perform <write_op>(B); perform <write_op>(C);
+  } on {
+    QuorumMet    => { return Ok(); }
+    QuorumFailed => { return Err("qfail"); }
+    Ambiguous    => { return Err("qamb"); } // REQUIRED if any mutating
   };
 }
 
-// Rolling-upgrade lens in v2:
-migrate v1 -> v2 {
-  checkpoint @old_label => @new_label;
-}
+migrate v1 -> v2 { @old => @new }
+migrate v2 -> v1 { @new => @old }       // canary rollback lens
 
-// Rules:
-// 1. Every `mutating` perform MUST handle `Ambiguous` (or `_`) — Fail-Closed.
-// 2. `monotonic` fields can never decrease.
-// 3. BFS forks Ok, Rejected, Ambiguous(applied=false|true), Cancel(applied=true) at every @label.
-// 4. Higher-level patterns: parallel=quorum(N/N), race=quorum(1/N), query=readonly fn, heartbeat=monotonic progress.
+// Rules: Fail-Closed Ambiguous on mutating; monotonic never decreases;
+// BFS forks Ok, StaleRead, Rejected, Ambiguous(applied=false|true), Cancel(applied=true).
 "#
 }

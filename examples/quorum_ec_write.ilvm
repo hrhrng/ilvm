@@ -1,0 +1,72 @@
+// MinIO Erasure-Coding style quorum(2 of 3) write with explicit Ambiguous / partial-write heal.
+// Demonstrates structured concurrency `quorum(k of n)` where 1-of-N = race, N-of-N = parallel,
+// and k-of-N = majority quorum. Verified with BFS, Tarjan SCC Liveness, and zero-alloc Rust bitmask codegen.
+
+module quorum_ec_write version 1
+
+type Disk = enum { DiskA, DiskB, DiskC }
+type WritePhase = enum { Idle, Writing, Committed, NeedsHeal }
+
+state EcObject {
+  phase: WritePhase = Idle,
+  written_disks: set<Disk> = {},
+  has_committed: bool = false,
+  monotonic write_epoch: u64 = 0,
+}
+
+effects {
+  mutating write_shard(d: Disk) -> ()
+    apply { written_disks.insert(d); };
+  mutating heal_shards() -> ()
+    apply { written_disks = {}; };
+}
+
+invariant INV_QUORUM_COMMIT "Committed objects must be durably persisted on at least 2 of 3 disks" {
+  phase == Committed => written_disks.len() >= 2
+}
+
+invariant INV_CLEAN_IDLE "Idle objects must not leak partial orphan shards" {
+  phase == Idle => written_disks.len() == 0
+}
+
+invariant INV_WRITE_ONCE_COMMITTED "once an object commits, it must never be overwritten or reopened" {
+  has_committed == true => phase == Committed
+}
+
+eventually LIVE_HEAL_COMPLETES "any object in NeedsHeal eventually returns to clean Idle" {
+  phase == NeedsHeal ~> phase == Idle
+}
+
+flow put_object() requires phase == Idle {
+  phase = Writing;
+  write_epoch = write_epoch + 1;
+
+  @ec_put
+  quorum(2 of 3) {
+    perform write_shard(DiskA);
+    perform write_shard(DiskB);
+    perform write_shard(DiskC);
+  } on {
+    QuorumMet => {
+      phase = Committed;
+      has_committed = true;
+      return Ok();
+    }
+    QuorumFailed | Ambiguous => {
+      // Even on QuorumFailed, 1 disk may already have persisted a partial shard!
+      // Route to NeedsHeal instead of blindly returning to Idle.
+      phase = NeedsHeal;
+      return Err("needs_heal");
+    }
+  };
+}
+
+flow heal() requires phase == NeedsHeal {
+  @ec_heal
+  perform heal_shards() on {
+    Rejected | Ambiguous => {
+      return Err("retry_heal");
+    }
+  };
+  phase = Idle;
+}

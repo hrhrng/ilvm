@@ -208,7 +208,7 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
 
         match kind {
             "start" => {
-                if let Some(frame) = &state.active_frame {
+                if let Some(frame) = state.primary_frame() {
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
@@ -293,13 +293,13 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                 }
                 let next_frame =
                     exec_trace_actions(ir, &flow.name, &flow.start, &mut state.fields, &mut locals)?;
-                state.active_frame = next_frame;
-                if let Some(frame) = &state.active_frame {
+                state.active_frames = next_frame.into_iter().collect();
+                if let Some(frame) = state.primary_frame() {
                     checkpoints_observed.push(frame.checkpoint.clone());
                 }
             }
             "effect_ok" | "effect_rejected" | "effect_ambiguous" | "effect_cancel" => {
-                let Some(frame) = state.active_frame.take() else {
+                let Some(frame) = (!state.active_frames.is_empty()).then(|| state.active_frames.remove(0)) else {
                     return Ok(fail_report(
                         lines_checked,
                         checkpoints_observed,
@@ -377,23 +377,27 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                             };
                             locals.insert(bname.clone(), val);
                         }
-                        state.active_frame = exec_trace_actions(
+                        state.active_frames = exec_trace_actions(
                             ir,
                             &frame.flow,
                             &cp.on_ok,
                             &mut state.fields,
                             &mut locals,
-                        )?;
+                        )?
+                        .into_iter()
+                        .collect();
                     }
                     "effect_rejected" => {
                         outcomes_observed.insert((cp_label, "Rejected".to_string()));
-                        state.active_frame = exec_trace_actions(
+                        state.active_frames = exec_trace_actions(
                             ir,
                             &frame.flow,
                             &cp.on_rejected,
                             &mut state.fields,
                             &mut locals,
-                        )?;
+                        )?
+                        .into_iter()
+                        .collect();
                     }
                     "effect_ambiguous" => {
                         let applied = matches!(obj.get("applied"), Some(JsonVal::Bool(true)));
@@ -408,13 +412,15 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                         if applied {
                             apply_effect_model(ir, eff, &frame.pending_args, &mut state.fields)?;
                         }
-                        state.active_frame = exec_trace_actions(
+                        state.active_frames = exec_trace_actions(
                             ir,
                             &frame.flow,
                             &cp.on_ambiguous,
                             &mut state.fields,
                             &mut locals,
-                        )?;
+                        )?
+                        .into_iter()
+                        .collect();
                     }
                     "effect_cancel" => {
                         let applied = matches!(obj.get("applied"), Some(JsonVal::Bool(true)));
@@ -430,12 +436,12 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                             apply_effect_model(ir, eff, &frame.pending_args, &mut state.fields)?;
                         }
                         // Frame stays parked in the durable outbox after async cancellation / crash
-                        state.active_frame = Some(frame);
+                        state.active_frames = vec![frame];
                     }
                     _ => unreachable!(),
                 }
                 if kind != "effect_cancel"
-                    && let Some(next_f) = &state.active_frame
+                    && let Some(next_f) = state.primary_frame()
                 {
                     checkpoints_observed.push(next_f.checkpoint.clone());
                 }
@@ -606,17 +612,44 @@ fn exec_raw_apply(
                     set.insert(v);
                 }
             }
+            crate::ast::Stmt::MapInsert {
+                field, key, value, ..
+            } => {
+                let (k_ty, v_ty) = ir
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .and_then(|f| {
+                        if let TypeExpr::Map(k, v) = &f.ty {
+                            Some((Some(k.as_ref()), Some(v.as_ref())))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, None));
+                let kv = eval_expr(key, ir, fields, locals, k_ty)?;
+                let vv = eval_expr(value, ir, fields, locals, v_ty)?;
+                if let Some(Value::Map(map)) = fields.get_mut(field) {
+                    map.insert(kv, vv);
+                }
+            }
             crate::ast::Stmt::SetRemove { field, expr, .. } => {
                 let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
-                    if let TypeExpr::Set(inner) = &f.ty {
-                        Some(inner.as_ref())
-                    } else {
-                        None
+                    match &f.ty {
+                        TypeExpr::Set(inner) => Some(inner.as_ref()),
+                        TypeExpr::Map(k, _) => Some(k.as_ref()),
+                        _ => None,
                     }
                 });
                 let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
-                if let Some(Value::Set(set)) = fields.get_mut(field) {
-                    set.remove(&v);
+                match fields.get_mut(field) {
+                    Some(Value::Set(set)) => {
+                        set.remove(&v);
+                    }
+                    Some(Value::Map(map)) => {
+                        map.remove(&v);
+                    }
+                    _ => {}
                 }
             }
             crate::ast::Stmt::If {
@@ -669,17 +702,42 @@ fn exec_trace_actions(
                     set.insert(v);
                 }
             }
+            IrAction::MapInsert { field, key, value } => {
+                let (k_ty, v_ty) = ir
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .and_then(|f| {
+                        if let TypeExpr::Map(k, v) = &f.ty {
+                            Some((Some(k.as_ref()), Some(v.as_ref())))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, None));
+                let kv = eval_expr(key, ir, fields, locals, k_ty)?;
+                let vv = eval_expr(value, ir, fields, locals, v_ty)?;
+                if let Some(Value::Map(map)) = fields.get_mut(field) {
+                    map.insert(kv, vv);
+                }
+            }
             IrAction::SetRemove { field, expr } => {
                 let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
-                    if let TypeExpr::Set(inner) = &f.ty {
-                        Some(inner.as_ref())
-                    } else {
-                        None
+                    match &f.ty {
+                        TypeExpr::Set(inner) => Some(inner.as_ref()),
+                        TypeExpr::Map(k, _) => Some(k.as_ref()),
+                        _ => None,
                     }
                 });
                 let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
-                if let Some(Value::Set(set)) = fields.get_mut(field) {
-                    set.remove(&v);
+                match fields.get_mut(field) {
+                    Some(Value::Set(set)) => {
+                        set.remove(&v);
+                    }
+                    Some(Value::Map(map)) => {
+                        map.remove(&v);
+                    }
+                    _ => {}
                 }
             }
             IrAction::If {
@@ -720,6 +778,49 @@ fn exec_trace_actions(
                     locals: captured,
                     pending_effect: effect.clone(),
                     pending_args: eval_args,
+                    quorum_branches: Vec::new(),
+                }));
+            }
+            IrAction::ParkQuorum {
+                checkpoint,
+                captured_locals,
+                branches,
+                ..
+            } => {
+                let mut q_branches = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let eff = &ir.effects[&b.effect];
+                    let mut eval_args = Vec::with_capacity(b.args.len());
+                    for (p, a) in eff.params.iter().zip(b.args.iter()) {
+                        eval_args.push(eval_expr(a, ir, fields, locals, Some(&p.ty))?);
+                    }
+                    q_branches.push(crate::checker::QuorumBranchFrame {
+                        effect: b.effect.clone(),
+                        args: eval_args,
+                        status: crate::checker::QuorumBranchStatus::Pending,
+                    });
+                }
+                let mut captured = BTreeMap::new();
+                for name in captured_locals {
+                    if let Some(v) = locals.get(name) {
+                        captured.insert(name.clone(), v.clone());
+                    }
+                }
+                let first_eff = q_branches
+                    .first()
+                    .map(|b| b.effect.clone())
+                    .unwrap_or_default();
+                let first_args = q_branches
+                    .first()
+                    .map(|b| b.args.clone())
+                    .unwrap_or_default();
+                return Ok(Some(ActiveFrame {
+                    flow: flow_name.to_string(),
+                    checkpoint: checkpoint.clone(),
+                    locals: captured,
+                    pending_effect: first_eff,
+                    pending_args: first_args,
+                    quorum_branches: q_branches,
                 }));
             }
             IrAction::ReturnOk(_) | IrAction::ReturnErr(_) => return Ok(None),

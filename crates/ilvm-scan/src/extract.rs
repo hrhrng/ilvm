@@ -58,6 +58,7 @@ pub struct ExtractedField {
     pub domain: ExtractedFieldDomain,
     pub init_expr: String,
     pub is_resource: bool,
+    pub is_atomic_bool: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +94,13 @@ pub enum AbsStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedParam {
+    pub name: String,
+    pub ty: String,
+    pub has_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedFlow {
     pub source_name: String,
     pub ilvm_name: String,
@@ -100,6 +108,10 @@ pub struct ExtractedFlow {
     pub is_async: bool,
     pub is_teardown: bool,
     pub is_drop: bool,
+    pub is_mut_self: bool,
+    pub consumes_self: bool,
+    pub returns_result: bool,
+    pub params: Vec<ExtractedParam>,
     pub ext_params: Vec<(String, String)>,
     pub body: Vec<AbsStmt>,
 }
@@ -114,6 +126,9 @@ pub struct ExtractedFsm {
     pub enums: BTreeMap<String, Vec<String>>,
     pub fields: Vec<ExtractedField>,
     pub has_teardown: bool,
+    pub ctor_name: Option<String>,
+    pub ctor_params: Vec<ExtractedParam>,
+    pub is_default_constructible: bool,
     pub flows: Vec<ExtractedFlow>,
     pub ilvm_source: String,
 }
@@ -195,8 +210,156 @@ fn extract_for_matrix(
         Language::TypeScript => extract_ts_fsm(all_files, matrix)?,
         Language::Python => extract_py_fsm(all_files, matrix)?,
     };
+    promote_structural_terminal_latches(&mut fsm);
     fsm.ilvm_source = render_extracted_ilvm(&fsm);
     Ok(fsm)
+}
+
+/// Purely structural (zero-wordlist, alpha-invariant) terminal-latch detector:
+/// If a non-resource `bool` field starts `false`, is only ever written `true` (monotonic latch),
+/// and guards an early return (`if latch { return ... }`) inside a resource-acquiring flow,
+/// then any flow that sets `latch = true` without acquiring any resource is structurally a
+/// terminal teardown transition — even if it forgot to release resources!
+fn promote_structural_terminal_latches(fsm: &mut ExtractedFsm) {
+    let res_fields: BTreeSet<&str> = fsm
+        .fields
+        .iter()
+        .filter(|f| f.is_resource)
+        .map(|f| f.ilvm_name.as_str())
+        .collect();
+    if res_fields.is_empty() {
+        return;
+    }
+
+    let mut terminal_latches: BTreeSet<String> = BTreeSet::new();
+    for fld in &fsm.fields {
+        if fld.is_resource || !matches!(fld.domain, ExtractedFieldDomain::Bool) || fld.init_expr != "false" {
+            continue;
+        }
+        let mut set_true = false;
+        let mut reset_false = false;
+        let mut blocks_resource_flow = false;
+        for fl in &fsm.flows {
+            let (st, rf) = scan_bool_writes(&fl.body, &fld.ilvm_name);
+            set_true |= st;
+            reset_false |= rf;
+            if flow_acquires_any_resource(&fl.body, &res_fields)
+                && flow_early_returns_when_true(&fl.body, &fld.ilvm_name)
+            {
+                blocks_resource_flow = true;
+            }
+        }
+        if set_true && !reset_false && blocks_resource_flow {
+            terminal_latches.insert(fld.ilvm_name.clone());
+        }
+    }
+
+    if terminal_latches.is_empty() {
+        return;
+    }
+
+    let mut existing_names: BTreeSet<String> = fsm.flows.iter().map(|f| f.ilvm_name.clone()).collect();
+    for fl in &mut fsm.flows {
+        if fl.is_teardown || fl.is_drop {
+            continue;
+        }
+        if flow_acquires_any_resource(&fl.body, &res_fields) {
+            continue;
+        }
+        let sets_latch = terminal_latches
+            .iter()
+            .any(|latch| scan_bool_writes(&fl.body, latch).0);
+        if sets_latch {
+            fl.is_teardown = true;
+            fsm.has_teardown = true;
+            if !fl.ilvm_name.starts_with("teardown_") {
+                let mut cand = format!("teardown_{}", fl.ilvm_name);
+                let mut k = 2usize;
+                while !existing_names.insert(cand.clone()) {
+                    cand = format!("teardown_{}_{k}", fl.ilvm_name);
+                    k += 1;
+                }
+                fl.ilvm_name = cand;
+            }
+        }
+    }
+}
+
+fn scan_bool_writes(stmts: &[AbsStmt], field: &str) -> (bool, bool) {
+    let mut set_true = false;
+    let mut set_false = false;
+    for s in stmts {
+        match s {
+            AbsStmt::Assign { ilvm_field, expr } if ilvm_field == field => {
+                if expr == "true" {
+                    set_true = true;
+                } else if expr == "false" {
+                    set_false = true;
+                }
+            }
+            AbsStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let (t1, f1) = scan_bool_writes(then_body, field);
+                let (t2, f2) = scan_bool_writes(else_body, field);
+                set_true |= t1 || t2;
+                set_false |= f1 || f2;
+            }
+            AbsStmt::IoCheckpoint {
+                on_error,
+                on_cancel,
+                ..
+            } => {
+                let (t1, f1) = scan_bool_writes(on_error, field);
+                let (t2, f2) = scan_bool_writes(on_cancel, field);
+                set_true |= t1 || t2;
+                set_false |= f1 || f2;
+            }
+            _ => {}
+        }
+    }
+    (set_true, set_false)
+}
+
+fn flow_acquires_any_resource(stmts: &[AbsStmt], res_fields: &BTreeSet<&str>) -> bool {
+    stmts.iter().any(|s| match s {
+        AbsStmt::Assign { ilvm_field, expr } => {
+            res_fields.contains(ilvm_field.as_str()) && expr == "true"
+        }
+        AbsStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            flow_acquires_any_resource(then_body, res_fields)
+                || flow_acquires_any_resource(else_body, res_fields)
+        }
+        AbsStmt::IoCheckpoint {
+            on_error,
+            on_cancel,
+            ..
+        } => {
+            flow_acquires_any_resource(on_error, res_fields)
+                || flow_acquires_any_resource(on_cancel, res_fields)
+        }
+        _ => false,
+    })
+}
+
+fn flow_early_returns_when_true(stmts: &[AbsStmt], field: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        AbsStmt::If {
+            cond: AbsCond::FieldBool {
+                ilvm_field,
+                expected: true,
+            },
+            then_body,
+            ..
+        } if ilvm_field == field => ends_with_abs_return(then_body),
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +492,7 @@ fn build_extracted_fields(
                 },
                 init_expr: variants[0].clone(),
                 is_resource: false,
+                is_atomic_bool: false,
             });
         }
     }
@@ -379,6 +543,7 @@ fn build_extracted_fields(
             domain,
             init_expr: "false".to_string(),
             is_resource,
+            is_atomic_bool: sf.kind == "atomic_bool",
         });
     }
     out
@@ -497,6 +662,19 @@ fn find_fallback_type_matrix(
                                 .map(infer_ts_expr_field_kind)
                                 .unwrap_or("bool");
                             fields_map.insert(pname, kind);
+                        } else if let ClassElement::MethodDefinition(md) = elem
+                            && let Some(body) = &md.value.body
+                        {
+                            for s in &body.statements {
+                                if let Statement::ExpressionStatement(es) = s
+                                    && let Expression::AssignmentExpression(ae) = &es.expression
+                                    && let Some(pname) = ts_assign_target_this_prop(&ae.left)
+                                {
+                                    fields_map
+                                        .entry(pname)
+                                        .or_insert_with(|| infer_ts_expr_field_kind(&ae.right));
+                                }
+                            }
                         }
                     }
                     let state_fields = fields_map
@@ -674,6 +852,7 @@ fn extract_rust_fsm(
     let mut direct_ast_fields: Vec<AstStateField> = Vec::new();
     let mut wrapper_field_names: BTreeSet<String> = BTreeSet::new();
     let mut used_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut derives_default = false;
     let target_file_norm = normalize_rel_path(&matrix.file);
 
     for (path, f) in &parsed_files {
@@ -683,47 +862,51 @@ fn extract_rust_fsm(
         for item in &f.items {
             if let Item::Struct(st) = item
                 && st.ident == matrix.type_name
-                && let syn::Fields::Named(named) = &st.fields
             {
-                for fld in &named.named {
-                    let Some(ident) = &fld.ident else { continue };
-                    let fname = ident.to_string();
-                    let ty_str = compact_rust_type(&fld.ty);
-                    let base_ty = ty_str
-                        .split('<')
-                        .next()
-                        .unwrap_or(&ty_str)
-                        .rsplit("::")
-                        .next()
-                        .unwrap_or(&ty_str)
-                        .trim();
-                    if let Some(vars) = workspace_enums.get(base_ty)
-                        && vars.len() >= 2
-                        && vars.len() <= 16
-                    {
-                        let safe_enum = sanitize_pascal_ident(base_ty, "E");
-                        let safe_vars: Vec<String> = vars
-                            .iter()
-                            .map(|v| sanitize_pascal_ident(v, "V"))
-                            .collect();
-                        used_enums.insert(safe_enum.clone(), safe_vars);
-                        struct_enum_fields.push((fname.clone(), safe_enum));
-                    } else if let Some(kind) = classify_rust_field_kind(base_ty) {
-                        let mut synthetic = AstStateField {
-                            name: fname.clone(),
-                            ty: ty_str.clone(),
-                            kind: kind.to_string(),
-                            populated_in: BTreeSet::new(),
-                            cleared_in: BTreeSet::new(),
-                            read_in: BTreeSet::new(),
-                            guarded_in: BTreeSet::new(),
-                        };
-                        // Mark synthetic fields as potentially mutated; post-flow pruning removes unused ones.
-                        synthetic.populated_in.insert("<ast>".to_string());
-                        direct_ast_fields.push(synthetic);
-                    }
-                    if peel_rust_wrapper_inner_type(&ty_str).is_some() {
-                        wrapper_field_names.insert(fname);
+                if rust_attrs_derive_default(&st.attrs) {
+                    derives_default = true;
+                }
+                if let syn::Fields::Named(named) = &st.fields {
+                    for fld in &named.named {
+                        let Some(ident) = &fld.ident else { continue };
+                        let fname = ident.to_string();
+                        let ty_str = compact_rust_type(&fld.ty);
+                        let base_ty = ty_str
+                            .split('<')
+                            .next()
+                            .unwrap_or(&ty_str)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&ty_str)
+                            .trim();
+                        if let Some(vars) = workspace_enums.get(base_ty)
+                            && vars.len() >= 2
+                            && vars.len() <= 16
+                        {
+                            let safe_enum = sanitize_pascal_ident(base_ty, "E");
+                            let safe_vars: Vec<String> = vars
+                                .iter()
+                                .map(|v| sanitize_pascal_ident(v, "V"))
+                                .collect();
+                            used_enums.insert(safe_enum.clone(), safe_vars);
+                            struct_enum_fields.push((fname.clone(), safe_enum));
+                        } else if let Some(kind) = classify_rust_field_kind(base_ty) {
+                            let mut synthetic = AstStateField {
+                                name: fname.clone(),
+                                ty: ty_str.clone(),
+                                kind: kind.to_string(),
+                                populated_in: BTreeSet::new(),
+                                cleared_in: BTreeSet::new(),
+                                read_in: BTreeSet::new(),
+                                guarded_in: BTreeSet::new(),
+                            };
+                            // Mark synthetic fields as potentially mutated; post-flow pruning removes unused ones.
+                            synthetic.populated_in.insert("<ast>".to_string());
+                            direct_ast_fields.push(synthetic);
+                        }
+                        if peel_rust_wrapper_inner_type(&ty_str).is_some() {
+                            wrapper_field_names.insert(fname);
+                        }
                     }
                 }
             }
@@ -760,6 +943,8 @@ fn extract_rust_fsm(
     let mut has_teardown = false;
     let mut init_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut used_flow_names: BTreeSet<String> = BTreeSet::new();
+    let mut ctor_candidates: Vec<(String, Vec<ExtractedParam>)> = Vec::new();
+    let mut impls_default = derives_default;
 
     // Method lookup from matrix to know which methods are structurally teardown/constructor
     let matrix_methods: BTreeMap<&str, &crate::model::MethodFieldSummary> = matrix
@@ -783,8 +968,27 @@ fn extract_rust_fsm(
             &mut flows,
             &mut has_teardown,
             &mut used_flow_names,
+            &mut ctor_candidates,
+            &mut impls_default,
         );
     }
+
+    // Pick best constructor structurally: prefer fewest parameters (0-arg first),
+    // falling back to `Default::default` when implemented/derived.
+    ctor_candidates.sort_by_key(|(name, params)| (params.len(), name.clone()));
+    let (ctor_name, ctor_params, is_default_constructible) =
+        if let Some((cname, cparams)) = ctor_candidates.into_iter().next() {
+            let zero_arg = cparams.is_empty();
+            if !zero_arg && impls_default {
+                (Some("default".to_string()), Vec::new(), true)
+            } else {
+                (Some(cname), cparams, zero_arg || impls_default)
+            }
+        } else if impls_default {
+            (Some("default".to_string()), Vec::new(), true)
+        } else {
+            (None, Vec::new(), false)
+        };
 
     // Apply constructor initial values and drop fields never referenced by any extracted flow
     for fld in &mut fields {
@@ -811,6 +1015,9 @@ fn extract_rust_fsm(
         enums: used_enums,
         fields,
         has_teardown,
+        ctor_name,
+        ctor_params,
+        is_default_constructible,
         flows,
         ilvm_source: String::new(),
     })
@@ -835,6 +1042,68 @@ fn collect_rust_enums(items: &[Item], out: &mut BTreeMap<String, Vec<String>>) {
     }
 }
 
+fn rust_attrs_derive_default(attrs: &[syn::Attribute]) -> bool {
+    for attr in attrs {
+        if !attr.path().is_ident("derive") {
+            continue;
+        }
+        let mut found = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("Default") {
+                found = true;
+            }
+            Ok(())
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn rust_sig_returns_self(output: &syn::ReturnType, target_type: &str) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let s = compact_rust_type(ty);
+    s == "Self" || s == target_type
+}
+
+fn rust_sig_returns_result(output: &syn::ReturnType) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let s = compact_rust_type(ty);
+    let base = s.split('<').next().unwrap_or(&s).rsplit("::").next().unwrap_or(&s);
+    base == "Result"
+}
+
+fn extract_rust_fn_params(sig: &syn::Signature) -> (bool, bool, Vec<ExtractedParam>) {
+    let mut is_mut_self = false;
+    let mut consumes_self = false;
+    let mut params = Vec::new();
+    for arg in &sig.inputs {
+        match arg {
+            syn::FnArg::Receiver(r) => {
+                consumes_self = r.reference.is_none();
+                is_mut_self = r.mutability.is_some();
+            }
+            syn::FnArg::Typed(pt) => {
+                let pname = match pt.pat.as_ref() {
+                    Pat::Ident(pi) => pi.ident.to_string(),
+                    _ => format!("arg_{}", params.len()),
+                };
+                params.push(ExtractedParam {
+                    name: pname,
+                    ty: compact_rust_type(&pt.ty),
+                    has_default: false,
+                });
+            }
+        }
+    }
+    (is_mut_self, consumes_self, params)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_rust_impls(
     items: &[Item],
@@ -846,6 +1115,8 @@ fn collect_rust_impls(
     flows: &mut Vec<ExtractedFlow>,
     has_teardown: &mut bool,
     used_flow_names: &mut BTreeSet<String>,
+    ctor_candidates: &mut Vec<(String, Vec<ExtractedParam>)>,
+    impls_default: &mut bool,
 ) {
     for item in items {
         match item {
@@ -865,6 +1136,12 @@ fn collect_rust_impls(
                 let is_drop_impl = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
                     path.segments.last().is_some_and(|s| s.ident == "Drop")
                 });
+                let is_default_impl = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+                    path.segments.last().is_some_and(|s| s.ident == "Default")
+                });
+                if is_default_impl {
+                    *impls_default = true;
+                }
 
                 for assoc in &imp.items {
                     let ImplItem::Fn(method) = assoc else {
@@ -880,6 +1157,12 @@ fn collect_rust_impls(
                     if !has_self {
                         // Constructor: inspect struct literal initializers for `Self { ... }`
                         extract_rust_ctor_inits(&method.block, field_map, init_overrides);
+                        if imp.trait_.is_none()
+                            && rust_sig_returns_self(&method.sig.output, target_type)
+                        {
+                            let (_, _, cparams) = extract_rust_fn_params(&method.sig);
+                            ctor_candidates.push((mname, cparams));
+                        }
                         continue;
                     }
 
@@ -907,6 +1190,8 @@ fn collect_rust_impls(
                         continue;
                     }
                     let ext_params = retain_used_ext_params(&body, binder.params);
+                    let (is_mut_self, consumes_self, params) = extract_rust_fn_params(&method.sig);
+                    let returns_result = rust_sig_returns_result(&method.sig.output);
 
                     if is_teardown {
                         *has_teardown = true;
@@ -932,6 +1217,10 @@ fn collect_rust_impls(
                         is_async: method.sig.asyncness.is_some(),
                         is_teardown,
                         is_drop: is_drop_impl,
+                        is_mut_self,
+                        consumes_self,
+                        returns_result,
+                        params,
                         ext_params,
                         body,
                     });
@@ -949,6 +1238,8 @@ fn collect_rust_impls(
                         flows,
                         has_teardown,
                         used_flow_names,
+                        ctor_candidates,
+                        impls_default,
                     );
                 }
             }
@@ -1869,6 +2160,7 @@ fn extract_ts_fsm(
 
         // Collect 1-hop superclass method clear assignments if superclass is in workspace
         let super_clears = collect_ts_super_clears(cls, &imported_from, &stem_to_src, &field_map);
+        let mut ts_ctor_params: Vec<ExtractedParam> = Vec::new();
 
         for elem in &cls.body.body {
             if let ClassElement::PropertyDefinition(pd) = elem
@@ -1887,6 +2179,7 @@ fn extract_ts_fsm(
                     continue;
                 };
                 if md.kind == oxc_ast::ast::MethodDefinitionKind::Constructor {
+                    ts_ctor_params = extract_ts_params(&md.value.params, src);
                     for s in &body.statements {
                         extract_ts_ctor_init(s, &field_map, &mut init_overrides);
                     }
@@ -1915,6 +2208,7 @@ fn extract_ts_fsm(
                     .map(|m| m.is_teardown)
                     .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
                 let ext_params = retain_used_ext_params(&abs_body, binder.params);
+                let params = extract_ts_params(&md.value.params, src);
                 if is_teardown {
                     has_teardown = true;
                 }
@@ -1937,12 +2231,38 @@ fn extract_ts_fsm(
                     is_async: md.value.r#async,
                     is_teardown,
                     is_drop: false,
+                    is_mut_self: true,
+                    consumes_self: false,
+                    returns_result: false,
+                    params,
                     ext_params,
                     body: abs_body,
                 });
             }
         }
-        break;
+        let ts_default_ok = ts_ctor_params.iter().all(|p| p.has_default);
+        for fld in &mut fields {
+            if let Some(v) = init_overrides.get(&fld.source_name) {
+                fld.init_expr = v.clone();
+            }
+        }
+        flows.truncate(MAX_FLOWS_PER_TYPE);
+
+        return Ok(ExtractedFsm {
+            file: matrix.file.clone(),
+            line: matrix.line,
+            language: Language::TypeScript,
+            type_name: matrix.type_name.clone(),
+            module_name: to_snake_module(&matrix.type_name),
+            enums: empty_enums,
+            fields,
+            has_teardown,
+            ctor_name: Some("constructor".to_string()),
+            ctor_params: ts_ctor_params,
+            is_default_constructible: ts_default_ok,
+            flows,
+            ilvm_source: String::new(),
+        });
     }
 
     for fld in &mut fields {
@@ -1961,9 +2281,40 @@ fn extract_ts_fsm(
         enums: empty_enums,
         fields,
         has_teardown,
+        ctor_name: Some("constructor".to_string()),
+        ctor_params: Vec::new(),
+        is_default_constructible: true,
         flows,
         ilvm_source: String::new(),
     })
+}
+
+fn extract_ts_params(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    src: &str,
+) -> Vec<ExtractedParam> {
+    let mut out = Vec::new();
+    for (idx, p) in params.items.iter().enumerate() {
+        let name = match &p.pattern {
+            oxc_ast::ast::BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+            _ => format!("arg_{idx}"),
+        };
+        let ty = p
+            .type_annotation
+            .as_ref()
+            .and_then(|ta| {
+                let sp = oxc_span::GetSpan::span(ta.as_ref());
+                src.get(sp.start as usize..sp.end as usize)
+            })
+            .map(|s| s.trim().trim_start_matches(':').trim().to_string())
+            .unwrap_or_else(|| "any".to_string());
+        out.push(ExtractedParam {
+            name,
+            ty,
+            has_default: p.optional || p.initializer.is_some(),
+        });
+    }
+    out
 }
 
 fn collect_ts_super_clears(
@@ -2640,18 +2991,21 @@ fn extract_py_fsm(
         }
 
         let super_clears = collect_py_super_clears(cls, &py_imports, all_files, &field_map);
+        let mut py_ctor_params: Vec<ExtractedParam> = Vec::new();
 
         for item in &cls.body {
-            let (mname, is_async, body, range_start) = match item {
+            let (mname, is_async, args, body, range_start) = match item {
                 PyStmt::FunctionDef(f) => (
                     f.name.to_string(),
                     false,
+                    f.args.as_ref(),
                     &f.body,
                     f.range.start().to_usize(),
                 ),
                 PyStmt::AsyncFunctionDef(f) => (
                     f.name.to_string(),
                     true,
+                    f.args.as_ref(),
                     &f.body,
                     f.range.start().to_usize(),
                 ),
@@ -2659,6 +3013,9 @@ fn extract_py_fsm(
             };
 
             if matches!(mname.as_str(), "__init__" | "__post_init__") {
+                if mname == "__init__" {
+                    py_ctor_params = extract_py_params(args, src);
+                }
                 for bs in body {
                     extract_py_ctor_init(bs, &field_map, &mut init_overrides);
                 }
@@ -2688,6 +3045,7 @@ fn extract_py_fsm(
                 .map(|m| m.is_teardown)
                 .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
             let ext_params = retain_used_ext_params(&abs_body, binder.params);
+            let params = extract_py_params(args, src);
             if is_teardown {
                 has_teardown = true;
             }
@@ -2709,11 +3067,37 @@ fn extract_py_fsm(
                 is_async,
                 is_teardown,
                 is_drop: false,
+                is_mut_self: true,
+                consumes_self: false,
+                returns_result: false,
+                params,
                 ext_params,
                 body: abs_body,
             });
         }
-        break;
+        let py_default_ok = py_ctor_params.iter().all(|p| p.has_default);
+        for fld in &mut fields {
+            if let Some(v) = init_overrides.get(&fld.source_name) {
+                fld.init_expr = v.clone();
+            }
+        }
+        flows.truncate(MAX_FLOWS_PER_TYPE);
+
+        return Ok(ExtractedFsm {
+            file: matrix.file.clone(),
+            line: matrix.line,
+            language: Language::Python,
+            type_name: matrix.type_name.clone(),
+            module_name: to_snake_module(&matrix.type_name),
+            enums: empty_enums,
+            fields,
+            has_teardown,
+            ctor_name: Some("__init__".to_string()),
+            ctor_params: py_ctor_params,
+            is_default_constructible: py_default_ok,
+            flows,
+            ilvm_source: String::new(),
+        });
     }
 
     for fld in &mut fields {
@@ -2732,9 +3116,57 @@ fn extract_py_fsm(
         enums: empty_enums,
         fields,
         has_teardown,
+        ctor_name: Some("__init__".to_string()),
+        ctor_params: Vec::new(),
+        is_default_constructible: true,
         flows,
         ilvm_source: String::new(),
     })
+}
+
+fn extract_py_params(args: &py::Arguments, src: &str) -> Vec<ExtractedParam> {
+    let mut out = Vec::new();
+    let mut skipped_self = false;
+    for arg in args.posonlyargs.iter().chain(args.args.iter()) {
+        let name = arg.def.arg.as_str();
+        if !skipped_self && matches!(name, "self" | "cls") {
+            skipped_self = true;
+            continue;
+        }
+        let ty = arg
+            .def
+            .annotation
+            .as_ref()
+            .and_then(|ann| {
+                let r = ann.range();
+                src.get(r.start().to_usize()..r.end().to_usize())
+            })
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "Any".to_string());
+        out.push(ExtractedParam {
+            name: name.to_string(),
+            ty,
+            has_default: arg.default.is_some(),
+        });
+    }
+    for arg in &args.kwonlyargs {
+        let ty = arg
+            .def
+            .annotation
+            .as_ref()
+            .and_then(|ann| {
+                let r = ann.range();
+                src.get(r.start().to_usize()..r.end().to_usize())
+            })
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "Any".to_string());
+        out.push(ExtractedParam {
+            name: arg.def.arg.to_string(),
+            ty,
+            has_default: arg.default.is_some(),
+        });
+    }
+    out
 }
 
 fn collect_py_super_clears(
@@ -3396,13 +3828,14 @@ fn has_return_stmt(stmts: &[AbsStmt]) -> bool {
     })
 }
 
-/// Keep an `if` branch when either arm mutates state/performs I/O, OR when a tracked-state
-/// guard (`if self.closed { return Err(...); }`) short-circuits via `return`.
-fn branch_is_meaningful(cond: &AbsCond, then_body: &[AbsStmt], else_body: &[AbsStmt]) -> bool {
+/// Keep an `if` branch when either arm mutates state/performs I/O, OR when it short-circuits
+/// via `return` (trailing dead returns with no following statements are pruned later by
+/// `prune_noop_stmts`).
+fn branch_is_meaningful(_cond: &AbsCond, then_body: &[AbsStmt], else_body: &[AbsStmt]) -> bool {
     has_effect_or_assign(then_body)
         || has_effect_or_assign(else_body)
-        || (cond_uses_state_field(cond)
-            && (has_return_stmt(then_body) || has_return_stmt(else_body)))
+        || has_return_stmt(then_body)
+        || has_return_stmt(else_body)
 }
 
 fn collect_referenced_fields_stmts(stmts: &[AbsStmt], out: &mut BTreeSet<String>) {
@@ -3556,6 +3989,22 @@ fn prune_noop_stmts(stmts: Vec<AbsStmt>) -> Vec<AbsStmt> {
                 break; // statements after unconditional return are dead
             }
             other => out.push(other),
+        }
+    }
+    // Prune trailing pure-return external-cond branches that guard zero subsequent statements.
+    while let Some(AbsStmt::If {
+        cond,
+        then_body,
+        else_body,
+    }) = out.last()
+    {
+        if !cond_uses_state_field(cond)
+            && !has_effect_or_assign(then_body)
+            && !has_effect_or_assign(else_body)
+        {
+            out.pop();
+        } else {
+            break;
         }
     }
     out
@@ -3806,7 +4255,15 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             params_str.join(", ")
         );
         let normalized = linearize_branch_checkpoints(&flow.body);
-        render_stmts(&normalized, 2, &mut cp_counter, &mut out);
+        let mut mutated_so_far = false;
+        render_stmts(
+            &normalized,
+            2,
+            flow.is_teardown,
+            &mut mutated_so_far,
+            &mut cp_counter,
+            &mut out,
+        );
         if flow.is_teardown && !ends_with_abs_return(&normalized) {
             let _ = writeln!(out, "  torn_down = true;");
         }
@@ -3816,11 +4273,19 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     out
 }
 
-fn render_stmts(stmts: &[AbsStmt], indent: usize, cp_counter: &mut usize, out: &mut String) {
+fn render_stmts(
+    stmts: &[AbsStmt],
+    indent: usize,
+    is_teardown: bool,
+    mutated_so_far: &mut bool,
+    cp_counter: &mut usize,
+    out: &mut String,
+) {
     let pad = " ".repeat(indent);
     for s in stmts {
         match s {
             AbsStmt::Assign { ilvm_field, expr } => {
+                *mutated_so_far = true;
                 let _ = writeln!(out, "{pad}{ilvm_field} = {expr};");
             }
             AbsStmt::If {
@@ -3829,13 +4294,17 @@ fn render_stmts(stmts: &[AbsStmt], indent: usize, cp_counter: &mut usize, out: &
                 else_body,
             } => {
                 let _ = writeln!(out, "{pad}if {} {{", render_cond(cond));
-                render_stmts(then_body, indent + 2, cp_counter, out);
+                let mut m_then = *mutated_so_far;
+                render_stmts(then_body, indent + 2, is_teardown, &mut m_then, cp_counter, out);
                 if else_body.is_empty() {
                     let _ = writeln!(out, "{pad}}}");
+                    *mutated_so_far |= m_then;
                 } else {
                     let _ = writeln!(out, "{pad}}} else {{");
-                    render_stmts(else_body, indent + 2, cp_counter, out);
+                    let mut m_else = *mutated_so_far;
+                    render_stmts(else_body, indent + 2, is_teardown, &mut m_else, cp_counter, out);
                     let _ = writeln!(out, "{pad}}}");
+                    *mutated_so_far |= m_then || m_else;
                 }
             }
             AbsStmt::IoCheckpoint {
@@ -3858,9 +4327,15 @@ fn render_stmts(stmts: &[AbsStmt], indent: usize, cp_counter: &mut usize, out: &
                 let _ = writeln!(out, "{pad}}};");
             }
             AbsStmt::ReturnOk => {
+                if is_teardown && *mutated_so_far {
+                    let _ = writeln!(out, "{pad}torn_down = true;");
+                }
                 let _ = writeln!(out, "{pad}return Ok(());");
             }
             AbsStmt::ReturnErr(msg) => {
+                if is_teardown && *mutated_so_far {
+                    let _ = writeln!(out, "{pad}torn_down = true;");
+                }
                 let _ = writeln!(out, "{pad}return Err(\"{msg}\");");
             }
         }

@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    BinOp, Diagnostic, EffectDecl, EffectKind, Expr, Module, Span, StateField, Stmt, TypeExpr,
-    UnaryOp,
+    BinOp, Diagnostic, EffectDecl, EffectKind, Expr, FnDecl, Module, Param, QuantifierDomain, Span,
+    StateField, Stmt, TypeExpr, UnaryOp,
 };
 
 #[derive(Debug, Clone)]
 pub struct TypeEnv {
     pub enums: BTreeMap<String, Vec<String>>,
+    pub structs: BTreeMap<String, Vec<Param>>,
+    pub functions: BTreeMap<String, FnDecl>,
     /// Unique variant name -> enum type name (only when unambiguous).
     pub unique_variants: BTreeMap<String, String>,
     pub fields: BTreeMap<String, StateField>,
@@ -17,6 +19,8 @@ pub struct TypeEnv {
 pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut structs: BTreeMap<String, Vec<Param>> = BTreeMap::new();
+    let mut functions: BTreeMap<String, FnDecl> = BTreeMap::new();
     let mut variant_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for td in &module.types {
@@ -52,6 +56,58 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         enums.insert(td.name.clone(), td.variants.clone());
     }
 
+    for sd in &module.structs {
+        if sd.fields.is_empty() {
+            errors.push(Diagnostic::new(
+                Some(sd.span),
+                "E_EMPTY_STRUCT",
+                format!("struct '{}' must declare at least one field", sd.name),
+            ));
+        }
+        if enums.contains_key(&sd.name) || structs.contains_key(&sd.name) {
+            errors.push(Diagnostic::new(
+                Some(sd.span),
+                "E_DUP_TYPE",
+                format!("duplicate type '{}'", sd.name),
+            ));
+            continue;
+        }
+        let mut seen_f = BTreeSet::new();
+        for f in &sd.fields {
+            if !seen_f.insert(f.name.clone()) {
+                errors.push(Diagnostic::new(
+                    Some(f.span),
+                    "E_DUP_FIELD",
+                    format!("duplicate field '{}' in struct '{}'", f.name, sd.name),
+                ));
+            }
+        }
+        structs.insert(sd.name.clone(), sd.fields.clone());
+    }
+
+    // Validate struct field types now that all enums & structs are registered
+    for sd in &module.structs {
+        for f in &sd.fields {
+            check_type_exists(&f.ty, &enums, &structs, f.span, &mut errors);
+        }
+    }
+
+    for fd in &module.functions {
+        if functions.contains_key(&fd.name) {
+            errors.push(Diagnostic::new(
+                Some(fd.span),
+                "E_DUP_FN",
+                format!("duplicate pure function '{}'", fd.name),
+            ));
+            continue;
+        }
+        for p in &fd.params {
+            check_type_exists(&p.ty, &enums, &structs, p.span, &mut errors);
+        }
+        check_type_exists(&fd.ret, &enums, &structs, fd.span, &mut errors);
+        functions.insert(fd.name.clone(), fd.clone());
+    }
+
     let mut unique_variants = BTreeMap::new();
     for (v, owners) in variant_owners {
         if owners.len() == 1 {
@@ -61,7 +117,7 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
 
     let mut fields: BTreeMap<String, StateField> = BTreeMap::new();
     for field in &module.state.fields {
-        check_type_exists(&field.ty, &enums, field.span, &mut errors);
+        check_type_exists(&field.ty, &enums, &structs, field.span, &mut errors);
         if field.monotonic && field.ty != TypeExpr::U64 {
             errors.push(Diagnostic::new(
                 Some(field.span),
@@ -71,6 +127,24 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                     field.name, field.ty
                 ),
             ));
+        }
+        if field.lease {
+            let valid_lease = matches!(&field.ty, TypeExpr::Named(ename)
+                if enums.get(ename).is_some_and(|vs| {
+                    vs.iter().any(|v| v == "Valid")
+                        && vs.iter().any(|v| v == "Expired")
+                        && vs.iter().any(|v| v == "Uncertain")
+                }));
+            if !valid_lease {
+                errors.push(Diagnostic::new(
+                    Some(field.span),
+                    "E_LEASE_TYPE",
+                    format!(
+                        "lease field '{}' must have an enum type with variants Valid, Expired, and Uncertain (found '{}')",
+                        field.name, field.ty
+                    ),
+                ));
+            }
         }
         if fields.contains_key(&field.name) {
             errors.push(Diagnostic::new(
@@ -85,10 +159,56 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
 
     let mut effects: BTreeMap<String, EffectDecl> = BTreeMap::new();
     for eff in &module.effects {
-        for p in &eff.params {
-            check_type_exists(&p.ty, &enums, p.span, &mut errors);
+        if eff.stale_allowed && eff.kind != EffectKind::ReadOnly {
+            errors.push(Diagnostic::new(
+                Some(eff.span),
+                "E_STALE_ON_MUTATING",
+                format!(
+                    "'stale_allowed' qualifier is only valid on 'readonly' effects, not mutating effect '{}'",
+                    eff.name
+                ),
+            ));
         }
-        check_type_exists(&eff.ret, &enums, eff.span, &mut errors);
+        if let Some(ref key_param) = eff.idempotent_key {
+            if eff.kind != EffectKind::Mutating {
+                errors.push(Diagnostic::new(
+                    Some(eff.span),
+                    "E_IDEMPOTENT_ON_READONLY",
+                    format!(
+                        "'idempotent({key_param})' is only valid on 'mutating' effects, not readonly effect '{}'",
+                        eff.name
+                    ),
+                ));
+            }
+            if !eff.params.iter().any(|p| &p.name == key_param) {
+                errors.push(Diagnostic::new(
+                    Some(eff.span),
+                    "E_UNKNOWN_IDEMPOTENT_KEY",
+                    format!(
+                        "idempotency key '{key_param}' is not a parameter of effect '{}'",
+                        eff.name
+                    ),
+                ));
+            }
+        }
+        for p in &eff.params {
+            check_type_exists(&p.ty, &enums, &structs, p.span, &mut errors);
+        }
+        check_type_exists(&eff.ret, &enums, &structs, eff.span, &mut errors);
+        if let Some(ref rej_ty) = eff.rejects {
+            check_type_exists(rej_ty, &enums, &structs, eff.span, &mut errors);
+            let is_enum = matches!(rej_ty, TypeExpr::Named(n) if enums.contains_key(n));
+            if !is_enum {
+                errors.push(Diagnostic::new(
+                    Some(eff.span),
+                    "E_REJECTS_TYPE",
+                    format!(
+                        "effect '{}' 'rejects' clause must be an enum type, found '{rej_ty}'",
+                        eff.name
+                    ),
+                ));
+            }
+        }
         if effects.contains_key(&eff.name) {
             errors.push(Diagnostic::new(
                 Some(eff.span),
@@ -102,10 +222,36 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
 
     let env = TypeEnv {
         enums,
+        structs,
+        functions,
         unique_variants,
         fields,
         effects,
     };
+
+    // Validate pure function bodies (pure: no state fields unless passed explicitly as params!)
+    for fd in &module.functions {
+        let mut fn_locals = BTreeMap::new();
+        for p in &fd.params {
+            fn_locals.insert(p.name.clone(), p.ty.clone());
+        }
+        match infer_expr(&fd.body, &env, &fn_locals, Some(&fd.ret), fd.span) {
+            Ok(inferred) if inferred == fd.ret => {}
+            Ok(inferred) => errors.push(Diagnostic::new(
+                Some(fd.span),
+                if is_secret_leak(&inferred, &fd.ret) {
+                    "E_SECRET_LEAK"
+                } else {
+                    "E_FN_RET_TYPE"
+                },
+                format!(
+                    "pure function '{}' expects return type '{}', got '{}'",
+                    fd.name, fd.ret, inferred
+                ),
+            )),
+            Err(d) => errors.push(d),
+        }
+    }
 
     // Validate state field initializers
     let empty_locals: BTreeMap<String, TypeExpr> = BTreeMap::new();
@@ -115,7 +261,11 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                 if inferred != field.ty {
                     errors.push(Diagnostic::new(
                         Some(field.span),
-                        "E_INIT_TYPE",
+                        if is_secret_leak(&inferred, &field.ty) {
+                            "E_SECRET_LEAK"
+                        } else {
+                            "E_INIT_TYPE"
+                        },
                         format!(
                             "field '{}' expects '{}', got '{}'",
                             field.name, field.ty, inferred
@@ -128,6 +278,8 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     }
 
     // Validate effect apply blocks
+    let empty_caps: BTreeSet<String> = BTreeSet::new();
+    let mut dummy_cp_locals = BTreeMap::new();
     for eff in &module.effects {
         let mut locals = BTreeMap::new();
         for p in &eff.params {
@@ -139,6 +291,8 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
             &env,
             &mut locals,
             &mut labels,
+            &mut dummy_cp_locals,
+            &empty_caps,
             false,
             &mut errors,
         );
@@ -165,9 +319,53 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         }
     }
 
+    // Validate liveness properties (`eventually`)
+    for prop in &module.liveness {
+        if !inv_ids.insert(prop.id.clone()) {
+            errors.push(Diagnostic::new(
+                Some(prop.span),
+                "E_DUP_LIVENESS",
+                format!("duplicate property/invariant '{}'", prop.id),
+            ));
+        }
+        if let Some(trig) = &prop.trigger {
+            match infer_expr(trig, &env, &empty_locals, Some(&TypeExpr::Bool), prop.span) {
+                Ok(TypeExpr::Bool) => {}
+                Ok(ty) => errors.push(Diagnostic::new(
+                    Some(prop.span),
+                    "E_LIVENESS_TYPE",
+                    format!(
+                        "liveness '{}' trigger must evaluate to bool, found '{}'",
+                        prop.id, ty
+                    ),
+                )),
+                Err(d) => errors.push(d),
+            }
+        }
+        match infer_expr(
+            &prop.goal,
+            &env,
+            &empty_locals,
+            Some(&TypeExpr::Bool),
+            prop.span,
+        ) {
+            Ok(TypeExpr::Bool) => {}
+            Ok(ty) => errors.push(Diagnostic::new(
+                Some(prop.span),
+                "E_LIVENESS_TYPE",
+                format!(
+                    "liveness '{}' goal must evaluate to bool, found '{}'",
+                    prop.id, ty
+                ),
+            )),
+            Err(d) => errors.push(d),
+        }
+    }
+
     // Validate flows
     let mut flow_names = BTreeSet::new();
     let mut global_labels = BTreeSet::new();
+    let mut cp_locals: BTreeMap<String, BTreeMap<String, TypeExpr>> = BTreeMap::new();
     for flow in &module.flows {
         if !flow_names.insert(flow.name.clone()) {
             errors.push(Diagnostic::new(
@@ -178,7 +376,7 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         }
         let mut locals = BTreeMap::new();
         for p in &flow.params {
-            check_type_exists(&p.ty, &env.enums, p.span, &mut errors);
+            check_type_exists(&p.ty, &env.enums, &env.structs, p.span, &mut errors);
             locals.insert(p.name.clone(), p.ty.clone());
         }
         if let Some(req) = &flow.requires {
@@ -195,12 +393,54 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                 Err(d) => errors.push(d),
             }
         }
+        let flow_caps: BTreeSet<String> = flow.required_caps.iter().cloned().collect();
         validate_stmts(
             &flow.body,
             &env,
             &mut locals,
             &mut global_labels,
+            &mut cp_locals,
+            &flow_caps,
             true,
+            &mut errors,
+        );
+    }
+
+    // Validate checkpoint interrupts (`on <signal> while @<label> { ... }`)
+    let mut seen_interrupts = BTreeSet::new();
+    for intr in &module.interrupts {
+        if !seen_interrupts.insert((intr.checkpoint.clone(), intr.name.clone())) {
+            errors.push(Diagnostic::new(
+                Some(intr.span),
+                "E_DUP_INTERRUPT",
+                format!(
+                    "duplicate interrupt '{}' on checkpoint '@{}'",
+                    intr.name, intr.checkpoint
+                ),
+            ));
+        }
+        if !global_labels.contains(&intr.checkpoint) {
+            errors.push(Diagnostic::new(
+                Some(intr.span),
+                "E_UNKNOWN_INTERRUPT_CHECKPOINT",
+                format!(
+                    "interrupt '{}' targets unknown checkpoint '@{}'",
+                    intr.name, intr.checkpoint
+                ),
+            ));
+            continue;
+        }
+        let mut intr_locals = cp_locals.get(&intr.checkpoint).cloned().unwrap_or_default();
+        let mut dummy_labels = BTreeSet::new();
+        let mut dummy_cp = BTreeMap::new();
+        validate_stmts(
+            &intr.body,
+            &env,
+            &mut intr_locals,
+            &mut dummy_labels,
+            &mut dummy_cp,
+            &empty_caps,
+            false,
             &mut errors,
         );
     }
@@ -212,19 +452,28 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     }
 }
 
+fn is_secret_leak(actual: &TypeExpr, expected: &TypeExpr) -> bool {
+    matches!(actual, TypeExpr::Secret(_)) && !matches!(expected, TypeExpr::Secret(_))
+}
+
 fn check_type_exists(
     ty: &TypeExpr,
     enums: &BTreeMap<String, Vec<String>>,
+    structs: &BTreeMap<String, Vec<Param>>,
     span: Span,
     errors: &mut Vec<Diagnostic>,
 ) {
     match ty {
         TypeExpr::Bool | TypeExpr::U64 | TypeExpr::String | TypeExpr::Unit => {}
-        TypeExpr::Set(inner) | TypeExpr::Option(inner) => {
-            check_type_exists(inner, enums, span, errors);
+        TypeExpr::Set(inner) | TypeExpr::Option(inner) | TypeExpr::Secret(inner) => {
+            check_type_exists(inner, enums, structs, span, errors);
+        }
+        TypeExpr::Map(k, v) => {
+            check_type_exists(k, enums, structs, span, errors);
+            check_type_exists(v, enums, structs, span, errors);
         }
         TypeExpr::Named(name) => {
-            if !enums.contains_key(name) {
+            if !enums.contains_key(name) && !structs.contains_key(name) {
                 errors.push(Diagnostic::new(
                     Some(span),
                     "E_UNKNOWN_TYPE",
@@ -235,11 +484,14 @@ fn check_type_exists(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_stmts(
     stmts: &[Stmt],
     env: &TypeEnv,
     locals: &mut BTreeMap<String, TypeExpr>,
     labels: &mut BTreeSet<String>,
+    cp_locals: &mut BTreeMap<String, BTreeMap<String, TypeExpr>>,
+    flow_caps: &BTreeSet<String>,
     allow_perform: bool,
     errors: &mut Vec<Diagnostic>,
 ) {
@@ -276,13 +528,95 @@ fn validate_stmts(
                     Ok(ty) if ty == sf.ty => {}
                     Ok(ty) => errors.push(Diagnostic::new(
                         Some(*span),
-                        "E_ASSIGN_TYPE",
+                        if is_secret_leak(&ty, &sf.ty) {
+                            "E_SECRET_LEAK"
+                        } else {
+                            "E_ASSIGN_TYPE"
+                        },
                         format!("field '{field}' expects '{}', got '{}'", sf.ty, ty),
                     )),
                     Err(d) => errors.push(d),
                 }
             }
-            Stmt::SetInsert { field, expr, span } | Stmt::SetRemove { field, expr, span } => {
+            Stmt::SetInsert { field, expr, span } => {
+                let Some(sf) = env.fields.get(field) else {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_UNKNOWN_FIELD",
+                        format!("unknown state field '{field}'"),
+                    ));
+                    continue;
+                };
+                match &sf.ty {
+                    TypeExpr::Set(elem_ty) => {
+                        match infer_expr(expr, env, locals, Some(elem_ty), *span) {
+                            Ok(ty) if &ty == elem_ty.as_ref() => {}
+                            Ok(ty) => errors.push(Diagnostic::new(
+                                Some(*span),
+                                if is_secret_leak(&ty, elem_ty) {
+                                    "E_SECRET_LEAK"
+                                } else {
+                                    "E_SET_ELEM_TYPE"
+                                },
+                                format!("set field '{field}' expects element '{}', got '{}'", elem_ty, ty),
+                            )),
+                            Err(d) => errors.push(d),
+                        }
+                    }
+                    other => errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_NOT_A_SET",
+                        format!("field '{field}' has type '{other}', not set<T>"),
+                    )),
+                }
+            }
+            Stmt::MapInsert {
+                field,
+                key,
+                value,
+                span,
+            } => {
+                let Some(sf) = env.fields.get(field) else {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_UNKNOWN_FIELD",
+                        format!("unknown state field '{field}'"),
+                    ));
+                    continue;
+                };
+                match &sf.ty {
+                    TypeExpr::Map(k_ty, v_ty) => {
+                        match infer_expr(key, env, locals, Some(k_ty), *span) {
+                            Ok(ty) if &ty == k_ty.as_ref() => {}
+                            Ok(ty) => errors.push(Diagnostic::new(
+                                Some(*span),
+                                "E_MAP_KEY_TYPE",
+                                format!("map field '{field}' expects key '{}', got '{}'", k_ty, ty),
+                            )),
+                            Err(d) => errors.push(d),
+                        }
+                        match infer_expr(value, env, locals, Some(v_ty), *span) {
+                            Ok(ty) if &ty == v_ty.as_ref() => {}
+                            Ok(ty) => errors.push(Diagnostic::new(
+                                Some(*span),
+                                if is_secret_leak(&ty, v_ty) {
+                                    "E_SECRET_LEAK"
+                                } else {
+                                    "E_MAP_VAL_TYPE"
+                                },
+                                format!("map field '{field}' expects value '{}', got '{}'", v_ty, ty),
+                            )),
+                            Err(d) => errors.push(d),
+                        }
+                    }
+                    other => errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_NOT_A_MAP",
+                        format!("field '{field}' has type '{other}', not map<K, V>"),
+                    )),
+                }
+            }
+            Stmt::SetRemove { field, expr, span } => {
                 let Some(sf) = env.fields.get(field) else {
                     errors.push(Diagnostic::new(
                         Some(*span),
@@ -303,10 +637,21 @@ fn validate_stmts(
                             Err(d) => errors.push(d),
                         }
                     }
+                    TypeExpr::Map(k_ty, _) => {
+                        match infer_expr(expr, env, locals, Some(k_ty), *span) {
+                            Ok(ty) if &ty == k_ty.as_ref() => {}
+                            Ok(ty) => errors.push(Diagnostic::new(
+                                Some(*span),
+                                "E_MAP_KEY_TYPE",
+                                format!("map field '{field}' expects key '{}', got '{}'", k_ty, ty),
+                            )),
+                            Err(d) => errors.push(d),
+                        }
+                    }
                     other => errors.push(Diagnostic::new(
                         Some(*span),
                         "E_NOT_A_SET",
-                        format!("field '{field}' has type '{other}', not set<T>"),
+                        format!("field '{field}' has type '{other}', not set<T> or map<K, V>"),
                     )),
                 }
             }
@@ -326,9 +671,27 @@ fn validate_stmts(
                     Err(d) => errors.push(d),
                 }
                 let mut then_locals = locals.clone();
-                validate_stmts(then_body, env, &mut then_locals, labels, allow_perform, errors);
+                validate_stmts(
+                    then_body,
+                    env,
+                    &mut then_locals,
+                    labels,
+                    cp_locals,
+                    flow_caps,
+                    allow_perform,
+                    errors,
+                );
                 let mut else_locals = locals.clone();
-                validate_stmts(else_body, env, &mut else_locals, labels, allow_perform, errors);
+                validate_stmts(
+                    else_body,
+                    env,
+                    &mut else_locals,
+                    labels,
+                    cp_locals,
+                    flow_caps,
+                    allow_perform,
+                    errors,
+                );
             }
             Stmt::Perform {
                 label,
@@ -342,7 +705,7 @@ fn validate_stmts(
                     errors.push(Diagnostic::new(
                         Some(*span),
                         "E_PERFORM_IN_APPLY",
-                        "'perform' is not allowed inside an effect apply model block",
+                        "'perform' is not allowed inside an effect apply or interrupt block",
                     ));
                     continue;
                 }
@@ -355,6 +718,7 @@ fn validate_stmts(
                         ),
                     ));
                 }
+                cp_locals.insert(label.clone(), locals.clone());
                 let Some(eff) = env.effects.get(effect) else {
                     errors.push(Diagnostic::new(
                         Some(*span),
@@ -365,6 +729,18 @@ fn validate_stmts(
                     ));
                     continue;
                 };
+                if let Some(ref req_cap) = eff.requires_cap
+                    && !flow_caps.contains(req_cap)
+                {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_MISSING_CAPABILITY",
+                        format!(
+                            "effect '{}' at '@{}' requires capability '{}' (declare 'requires_cap({})' on the enclosing flow)",
+                            eff.name, label, req_cap, req_cap
+                        ),
+                    ));
+                }
                 if args.len() != eff.params.len() {
                     errors.push(Diagnostic::new(
                         Some(*span),
@@ -382,7 +758,11 @@ fn validate_stmts(
                             Ok(ty) if ty == param.ty => {}
                             Ok(ty) => errors.push(Diagnostic::new(
                                 Some(*span),
-                                "E_EFFECT_ARG_TYPE",
+                                if is_secret_leak(&ty, &param.ty) {
+                                    "E_SECRET_LEAK"
+                                } else {
+                                    "E_EFFECT_ARG_TYPE"
+                                },
                                 format!(
                                     "effect '{}' param '{}' expects '{}', got '{}'",
                                     eff.name, param.name, param.ty, ty
@@ -419,11 +799,27 @@ fn validate_stmts(
 
                 for arm in handlers {
                     let mut arm_locals = locals.clone();
+                    if let Some(err_var) = arm.pattern.rejected_bind() {
+                        if let Some(ref rej_ty) = eff.rejects {
+                            arm_locals.insert(err_var.to_string(), rej_ty.clone());
+                        } else {
+                            errors.push(Diagnostic::new(
+                                Some(arm.span),
+                                "E_UNTYPED_REJECTED_BIND",
+                                format!(
+                                    "cannot bind 'Rejected({err_var})': effect '{}' does not declare 'rejects <ErrEnum>'",
+                                    eff.name
+                                ),
+                            ));
+                        }
+                    }
                     validate_stmts(
                         &arm.body,
                         env,
                         &mut arm_locals,
                         labels,
+                        cp_locals,
+                        flow_caps,
                         allow_perform,
                         errors,
                     );
@@ -431,6 +827,148 @@ fn validate_stmts(
 
                 if let Some(bname) = bind {
                     locals.insert(bname.clone(), eff.ret.clone());
+                }
+            }
+            Stmt::Quorum {
+                label,
+                required,
+                total,
+                branches,
+                handlers,
+                span,
+            } => {
+                if !allow_perform {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_PERFORM_IN_APPLY",
+                        "'quorum' is not allowed inside an effect apply or interrupt block",
+                    ));
+                    continue;
+                }
+                if !labels.insert(label.clone()) {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_DUP_LABEL",
+                        format!(
+                            "duplicate checkpoint label '@{label}' (checkpoint names must be unique for durable persistence & upgrades)"
+                        ),
+                    ));
+                }
+                cp_locals.insert(label.clone(), locals.clone());
+                if *total == 0 || *total > 64 || *required == 0 || *required > *total {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_QUORUM_BOUNDS",
+                        format!(
+                            "quorum({required} of {total}) at '@{label}' must satisfy 1 <= k <= n <= 64"
+                        ),
+                    ));
+                }
+                if branches.len() != *total {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_QUORUM_COUNT",
+                        format!(
+                            "quorum({required} of {total}) at '@{label}' declares {} branch(es), expected {total}",
+                            branches.len()
+                        ),
+                    ));
+                }
+
+                let mut any_mutating = false;
+                for branch in branches {
+                    let Some(eff) = env.effects.get(&branch.effect) else {
+                        errors.push(Diagnostic::new(
+                            Some(branch.span),
+                            "E_UNDECLARED_EFFECT",
+                            format!(
+                                "effect '{}' is not declared in 'effects {{ ... }}' whitelist",
+                                branch.effect
+                            ),
+                        ));
+                        continue;
+                    };
+                    if let Some(ref req_cap) = eff.requires_cap
+                        && !flow_caps.contains(req_cap)
+                    {
+                        errors.push(Diagnostic::new(
+                            Some(branch.span),
+                            "E_MISSING_CAPABILITY",
+                            format!(
+                                "effect '{}' in quorum '@{}' requires capability '{}' (declare 'requires_cap({})' on the enclosing flow)",
+                                eff.name, label, req_cap, req_cap
+                            ),
+                        ));
+                    }
+                    if eff.kind == EffectKind::Mutating {
+                        any_mutating = true;
+                    }
+                    if branch.args.len() != eff.params.len() {
+                        errors.push(Diagnostic::new(
+                            Some(branch.span),
+                            "E_EFFECT_ARITY",
+                            format!(
+                                "effect '{}' expects {} argument(s), got {}",
+                                eff.name,
+                                eff.params.len(),
+                                branch.args.len()
+                            ),
+                        ));
+                    } else {
+                        for (arg, param) in branch.args.iter().zip(eff.params.iter()) {
+                            match infer_expr(arg, env, locals, Some(&param.ty), branch.span) {
+                                Ok(ty) if ty == param.ty => {}
+                                Ok(ty) => errors.push(Diagnostic::new(
+                                    Some(branch.span),
+                                    if is_secret_leak(&ty, &param.ty) {
+                                        "E_SECRET_LEAK"
+                                    } else {
+                                        "E_EFFECT_ARG_TYPE"
+                                    },
+                                    format!(
+                                        "effect '{}' param '{}' expects '{}', got '{}'",
+                                        eff.name, param.name, param.ty, ty
+                                    ),
+                                )),
+                                Err(d) => errors.push(d),
+                            }
+                        }
+                    }
+                }
+
+                let covers_failed = handlers.iter().any(|h| h.pattern.covers_failed());
+                let covers_ambiguous = handlers.iter().any(|h| h.pattern.covers_ambiguous());
+                if any_mutating && !covers_ambiguous {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_MISSING_AMBIGUOUS_HANDLER",
+                        format!(
+                            "mutating quorum at '@{label}' must explicitly handle 'Ambiguous' outcome (fail-closed policy)"
+                        ),
+                    ));
+                }
+                if !covers_failed {
+                    errors.push(Diagnostic::new(
+                        Some(*span),
+                        "E_MISSING_REJECTED_HANDLER",
+                        format!(
+                            "quorum at '@{label}' must handle 'QuorumFailed' outcome (or '_')"
+                        ),
+                    ));
+                }
+
+                for arm in handlers {
+                    let mut arm_locals = locals.clone();
+                    validate_stmts(
+                        &arm.body,
+                        env,
+                        &mut arm_locals,
+                        labels,
+                        cp_locals,
+                        flow_caps,
+                        allow_perform,
+                        errors,
+                    );
                 }
             }
             Stmt::Return { value, span } => {
@@ -487,15 +1025,26 @@ pub fn infer_expr(
             let ty = infer_expr(inner, env, locals, exp_inner, span)?;
             Ok(TypeExpr::Option(Box::new(ty)))
         }
+        Expr::Secret(inner) => {
+            let exp_inner = match expected {
+                Some(TypeExpr::Secret(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let ty = infer_expr(inner, env, locals, exp_inner, span)?;
+            Ok(TypeExpr::Secret(Box::new(ty)))
+        }
         Expr::SetLit(elems) => {
             if elems.is_empty() {
                 if let Some(TypeExpr::Set(inner)) = expected {
                     return Ok(TypeExpr::Set(inner.clone()));
                 }
+                if let Some(TypeExpr::Map(k, v)) = expected {
+                    return Ok(TypeExpr::Map(k.clone(), v.clone()));
+                }
                 return Err(Diagnostic::new(
                     Some(span),
                     "E_TYPE_INFER",
-                    "cannot infer type for empty set literal '{}' without expected set<T>",
+                    "cannot infer type for empty literal '{}' without expected set<T> or map<K, V>",
                 ));
             }
             let exp_elem = match expected {
@@ -514,6 +1063,210 @@ pub fn infer_expr(
                 }
             }
             Ok(TypeExpr::Set(Box::new(first)))
+        }
+        Expr::MapLit(entries) => {
+            if entries.is_empty() {
+                if let Some(TypeExpr::Map(k, v)) = expected {
+                    return Ok(TypeExpr::Map(k.clone(), v.clone()));
+                }
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_TYPE_INFER",
+                    "cannot infer type for empty map literal without expected map<K, V>",
+                ));
+            }
+            let (exp_k, exp_v) = match expected {
+                Some(TypeExpr::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                _ => (None, None),
+            };
+            let k0 = infer_expr(&entries[0].0, env, locals, exp_k, span)?;
+            let v0 = infer_expr(&entries[0].1, env, locals, exp_v, span)?;
+            for (k, v) in &entries[1..] {
+                let kt = infer_expr(k, env, locals, Some(&k0), span)?;
+                let vt = infer_expr(v, env, locals, Some(&v0), span)?;
+                if kt != k0 || vt != v0 {
+                    return Err(Diagnostic::new(
+                        Some(span),
+                        "E_MAP_LIT_MISMATCH",
+                        format!(
+                            "mismatched types in map literal: expected ({k0}, {v0}), got ({kt}, {vt})"
+                        ),
+                    ));
+                }
+            }
+            Ok(TypeExpr::Map(Box::new(k0), Box::new(v0)))
+        }
+        Expr::StructLit {
+            struct_name,
+            fields,
+        } => {
+            let Some(decl_fields) = env.structs.get(struct_name) else {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_UNKNOWN_TYPE",
+                    format!("unknown struct '{struct_name}'"),
+                ));
+            };
+            let mut provided = BTreeMap::new();
+            for (fname, fexpr) in fields {
+                provided.insert(fname.as_str(), fexpr);
+            }
+            for df in decl_fields {
+                let Some(fexpr) = provided.remove(df.name.as_str()) else {
+                    return Err(Diagnostic::new(
+                        Some(span),
+                        "E_STRUCT_MISSING_FIELD",
+                        format!("struct '{struct_name}' literal missing field '{}'", df.name),
+                    ));
+                };
+                let fty = infer_expr(fexpr, env, locals, Some(&df.ty), span)?;
+                if fty != df.ty {
+                    return Err(Diagnostic::new(
+                        Some(span),
+                        if is_secret_leak(&fty, &df.ty) {
+                            "E_SECRET_LEAK"
+                        } else {
+                            "E_STRUCT_FIELD_TYPE"
+                        },
+                        format!(
+                            "struct '{struct_name}' field '{}' expects '{}', got '{}'",
+                            df.name, df.ty, fty
+                        ),
+                    ));
+                }
+            }
+            if let Some((extra, _)) = provided.into_iter().next() {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_STRUCT_UNKNOWN_FIELD",
+                    format!("struct '{struct_name}' has no field '{extra}'"),
+                ));
+            }
+            Ok(TypeExpr::Named(struct_name.clone()))
+        }
+        Expr::FieldAccess { receiver, field } => {
+            let recv_ty = infer_expr(receiver, env, locals, None, span)?;
+            if let TypeExpr::Named(sname) = &recv_ty
+                && let Some(sfields) = env.structs.get(sname)
+            {
+                if let Some(sf) = sfields.iter().find(|f| f.name == *field) {
+                    return Ok(sf.ty.clone());
+                }
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_UNKNOWN_STRUCT_FIELD",
+                    format!("struct '{sname}' has no field '{field}'"),
+                ));
+            }
+            Err(Diagnostic::new(
+                Some(span),
+                "E_FIELD_ACCESS",
+                format!("type '{recv_ty}' has no field '{field}'"),
+            ))
+        }
+        Expr::FnCall { name, args } => {
+            let Some(fdecl) = env.functions.get(name) else {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_UNKNOWN_FN",
+                    format!("unknown pure function '{name}'"),
+                ));
+            };
+            if args.len() != fdecl.params.len() {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_FN_ARITY",
+                    format!(
+                        "pure function '{name}' expects {} argument(s), got {}",
+                        fdecl.params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            for (arg, param) in args.iter().zip(fdecl.params.iter()) {
+                let ty = infer_expr(arg, env, locals, Some(&param.ty), span)?;
+                if ty != param.ty {
+                    return Err(Diagnostic::new(
+                        Some(span),
+                        if is_secret_leak(&ty, &param.ty) {
+                            "E_SECRET_LEAK"
+                        } else {
+                            "E_FN_ARG_TYPE"
+                        },
+                        format!(
+                            "pure function '{name}' param '{}' expects '{}', got '{}'",
+                            param.name, param.ty, ty
+                        ),
+                    ));
+                }
+            }
+            Ok(fdecl.ret.clone())
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let cty = infer_expr(cond, env, locals, Some(&TypeExpr::Bool), span)?;
+            if cty != TypeExpr::Bool {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_COND_TYPE",
+                    format!("if expression condition must be bool, got '{cty}'"),
+                ));
+            }
+            let tt = infer_expr(then_expr, env, locals, expected, span)?;
+            let et = infer_expr(else_expr, env, locals, Some(&tt), span)?;
+            if tt != et {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_IF_EXPR_MISMATCH",
+                    format!("if expression branches have mismatched types: '{tt}' vs '{et}'"),
+                ));
+            }
+            Ok(tt)
+        }
+        Expr::Quantifier {
+            var, domain, body, ..
+        } => {
+            let elem_ty = match domain {
+                QuantifierDomain::EnumType(ename) => {
+                    if !env.enums.contains_key(ename) {
+                        return Err(Diagnostic::new(
+                            Some(span),
+                            "E_QUANT_DOMAIN",
+                            format!("quantifier domain '{ename}' is not a declared finite enum"),
+                        ));
+                    }
+                    TypeExpr::Named(ename.clone())
+                }
+                QuantifierDomain::Expr(dom_expr) => {
+                    match infer_expr(dom_expr, env, locals, None, span)? {
+                        TypeExpr::Set(elem) => *elem,
+                        TypeExpr::Map(k, _) => *k,
+                        other => {
+                            return Err(Diagnostic::new(
+                                Some(span),
+                                "E_QUANT_DOMAIN",
+                                format!(
+                                    "quantifier 'in' domain must be set<T> or map<K, V>, got '{other}'"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            };
+            let mut q_locals = locals.clone();
+            q_locals.insert(var.clone(), elem_ty);
+            let bty = infer_expr(body, env, &q_locals, Some(&TypeExpr::Bool), span)?;
+            if bty != TypeExpr::Bool {
+                return Err(Diagnostic::new(
+                    Some(span),
+                    "E_QUANT_BODY",
+                    format!("quantifier body must evaluate to bool, got '{bty}'"),
+                ));
+            }
+            Ok(TypeExpr::Bool)
         }
         Expr::Ident(name) => {
             if let Some(ty) = locals.get(name) {
@@ -625,7 +1378,7 @@ pub fn infer_expr(
         } => {
             let recv_ty = infer_expr(receiver, env, locals, None, span)?;
             match (recv_ty, method.as_str()) {
-                (TypeExpr::Set(_), "len") => {
+                (TypeExpr::Set(_), "len") | (TypeExpr::Map(_, _), "len") => {
                     if !args.is_empty() {
                         return Err(Diagnostic::new(
                             Some(span),
@@ -652,6 +1405,42 @@ pub fn infer_expr(
                         ));
                     }
                     Ok(TypeExpr::Bool)
+                }
+                (TypeExpr::Map(k_ty, _), "contains_key") => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            Some(span),
+                            "E_METHOD_ARITY",
+                            "'.contains_key(k)' takes 1 argument",
+                        ));
+                    }
+                    let arg_ty = infer_expr(&args[0], env, locals, Some(&k_ty), span)?;
+                    if arg_ty != *k_ty {
+                        return Err(Diagnostic::new(
+                            Some(span),
+                            "E_METHOD_ARG_TYPE",
+                            format!("'.contains_key()' expects '{}', got '{}'", k_ty, arg_ty),
+                        ));
+                    }
+                    Ok(TypeExpr::Bool)
+                }
+                (TypeExpr::Map(k_ty, v_ty), "get") => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            Some(span),
+                            "E_METHOD_ARITY",
+                            "'.get(k)' takes 1 argument",
+                        ));
+                    }
+                    let arg_ty = infer_expr(&args[0], env, locals, Some(&k_ty), span)?;
+                    if arg_ty != *k_ty {
+                        return Err(Diagnostic::new(
+                            Some(span),
+                            "E_METHOD_ARG_TYPE",
+                            format!("'.get()' expects '{}', got '{}'", k_ty, arg_ty),
+                        ));
+                    }
+                    Ok(TypeExpr::Option(v_ty))
                 }
                 (ty, other) => Err(Diagnostic::new(
                     Some(span),

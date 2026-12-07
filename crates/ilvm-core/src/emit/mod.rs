@@ -2,6 +2,7 @@ pub mod lean;
 pub mod mermaid;
 pub mod quint;
 pub mod rust;
+pub mod test_harness;
 pub mod typescript;
 
 use crate::ir::IrModule;

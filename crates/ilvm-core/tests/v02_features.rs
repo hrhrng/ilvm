@@ -187,6 +187,7 @@ flow close() requires connecting {
         max_u64_bound: 4,
         max_reachable_states: 2, // intentionally tight to verify STATE_SPACE_EXPLOSION
         max_ghost_ratio: 0.70,   // 16 cartesian vs 4 reachable = 75% ghost -> fires GHOST_STATE_RATIO
+        ..GraphLintConfig::default()
     };
 
     let (_, analysis) = lint_graph_source(src, &cfg).expect("graph lint succeeds");
@@ -240,4 +241,259 @@ flow close() requires connecting {
         drifts.iter().any(|d| d.contains("extra_flag")),
         "expected drift mentioning extra_flag, got: {drifts:?}"
     );
+}
+
+#[test]
+fn test_concurrency_multiframe_interleaving_catches_async_close_race() {
+    let buggy = r#"
+module async_close_race version 1
+
+state Conn {
+  closed: bool = false,
+  has_conn: bool = false,
+}
+
+effects {
+  mutating dial() -> ();
+}
+
+invariant INV_NO_ZOMBIE_CONN "A closed connection must never hold an open handle" {
+  closed => !has_conn
+}
+
+flow connect() {
+  if closed {
+    return Err("closed");
+  }
+  @await_dial
+  perform dial() on {
+    Rejected  => { return Err("dial_failed"); }
+    Ambiguous => { return Err("dial_cancelled"); }
+  };
+  // Bug: does not re-check `closed` after `.await`!
+  has_conn = true;
+}
+
+flow close() {
+  closed = true;
+  has_conn = false;
+}
+"#;
+
+    // Sequential check (max_concurrent_frames = 1): misses the concurrent async close race
+    let (_, seq_rep) = check_source(buggy, &CheckConfig::default()).expect("seq check");
+    assert!(seq_rep.is_ok(), "sequential BFS should pass");
+
+    // Concurrent interleaving (max_concurrent_frames = 2): catches exact race!
+    let conc_cfg = CheckConfig {
+        max_concurrent_frames: 2,
+        ..CheckConfig::default()
+    };
+    let (_, conc_rep) = check_source(buggy, &conc_cfg).expect("concurrent check");
+    let cex = conc_rep
+        .violation
+        .expect("concurrent BFS must catch async close TOCTOU race!");
+    assert_eq!(cex.invariant_id, "INV_NO_ZOMBIE_CONN");
+    assert!(
+        cex.trace
+            .iter()
+            .any(|s| s.event.contains("concurrent call close()")),
+        "trace must show concurrent close() interleaving: {:?}",
+        cex.trace
+    );
+
+    // Fixed version: re-check `closed` after `.await` -> passes even at concurrency=2!
+    let fixed = buggy.replace(
+        "  has_conn = true;",
+        "  if !closed {\n    has_conn = true;\n  }",
+    );
+    let (_, fixed_rep) = check_source(&fixed, &conc_cfg).expect("fixed concurrent check");
+    assert!(
+        fixed_rep.is_ok(),
+        "fixed async spec must pass at concurrency=2, got: {:?}",
+        fixed_rep.violation
+    );
+}
+
+#[test]
+fn test_tarjan_scc_liveness_eventually_leads_to_and_livelock_trap() {
+    // 1. Safe retry protocol: Rejected/Ambiguous retries, Ok reaches Done -> SF-Liveness PASSES!
+    let safe_retry = r#"
+module retry_ok version 1
+
+type Phase = enum { Idle, Working, Done }
+
+state Job {
+  phase: Phase = Idle,
+}
+
+effects {
+  mutating step_io() -> ();
+}
+
+eventually LIVE_FINISH "Once Working, job eventually reaches Done under fair progress" {
+  phase == Working ~> phase == Done
+}
+
+flow run() requires phase == Idle || phase == Working {
+  phase = Working;
+  @do_io
+  perform step_io() on {
+    Rejected  => { return Err("retryable"); }
+    Ambiguous => { return Err("ambiguous"); }
+  };
+  phase = Done;
+}
+"#;
+    let (_, ok_rep) = check_source(safe_retry, &CheckConfig::default()).expect("safe liveness");
+    assert!(
+        ok_rep.is_ok(),
+        "safe retry protocol must satisfy SF-liveness, got: {:?}",
+        ok_rep.liveness_violation
+    );
+
+    // 2. Buggy livelock cycle (ErrA <-> ErrB with zero path to Done) -> LIVENESS_LIVELOCK!
+    let buggy_livelock = r#"
+module livelock_cycle version 1
+
+type Phase = enum { Init, ErrA, ErrB, Done }
+
+state Machine {
+  phase: Phase = Init,
+}
+
+effects {
+  readonly noop() -> ();
+}
+
+eventually LIVE_CONVERGE "Machine eventually reaches Done" {
+  phase == Done
+}
+
+flow enter_err() requires phase == Init {
+  phase = ErrA;
+}
+
+flow bounce_a() requires phase == ErrA {
+  phase = ErrB;
+}
+
+flow bounce_b() requires phase == ErrB {
+  phase = ErrA;
+}
+
+flow finish() requires phase == Init {
+  phase = Done;
+}
+"#;
+    let (_, lv_rep) = check_source(buggy_livelock, &CheckConfig::default()).expect("livelock check");
+    let lv = lv_rep
+        .liveness_violation
+        .expect("Tarjan SCC must detect livelock cycle ErrA <-> ErrB!");
+    assert_eq!(lv.property_id, "LIVE_CONVERGE");
+    assert_eq!(lv.kind, "LIVENESS_LIVELOCK");
+    assert!(!lv.stem.is_empty());
+    assert!(
+        lv.cycle.len() >= 2,
+        "expected >=2 step cycle witness, got: {:?}",
+        lv.cycle
+    );
+
+    // 3. Automatic `LIVELOCK_TRAP` SCC detection in `lint_graph_source` (no hand-written `eventually`!)
+    use ilvm_core::graph_lint::{GraphLintConfig, GraphLintKind};
+    use ilvm_core::lint_graph_source;
+    let no_prop = buggy_livelock.replace(
+        "eventually LIVE_CONVERGE \"Machine eventually reaches Done\" {\n  phase == Done\n}\n",
+        "",
+    );
+    let (_, analysis) =
+        lint_graph_source(&no_prop, &GraphLintConfig::default()).expect("graph lint livelock");
+    assert!(
+        analysis
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::LivelockTrap),
+        "expected automatic LIVELOCK_TRAP SCC violation, got: {:?}",
+        analysis.violations
+    );
+
+    // 4. Buggy deadlock sink (Stuck with 0 outgoing edges, !Done) -> LIVENESS_DEADLOCK!
+    let buggy_stall = r#"
+module stall_deadlock version 1
+
+type Phase = enum { Init, Stuck, Done }
+
+state Machine {
+  phase: Phase = Init,
+}
+
+effects {
+  readonly noop() -> ();
+}
+
+eventually LIVE_NO_STALL "Machine never stalls before Done" {
+  phase == Done
+}
+
+flow wedge() requires phase == Init {
+  phase = Stuck;
+}
+
+flow ok() requires phase == Init {
+  phase = Done;
+}
+"#;
+    let (_, dl_rep) = check_source(buggy_stall, &CheckConfig::default()).expect("stall liveness");
+    let lv_dl = dl_rep
+        .liveness_violation
+        .expect("Tarjan SCC must detect deadlock sink Stuck!");
+    assert_eq!(lv_dl.kind, "LIVENESS_DEADLOCK");
+    assert!(lv_dl.cycle.is_empty());
+}
+
+#[test]
+fn test_native_seeded_dst_reproducibility_and_deep_bug_discovery() {
+    let deep_bug = r#"
+module deep_counter version 1
+
+state Counter {
+  monotonic n: u64 = 0,
+  boom: bool = false,
+}
+
+effects {
+  readonly noop() -> ();
+}
+
+invariant INV_NO_BOOM "Must never trigger boom" {
+  !boom
+}
+
+flow step() {
+  if n == 4 {
+    boom = true;
+  } else {
+    n = n + 1;
+  }
+}
+"#;
+
+    // Truncate BFS early at max_states=3 so BFS cannot reach n=4 -> boom=true;
+    // seeded native DST must catch it deterministically!
+    let cfg = CheckConfig {
+        max_states: 3,
+        max_u64_bound: 8,
+        dst_seed: Some(0xdead_beef_cafe_1234),
+        dst_trials: 32,
+        dst_max_steps: 16,
+        ..CheckConfig::default()
+    };
+    let (_, r1) = check_source(deep_bug, &cfg).expect("dst run 1");
+    let (_, r2) = check_source(deep_bug, &cfg).expect("dst run 2");
+    assert!(r1.truncated, "BFS should have truncated at max_states=3");
+    assert!(r1.dst_runs >= 1 && r1.dst_steps >= 5);
+    let c1 = r1.violation.expect("seeded DST must find deep bug at n==4");
+    let c2 = r2.violation.expect("seeded DST run 2 must also find bug");
+    assert_eq!(c1.invariant_id, "INV_NO_BOOM");
+    assert_eq!(c1.trace, c2.trace, "identical seed must yield byte-identical DST trace");
 }

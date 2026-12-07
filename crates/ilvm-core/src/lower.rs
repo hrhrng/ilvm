@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use crate::ast::{Diagnostic, FlowDecl, Module, ReturnValue, Stmt, TypeExpr};
-use crate::ir::{IrAction, IrCheckpoint, IrFlow, IrModule, to_pascal_case};
+use crate::ir::{
+    IrAction, IrCheckpoint, IrFlow, IrInterrupt, IrModule, IrQuorumBranch, IrQuorumSpec,
+    to_pascal_case,
+};
 use crate::validate::{TypeEnv, infer_expr};
 
 pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnostic> {
@@ -10,14 +13,51 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         flows.push(lower_flow(f, env)?);
     }
 
+    // Attach top-level `on <signal> while @<checkpoint>` interrupts to their target IrCheckpoint
+    for intr in &module.interrupts {
+        let mut attached = false;
+        for flow in &mut flows {
+            for cp in &mut flow.checkpoints {
+                if cp.label == intr.checkpoint {
+                    let mut intr_locals: BTreeMap<String, TypeExpr> =
+                        cp.live_locals.iter().cloned().collect();
+                    let mut dummy_cps = Vec::new();
+                    let mut actions = lower_seq(
+                        &intr.body,
+                        &[],
+                        false,
+                        env,
+                        &mut intr_locals,
+                        &mut dummy_cps,
+                    )?;
+                    if !ends_with_return(&actions) {
+                        actions.push(IrAction::ReturnErr(format!("interrupt:{}", intr.name)));
+                    }
+                    cp.interrupts.push(IrInterrupt {
+                        name: intr.name.clone(),
+                        actions,
+                    });
+                    attached = true;
+                    break;
+                }
+            }
+            if attached {
+                break;
+            }
+        }
+    }
+
     Ok(IrModule {
         name: module.name.clone(),
         version: module.version,
         enums: env.enums.clone(),
+        structs: env.structs.clone(),
+        functions: env.functions.clone(),
         state_name: module.state.name.clone(),
         fields: module.state.fields.clone(),
         effects: env.effects.clone(),
         invariants: module.invariants.clone(),
+        liveness: module.liveness.clone(),
         flows,
         migrations: module.migrations.clone(),
     })
@@ -29,7 +69,7 @@ fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {
         locals.insert(p.name.clone(), p.ty.clone());
     }
     let mut checkpoints = Vec::new();
-    let start = lower_seq(&flow.body, &[], env, &mut locals, &mut checkpoints)?;
+    let start = lower_seq(&flow.body, &[], true, env, &mut locals, &mut checkpoints)?;
     Ok(IrFlow {
         name: flow.name.clone(),
         params: flow.params.clone(),
@@ -41,7 +81,7 @@ fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {
 
 fn contains_perform(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Perform { .. } => true,
+        Stmt::Perform { .. } | Stmt::Quorum { .. } => true,
         Stmt::If {
             then_body,
             else_body,
@@ -52,15 +92,26 @@ fn contains_perform(stmts: &[Stmt]) -> bool {
 }
 
 fn ends_with_return(actions: &[IrAction]) -> bool {
-    matches!(
-        actions.last(),
-        Some(IrAction::ReturnOk(_) | IrAction::ReturnErr(_) | IrAction::ParkAt { .. })
-    )
+    match actions.last() {
+        Some(
+            IrAction::ReturnOk(_)
+            | IrAction::ReturnErr(_)
+            | IrAction::ParkAt { .. }
+            | IrAction::ParkQuorum { .. },
+        ) => true,
+        Some(IrAction::If {
+            then_actions,
+            else_actions,
+            ..
+        }) => ends_with_return(then_actions) && ends_with_return(else_actions),
+        _ => false,
+    }
 }
 
 fn lower_seq(
     stmts: &[Stmt],
     tail: &[Stmt],
+    emit_implicit_return: bool,
     env: &TypeEnv,
     locals: &mut BTreeMap<String, TypeExpr>,
     checkpoints: &mut Vec<IrCheckpoint>,
@@ -94,6 +145,15 @@ fn lower_seq(
                     expr: expr.clone(),
                 });
             }
+            Stmt::MapInsert {
+                field, key, value, ..
+            } => {
+                actions.push(IrAction::MapInsert {
+                    field: field.clone(),
+                    key: key.clone(),
+                    value: value.clone(),
+                });
+            }
             Stmt::SetRemove { field, expr, .. } => {
                 actions.push(IrAction::SetRemove {
                     field: field.clone(),
@@ -120,6 +180,7 @@ fn lower_seq(
                     let then_actions = lower_seq(
                         then_body,
                         &combined_tail,
+                        emit_implicit_return,
                         env,
                         &mut then_locals,
                         checkpoints,
@@ -128,6 +189,7 @@ fn lower_seq(
                     let else_actions = lower_seq(
                         else_body,
                         &combined_tail,
+                        emit_implicit_return,
                         env,
                         &mut else_locals,
                         checkpoints,
@@ -141,10 +203,10 @@ fn lower_seq(
                 } else {
                     let mut then_locals = locals.clone();
                     let then_actions =
-                        lower_seq(then_body, &[], env, &mut then_locals, checkpoints)?;
+                        lower_seq(then_body, &[], false, env, &mut then_locals, checkpoints)?;
                     let mut else_locals = locals.clone();
                     let else_actions =
-                        lower_seq(else_body, &[], env, &mut else_locals, checkpoints)?;
+                        lower_seq(else_body, &[], false, env, &mut else_locals, checkpoints)?;
                     actions.push(IrAction::If {
                         cond: cond.clone(),
                         then_actions,
@@ -184,13 +246,21 @@ fn lower_seq(
                     ok_locals.insert(b.clone(), eff.ret.clone());
                     (b.clone(), eff.ret.clone())
                 });
-                let on_ok = lower_seq(&combined_tail, &[], env, &mut ok_locals, checkpoints)?;
+                let on_ok =
+                    lower_seq(&combined_tail, &[], true, env, &mut ok_locals, checkpoints)?;
 
-                // Lower on_rejected continuation
+                // Lower on_rejected continuation (supporting optional typed `Rejected(code)`)
                 let mut rej_locals = locals.clone();
                 let rej_arm = handlers.iter().find(|h| h.pattern.covers_rejected());
+                let rejected_bind = rej_arm.and_then(|arm| {
+                    let var = arm.pattern.rejected_bind()?;
+                    let ty = eff.rejects.as_ref()?;
+                    rej_locals.insert(var.to_string(), ty.clone());
+                    Some((var.to_string(), ty.clone()))
+                });
                 let on_rejected = if let Some(arm) = rej_arm {
-                    let mut a = lower_seq(&arm.body, &[], env, &mut rej_locals, checkpoints)?;
+                    let mut a =
+                        lower_seq(&arm.body, &[], false, env, &mut rej_locals, checkpoints)?;
                     if !ends_with_return(&a) {
                         a.push(IrAction::ReturnErr(format!("rejected:{effect}")));
                     }
@@ -203,7 +273,8 @@ fn lower_seq(
                 let mut amb_locals = locals.clone();
                 let amb_arm = handlers.iter().find(|h| h.pattern.covers_ambiguous());
                 let on_ambiguous = if let Some(arm) = amb_arm {
-                    let mut a = lower_seq(&arm.body, &[], env, &mut amb_locals, checkpoints)?;
+                    let mut a =
+                        lower_seq(&arm.body, &[], false, env, &mut amb_locals, checkpoints)?;
                     if !ends_with_return(&a) {
                         a.push(IrAction::ReturnErr(format!("ambiguous:{effect}")));
                     }
@@ -219,6 +290,9 @@ fn lower_seq(
                     effect: effect.clone(),
                     args: args.clone(),
                     bind: bind_typed,
+                    rejected_bind,
+                    quorum: None,
+                    interrupts: Vec::new(),
                     on_ok,
                     on_rejected,
                     on_ambiguous,
@@ -233,13 +307,111 @@ fn lower_seq(
                 });
                 return Ok(actions);
             }
+            Stmt::Quorum {
+                label,
+                required,
+                branches,
+                handlers,
+                ..
+            } => {
+                let live_locals: Vec<(String, TypeExpr)> = locals
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let captured_locals: Vec<String> =
+                    live_locals.iter().map(|(k, _)| k.clone()).collect();
+
+                let ir_branches: Vec<IrQuorumBranch> = branches
+                    .iter()
+                    .map(|b| IrQuorumBranch {
+                        effect: b.effect.clone(),
+                        args: b.args.clone(),
+                    })
+                    .collect();
+
+                let insert_pos = checkpoints.len();
+
+                // Lower on_ok (`QuorumMet` arm if declared, followed by remaining flow statements)
+                let mut ok_locals = locals.clone();
+                let met_arm = handlers.iter().find(|h| h.pattern.covers_met());
+                let on_ok = if let Some(arm) = met_arm {
+                    lower_seq(&arm.body, &combined_tail, true, env, &mut ok_locals, checkpoints)?
+                } else {
+                    lower_seq(&combined_tail, &[], true, env, &mut ok_locals, checkpoints)?
+                };
+
+                // Lower on_rejected (`QuorumFailed`)
+                let mut rej_locals = locals.clone();
+                let fail_arm = handlers.iter().find(|h| h.pattern.covers_failed());
+                let on_rejected = if let Some(arm) = fail_arm {
+                    let mut a =
+                        lower_seq(&arm.body, &[], false, env, &mut rej_locals, checkpoints)?;
+                    if !ends_with_return(&a) {
+                        a.push(IrAction::ReturnErr(format!("quorum_failed:{label}")));
+                    }
+                    a
+                } else {
+                    vec![IrAction::ReturnErr(format!("quorum_failed:{label}"))]
+                };
+
+                // Lower on_ambiguous (`Ambiguous`)
+                let mut amb_locals = locals.clone();
+                let amb_arm = handlers.iter().find(|h| h.pattern.covers_ambiguous());
+                let on_ambiguous = if let Some(arm) = amb_arm {
+                    let mut a =
+                        lower_seq(&arm.body, &[], false, env, &mut amb_locals, checkpoints)?;
+                    if !ends_with_return(&a) {
+                        a.push(IrAction::ReturnErr(format!("quorum_ambiguous:{label}")));
+                    }
+                    a
+                } else {
+                    vec![IrAction::ReturnErr(format!("quorum_ambiguous:{label}"))]
+                };
+
+                let first_eff = ir_branches
+                    .first()
+                    .map(|b| b.effect.clone())
+                    .unwrap_or_default();
+                let first_args = ir_branches
+                    .first()
+                    .map(|b| b.args.clone())
+                    .unwrap_or_default();
+
+                let cp = IrCheckpoint {
+                    label: label.clone(),
+                    variant_name: to_pascal_case(label),
+                    live_locals,
+                    effect: first_eff,
+                    args: first_args,
+                    bind: None,
+                    rejected_bind: None,
+                    quorum: Some(IrQuorumSpec {
+                        required: *required,
+                        branches: ir_branches.clone(),
+                    }),
+                    interrupts: Vec::new(),
+                    on_ok,
+                    on_rejected,
+                    on_ambiguous,
+                };
+                checkpoints.insert(insert_pos, cp);
+
+                actions.push(IrAction::ParkQuorum {
+                    checkpoint: label.clone(),
+                    captured_locals,
+                    required: *required,
+                    branches: ir_branches,
+                });
+                return Ok(actions);
+            }
         }
     }
 
     if !tail.is_empty() {
-        let mut tail_actions = lower_seq(tail, &[], env, locals, checkpoints)?;
+        let mut tail_actions =
+            lower_seq(tail, &[], emit_implicit_return, env, locals, checkpoints)?;
         actions.append(&mut tail_actions);
-    } else if !ends_with_return(&actions) {
+    } else if emit_implicit_return && !ends_with_return(&actions) {
         actions.push(IrAction::ReturnOk(None));
     }
 

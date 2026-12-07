@@ -48,4 +48,6 @@ codeql database analyze .codeql-db \
 | :--- | :--- | :--- | :--- |
 | **`ilvm fsm-scan --ast`** (Workspace Multi-File AST Index) | **No** | ~50–400 ms / repo | Local dev, AI coding loops, PR gates; cross-file `impl`/`Drop`, `Arc<Mutex<Inner>>`, cross-file TS/Python inheritance & `super.*` calls |
 | **`ilvm-ql`** (CodeQL Query Pack) | Yes (compiler DB) | Minutes (CI) | Whole-program compiler-resolved types, full basic-block CFG reachability across loops, SARIF GitHub Security tab |
-| **`.ilvm` Core** (`ilvm check` / `diff` / `build`) | `.ilvm` spec | Milliseconds | Multi-step concurrency, `Ambiguous` fault injection, `v1 -> v2` rolling-upgrade lenses, zero-drift generated cores |
+| **`.ilvm` Core** (`ilvm check` / `diff` / `build`) | `.ilvm` spec | Milliseconds | Multi-step concurrency (`--concurrency K`), `Ambiguous` fault injection, Tarjan SCC Liveness (`eventually`), `v1 -> v2` rolling-upgrade lenses, zero-drift generated cores |
+
+> **Empirical Head-to-Head Benchmark**: See [`benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md`](../../benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) for the full 8-repository comparison between `ilvm fsm-scan --ast` (`15/17 = 88.2%`, `0.91 s`, `152` prod alerts) and CodeQL 2.27.6 running `ilvm-ql` (`14/17 = 82.4%`, `375.1 s`, `284` prod alerts — **`413×` speedup**).

@@ -1,0 +1,48 @@
+// Deliberately buggy Kubernetes Informer / cache stale-read TOCTOU example.
+// `read_informer_phase` is declared `readonly stale_allowed`, so ILVM BFS injects
+// adversarial `StaleRead(...)` outcomes and catches writing to an already-deleted object!
+
+module stale_read_buggy version 1
+
+type ObjPhase = enum { Active, Deleted }
+
+state ResourceStore {
+  authoritative: ObjPhase = Active,
+  corrupted_write: bool = false,
+}
+
+effects {
+  readonly stale_allowed read_informer_phase(cur: ObjPhase) -> ObjPhase;
+  mutating delete_resource() -> () apply { authoritative = Deleted; };
+  mutating apply_patch() -> () apply {
+    if authoritative == Deleted {
+      corrupted_write = true;
+    }
+  };
+}
+
+invariant INV_NO_WRITE_AFTER_DELETE "patches must never land on an already-deleted resource" {
+  corrupted_write == false
+}
+
+flow delete_obj() requires authoritative == Active {
+  @del
+  perform delete_resource() on {
+    Rejected | Ambiguous => { return Err("del_failed"); }
+  };
+}
+
+flow patch_via_stale_cache() {
+  @read_cache
+  let cached = perform read_informer_phase(authoritative) on {
+    Rejected | Ambiguous => { return Err("cache_err"); }
+  };
+
+  // BUG: trusts stale Informer cache without CAS / resourceVersion fencing!
+  if cached == Active {
+    @write_patch
+    perform apply_patch() on {
+      Rejected | Ambiguous => { return Err("patch_err"); }
+    };
+  }
+}

@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::ast::{BinOp, Expr, TypeExpr, UnaryOp};
+use crate::ast::{BinOp, Expr, QuantifierDomain, QuantifierKind, TypeExpr, UnaryOp};
 use crate::ir::IrModule;
 
 pub fn emit_quint(ir: &IrModule) -> String {
@@ -88,7 +88,9 @@ fn quint_type(ty: &TypeExpr) -> String {
         TypeExpr::String => "str".to_string(),
         TypeExpr::Unit => "()".to_string(),
         TypeExpr::Set(inner) => format!("Set[{}]", quint_type(inner)),
+        TypeExpr::Map(k, v) => format!("{} -> {}", quint_type(k), quint_type(v)),
         TypeExpr::Option(inner) => format!("Option[{}]", quint_type(inner)),
+        TypeExpr::Secret(inner) => quint_type(inner),
         TypeExpr::Named(name) => name.clone(),
     }
 }
@@ -101,9 +103,55 @@ fn emit_quint_expr(expr: &Expr) -> String {
         Expr::Unit => "()".to_string(),
         Expr::None => "None".to_string(),
         Expr::Some(inner) => format!("Some({})", emit_quint_expr(inner)),
+        Expr::Secret(inner) => emit_quint_expr(inner),
         Expr::SetLit(elems) => {
             let items: Vec<String> = elems.iter().map(emit_quint_expr).collect();
             format!("Set({})", items.join(", "))
+        }
+        Expr::MapLit(entries) => {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("({}, {})", emit_quint_expr(k), emit_quint_expr(v)))
+                .collect();
+            format!("Map({})", items.join(", "))
+        }
+        Expr::StructLit { fields, .. } => {
+            let items: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", emit_quint_expr(v)))
+                .collect();
+            format!("{{ {} }}", items.join(", "))
+        }
+        Expr::FieldAccess { receiver, field } => format!("{}.{field}", emit_quint_expr(receiver)),
+        Expr::FnCall { name, args } => {
+            let items: Vec<String> = args.iter().map(emit_quint_expr).collect();
+            format!("{name}({})", items.join(", "))
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => format!(
+            "(if ({}) {} else {})",
+            emit_quint_expr(cond),
+            emit_quint_expr(then_expr),
+            emit_quint_expr(else_expr)
+        ),
+        Expr::Quantifier {
+            kind,
+            var,
+            domain,
+            body,
+        } => {
+            let qfn = match kind {
+                QuantifierKind::ForAll => "forall",
+                QuantifierKind::Exists => "exists",
+            };
+            let dom = match domain {
+                QuantifierDomain::EnumType(en) => en.clone(),
+                QuantifierDomain::Expr(e) => emit_quint_expr(e),
+            };
+            format!("{dom}.{qfn}({var} => {})", emit_quint_expr(body))
         }
         Expr::Ident(name) => name.clone(),
         Expr::EnumVariant { variant, .. } => variant.clone(),

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::ast::{BinOp, Expr, TypeExpr, UnaryOp};
+use crate::ast::{BinOp, Expr, QuantifierDomain, QuantifierKind, TypeExpr, UnaryOp};
 use crate::ir::{IrModule, to_pascal_case};
 
 pub fn emit_lean(ir: &IrModule) -> String {
@@ -93,7 +93,9 @@ fn lean_type(ty: &TypeExpr) -> String {
         TypeExpr::String => "String".to_string(),
         TypeExpr::Unit => "Unit".to_string(),
         TypeExpr::Set(inner) => format!("List {}", lean_type(inner)),
+        TypeExpr::Map(k, v) => format!("List ({} × {})", lean_type(k), lean_type(v)),
         TypeExpr::Option(inner) => format!("Option {}", lean_type(inner)),
+        TypeExpr::Secret(inner) => lean_type(inner),
         TypeExpr::Named(name) => name.clone(),
     }
 }
@@ -121,6 +123,13 @@ fn emit_lean_expr(
                 emit_lean_expr(inner, ir, state_fields, exp_i, state_prefix)
             )
         }
+        Expr::Secret(inner) => {
+            let exp_i = match expected {
+                Some(TypeExpr::Secret(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            emit_lean_expr(inner, ir, state_fields, exp_i, state_prefix)
+        }
         Expr::SetLit(elems) => {
             let exp_e = match expected {
                 Some(TypeExpr::Set(t)) => Some(t.as_ref()),
@@ -131,6 +140,76 @@ fn emit_lean_expr(
                 .map(|e| emit_lean_expr(e, ir, state_fields, exp_e, state_prefix))
                 .collect();
             format!("[{}]", items.join(", "))
+        }
+        Expr::MapLit(entries) => {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "({}, {})",
+                        emit_lean_expr(k, ir, state_fields, None, state_prefix),
+                        emit_lean_expr(v, ir, state_fields, None, state_prefix)
+                    )
+                })
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+        Expr::StructLit { fields, .. } => {
+            let items: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{k} := {}",
+                        emit_lean_expr(v, ir, state_fields, None, state_prefix)
+                    )
+                })
+                .collect();
+            format!("{{ {} }}", items.join(", "))
+        }
+        Expr::FieldAccess { receiver, field } => format!(
+            "({}).{field}",
+            emit_lean_expr(receiver, ir, state_fields, None, state_prefix)
+        ),
+        Expr::FnCall { name, args } => {
+            let items: Vec<String> = args
+                .iter()
+                .map(|a| format!("({})", emit_lean_expr(a, ir, state_fields, None, state_prefix)))
+                .collect();
+            format!("({name} {})", items.join(" "))
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => format!(
+            "(if {} then {} else {})",
+            emit_lean_expr(cond, ir, state_fields, Some(&TypeExpr::Bool), state_prefix),
+            emit_lean_expr(then_expr, ir, state_fields, expected, state_prefix),
+            emit_lean_expr(else_expr, ir, state_fields, expected, state_prefix)
+        ),
+        Expr::Quantifier {
+            kind,
+            var,
+            domain,
+            body,
+        } => {
+            let qfn = match kind {
+                QuantifierKind::ForAll => "all",
+                QuantifierKind::Exists => "any",
+            };
+            let dom = match domain {
+                QuantifierDomain::EnumType(en) => {
+                    let vs: Vec<String> = ir
+                        .enums
+                        .get(en)
+                        .map(|variants| variants.iter().map(|v| format!("{en}.{v}")).collect())
+                        .unwrap_or_default();
+                    format!("[{}]", vs.join(", "))
+                }
+                QuantifierDomain::Expr(e) => emit_lean_expr(e, ir, state_fields, None, state_prefix),
+            };
+            let b = emit_lean_expr(body, ir, state_fields, Some(&TypeExpr::Bool), state_prefix);
+            format!("({dom}.{qfn} (fun {var} => {b}))")
         }
         Expr::Ident(name) => {
             if state_fields.contains_key(name) {

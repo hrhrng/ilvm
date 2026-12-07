@@ -1,24 +1,34 @@
+mod cegar_verifier_v1;
+
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use ilvm_core::checker::{
     CheckConfig, counterexample_to_jsonl, format_check_report_json,
 };
 use ilvm_core::emit::mermaid::emit_mermaid;
+use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
+use ilvm_core::emit::test_harness::HarnessLang;
 use ilvm_core::emit::{Target, emit_target};
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::mutate::MutantStatus;
 use ilvm_core::{
-    check_source, compact_grammar_card, compile_source, diff_sources, lint_graph_source,
-    mutate_source, sync_contract_sources, trace_coverage_from_source, trace_mine_from_traces,
-    traces_from_source, validate_trace_from_source,
+    check_source, compact_grammar_card, compile_source, diff_bidirectional_sources, diff_sources,
+    lint_graph_source, mutate_source, sync_contract_sources, test_harness_from_source,
+    trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
+    validate_trace_from_source,
 };
 use ilvm_scan::extract::{extract_all_stateful_fsms, extract_fsm_from_sources};
 use ilvm_scan::model::ScanOptions;
+use ilvm_scan::repro::{
+    ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_replay_harness,
+    emit_repro_harness,
+};
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::{detect_language, scan_sources_with_options};
 
@@ -30,11 +40,13 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "validate" => cmd_validate(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "graph" => cmd_graph(&args[1..]),
         "traces" => cmd_traces(&args[1..]),
+        "test-harness" => cmd_test_harness(&args[1..]),
         "trace-check" => cmd_trace_check(&args[1..]),
         "trace-coverage" => cmd_trace_coverage(&args[1..]),
         "trace-mine" => cmd_trace_mine(&args[1..]),
@@ -62,20 +74,22 @@ fn print_usage() {
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
            ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
            ilvm fsm-extract    <file_or_dir> --type <Type> [--out <file.ilvm>]\n\
-           ilvm fsm-check      <file_or_dir> [--type <Type>] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--format text|json]\n\
+           ilvm fsm-check      <file_or_dir> [--type <Type>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
            ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
            ilvm trace-mine     <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]\n\
          \n\
          MODEL CHECKING, ANTI-VACUITY, UPGRADE LENSES & PROGRESSIVE CODEGEN:\n\
-           ilvm check          <file.ilvm> [--max-states N] [--format text|json] [--counterexamples-dir <dir>]\n\
+           ilvm validate       <file.ilvm>\n\
+           ilvm check          <file.ilvm> [--max-states N] [--concurrency K] [--seed N] [--dst-trials N] [--format text|json] [--counterexamples-dir <dir>]\n\
            ilvm mutate         <file.ilvm> [--min-score N]\n\
-           ilvm diff           <v1.ilvm> <v2.ilvm>\n\
+           ilvm diff           <v1.ilvm> <v2.ilvm> [--bidirectional]\n\
            ilvm inspect        <file.ilvm>\n\
            ilvm graph          <file.ilvm> [--out <file.mmd>]\n\
            ilvm traces         <file.ilvm> [--out <file.json>]\n\
+           ilvm test-harness   <file.ilvm> [--lang rust|ts] [--out <dir>] [--run]\n\
            ilvm grammar\n\
-           ilvm build          <file.ilvm> --emit rust,ts,quint,lean,mermaid [--out <dir>]"
+           ilvm build          <file.ilvm> --emit rust,ts,quint,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
     );
 }
 
@@ -86,10 +100,188 @@ fn read_src(path: &str) -> Result<String, ExitCode> {
     })
 }
 
+fn cmd_validate(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: ilvm validate <file.ilvm>");
+        return ExitCode::FAILURE;
+    };
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    match compile_source(&src) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok(ir) => {
+            println!(
+                "OK validate `{}` v{}: {} state field(s), {} pure fn(s), {} effect(s), {} invariant(s), {} liveness, {} flow(s), {} checkpoint(s).",
+                ir.name,
+                ir.version,
+                ir.fields.len(),
+                ir.functions.len(),
+                ir.effects.len(),
+                ir.invariants.len(),
+                ir.liveness.len(),
+                ir.flows.len(),
+                ir.all_checkpoints().len()
+            );
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_test_harness(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: ilvm test-harness <file.ilvm> [--lang rust|ts] [--out <dir>] [--run]");
+        return ExitCode::FAILURE;
+    };
+    let mut lang = HarnessLang::Rust;
+    let mut out_dir = PathBuf::from("out_harness");
+    let mut run_now = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lang" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some(l) = HarnessLang::parse(v)
+                {
+                    lang = l;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --lang requires 'rust' or 'ts'");
+                return ExitCode::FAILURE;
+            }
+            "--out" => {
+                if let Some(v) = args.get(i + 1) {
+                    out_dir = PathBuf::from(v);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --out requires a directory path");
+                return ExitCode::FAILURE;
+            }
+            "--run" => {
+                run_now = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    let (ir, files, cex) = match test_harness_from_source(&src, lang, &CheckConfig::default()) {
+        Ok(r) => r,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        eprintln!("error: cannot create '{}': {e}", out_dir.display());
+        return ExitCode::FAILURE;
+    }
+    let mut harness_entry = None;
+    for (fname, content) in &files {
+        let dest = out_dir.join(fname);
+        if let Err(e) = fs::write(&dest, content) {
+            eprintln!("error: failed to write '{}': {e}", dest.display());
+            return ExitCode::FAILURE;
+        }
+        println!("emitted {}", dest.display());
+        if fname.contains("_harness.") {
+            harness_entry = Some(dest);
+        }
+    }
+    if let Some(c) = cex {
+        println!(
+            "  note: exported BFS counterexample regression test for [{}] ({} steps)",
+            c.invariant_id,
+            c.trace.len()
+        );
+    }
+    if run_now && let Some(entry) = harness_entry {
+        match lang {
+            HarnessLang::Rust => {
+                let bin = out_dir.join(format!("{}_v{}_harness_bin", ir.name, ir.version));
+                let comp = Command::new("rustc")
+                    .args([
+                        "--edition",
+                        "2021",
+                        entry.to_str().unwrap_or_default(),
+                        "-o",
+                        bin.to_str().unwrap_or_default(),
+                    ])
+                    .output();
+                let Ok(comp) = comp else {
+                    eprintln!("error: failed to invoke rustc");
+                    return ExitCode::FAILURE;
+                };
+                if !comp.status.success() {
+                    eprintln!(
+                        "error: generated Rust harness failed to compile:\n{}",
+                        String::from_utf8_lossy(&comp.stderr)
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let run = Command::new(&bin).output();
+                let _ = fs::remove_file(&bin);
+                match run {
+                    Ok(out) if out.status.success() => {
+                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                    }
+                    Ok(out) => {
+                        eprintln!(
+                            "FAIL generated Rust harness failed:\nstdout:\n{}\nstderr:\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to run harness: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            HarnessLang::TypeScript => {
+                let run = Command::new("node").arg(&entry).output();
+                match run {
+                    Ok(out) if out.status.success() => {
+                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                    }
+                    Ok(out) => {
+                        eprintln!(
+                            "FAIL generated TS harness failed:\nstdout:\n{}\nstderr:\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to invoke node: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm check <file.ilvm> [--max-states N] [--format text|json] [--counterexamples-dir <dir>]"
+            "usage: ilvm check <file.ilvm> [--max-states N] [--concurrency K] [--seed N] [--dst-trials N] [--format text|json] [--counterexamples-dir <dir>]"
         );
         return ExitCode::FAILURE;
     };
@@ -108,6 +300,41 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     continue;
                 }
                 eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--concurrency" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(k) = val.parse::<usize>()
+                    && k >= 1
+                {
+                    cfg.max_concurrent_frames = k;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --concurrency requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--seed" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(seed) = val.parse::<u64>()
+                {
+                    cfg.dst_seed = Some(seed);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --seed requires an unsigned 64-bit integer");
+                return ExitCode::FAILURE;
+            }
+            "--dst-trials" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(n) = val.parse::<usize>()
+                    && n >= 1
+                {
+                    cfg.dst_trials = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --dst-trials requires an integer >= 1");
                 return ExitCode::FAILURE;
             }
             "--format" => {
@@ -204,13 +431,37 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     cex.invariant_id, cex.business_description
                 );
                 eprintln!(
-                    "Explored {} states, {} edges before finding shortest counterexample ({} steps):",
+                    "Explored {} states, {} edges{} before finding counterexample ({} steps):",
                     report.states_explored,
                     report.edges_explored,
+                    if report.dst_runs > 0 {
+                        format!(", +DST {} runs ({} steps)", report.dst_runs, report.dst_steps)
+                    } else {
+                        String::new()
+                    },
                     cex.trace.len()
                 );
                 for (idx, step) in cex.trace.iter().enumerate() {
                     eprintln!("  {idx}. {}  ==>  {}", step.event, step.state_summary);
+                }
+                ExitCode::FAILURE
+            } else if let Some(lv) = report.liveness_violation {
+                eprintln!(
+                    "FAIL LIVENESS [{} | {}] — {}",
+                    lv.property_id, lv.kind, lv.business_description
+                );
+                eprintln!(
+                    "Explored {} states, {} edges (Tarjan SCC liveness counterexample):",
+                    report.states_explored, report.edges_explored
+                );
+                for (idx, step) in lv.stem.iter().enumerate() {
+                    eprintln!("  {idx}. {}  ==>  {}", step.event, step.state_summary);
+                }
+                if !lv.cycle.is_empty() {
+                    eprintln!("  --- inescapable livelock cycle ({} step(s)) ---", lv.cycle.len());
+                    for (idx, step) in lv.cycle.iter().enumerate() {
+                        eprintln!("  [C{idx}] {}  ==>  {}", step.event, step.state_summary);
+                    }
                 }
                 ExitCode::FAILURE
             } else {
@@ -221,13 +472,25 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     .collect();
                 let dead = report.unreachable_checkpoints(&ir);
                 println!(
-                    "OK module `{}` v{}: {} states, {} edges, {} invariants verified.",
+                    "OK module `{}` v{}: {} states, {} edges, {} invariants, {} liveness properties verified.",
                     ir.name,
                     ir.version,
                     report.states_explored,
                     report.edges_explored,
-                    ir.invariants.len()
+                    ir.invariants.len(),
+                    ir.liveness.len()
                 );
+                if cfg.max_concurrent_frames > 1 {
+                    println!("   concurrency: max_concurrent_frames={}", cfg.max_concurrent_frames);
+                }
+                if report.dst_runs > 0 {
+                    println!(
+                        "   DST: {} seeded runs, {} steps (seed={})",
+                        report.dst_runs,
+                        report.dst_steps,
+                        cfg.dst_seed.unwrap_or(0)
+                    );
+                }
                 if !cps.is_empty() {
                     println!("   reachable checkpoints: @{}", cps.join(", @"));
                 }
@@ -251,8 +514,18 @@ fn cmd_check(args: &[String]) -> ExitCode {
 
 fn cmd_diff(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: ilvm diff <v1.ilvm> <v2.ilvm>");
+        eprintln!("usage: ilvm diff <v1.ilvm> <v2.ilvm> [--bidirectional]");
         return ExitCode::FAILURE;
+    }
+    let mut bidirectional = false;
+    for opt in &args[2..] {
+        match opt.as_str() {
+            "--bidirectional" => bidirectional = true,
+            other => {
+                eprintln!("error: unknown option '{other}' (expected --bidirectional)");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     let Ok(v1_src) = read_src(&args[0]) else {
         return ExitCode::FAILURE;
@@ -260,6 +533,72 @@ fn cmd_diff(args: &[String]) -> ExitCode {
     let Ok(v2_src) = read_src(&args[1]) else {
         return ExitCode::FAILURE;
     };
+
+    if bidirectional {
+        return match diff_bidirectional_sources(&v1_src, &v2_src, &CheckConfig::default()) {
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{d}");
+                }
+                ExitCode::FAILURE
+            }
+            Ok(report) => {
+                let fwd = &report.forward;
+                let rev = &report.rollback;
+                if report.is_compatible() {
+                    println!(
+                        "OK bidirectional canary upgrade & rollback v{} <-> v{}:",
+                        fwd.from_version, fwd.to_version
+                    );
+                    println!(
+                        "  forward  v{} -> v{}: {} checkpoints mapped, {} reachable states verified",
+                        fwd.from_version,
+                        fwd.to_version,
+                        fwd.checkpoint_mappings.len(),
+                        fwd.states_migrated_and_verified
+                    );
+                    for (from, to) in &fwd.checkpoint_mappings {
+                        println!("    @{from} => @{to}");
+                    }
+                    println!(
+                        "  rollback v{} -> v{}: {} checkpoints mapped, {} reachable states verified",
+                        rev.from_version,
+                        rev.to_version,
+                        rev.checkpoint_mappings.len(),
+                        rev.states_migrated_and_verified
+                    );
+                    for (from, to) in &rev.checkpoint_mappings {
+                        println!("    @{from} => @{to}");
+                    }
+                    ExitCode::SUCCESS
+                } else {
+                    if !fwd.is_compatible() {
+                        eprintln!(
+                            "FAIL forward upgrade v{} -> v{} has {} issue(s):",
+                            fwd.from_version,
+                            fwd.to_version,
+                            fwd.issues.len()
+                        );
+                        for d in &fwd.issues {
+                            eprintln!("  - {d}");
+                        }
+                    }
+                    if !rev.is_compatible() {
+                        eprintln!(
+                            "FAIL canary rollback v{} -> v{} has {} issue(s):",
+                            rev.from_version,
+                            rev.to_version,
+                            rev.issues.len()
+                        );
+                        for d in &rev.issues {
+                            eprintln!("  - {d}");
+                        }
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        };
+    }
 
     match diff_sources(&v1_src, &v2_src, &CheckConfig::default()) {
         Err(diags) => {
@@ -343,15 +682,28 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
                     .iter()
                     .map(|(n, t)| format!("{n}: {t}"))
                     .collect();
-                println!(
-                    "  - flow `{}` @{} (v{}_{}) -> effect `{}` | captured: [{}]",
-                    flow.name,
-                    cp.label,
-                    ir.version,
-                    cp.variant_name,
-                    cp.effect,
-                    caps.join(", ")
-                );
+                if let Some(qspec) = &cp.quorum {
+                    println!(
+                        "  - flow `{}` @{} (v{}_{}) -> quorum({} of {}) | captured: [{}]",
+                        flow.name,
+                        cp.label,
+                        ir.version,
+                        cp.variant_name,
+                        qspec.required,
+                        qspec.branches.len(),
+                        caps.join(", ")
+                    );
+                } else {
+                    println!(
+                        "  - flow `{}` @{} (v{}_{}) -> effect `{}` | captured: [{}]",
+                        flow.name,
+                        cp.label,
+                        ir.version,
+                        cp.variant_name,
+                        cp.effect,
+                        caps.join(", ")
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -360,11 +712,15 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
 
 fn cmd_build(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: ilvm build <file.ilvm> --emit rust,ts,quint,lean [--out <dir>]");
+        eprintln!(
+            "usage: ilvm build <file.ilvm> --emit rust,ts,quint,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
+        );
         return ExitCode::FAILURE;
     };
     let mut targets = Vec::new();
     let mut out_dir = PathBuf::from("out");
+    let mut fvdd_layout = false;
+    let mut no_std = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--emit"
@@ -374,12 +730,31 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 match Target::parse(item) {
                     Some(t) => targets.push(t),
                     None => {
-                        eprintln!("error: unknown emit target '{item}' (expected rust, ts, quint, lean)");
+                        eprintln!("error: unknown emit target '{item}' (expected rust, ts, quint, lean, mermaid)");
                         return ExitCode::FAILURE;
                     }
                 }
             }
             i += 2;
+            continue;
+        }
+        if args[i] == "--layout"
+            && let Some(layout) = args.get(i + 1)
+        {
+            match layout.as_str() {
+                "single" => fvdd_layout = false,
+                "fvdd" => fvdd_layout = true,
+                other => {
+                    eprintln!("error: unknown --layout '{other}' (expected single or fvdd)");
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if args[i] == "--no-std" {
+            no_std = true;
+            i += 1;
             continue;
         }
         if args[i] == "--out"
@@ -398,7 +773,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    // Always verify invariants before emitting production artifacts (Fail-Closed)
+    // Always verify safety invariants & liveness before emitting production artifacts (Fail-Closed)
     let (ir, report) = match check_source(&src, &CheckConfig::default()) {
         Ok(res) => res,
         Err(diags) => {
@@ -415,14 +790,42 @@ fn cmd_build(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if let Some(lv) = report.liveness_violation {
+        eprintln!(
+            "REFUSED TO BUILD: liveness [{} | {}] violated — {}",
+            lv.property_id, lv.kind, lv.business_description
+        );
+        return ExitCode::FAILURE;
+    }
 
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("error: cannot create output directory '{}': {e}", out_dir.display());
         return ExitCode::FAILURE;
     }
 
+    let rust_opts = RustEmitOptions { no_std };
     for target in targets {
-        let code = emit_target(&ir, target);
+        if target == Target::Rust && fvdd_layout {
+            let sub_dir = out_dir.join(format!("{}_v{}", ir.name, ir.version));
+            if let Err(e) = fs::create_dir_all(&sub_dir) {
+                eprintln!("error: cannot create FVDD output dir '{}': {e}", sub_dir.display());
+                return ExitCode::FAILURE;
+            }
+            for (fname, code) in emit_rust_fvdd_layout(&ir, rust_opts) {
+                let dest = sub_dir.join(&fname);
+                if let Err(e) = fs::write(&dest, code) {
+                    eprintln!("error: failed to write '{}': {e}", dest.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("emitted {}", dest.display());
+            }
+            continue;
+        }
+        let code = if target == Target::Rust {
+            emit_rust_with_options(&ir, rust_opts)
+        } else {
+            emit_target(&ir, target)
+        };
         let file_name = format!("{}_v{}.{}", ir.name, ir.version, target.extension());
         let dest = Path::new(&out_dir).join(&file_name);
         if let Err(e) = fs::write(&dest, code) {
@@ -1495,13 +1898,17 @@ fn cmd_fsm_extract(args: &[String]) -> ExitCode {
 fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--format text|json]"
+            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
 
     let mut target_type: Option<String> = None;
     let mut sync_path: Option<String> = None;
+    let mut emit_repro_dir: Option<PathBuf> = None;
+    let mut emit_replay_dir: Option<PathBuf> = None;
+    let mut verify_repro = false;
+    let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
     let mut json_output = false;
     let mut cfg = GraphLintConfig::default();
@@ -1517,6 +1924,22 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 }
                 eprintln!("error: --type requires a struct or class name");
                 return ExitCode::FAILURE;
+            }
+            "--concurrency" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(k) = v.parse::<usize>()
+                    && k >= 1
+                {
+                    cfg.max_concurrent_frames = k;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --concurrency requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--verify-repro" => {
+                verify_repro = true;
+                i += 1;
             }
             "--max-reachable-states" => {
                 if let Some(v) = args.get(i + 1)
@@ -1563,6 +1986,46 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             "--update-sync" => {
                 update_sync = true;
                 i += 1;
+            }
+            "--emit-repro" => {
+                if let Some(v) = args.get(i + 1) {
+                    emit_repro_dir = Some(PathBuf::from(v));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-repro requires an output directory");
+                return ExitCode::FAILURE;
+            }
+            "--emit-replay" => {
+                if let Some(v) = args.get(i + 1) {
+                    emit_replay_dir = Some(PathBuf::from(v));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-replay requires an output directory");
+                return ExitCode::FAILURE;
+            }
+            "--replay-seed" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(seed) = v.parse::<u64>()
+                {
+                    replay_opts.replay_seed = seed;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --replay-seed requires an unsigned 64-bit integer");
+                return ExitCode::FAILURE;
+            }
+            "--replay-depth" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(depth) = v.parse::<usize>()
+                {
+                    replay_opts.replay_max_depth = depth;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --replay-depth requires an integer");
+                return ExitCode::FAILURE;
             }
             "--format" => {
                 if let Some(fmt) = args.get(i + 1) {
@@ -1684,8 +2147,170 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 });
         }
 
+        // Optional Tier 2.8 concrete repro, live CEGAR verification (`--verify-repro`),
+        // and stateless-replay harness emission
+        let mut cegar_refuted_notes: Vec<String> = Vec::new();
+        let mut cegar_inconclusive_notes: Vec<String> = Vec::new();
+        if emit_repro_dir.is_some() || emit_replay_dir.is_some() || verify_repro {
+            let target_base = Path::new(target);
+            let resolved_file = if target_base.is_file() {
+                fs::canonicalize(target_base).unwrap_or_else(|_| target_base.to_path_buf())
+            } else {
+                let candidate = target_base.join(&fsm.file);
+                fs::canonicalize(&candidate).unwrap_or(candidate)
+            };
+            let source_text = loaded
+                .iter()
+                .find(|(p, _)| p == &fsm.file)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_default();
+            let mut per_type_opts = replay_opts.clone();
+            per_type_opts.source_path = resolved_file.to_string_lossy().replace('\\', "/");
+            per_type_opts.source_text = source_text;
+
+            let mut emitted_repro_path: Option<(PathBuf, bool)> = None;
+            if emit_repro_dir.is_some() || verify_repro {
+                let (dir, is_temp) = if let Some(ref d) = emit_repro_dir {
+                    (d.clone(), false)
+                } else {
+                    (
+                        env::temp_dir().join(format!(
+                            "ilvm_cegar_{}_{}",
+                            std::process::id(),
+                            fsm.module_name
+                        )),
+                        true,
+                    )
+                };
+                if let Err(e) = fs::create_dir_all(&dir) {
+                    eprintln!("error: cannot create repro dir '{}': {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let plans: Vec<ReproViolationPlan> = analysis
+                    .violations
+                    .iter()
+                    .map(|v| ReproViolationPlan {
+                        kind: v.kind.as_str().to_string(),
+                        id: v.id.clone(),
+                        confidence: v.confidence.as_str().to_string(),
+                        message: v.message.clone(),
+                        trace: v
+                            .trace
+                            .iter()
+                            .map(|st| ReproTraceInputStep {
+                                event: st.event.clone(),
+                                state_summary: st.state_summary.clone(),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let harness = emit_repro_harness(fsm, &plans, &per_type_opts);
+                let dest = dir.join(&harness.file_name);
+                if let Err(e) = fs::write(&dest, &harness.content) {
+                    eprintln!("error: failed to write '{}': {e}", dest.display());
+                    return ExitCode::FAILURE;
+                }
+                if !is_temp && !json_output {
+                    println!("  emitted_concrete_repro: {}", dest.display());
+                }
+                emitted_repro_path = Some((dest, is_temp));
+            }
+
+            if verify_repro && let Some((ref repro_file, is_temp)) = emitted_repro_path {
+                let run_res = run_live_cegar_harness(fsm.language, repro_file, &resolved_file);
+                let harness_prepared = repro_file.exists();
+                let mut retained = Vec::with_capacity(analysis.violations.len());
+                for mut v in analysis.violations.drain(..) {
+                    let conf = match v.confidence {
+                        ilvm_core::graph_lint::TraceConfidence::Exact => {
+                            cegar_verifier_v1::Confidence::Exact
+                        }
+                        ilvm_core::graph_lint::TraceConfidence::Symbolic => {
+                            cegar_verifier_v1::Confidence::Symbolic
+                        }
+                    };
+                    let mut port = CliCegarPort {
+                        harness_prepared,
+                        verdict_entry: run_res
+                            .verdicts
+                            .as_ref()
+                            .map(|m| m.get(&v.id).cloned()),
+                        observed_detail: String::new(),
+                    };
+                    let mut machine = cegar_verifier_v1::Machine::new();
+                    let _ = drive_cegar_verified(
+                        &mut machine,
+                        cegar_verifier_v1::Input::StartVerifyFinding { conf },
+                        &mut port,
+                    );
+                    match machine.state.phase {
+                        cegar_verifier_v1::CegarPhase::Refuted => {
+                            cegar_refuted_notes.push(format!(
+                                "{}: refuted by live concrete execution ({})",
+                                v.id, port.observed_detail
+                            ));
+                            continue;
+                        }
+                        cegar_verifier_v1::CegarPhase::Confirmed => {
+                            v.confidence = ilvm_core::graph_lint::TraceConfidence::Exact;
+                            v.message = format!(
+                                "{} [CEGAR-CONFIRMED ON REAL CODE: {}]",
+                                v.message, port.observed_detail
+                            );
+                        }
+                        cegar_verifier_v1::CegarPhase::Inconclusive => {
+                            let reason = if let Some(ref err) = run_res.failure_reason {
+                                format!("runner `{}` failed: {err}", run_res.runner_desc)
+                            } else if v.trace.is_empty() {
+                                "structural metric (no executable counterexample trace)".to_string()
+                            } else {
+                                format!(
+                                    "runner `{}` produced no verdict for `{}` (fail-closed)",
+                                    run_res.runner_desc, v.id
+                                )
+                            };
+                            cegar_inconclusive_notes.push(format!("{}: {reason}", v.id));
+                            v.message =
+                                format!("{} [CEGAR-INCONCLUSIVE: {reason}]", v.message);
+                        }
+                        _ => {}
+                    }
+                    retained.push(v);
+                }
+                analysis.violations = retained;
+                if is_temp && let Some(parent) = repro_file.parent() {
+                    let _ = fs::remove_dir_all(parent);
+                }
+            }
+
+            if let Some(ref dir) = emit_replay_dir {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create replay dir '{}': {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let harness = emit_replay_harness(fsm, &per_type_opts);
+                let dest = dir.join(&harness.file_name);
+                if let Err(e) = fs::write(&dest, &harness.content) {
+                    eprintln!("error: failed to write '{}': {e}", dest.display());
+                    return ExitCode::FAILURE;
+                }
+                if !json_output {
+                    println!("  emitted_stateless_replay: {}", dest.display());
+                }
+            }
+        }
+
         if analysis.has_blocking_violations() {
             any_blocking = true;
+        }
+
+        if !json_output {
+            for note in &cegar_refuted_notes {
+                println!("  [CEGAR-REFUTED] {note}");
+            }
+            for note in &cegar_inconclusive_notes {
+                println!("  [CEGAR-INCONCLUSIVE] {note}");
+            }
         }
 
         if json_output {
@@ -1869,6 +2494,511 @@ fn collect_rust_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_rust_prod_files(&path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
+        }
+    }
+}
+
+/// Thin Port adapter connecting `ilvm-cli`'s live CEGAR execution to its own
+/// self-hosted, formally verified pure core (`crates/ilvm-cli/src/cegar_verifier_v1/`).
+struct CliCegarPort {
+    harness_prepared: bool,
+    /// `None` => compiler/runtime fault (`Ambiguous`); `Some(None)` => unobserved; `Some(Some((verdict, detail)))`.
+    verdict_entry: Option<Option<(String, String)>>,
+    observed_detail: String,
+}
+
+impl cegar_verifier_v1::CegarStatePort for CliCegarPort {
+    fn execute(
+        &mut self,
+        effect: cegar_verifier_v1::Effect,
+        state: &mut cegar_verifier_v1::CegarState,
+    ) -> cegar_verifier_v1::EffectOutcome {
+        match effect {
+            cegar_verifier_v1::Effect::PrepareHarness => {
+                if self.harness_prepared {
+                    state.harness_ready = true;
+                    cegar_verifier_v1::EffectOutcome::PrepareHarnessOk
+                } else {
+                    cegar_verifier_v1::EffectOutcome::Rejected
+                }
+            }
+            cegar_verifier_v1::Effect::ExecuteHarness => match &self.verdict_entry {
+                None => cegar_verifier_v1::EffectOutcome::Ambiguous,
+                Some(None) => cegar_verifier_v1::EffectOutcome::ExecuteHarnessOk(
+                    cegar_verifier_v1::HarnessVerdict::Unobserved,
+                ),
+                Some(Some((verdict, detail))) => {
+                    self.observed_detail = detail.clone();
+                    let hv = match verdict.as_str() {
+                        "CONFIRMED_REAL_BUG" => {
+                            cegar_verifier_v1::HarnessVerdict::ConfirmedRealBug
+                        }
+                        "SPURIOUS_ABSTRACT_PATH" => {
+                            cegar_verifier_v1::HarnessVerdict::SpuriousAbstractPath
+                        }
+                        _ => cegar_verifier_v1::HarnessVerdict::Unobserved,
+                    };
+                    cegar_verifier_v1::EffectOutcome::ExecuteHarnessOk(hv)
+                }
+            },
+        }
+    }
+}
+
+/// Drive the self-hosted `cegar_verifier_v1` core with Online Runtime Verification (`FailFast`).
+fn drive_cegar_verified<P: cegar_verifier_v1::CegarStatePort>(
+    machine: &mut cegar_verifier_v1::Machine,
+    start: cegar_verifier_v1::Input,
+    port: &mut P,
+) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    let mut pending: Option<cegar_verifier_v1::Effect> = None;
+    let mut fin = machine.observe(
+        start,
+        cegar_verifier_v1::OnViolation::FailFast,
+        |e| pending = Some(e),
+        |ev| {
+            eprintln!(
+                "INTERNAL RV VIOLATION [{}]: {}",
+                ev.invariant_id, ev.description
+            );
+        },
+    )?;
+    let mut steps = 0usize;
+    while let Some(eff) = pending.take() {
+        if steps >= 16 {
+            return Err("max_steps exceeded");
+        }
+        steps += 1;
+        let outcome = port.execute(eff, &mut machine.state);
+        fin = machine.observe(
+            cegar_verifier_v1::Input::Resume(outcome),
+            cegar_verifier_v1::OnViolation::FailFast,
+            |e| pending = Some(e),
+            |ev| {
+                eprintln!(
+                    "INTERNAL RV VIOLATION [{}]: {}",
+                    ev.invariant_id, ev.description
+                );
+            },
+        )?;
+    }
+    Ok(fin)
+}
+
+struct CegarRunResult {
+    verdicts: Option<BTreeMap<String, (String, String)>>,
+    runner_desc: String,
+    failure_reason: Option<String>,
+}
+
+fn extract_concise_error(stderr: &str, stdout: &str) -> String {
+    let pick_from = |text: &str| -> Option<String> {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        // Prefer high-signal language error lines
+        for line in lines.iter().rev() {
+            if line.contains("ModuleNotFoundError")
+                || line.contains("ImportError")
+                || line.contains("SyntaxError")
+                || line.contains("TypeError")
+                || line.contains("ReferenceError")
+                || line.contains("ERR_")
+                || line.starts_with("Error:")
+                || line.starts_with("error[E")
+                || line.starts_with("error:")
+            {
+                return Some((*line).to_string());
+            }
+        }
+        lines.last().map(|s| (*s).to_string())
+    };
+    let raw = pick_from(stderr)
+        .or_else(|| pick_from(stdout))
+        .unwrap_or_else(|| "non-zero exit with empty output".to_string());
+    let cleaned = raw.replace(['\r', '\n', '\t'], " ");
+    let mut out = String::new();
+    for ch in cleaned.chars().take(160) {
+        out.push(ch);
+    }
+    if cleaned.chars().count() > 160 {
+        out.push_str("...");
+    }
+    out
+}
+
+fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let mut extra_paths: Vec<PathBuf> = Vec::new();
+    let mut discovered_venv_py: Option<PathBuf> = None;
+
+    // 1. Outermost Python package parent (handles relative imports inside packages)
+    if let Some(mut cur) = source_file.parent() {
+        let mut inside_pkg = false;
+        while cur.join("__init__.py").is_file() {
+            inside_pkg = true;
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+        if inside_pkg {
+            extra_paths.push(cur.to_path_buf());
+        }
+    }
+
+    // 2. Walk upward for project root & local virtualenvs (.venv / venv)
+    let mut cur_opt = source_file.parent();
+    let mut depth = 0usize;
+    while let Some(dir) = cur_opt {
+        if depth > 10 {
+            break;
+        }
+        depth += 1;
+        if discovered_venv_py.is_none() {
+            for rel in [
+                ".venv/bin/python",
+                ".venv/bin/python3",
+                "venv/bin/python",
+                "venv/bin/python3",
+                ".venv/Scripts/python.exe",
+                "venv/Scripts/python.exe",
+            ] {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    discovered_venv_py = Some(cand);
+                    break;
+                }
+            }
+        }
+        let is_py_root = dir.join("pyproject.toml").is_file()
+            || dir.join("setup.py").is_file()
+            || dir.join("setup.cfg").is_file();
+        if is_py_root {
+            if !extra_paths.contains(&dir.to_path_buf()) {
+                extra_paths.push(dir.to_path_buf());
+            }
+            let src_dir = dir.join("src");
+            if src_dir.is_dir() && !extra_paths.contains(&src_dir) {
+                extra_paths.push(src_dir);
+            }
+            if discovered_venv_py.is_some() {
+                break;
+            }
+        }
+        if dir.join(".git").exists() && discovered_venv_py.is_some() {
+            break;
+        }
+        cur_opt = dir.parent();
+    }
+
+    // Priority: explicit ILVM_CEGAR_PYTHON > repo .venv/venv > active VIRTUAL_ENV > system python3
+    let python_bin = env::var_os("ILVM_CEGAR_PYTHON")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or(discovered_venv_py)
+        .or_else(|| {
+            env::var_os("VIRTUAL_ENV").and_then(|v| {
+                let root = PathBuf::from(v);
+                ["bin/python", "bin/python3", "Scripts/python.exe"]
+                    .iter()
+                    .map(|rel| root.join(rel))
+                    .find(|p| p.is_file())
+            })
+        })
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from("python")
+            } else {
+                PathBuf::from("python3")
+            }
+        });
+
+    (python_bin, extra_paths)
+}
+
+fn discover_js_env(source_file: &Path) -> (PathBuf, Vec<String>, Option<PathBuf>, Option<PathBuf>) {
+    let is_ts = matches!(
+        source_file.extension().and_then(|e| e.to_str()),
+        Some("ts" | "tsx" | "mts" | "cts")
+    );
+    let mut node_modules_dir: Option<PathBuf> = None;
+    let mut pkg_root: Option<PathBuf> = None;
+    let mut tsx_bin: Option<PathBuf> = None;
+
+    let mut cur_opt = source_file.parent();
+    let mut depth = 0usize;
+    while let Some(dir) = cur_opt {
+        if depth > 10 {
+            break;
+        }
+        depth += 1;
+        if pkg_root.is_none() && dir.join("package.json").is_file() {
+            pkg_root = Some(dir.to_path_buf());
+        }
+        let nm = dir.join("node_modules");
+        if nm.is_dir() {
+            if node_modules_dir.is_none() {
+                node_modules_dir = Some(nm.clone());
+            }
+            if tsx_bin.is_none() {
+                for bin_name in ["tsx", "tsx.cmd"] {
+                    let cand = nm.join(".bin").join(bin_name);
+                    if cand.is_file() {
+                        tsx_bin = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
+        if dir.join(".git").exists() && node_modules_dir.is_some() {
+            break;
+        }
+        cur_opt = dir.parent();
+    }
+
+    if let Some(explicit) = env::var_os("ILVM_CEGAR_NODE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return (explicit, Vec::new(), node_modules_dir, pkg_root);
+    }
+
+    if is_ts {
+        if let Some(tsx) = tsx_bin {
+            return (tsx, Vec::new(), node_modules_dir, pkg_root);
+        }
+        return (
+            PathBuf::from("node"),
+            vec!["--experimental-strip-types".to_string()],
+            node_modules_dir,
+            pkg_root,
+        );
+    }
+
+    (PathBuf::from("node"), Vec::new(), node_modules_dir, pkg_root)
+}
+
+fn find_ancestor_file(start: &Path, file_name: &str) -> Option<PathBuf> {
+    let mut cur = start.parent();
+    let mut depth = 0usize;
+    while let Some(dir) = cur {
+        if depth > 10 {
+            break;
+        }
+        depth += 1;
+        let cand = dir.join(file_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn parse_cegar_verdicts(stdout: &str) -> BTreeMap<String, (String, String)> {
+    let mut verdicts = BTreeMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("ILVM_CEGAR_VERDICT ") else {
+            continue;
+        };
+        let mut case_id = None;
+        let mut verdict = None;
+        let detail = rest
+            .split_once(" detail=")
+            .map(|(_, d)| d.trim().to_string())
+            .unwrap_or_default();
+        let head = rest.split_once(" detail=").map(|(h, _)| h).unwrap_or(rest);
+        for tok in head.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("case=") {
+                case_id = Some(v.to_string());
+            } else if let Some(v) = tok.strip_prefix("verdict=") {
+                verdict = Some(v.to_string());
+            }
+        }
+        if let (Some(c), Some(v)) = (case_id, verdict) {
+            verdicts.insert(c, (v, detail));
+        }
+    }
+    verdicts
+}
+
+/// Live CEGAR concretization runner (`--verify-repro`): auto-discovers repo virtualenv /
+/// `PYTHONPATH` / `node_modules` / `tsx` / `Cargo.toml` context, executes the emitted
+/// concrete harness using the native host toolchain, and returns either parsed
+/// `ILVM_CEGAR_VERDICT` records or an explicit Fail-Closed diagnostic reason.
+fn run_live_cegar_harness(
+    lang: ilvm_scan::model::Language,
+    repro_file: &Path,
+    source_file: &Path,
+) -> CegarRunResult {
+    match lang {
+        ilvm_scan::model::Language::Rust => {
+            let bin = repro_file.with_extension("cegar_bin");
+            let Some(repro_s) = repro_file.to_str() else {
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc: "rustc".to_string(),
+                    failure_reason: Some("non-UTF-8 repro path".to_string()),
+                };
+            };
+            let Some(bin_s) = bin.to_str() else {
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc: "rustc".to_string(),
+                    failure_reason: Some("non-UTF-8 binary path".to_string()),
+                };
+            };
+            let compiled = match Command::new("rustc")
+                .args(["--edition", "2021", repro_s, "-o", bin_s])
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc: "rustc".to_string(),
+                        failure_reason: Some(format!("failed to invoke rustc: {e}")),
+                    };
+                }
+            };
+            if !compiled.status.success() {
+                let _ = fs::remove_file(&bin);
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&compiled.stderr),
+                    &String::from_utf8_lossy(&compiled.stdout),
+                );
+                let reason = if find_ancestor_file(source_file, "Cargo.toml").is_some() {
+                    format!("Cargo crate dependencies required for standalone rustc ({err})")
+                } else {
+                    err
+                };
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc: "rustc".to_string(),
+                    failure_reason: Some(reason),
+                };
+            }
+            let ran = match Command::new(&bin).output() {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = fs::remove_file(&bin);
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc: "rustc".to_string(),
+                        failure_reason: Some(format!("failed to run compiled harness: {e}")),
+                    };
+                }
+            };
+            let _ = fs::remove_file(&bin);
+            if !ran.status.success() {
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&ran.stderr),
+                    &String::from_utf8_lossy(&ran.stdout),
+                );
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc: "rustc".to_string(),
+                    failure_reason: Some(err),
+                };
+            }
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            CegarRunResult {
+                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                runner_desc: "rustc".to_string(),
+                failure_reason: None,
+            }
+        }
+        ilvm_scan::model::Language::TypeScript => {
+            let (runner_bin, runner_args, node_modules, pkg_root) = discover_js_env(source_file);
+            let runner_desc = if runner_args.is_empty() {
+                runner_bin.display().to_string()
+            } else {
+                format!("{} {}", runner_bin.display(), runner_args.join(" "))
+            };
+            let mut cmd = Command::new(&runner_bin);
+            cmd.args(&runner_args).arg(repro_file);
+            if let Some(ref root) = pkg_root {
+                cmd.current_dir(root);
+            }
+            if let Some(ref nm) = node_modules {
+                let mut paths = vec![nm.clone()];
+                if let Some(existing) = env::var_os("NODE_PATH") {
+                    paths.extend(env::split_paths(&existing));
+                }
+                if let Ok(joined) = env::join_paths(paths) {
+                    cmd.env("NODE_PATH", joined);
+                }
+            }
+            let ran = match cmd.output() {
+                Ok(out) => out,
+                Err(e) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!("failed to spawn JS/TS runner: {e}")),
+                    };
+                }
+            };
+            if !ran.status.success() {
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&ran.stderr),
+                    &String::from_utf8_lossy(&ran.stdout),
+                );
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc,
+                    failure_reason: Some(err),
+                };
+            }
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            CegarRunResult {
+                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                runner_desc,
+                failure_reason: None,
+            }
+        }
+        ilvm_scan::model::Language::Python => {
+            let (python_bin, mut py_paths) = discover_python_env(source_file);
+            let runner_desc = python_bin.display().to_string();
+            let mut cmd = Command::new(&python_bin);
+            cmd.arg(repro_file);
+            if !py_paths.is_empty() {
+                if let Some(existing) = env::var_os("PYTHONPATH") {
+                    py_paths.extend(env::split_paths(&existing));
+                }
+                if let Ok(joined) = env::join_paths(py_paths) {
+                    cmd.env("PYTHONPATH", joined);
+                }
+            }
+            let ran = match cmd.output() {
+                Ok(out) => out,
+                Err(e) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!("failed to spawn Python interpreter: {e}")),
+                    };
+                }
+            };
+            if !ran.status.success() {
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&ran.stderr),
+                    &String::from_utf8_lossy(&ran.stdout),
+                );
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc,
+                    failure_reason: Some(err),
+                };
+            }
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            CegarRunResult {
+                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                runner_desc,
+                failure_reason: None,
+            }
         }
     }
 }

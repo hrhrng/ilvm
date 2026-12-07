@@ -1,0 +1,114 @@
+// End-to-End Coding Agent Harness reference (`v0.3`):
+// Combines `secret<T>`, `struct`, `map<K, V>`, pure `fn` permission checks, `forall` quantifiers,
+// `requires_cap(...)`, `mutating idempotent(...)`, typed `Rejected(code)`, `quorum(2 of 2)` parallel
+// tool calls, mid-turn `on user_stop while @run_tools` interrupt, and Tarjan SCC Liveness.
+
+module codex_agent_harness version 1
+
+type ApprovalMode = enum { ReadOnly, WorkspaceWrite }
+type ToolId = enum { ReadFile, RunTests }
+type ToolStatus = enum { Pending, Done }
+type TurnPhase = enum { Idle, Authorizing, RunningTools, Completed, Cancelled, NeedsReconcile }
+type ToolErr = enum { RateLimited, PermissionDenied }
+
+type TurnReceipt = struct {
+  mode: ApprovalMode,
+  steps: u64,
+}
+
+fn is_tool_allowed(m: ApprovalMode, tool: ToolId) -> bool {
+  if tool == ReadFile { true } else { m == WorkspaceWrite }
+}
+
+state AgentTurn {
+  phase: TurnPhase = Idle,
+  mode: ApprovalMode = ReadOnly,
+  api_key: secret<string> = secret("sk-redacted"),
+  tool_results: map<ToolId, ToolStatus> = {},
+  last_receipt: TurnReceipt = TurnReceipt { mode: ReadOnly, steps: 0 },
+  monotonic turn_epoch: u64 = 0,
+}
+
+effects {
+  mutating idempotent(turn_id) auth_session(turn_id: u64, key: secret<string>) -> ()
+    rejects ToolErr
+    requires_cap(AgentAuth);
+  mutating invoke_tool(tool: ToolId) -> ()
+    requires_cap(ExecTool)
+    apply { tool_results.insert(tool, Done); };
+}
+
+invariant INV_TOOLS_AUTHORIZED "every executed tool in tool_results must satisfy pure permission policy is_tool_allowed" {
+  forall t in tool_results : is_tool_allowed(mode, t)
+}
+
+invariant INV_COMPLETED_BOTH_TOOLS "Completed write turns must have executed both ReadFile and RunTests" {
+  phase == Completed => (tool_results.contains_key(ReadFile) && tool_results.contains_key(RunTests))
+}
+
+invariant INV_CANCELLED_CLEAN "user-cancelled turns must leave zero active tool results" {
+  phase == Cancelled => tool_results.len() == 0
+}
+
+eventually LIVE_TURN_CONVERGES "once RunningTools starts, the turn always reaches Completed, Cancelled, or NeedsReconcile" {
+  phase == RunningTools ~> (phase == Completed || phase == Cancelled || phase == NeedsReconcile)
+}
+
+flow run_turn(req_mode: ApprovalMode) requires_cap(AgentAuth, ExecTool) requires phase == Idle {
+  mode = req_mode;
+  turn_epoch = turn_epoch + 1;
+  phase = Authorizing;
+
+  @auth_llm
+  perform auth_session(turn_epoch, api_key) on {
+    Rejected(code) => {
+      if code == RateLimited {
+        phase = Idle;
+        return Err("retry_rate_limit");
+      } else {
+        phase = NeedsReconcile;
+        return Err("permission_denied");
+      }
+    }
+    Ambiguous => {
+      phase = NeedsReconcile;
+      return Err("auth_ambiguous");
+    }
+  };
+
+  if is_tool_allowed(mode, RunTests) {
+    phase = RunningTools;
+    @run_tools
+    quorum(2 of 2) {
+      perform invoke_tool(ReadFile);
+      perform invoke_tool(RunTests);
+    } on {
+      QuorumMet => {
+        last_receipt = TurnReceipt { mode: mode, steps: turn_epoch };
+        phase = Completed;
+        return Ok();
+      }
+      QuorumFailed | Ambiguous => {
+        phase = NeedsReconcile;
+        return Err("tool_quorum_failed");
+      }
+    };
+  } else {
+    @read_only_tool
+    perform invoke_tool(ReadFile) on {
+      Rejected | Ambiguous => {
+        phase = NeedsReconcile;
+        return Err("read_tool_failed");
+      }
+    };
+    last_receipt = TurnReceipt { mode: mode, steps: turn_epoch };
+    phase = Idle;
+    return Ok();
+  }
+}
+
+on user_stop while @run_tools {
+  tool_results = {};
+  phase = Cancelled;
+  return Err("cancelled_by_user");
+}

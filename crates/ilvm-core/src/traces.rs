@@ -81,7 +81,7 @@ pub fn generate_trace_suite(ir: &IrModule, cfg: &CheckConfig) -> Result<TraceSui
         let mut ok_prefixes: Vec<(String, MachineState, Vec<TraceVectorStep>)> = Vec::new();
 
         for _ in 0..32 {
-            let Some(frame) = state.active_frame.clone() else {
+            let Some(frame) = state.primary_frame().cloned() else {
                 break;
             };
             ok_prefixes.push((frame.checkpoint.clone(), state.clone(), happy_steps.clone()));
@@ -164,7 +164,13 @@ fn pick_valid_flow_args(
                 })
                 .unwrap_or_default(),
             TypeExpr::Option(_) => vec![Value::None],
+            TypeExpr::Secret(inner) => vec![Value::Secret(Box::new(match inner.as_ref() {
+                TypeExpr::U64 => Value::U64(1),
+                TypeExpr::Bool => Value::Bool(false),
+                _ => Value::Str("redacted".to_string()),
+            }))],
             TypeExpr::Set(_) => vec![Value::Set(Default::default())],
+            TypeExpr::Map(_, _) => vec![Value::Map(Default::default())],
         };
         let mut next = Vec::new();
         for c in &combos {
@@ -220,7 +226,9 @@ fn pick_ok_value(
             })
             .unwrap_or(Value::Unit),
         TypeExpr::Option(_) => Value::None,
+        TypeExpr::Secret(_) => Value::Secret(Box::new(Value::Str("redacted".to_string()))),
         TypeExpr::Set(_) => Value::Set(Default::default()),
+        TypeExpr::Map(_, _) => Value::Map(Default::default()),
     }
 }
 
@@ -249,12 +257,11 @@ fn run_pure_step(
                 &mut emitted_effects,
                 &mut finished,
             )?;
-            state.active_frame = frame;
+            state.active_frames = frame.into_iter().collect();
         }
         TraceInput::ResumeOk { value, .. } => {
-            let frame = state
-                .active_frame
-                .take()
+            let frame = (!state.active_frames.is_empty())
+                .then(|| state.active_frames.remove(0))
                 .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FRAME", "no active frame"))?;
             let (_, cp) = ir
                 .find_checkpoint(&frame.checkpoint)
@@ -272,17 +279,27 @@ fn run_pure_step(
                 &mut emitted_effects,
                 &mut finished,
             )?;
-            state.active_frame = next_frame;
+            state.active_frames = next_frame.into_iter().collect();
         }
         TraceInput::ResumeRejected => {
-            let frame = state
-                .active_frame
-                .take()
+            let frame = (!state.active_frames.is_empty())
+                .then(|| state.active_frames.remove(0))
                 .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FRAME", "no active frame"))?;
             let (_, cp) = ir
                 .find_checkpoint(&frame.checkpoint)
                 .ok_or_else(|| Diagnostic::new(None, "E_TRACE_CP", "unknown checkpoint"))?;
             let mut locals = frame.locals;
+            if let Some((err_var, TypeExpr::Named(ename))) = &cp.rejected_bind
+                && let Some(v0) = ir.enums.get(ename).and_then(|vs| vs.first())
+            {
+                locals.insert(
+                    err_var.clone(),
+                    Value::Enum {
+                        enum_name: ename.clone(),
+                        variant: v0.clone(),
+                    },
+                );
+            }
             let next_frame = exec_pure_actions(
                 ir,
                 &frame.flow,
@@ -292,12 +309,11 @@ fn run_pure_step(
                 &mut emitted_effects,
                 &mut finished,
             )?;
-            state.active_frame = next_frame;
+            state.active_frames = next_frame.into_iter().collect();
         }
         TraceInput::ResumeAmbiguous => {
-            let frame = state
-                .active_frame
-                .take()
+            let frame = (!state.active_frames.is_empty())
+                .then(|| state.active_frames.remove(0))
                 .ok_or_else(|| Diagnostic::new(None, "E_TRACE_FRAME", "no active frame"))?;
             let (_, cp) = ir
                 .find_checkpoint(&frame.checkpoint)
@@ -312,13 +328,12 @@ fn run_pure_step(
                 &mut emitted_effects,
                 &mut finished,
             )?;
-            state.active_frame = next_frame;
+            state.active_frames = next_frame.into_iter().collect();
         }
     }
 
     let expected_checkpoint = state
-        .active_frame
-        .as_ref()
+        .primary_frame()
         .map(|f| format!("v{}_{}", ir.version, f.checkpoint));
 
     Ok(TraceVectorStep {
@@ -363,17 +378,42 @@ fn exec_pure_actions(
                     set.insert(v);
                 }
             }
+            IrAction::MapInsert { field, key, value } => {
+                let (k_ty, v_ty) = ir
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .and_then(|f| {
+                        if let TypeExpr::Map(k, v) = &f.ty {
+                            Some((Some(k.as_ref()), Some(v.as_ref())))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, None));
+                let kv = eval_expr(key, ir, fields, locals, k_ty)?;
+                let vv = eval_expr(value, ir, fields, locals, v_ty)?;
+                if let Some(Value::Map(map)) = fields.get_mut(field) {
+                    map.insert(kv, vv);
+                }
+            }
             IrAction::SetRemove { field, expr } => {
                 let elem_ty = ir.fields.iter().find(|f| f.name == *field).and_then(|f| {
-                    if let TypeExpr::Set(inner) = &f.ty {
-                        Some(inner.as_ref())
-                    } else {
-                        None
+                    match &f.ty {
+                        TypeExpr::Set(inner) => Some(inner.as_ref()),
+                        TypeExpr::Map(k, _) => Some(k.as_ref()),
+                        _ => None,
                     }
                 });
                 let v = eval_expr(expr, ir, fields, locals, elem_ty)?;
-                if let Some(Value::Set(set)) = fields.get_mut(field) {
-                    set.remove(&v);
+                match fields.get_mut(field) {
+                    Some(Value::Set(set)) => {
+                        set.remove(&v);
+                    }
+                    Some(Value::Map(map)) => {
+                        map.remove(&v);
+                    }
+                    _ => {}
                 }
             }
             IrAction::If {
@@ -423,6 +463,56 @@ fn exec_pure_actions(
                     locals: captured,
                     pending_effect: effect.clone(),
                     pending_args: eval_args,
+                    quorum_branches: Vec::new(),
+                }));
+            }
+            IrAction::ParkQuorum {
+                checkpoint,
+                captured_locals,
+                branches,
+                ..
+            } => {
+                let mut q_branches = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let eff = &ir.effects[&b.effect];
+                    let mut arg_map = BTreeMap::new();
+                    let mut eval_args = Vec::new();
+                    for (p, a) in eff.params.iter().zip(b.args.iter()) {
+                        let v = eval_expr(a, ir, fields, locals, Some(&p.ty))?;
+                        arg_map.insert(p.name.clone(), v.clone());
+                        eval_args.push(v);
+                    }
+                    emitted.push(TraceEffect {
+                        kind: to_pascal_case(&eff.name),
+                        args: arg_map,
+                    });
+                    q_branches.push(crate::checker::QuorumBranchFrame {
+                        effect: b.effect.clone(),
+                        args: eval_args,
+                        status: crate::checker::QuorumBranchStatus::Pending,
+                    });
+                }
+                let mut captured = BTreeMap::new();
+                for name in captured_locals {
+                    if let Some(v) = locals.get(name) {
+                        captured.insert(name.clone(), v.clone());
+                    }
+                }
+                let first_eff = q_branches
+                    .first()
+                    .map(|b| b.effect.clone())
+                    .unwrap_or_default();
+                let first_args = q_branches
+                    .first()
+                    .map(|b| b.args.clone())
+                    .unwrap_or_default();
+                return Ok(Some(ActiveFrame {
+                    flow: flow_name.to_string(),
+                    checkpoint: checkpoint.clone(),
+                    locals: captured,
+                    pending_effect: first_eff,
+                    pending_args: first_args,
+                    quorum_branches: q_branches,
                 }));
             }
             IrAction::ReturnOk(_) => {
@@ -544,11 +634,20 @@ fn json_value(v: &Value) -> String {
         Value::Str(s) => json_str(s),
         Value::Unit | Value::None => "null".to_string(),
         Value::Some(inner) => json_value(inner),
+        Value::Secret(_) => json_str("<REDACTED>"),
         Value::Enum { variant, .. } => json_str(variant),
         Value::Set(elems) => {
             let items: Vec<String> = elems.iter().map(json_value).collect();
             format!("[{}]", items.join(", "))
         }
+        Value::Map(entries) => {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|(k, val)| format!("{}: {}", json_str(&k.to_string()), json_value(val)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+        Value::Struct { fields, .. } => json_value_map(fields),
     }
 }
 

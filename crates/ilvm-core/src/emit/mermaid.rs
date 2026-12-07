@@ -33,19 +33,31 @@ pub fn emit_mermaid(ir: &IrModule, cex: Option<&Counterexample>) -> String {
 
     // Declare checkpoint nodes
     for (flow, cp) in ir.all_checkpoints() {
-        let eff = &ir.effects[&cp.effect];
-        let kind_tag = match eff.kind {
-            EffectKind::Mutating => "mutating",
-            EffectKind::ReadOnly => "readonly",
-        };
         let node_id = cp_node_id(&cp.label);
-        let _ = writeln!(
-            out,
-            "    {node_id}[\"@{label}<br/>{kind_tag} {eff}()<br/>flow: {fname}\"]",
-            label = cp.label,
-            eff = eff.name,
-            fname = flow.name
-        );
+        if let Some(qspec) = &cp.quorum {
+            let _ = writeln!(
+                out,
+                "    {node_id}[\"@{label}<br/>quorum({req} of {tot})<br/>flow: {fname}\"]",
+                label = cp.label,
+                req = qspec.required,
+                tot = qspec.branches.len(),
+                fname = flow.name
+            );
+        } else {
+            let eff = &ir.effects[&cp.effect];
+            let kind_tag = match eff.kind {
+                EffectKind::Mutating => "mutating",
+                EffectKind::ReadOnly if eff.stale_allowed => "readonly stale_allowed",
+                EffectKind::ReadOnly => "readonly",
+            };
+            let _ = writeln!(
+                out,
+                "    {node_id}[\"@{label}<br/>{kind_tag} {eff}()<br/>flow: {fname}\"]",
+                label = cp.label,
+                eff = eff.name,
+                fname = flow.name
+            );
+        }
     }
 
     // Flow entry edges
@@ -60,14 +72,24 @@ pub fn emit_mermaid(ir: &IrModule, cex: Option<&Counterexample>) -> String {
     // Checkpoint outcome edges (Ok / Rejected / Ambiguous)
     for (_, cp) in ir.all_checkpoints() {
         let src = cp_node_id(&cp.label);
+        let (ok_lbl, rej_lbl) = if cp.quorum.is_some() {
+            ("QuorumMet", "QuorumFailed")
+        } else {
+            ("Ok", "Rejected")
+        };
         for target in collect_targets(&cp.on_ok) {
-            let _ = writeln!(out, "    {src} -->|\"Ok\"| {target}");
+            let _ = writeln!(out, "    {src} -->|\"{ok_lbl}\"| {target}");
         }
         for target in collect_targets(&cp.on_rejected) {
-            let _ = writeln!(out, "    {src} -.->|\"Rejected\"| {target}");
+            let _ = writeln!(out, "    {src} -.->|\"{rej_lbl}\"| {target}");
         }
         for target in collect_targets(&cp.on_ambiguous) {
             let _ = writeln!(out, "    {src} -.->|\"Ambiguous\"| {target}");
+        }
+        for intr in &cp.interrupts {
+            for target in collect_targets(&intr.actions) {
+                let _ = writeln!(out, "    {src} -.->|\"interrupt {}\"| {target}", intr.name);
+            }
         }
     }
 
@@ -118,7 +140,7 @@ fn collect_targets(actions: &[IrAction]) -> Vec<String> {
 fn collect_targets_rec(actions: &[IrAction], targets: &mut BTreeSet<String>) {
     for action in actions {
         match action {
-            IrAction::ParkAt { checkpoint, .. } => {
+            IrAction::ParkAt { checkpoint, .. } | IrAction::ParkQuorum { checkpoint, .. } => {
                 targets.insert(cp_node_id(checkpoint));
             }
             IrAction::ReturnOk(_) => {

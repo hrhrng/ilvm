@@ -1,54 +1,98 @@
 # ILVM — Intent-Level Virtual Machine
 
-> **From zero-intrusion FVDD small tools to a verifiable intent language.** Start by dropping standalone, zero-dependency CI gates (`ledger-check`, `fsm-scan`, `trace-check`, `trace-coverage`) into an existing Rust/Go/TS repo today — then progressively adopt `check`, `diff`, `graph`, `traces`, and multi-target `build` (**Rust**, **TypeScript**, **Quint**, **Lean 4**) as you write new core workflows.
-
-## Adoption Ladder: Small Tools First → Full Language Later
-
-Every subcommand runs standalone from a single zero-dependency Rust binary:
-
-### Stage 1 — Zero-Intrusion FVDD Small Tools (Use on Existing Rust/TS Repos Today)
-
-| Tool | What It Solves Immediately | Code Intrusion |
-| :--- | :--- | :--- |
-| **`ilvm fsm-scan --ast`** | **Real AST + Workspace Multi-File Index + Intra-Procedural CFG radar** (`syn` for Rust, `oxc_parser` for TS/JS, `rustpython-parser` for Python): links split-file Rust `impl`/`Drop`, `Arc<Mutex<Inner>>` wrappers, and cross-file TS/Python inheritance & `super.*` cleanups with zero compilation; catches implicit multi-`bool`/`Option`/`Map`/`timer` FSMs, **asymmetric/missing teardowns**, **`?`/`throw`/`raise` early-return state tears**, **async `.await` cancel-safety hazards**, enforces `--purity-check`, and scaffolds `.ilvm` via `--scaffold` | **Zero** |
-| **`ilvm fsm-extract` / `fsm-check`** | **Zero-TLA+ Code-First Semantic Model-Checking Linter** (works on **both pure-core and impure I/O** Rust/TS/Python code): projects finite control state + `?`/`throw`/`raise`/`.await` faults directly into valid `.ilvm`, runs native pure-Rust BFS in milliseconds to discover **hidden reachable implicit states**, **mutually exclusive flag cliques (`enum` folding)**, **`STATE_SPACE_EXPLOSION` / `GHOST_STATE_RATIO`**, **deadlocks**, **terminal resurrections**, multi-step cancel/error tears, and enforces Code ⇄ `.ilvm` contract sync via `--sync` | **Zero** |
-| **`ilvm-ql` (`integrations/codeql/`)** | Companion **state-machine lifecycle CodeQL Query Packs** (16 queries across Rust, TypeScript/JS, and Python) for teams that want compiler-backed whole-program types & CFG reachability in CodeQL CI without reinventing `rustc`/`tsc` inside `ilvm` | **Zero (CI)** |
-| **`ilvm ledger-check`** | Audits Markdown invariant ledgers (`formal/invariants.md`, `spec/invariants.md`) for duplicate IDs, required prefixes, missing anti-vacuity counterexamples, and **broken file links** | **Zero** |
-| **`ilvm trace-check`** | Replays real runtime JSONL logs (`start`, `effect_ok`, `effect_rejected`, `effect_ambiguous`, `effect_cancel`) against `.ilvm` specs to catch skipped fences, state drift, and monotonic regressions | **Zero (log-only)** |
-| **`ilvm trace-coverage`** | Defeats "happy-path-only" trace validation vacuity by measuring checkpoint & `(checkpoint, outcome)` fault-branch coverage against the BFS universe and gating `--min-checkpoint-pct` / `--min-outcome-pct` | **Zero (log-only)** |
-| **`ilvm trace-mine`** | Dynamic L5 trace miner: clusters runtime JSONL logs (any language) into an observed Mermaid flow graph, infers candidate `monotonic` fields, flags undocumented spec divergences, and drafts a starter `.ilvm` spec | **Zero (log-only)** |
-
-### Stage 2 — Spec Verification, Anti-Vacuity, Upgrade Lenses & Progressive Codegen
-
-| Tool | Role in FVDD |
-| :--- | :--- |
-| **`ilvm check`** | Multi-shot BFS fault explorer (`Ok`, `Rejected`, `Ambiguous(applied=true/false)`, `Cancel`) with shortest counterexample, dead-checkpoint warnings, `--format json` Fix-It hints, and `--counterexamples-dir` CEGIS `<1ms` regression replay bank |
-| **`ilvm mutate`** | Anti-vacuity spec mutation testing directly on `FlowIR` (drops `requires`, skips mutating `@checkpoints`, treats `Ambiguous` as `Ok`) to prove declared invariants actually have teeth |
-| **`ilvm grammar`** | Prints a compact (< 400-token) `.ilvm` syntax & 6-primitive reference card for LLM coding agents |
-| **`ilvm diff`** | Rolling-upgrade lens verifier (`v1 → v2` checkpoint compatibility & invariant preservation over all reachable `v1` states) |
-| **`ilvm graph`** | Emits Mermaid flow diagrams with red counterexample highlighting for business & engineering review |
-| **`ilvm traces`** | Emits language-agnostic JSON differential replay suites to test multiple backends/languages identically |
-| **`ilvm build`** | Progressive fail-closed codegen into zero-dependency Rust, TypeScript, Quint, Lean 4, and Mermaid |
+> **Zero-TLA+, zero-JVM formal state-machine verification — from zero-intrusion code linting to concrete CEGAR replay and verifiable intent compilation.**  
+> Drop a single native Rust binary into an existing **Rust, TypeScript/JS, or Python** repository today with zero rewrite (`fsm-scan`, `fsm-extract`, `fsm-check --concurrency 2 --verify-repro --emit-replay`, `ledger-check`, `trace-check`), then progressively adopt `.ilvm` specs (`check` with multi-frame concurrency, Tarjan SCC `eventually` Liveness & seeded DST, `mutate`, `diff`, `build`) for critical P0 cores.
 
 ---
 
-## Drop-In Examples (e.g. Existing Rust Workspace Like `mabox`)
+## Documentation Index
+
+| Document | Audience & Contents |
+| :--- | :--- |
+| **[`docs/cli-reference.md`](docs/cli-reference.md)** | Complete reference for all **17 CLI subcommands**, flags, exit codes, and CI gates |
+| **[`docs/code-first-and-cegar.md`](docs/code-first-and-cegar.md)** | Tiers 1 → 2 → 2.8 deep dive: AST+CFG radar, impure `.ilvm` extraction, implicit-state discovery, `--verify-repro` CEGAR, Zero-`Clone` Stateless Replay/DST, and honest comparison vs. TLA+/Stateright/CodeQL/Turmoil/Loom |
+| **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `--concurrency K` symmetry reduction, Tarjan SCC Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
+| **[`docs/roadmap.md`](docs/roadmap.md)** | Phased architecture, 6 irreducible core primitives, self-verification ladder & v0.1–v1.0 milestones |
+| **[`spec/invariants.md`](spec/invariants.md)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..26`) + self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
+| **[`benchmarks/oss_eval/README.md`](benchmarks/oss_eval/README.md)** | 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days & [CodeQL 2.27.6 head-to-head + `fsm-check` benchmark](benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) |
+| **[`integrations/codeql/README.md`](integrations/codeql/README.md)** | Companion `ilvm-ql` CodeQL state-lifecycle query packs (16 queries across Rust / TS / Python) |
+
+---
+
+## Adoption Ladder: Zero-Intrusion 4-Tier Verification
+
+Every subcommand runs standalone from one zero-dependency Rust binary:
+
+### Tier 1 — Zero-Build Structural Radar & FVDD Small Tools
+
+| Tool | What It Solves Immediately | Code Intrusion |
+| :--- | :--- | :--- |
+| **`ilvm fsm-scan --ast`** | **Workspace Multi-File AST + Path-Sensitive CFG radar** (`syn`, `oxc_parser`, `rustpython-parser`, zero wordlists, alpha-invariant): resolves split-file Rust `impl`/`Drop`/`Arc<Mutex<Inner>>` and cross-file TS/Python inheritance & `super.*`; catches implicit multi-flag FSMs, asymmetric/missing cleanups, `?`/`throw`/`raise` tears, async `.await` / Python `CancelledError` leaks, enforces `--purity-check` | **Zero** |
+| **`ilvm-ql` (`integrations/codeql/`)** | Companion **CodeQL state-lifecycle packs** (16 compiled queries across Rust, TS/JS, Python) for compiler-backed whole-program CI alongside `ilvm-scan` (`413×` faster local radar) | **Zero (CI)** |
+| **`ilvm ledger-check`** | Audits Markdown invariant ledgers (`formal/invariants.md`, `spec/invariants.md`) for duplicate IDs, required prefixes, missing anti-vacuity tests, and broken file links | **Zero** |
+| **`ilvm trace-check` / `trace-coverage` / `trace-mine`** | Replays runtime JSONL logs (`start`, `effect_ok/rejected/ambiguous/cancel`) against `.ilvm` specs, gates fault/cancel branch coverage, and mines observed Mermaid graphs + candidate `monotonic` fields | **Zero (log-only)** |
+
+### Tier 2 — Zero-TLA+ Code-First Semantic Model Checking (Pure & Impure Code)
+
+| Tool | What It Solves Immediately | Code Intrusion |
+| :--- | :--- | :--- |
+| **`ilvm fsm-extract`** | Projects existing **pure-core or impure I/O** Rust / TS / Python classes directly into valid `.ilvm` (lowers `?`/`throw`/`raise`/`.await` into `@io_* perform` checkpoints) | **Zero** |
+| **`ilvm fsm-check`** | Runs native pure-Rust BFS + Tarjan SCC in milliseconds: discovers **hidden reachable implicit states**, **mutually exclusive flag cliques (`enum` folding)**, **`STATE_SPACE_EXPLOSION` / `GHOST_STATE_RATIO`**, **deadlocks**, **multi-state `LIVELOCK_TRAP` SCCs**, **terminal resurrections**, **concurrent `.await` close races (`--concurrency 2`)**, and **Code ⇄ `.ilvm` contract sync (`--sync`)** | **Zero** |
+
+### Tier 2.8 — Zero-Production-Intrusion Concrete Verification Layer
+
+| Tool | What It Solves Immediately | Code Intrusion |
+| :--- | :--- | :--- |
+| **`ilvm fsm-check --emit-repro` / `--verify-repro`** | Concretizes BFS counterexamples into directly runnable Rust (`rustc`), Node (`.mjs`), and Python (`asyncio`) tests — `--verify-repro` executes them live for one-command **`CONFIRMED_REAL_BUG` vs. `[CEGAR-REFUTED]`** verdicts (eliminating `SYMBOLIC` false alarms with 0 abstraction loss) | **Zero (tests-only)** |
+| **`ilvm fsm-check --emit-replay`** | Emits **Zero-`Clone`, Zero-`Hash` Coverage-Guided Stateless Replay + SplitMix64 Seeded DST** explorers across Rust, TS/JS, and Python — catches pure data-plane arithmetic/assertion bugs without forcing `Clone + Hash + Eq` or `impl Model/Actor` on production types | **Zero (tests-only)** |
+
+### Tier 3 — Spec-First `.ilvm` Sanctuary, Concurrency, Liveness & Codegen
+
+| Tool | Role in FVDD |
+| :--- | :--- |
+| **`ilvm validate`** | Fast `<1ms` static check (syntax, types, `secret<T>` non-leakage, `requires_cap`, Fail-Closed `Ambiguous`, CALM `monotonic`, TrueTime `lease`) |
+| **`ilvm check`** | Multi-shot BFS (`Ok`, `StaleRead` on `readonly stale_allowed`, typed `Rejected(code)`, `idempotent(key)`, `Ambiguous(applied=false\|true)`, `Cancel`, TrueTime `@clock` drift, `on <sig> while @cp` interrupts), **`quorum(k of n)`**, **`struct`/`map`/`secret<T>`/pure `fn`/`forall`/`exists`**, **multi-frame concurrency (`--concurrency K`)**, **native iterative Tarjan SCC Liveness (`eventually`)**, **seeded native DST (`--seed N`)**, and `<1ms` CEGIS bank |
+| **`ilvm mutate`** | Anti-vacuity spec mutation testing on `FlowIR` proving declared invariants catch real protocol faults |
+| **`ilvm diff`** | Rolling-upgrade & **bidirectional canary rollback (`--bidirectional` `v1 ↔ v2`)** lens verifier across all reachable states |
+| **`ilvm test-harness`** | Generates & optionally `--run`s standalone Rust (`#[test]`) or TypeScript (`node`) Differential TCK + Outbox Crash-Point Simulator + Counterexample regression tests |
+| **`ilvm graph` / `traces` / `inspect` / `grammar`** | Mermaid visualization with red counterexample highlighting, language-agnostic JSON DRT vectors, IR inspection, and `<400`-token LLM grammar card |
+| **`ilvm build`** | Fail-closed zero-alloc codegen into **Rust** (`u64` bitmask sets, `step_into`/`step_batch`, Linux `rv`-style `observe()` monitor, thin `Port`/`InMemoryPort` TCK, `--layout fvdd` 5-file emission, `--no-std`), **TypeScript**, **Quint**, **Lean 4**, and **Mermaid** |
+
+---
+
+## Quickstart (Try Every Tier Right Now)
 
 ```bash
-# 1. Verify your invariant ledger has zero broken paths or missing anti-vacuity cases
-ilvm ledger-check formal/invariants.md --root . --require-prefix INV-S,INV-L,INV-SEC
+# Build single binary
+cargo build --release -p ilvm-cli
+ILVM=target/release/ilvm
 
-# 2. Scan workspace for explicit + implicit multi-flag state machines & enforce pure core boundary
-ilvm fsm-scan crates --core crates/mabox-core/src/fsm --purity-check
+# Tier 1: Self-dogfood ledger + pure-core AST/CFG gates
+$ILVM ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+$ILVM fsm-scan crates/ilvm-core/src --purity-check
+$ILVM trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
+$ILVM trace-coverage examples/sandbox_migrate_v1.ilvm \
+  examples/runtime_trace_valid.jsonl examples/runtime_trace_ambiguous_abort.jsonl
 
-# 3. Validate live/staging runtime JSONL logs against a shadow `.ilvm` spec
-ilvm trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
+# Tier 2 & 2.8: Code-first extraction, BFS semantic lint, concurrency, CEGAR & stateless replay
+$ILVM fsm-extract path/to/service.rs --type MySession --out contracts/my_session.ilvm
+$ILVM fsm-check path/to/service.rs --type MySession --concurrency 2 --sync contracts/my_session.ilvm
+$ILVM fsm-check path/to/service.rs --type MySession --verify-repro --emit-replay tests/replay/
 
-# 4. Measure checkpoint & fault/cancel branch coverage across multiple JSONL logs
-ilvm trace-coverage examples/sandbox_migrate_v1.ilvm \
-  examples/runtime_trace_valid.jsonl \
-  examples/runtime_trace_ambiguous_abort.jsonl \
-  --min-checkpoint-pct 100 --min-outcome-pct 30
+# Tier 3: Safety, quorum(k of n), StaleRead, Agent Harness, concurrency, Tarjan SCC Liveness, TCK & self-hosting
+$ILVM validate examples/codex_agent_harness.ilvm
+$ILVM check examples/codex_agent_harness.ilvm
+$ILVM test-harness examples/codex_agent_harness.ilvm --lang ts --out out/harness_ts --run
+$ILVM test-harness examples/sandbox_migrate_v1.ilvm --lang rust --out out/harness_rs --run
+$ILVM check examples/quorum_ec_write.ilvm && $ILVM mutate examples/quorum_ec_write.ilvm --min-score 100
+$ILVM check examples/stale_read_buggy.ilvm
+$ILVM check examples/async_close_race.ilvm --concurrency 2
+$ILVM check examples/liveness_retry_ok.ilvm
+$ILVM check examples/liveness_livelock_buggy.ilvm
+$ILVM check spec/cegar_verifier.ilvm && $ILVM mutate spec/cegar_verifier.ilvm --min-score 100
+$ILVM diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm
+$ILVM build examples/sandbox_migrate_v1.ilvm --emit rust --layout fvdd --out out/
+$ILVM build examples/quorum_ec_write.ilvm --emit rust --no-std --out out/
 ```
 
 ---
@@ -56,54 +100,30 @@ ilvm trace-coverage examples/sandbox_migrate_v1.ilvm \
 ## Architecture (`FlowIR`)
 
 ```text
-  Sequential .ilvm Flow (State + Monotonic Fields + Effect Whitelist + Invariants)
-                                    │
-                  CPS Lowering (@label -> Versioned Named Checkpoints)
-                                    ▼
-                        FlowIR (Zero-I/O Core)
-        ┌─────────────────┬─────────┴─────────┬──────────────────┐
-        ▼                 ▼                   ▼                  ▼
-  Multi-shot BFS     v1 -> v2 Lens       Trace Validation   Multi-Target Export
-  (Ok/Rejected/      Rolling Upgrade     & Fault Coverage   Rust / TypeScript /
-   Ambiguous/Cancel) Compatibility       (JSONL CI Gate)    Quint / Lean / Mermaid
-```
-
-## Core Guarantees (Enforced by Construction)
-
-1. **Fail-Closed Effects**: Every `mutating` effect must explicitly handle `Ambiguous` outcomes (network timeout / dropped response where remote side effects *may* have applied). Omitting `Ambiguous` is a **compile error**.
-2. **CALM Monotonicity**: Fields marked `monotonic` are statically guarded against decrements and verified non-decreasing across every reachable BFS transition.
-3. **Multi-shot Fault Injection**: At every `@label` checkpoint, `ilvm check` forks `Ok`, `Rejected`, `Ambiguous(applied=false)`, `Ambiguous(applied=true)`, and `Cancel(applied=true)` — emitting the **shortest counterexample** paired with the plain-language business invariant description.
-4. **Rolling-Upgrade Lenses (`ilvm diff`)**: Verifies every reachable `v1` persisted checkpoint maps cleanly to `v2` and preserves every `v2` invariant after migration.
-5. **Fail-Closed Codegen (`ilvm build`)**: Refuses to emit production code if any invariant fails model checking. Emitted Rust derives `Clone + Eq + Ord + Hash` with zero runtime dependencies.
-
-## Quickstart (In This Repo)
-
-```bash
-# Dogfood Stage-1 small tools on ILVM itself
-cargo run -p ilvm-cli -- ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
-cargo run -p ilvm-cli -- fsm-scan crates/ilvm-core/src --purity-check
-cargo run -p ilvm-cli -- trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
-cargo run -p ilvm-cli -- trace-coverage examples/sandbox_migrate_v1.ilvm \
-  examples/runtime_trace_valid.jsonl examples/runtime_trace_ambiguous_abort.jsonl
-
-# Stage-2 model checking, upgrade lens, visualization & codegen
-cargo run -p ilvm-cli -- check examples/sandbox_migrate_v1.ilvm
-cargo run -p ilvm-cli -- check examples/sandbox_migrate_v1_buggy.ilvm
-cargo run -p ilvm-cli -- diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm
-cargo run -p ilvm-cli -- graph examples/sandbox_migrate_v1_buggy.ilvm
-cargo run -p ilvm-cli -- traces examples/sandbox_migrate_v1.ilvm --out out/traces.json
-cargo run -p ilvm-cli -- build examples/sandbox_migrate_v1.ilvm --emit rust,ts,quint,lean,mermaid --out out/
+  Existing Rust / TS / Python Code (Pure or Impure)         Hand-Written .ilvm Spec
+             │  Tier 1: fsm-scan --ast (Workspace AST+CFG)             │
+             │  Tier 2: fsm-extract / fsm-check (SLAM Projection)      │
+             └──────────────────────────┬──────────────────────────────┘
+                                        ▼
+                            FlowIR (Zero-I/O Pure Core)
+        ┌───────────────────┬───────────┴───────────┬──────────────────┐
+        ▼                   ▼                       ▼                  ▼
+  Multi-Shot BFS       Tarjan SCC Liveness    Tier 2.8 Concrete    v1 -> v2 Lens
+  + --concurrency K    + eventually (P ~> Q)  CEGAR & Zero-Clone   + Multi-Target
+  + --seed DST         + LIVELOCK_TRAP SCC    Stateless Replay     Rust/TS/Lean/Quint
 ```
 
 ## Workspace Structure (Dogfooding FVDD)
 
-- `spec/invariants.md` — ILVM's own compiler & verifier invariants (`INV-ILVM-1..16`)
-- `docs/roadmap.md` — Phased roadmap from zero-intrusion FVDD small tools (v0.1) → AST/CFG radar & trace mining (v0.2) → native distributed/liveness model checking & unbounded backends (v1.0)
-- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, BFS verifier, spec mutator, ledger checker, L1 scanner, trace validator/coverage & L5 trace miner (`unsafe_code = "forbid"`)
-- `crates/ilvm-scan/` — Real AST + workspace-level multi-file symbol index + path-sensitive CFG radar for Rust (`syn`), TypeScript/JS (`oxc_parser`), and Python (`rustpython-parser`), with `.ilvm` scaffolding (`unsafe_code = "forbid"`)
+- [`spec/invariants.md`](spec/invariants.md) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..26`)
+- [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) — **Pragmatic Self-Hosting**: formal spec for `ilvm-cli --verify-repro`'s CEGAR decision core, verified with 100% mutation score and compiled into `crates/ilvm-cli/src/cegar_verifier_v1/` (zero-drift CI gated)
+- [`examples/codex_agent_harness.ilvm`](examples/codex_agent_harness.ilvm) — End-to-end v0.3 TypeScript & Rust Agent Harness reference (`secret<T>`, `struct`, `map`, pure `fn`, `forall`, `requires_cap`, `idempotent`, `Rejected(code)`, `quorum(2 of 2)`, `on user_stop while @run_tools`)
+- [`docs/`](docs/roadmap.md) — [`roadmap.md`](docs/roadmap.md), [`cli-reference.md`](docs/cli-reference.md), [`language-guide.md`](docs/language-guide.md), [`code-first-and-cegar.md`](docs/code-first-and-cegar.md)
+- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, multi-frame BFS verifier, iterative Tarjan SCC liveness engine, seeded DST, state-graph linter, spec mutator, ledger checker, trace validator/coverage & L5 trace miner (`#![forbid(unsafe_code)]`)
+- `crates/ilvm-scan/` — Workspace multi-file AST + CFG radar, code-first `.ilvm` extractor, and Tier 2.8 concrete CEGAR / Zero-`Clone` Stateless Replay harness emitter for Rust (`syn`), TypeScript/JS (`oxc_parser`), and Python (`rustpython-parser`) (`#![forbid(unsafe_code)]`)
 - `integrations/codeql/` — Companion state-machine lifecycle CodeQL Query Packs (`ilvm-ql`) for Rust, TypeScript/JS, and Python
-- `crates/ilvm-cli/` — Thin CLI shell (`fsm-scan`, `ledger-check`, `trace-check`, `trace-coverage`, `trace-mine`, `check`, `mutate`, `grammar`, `diff`, `inspect`, `graph`, `traces`, `build`)
-- `examples/` — Canonical safe, anti-vacuity buggy, v2 rolling-upgrade `.ilvm` flows, and runtime JSONL traces
+- `crates/ilvm-cli/` — Thin CLI shell exposing all 17 subcommands (with self-hosted `cegar_verifier_v1` FVDD pure core)
+- `examples/` — Runnable safety, anti-vacuity buggy, concurrency race, Tarjan SCC liveness, rolling-upgrade `.ilvm` specs, and runtime JSONL traces
 
 ## License
 

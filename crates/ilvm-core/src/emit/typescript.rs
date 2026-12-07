@@ -1,8 +1,46 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::ast::{BinOp, Expr, TypeExpr, UnaryOp};
+use crate::ast::{BinOp, Expr, QuantifierDomain, QuantifierKind, TypeExpr, UnaryOp};
 use crate::ir::{IrAction, IrModule, to_pascal_case};
+
+fn ts_uses_secret(ir: &IrModule) -> bool {
+    fn has_sec(ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Secret(_) => true,
+            TypeExpr::Set(i) | TypeExpr::Option(i) => has_sec(i),
+            TypeExpr::Map(k, v) => has_sec(k) || has_sec(v),
+            _ => false,
+        }
+    }
+    ir.fields.iter().any(|f| has_sec(&f.ty))
+        || ir
+            .structs
+            .values()
+            .any(|fs| fs.iter().any(|p| has_sec(&p.ty)))
+        || ir
+            .functions
+            .values()
+            .any(|fd| fd.params.iter().any(|p| has_sec(&p.ty)) || has_sec(&fd.ret))
+        || ir
+            .effects
+            .values()
+            .any(|e| e.params.iter().any(|p| has_sec(&p.ty)) || has_sec(&e.ret))
+        || ir
+            .flows
+            .iter()
+            .any(|fl| fl.params.iter().any(|p| has_sec(&p.ty)))
+}
+
+fn ts_interrupt_names(ir: &IrModule) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for (_, cp) in ir.all_checkpoints() {
+        for intr in &cp.interrupts {
+            names.insert(intr.name.clone());
+        }
+    }
+    names.into_iter().collect()
+}
 
 pub fn emit_typescript(ir: &IrModule) -> String {
     let mut out = String::new();
@@ -19,6 +57,18 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     let _ = writeln!(out, "export const MODULE_VERSION = {} as const;", ir.version);
     let _ = writeln!(out);
 
+    if ts_uses_secret(ir) {
+        let _ = writeln!(
+            out,
+            "export interface Secret<T> {{ readonly __secret: true; readonly value: T; }}"
+        );
+        let _ = writeln!(
+            out,
+            "export function secret<T>(value: T): Secret<T> {{ return {{ __secret: true, value }}; }}"
+        );
+        let _ = writeln!(out);
+    }
+
     for (ename, variants) in &ir.enums {
         let union = variants
             .iter()
@@ -26,6 +76,33 @@ pub fn emit_typescript(ir: &IrModule) -> String {
             .collect::<Vec<_>>()
             .join(" | ");
         let _ = writeln!(out, "export type {ename} = {union};");
+    }
+    for (sname, sfields) in &ir.structs {
+        let _ = writeln!(out, "export interface {sname} {{");
+        for f in sfields {
+            let _ = writeln!(out, "  {}: {};", f.name, ts_type(&f.ty));
+        }
+        let _ = writeln!(out, "}}");
+    }
+    let empty_state_fields: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    for fd in ir.functions.values() {
+        let params: Vec<String> = fd
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, ts_type(&p.ty)))
+            .collect();
+        let mut fn_locals = BTreeMap::new();
+        for p in &fd.params {
+            fn_locals.insert(p.name.clone(), p.ty.clone());
+        }
+        let body = emit_ts_expr(&fd.body, ir, &empty_state_fields, &fn_locals, "");
+        let _ = writeln!(
+            out,
+            "export function {}({}): {} {{ return {body}; }}",
+            fd.name,
+            params.join(", "),
+            ts_type(&fd.ret)
+        );
     }
     let _ = writeln!(out);
 
@@ -48,7 +125,13 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     let _ = writeln!(out, "export function initialState(): {} {{", ir.state_name);
     let _ = writeln!(out, "  return {{");
     for f in &ir.fields {
-        let init = emit_ts_expr(&f.init, ir, &state_fields, &empty_locals, "");
+        let init = if matches!(&f.init, Expr::SetLit(v) if v.is_empty())
+            && matches!(f.ty, TypeExpr::Map(_, _))
+        {
+            "{}".to_string()
+        } else {
+            emit_ts_expr(&f.init, ir, &state_fields, &empty_locals, "")
+        };
         let _ = writeln!(out, "    {}: {},", f.name, init);
     }
     let _ = writeln!(out, "  }};");
@@ -107,16 +190,34 @@ pub fn emit_typescript(ir: &IrModule) -> String {
                 ts_type(&eff.ret)
             );
         }
+        if let Some(ref rej_ty) = eff.rejects {
+            let _ = writeln!(
+                out,
+                "  | {{ kind: \"{vname}Rejected\"; code: {} }}",
+                ts_type(rej_ty)
+            );
+        }
     }
     let _ = writeln!(out, "  | {{ kind: \"Rejected\" }}");
     let _ = writeln!(out, "  | {{ kind: \"Ambiguous\" }};");
     let _ = writeln!(out);
 
     // Versioned CheckpointFrame discriminated union
+    let has_q = ir.all_checkpoints().iter().any(|(_, cp)| cp.quorum.is_some());
     let _ = writeln!(out, "export type CheckpointFrame =");
     for (_, cp) in ir.all_checkpoints() {
         let tag = format!("v{}_{}", ir.version, cp.label);
-        if cp.live_locals.is_empty() {
+        if cp.quorum.is_some() {
+            let mut parts = vec![
+                "quorumOkMask: number".to_string(),
+                "quorumRejMask: number".to_string(),
+                "quorumAmbMask: number".to_string(),
+            ];
+            for (n, t) in &cp.live_locals {
+                parts.push(format!("{n}: {}", ts_type(t)));
+            }
+            let _ = writeln!(out, "  | {{ step: \"{tag}\"; {} }}", parts.join("; "));
+        } else if cp.live_locals.is_empty() {
             let _ = writeln!(out, "  | {{ step: \"{tag}\" }}");
         } else {
             let fields = cp
@@ -153,7 +254,18 @@ pub fn emit_typescript(ir: &IrModule) -> String {
             let _ = writeln!(out, "  | {{ kind: \"{vname}\"; {fields} }}");
         }
     }
-    let _ = writeln!(out, "  | {{ kind: \"Resume\"; outcome: EffectOutcome }};");
+    let interrupts = ts_interrupt_names(ir);
+    let _ = writeln!(out, "  | {{ kind: \"Resume\"; outcome: EffectOutcome }}");
+    if has_q {
+        let _ = writeln!(
+            out,
+            "  | {{ kind: \"ResumeBranch\"; branch: number; outcome: EffectOutcome }}"
+        );
+    }
+    for sig in &interrupts {
+        let _ = writeln!(out, "  | {{ kind: \"Interrupt{}\" }}", to_pascal_case(sig));
+    }
+    let _ = writeln!(out, ";");
     let _ = writeln!(out);
 
     let _ = writeln!(out, "export interface StepResult {{");
@@ -174,6 +286,8 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     for f in &ir.fields {
         if matches!(f.ty, TypeExpr::Set(_)) {
             let _ = writeln!(out, "    {}: [...machine.state.{}],", f.name, f.name);
+        } else if matches!(f.ty, TypeExpr::Map(_, _)) {
+            let _ = writeln!(out, "    {}: {{ ...machine.state.{} }},", f.name, f.name);
         } else {
             let _ = writeln!(out, "    {}: machine.state.{},", f.name, f.name);
         }
@@ -220,6 +334,9 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     let _ = writeln!(out, "      activeFrame = null;");
     let _ = writeln!(out, "      switch (frame.step) {{");
     for (_, cp) in ir.all_checkpoints() {
+        if cp.quorum.is_some() {
+            continue;
+        }
         let tag = format!("v{}_{}", ir.version, cp.label);
         let locals: BTreeMap<String, TypeExpr> = cp.live_locals.iter().cloned().collect();
         let _ = writeln!(out, "        case \"{tag}\": {{");
@@ -238,11 +355,40 @@ pub fn emit_typescript(ir: &IrModule) -> String {
         emit_ts_actions(&mut out, &cp.on_ok, ir, &state_fields, &mut ok_l, 14);
         let _ = writeln!(out, "              break;");
         let _ = writeln!(out, "            }}");
-        let _ = writeln!(out, "            case \"Rejected\": {{");
-        let mut rej_l = locals.clone();
-        emit_ts_actions(&mut out, &cp.on_rejected, ir, &state_fields, &mut rej_l, 14);
-        let _ = writeln!(out, "              break;");
-        let _ = writeln!(out, "            }}");
+        if let Some((err_var, err_ty)) = &cp.rejected_bind {
+            let _ = writeln!(out, "            case \"{eff_pascal}Rejected\": {{");
+            let mut rej_l = locals.clone();
+            rej_l.insert(err_var.clone(), err_ty.clone());
+            let _ = writeln!(out, "              const {err_var} = input.outcome.code;");
+            emit_ts_actions(&mut out, &cp.on_rejected, ir, &state_fields, &mut rej_l, 14);
+            let _ = writeln!(out, "              break;");
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "            case \"Rejected\": {{");
+            let mut rej_l2 = locals.clone();
+            rej_l2.insert(err_var.clone(), err_ty.clone());
+            let default_code = match err_ty {
+                TypeExpr::Named(en) => ir
+                    .enums
+                    .get(en)
+                    .and_then(|vs| vs.first())
+                    .map(|v| format!("\"{v}\""))
+                    .unwrap_or_else(|| "\"\"".to_string()),
+                _ => "\"\"".to_string(),
+            };
+            let _ = writeln!(out, "              const {err_var}: {} = {default_code};", ts_type(err_ty));
+            emit_ts_actions(&mut out, &cp.on_rejected, ir, &state_fields, &mut rej_l2, 14);
+            let _ = writeln!(out, "              break;");
+            let _ = writeln!(out, "            }}");
+        } else {
+            if eff.rejects.is_some() {
+                let _ = writeln!(out, "            case \"{eff_pascal}Rejected\":");
+            }
+            let _ = writeln!(out, "            case \"Rejected\": {{");
+            let mut rej_l = locals.clone();
+            emit_ts_actions(&mut out, &cp.on_rejected, ir, &state_fields, &mut rej_l, 14);
+            let _ = writeln!(out, "              break;");
+            let _ = writeln!(out, "            }}");
+        }
         let _ = writeln!(out, "            case \"Ambiguous\": {{");
         let mut amb_l = locals.clone();
         emit_ts_actions(
@@ -266,6 +412,118 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      break;");
     let _ = writeln!(out, "    }}");
+    if has_q {
+        let _ = writeln!(out, "    case \"ResumeBranch\": {{");
+        let _ = writeln!(
+            out,
+            "      if (activeFrame === null) throw new Error(\"no active quorum checkpoint\");"
+        );
+        let _ = writeln!(out, "      const frame = activeFrame;");
+        let _ = writeln!(out, "      activeFrame = null;");
+        let _ = writeln!(out, "      switch (frame.step) {{");
+        for (_, cp) in ir.all_checkpoints() {
+            let Some(qspec) = &cp.quorum else { continue };
+            let tag = format!("v{}_{}", ir.version, cp.label);
+            let locals: BTreeMap<String, TypeExpr> = cp.live_locals.iter().cloned().collect();
+            let total = qspec.branches.len();
+            let required = qspec.required;
+            let _ = writeln!(out, "        case \"{tag}\": {{");
+            for (n, _) in &cp.live_locals {
+                let _ = writeln!(out, "          const {n} = frame.{n};");
+            }
+            let _ = writeln!(out, "          let quorumOkMask = frame.quorumOkMask;");
+            let _ = writeln!(out, "          let quorumRejMask = frame.quorumRejMask;");
+            let _ = writeln!(out, "          let quorumAmbMask = frame.quorumAmbMask;");
+            let _ = writeln!(out, "          const bit = 1 << input.branch;");
+            let _ = writeln!(
+                out,
+                "          if (input.outcome.kind === \"Rejected\") quorumRejMask |= bit;"
+            );
+            let _ = writeln!(
+                out,
+                "          else if (input.outcome.kind === \"Ambiguous\") quorumAmbMask |= bit;"
+            );
+            let _ = writeln!(out, "          else quorumOkMask |= bit;");
+            let _ = writeln!(
+                out,
+                "          const popcnt = (x: number): number => {{ let c = 0; let v = x >>> 0; while (v) {{ c += v & 1; v >>>= 1; }} return c; }};"
+            );
+            let _ = writeln!(out, "          const okCnt = popcnt(quorumOkMask);");
+            let _ = writeln!(
+                out,
+                "          const doneCnt = popcnt(quorumOkMask | quorumRejMask | quorumAmbMask);"
+            );
+            let _ = writeln!(out, "          const pendCnt = Math.max(0, {total} - doneCnt);");
+            let _ = writeln!(out, "          if (okCnt >= {required}) {{");
+            let mut ok_l = locals.clone();
+            emit_ts_actions(&mut out, &cp.on_ok, ir, &state_fields, &mut ok_l, 12);
+            let _ = writeln!(out, "          }} else if (okCnt + pendCnt < {required}) {{");
+            let _ = writeln!(out, "            if (quorumAmbMask !== 0) {{");
+            let mut amb_l = locals.clone();
+            emit_ts_actions(&mut out, &cp.on_ambiguous, ir, &state_fields, &mut amb_l, 14);
+            let _ = writeln!(out, "            }} else {{");
+            let mut rej_l = locals.clone();
+            emit_ts_actions(&mut out, &cp.on_rejected, ir, &state_fields, &mut rej_l, 14);
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "          }} else {{");
+            let mut restore = vec![
+                format!("step: \"{tag}\""),
+                "quorumOkMask".to_string(),
+                "quorumRejMask".to_string(),
+                "quorumAmbMask".to_string(),
+            ];
+            for (n, _) in &cp.live_locals {
+                restore.push(n.clone());
+            }
+            let _ = writeln!(
+                out,
+                "            activeFrame = {{ {} }};",
+                restore.join(", ")
+            );
+            let _ = writeln!(out, "          }}");
+            let _ = writeln!(out, "          break;");
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(
+            out,
+            "        default: throw new Error(\"mismatched quorum checkpoint\");"
+        );
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      break;");
+        let _ = writeln!(out, "    }}");
+    }
+    for sig in &interrupts {
+        let ivar = format!("Interrupt{}", to_pascal_case(sig));
+        let _ = writeln!(out, "    case \"{ivar}\": {{");
+        let _ = writeln!(
+            out,
+            "      if (activeFrame === null) throw new Error(\"no active checkpoint for interrupt\");"
+        );
+        let _ = writeln!(out, "      const frame = activeFrame;");
+        let _ = writeln!(out, "      activeFrame = null;");
+        let _ = writeln!(out, "      switch (frame.step) {{");
+        for (_, cp) in ir.all_checkpoints() {
+            if let Some(intr) = cp.interrupts.iter().find(|x| &x.name == sig) {
+                let tag = format!("v{}_{}", ir.version, cp.label);
+                let mut ilocals: BTreeMap<String, TypeExpr> =
+                    cp.live_locals.iter().cloned().collect();
+                let _ = writeln!(out, "        case \"{tag}\": {{");
+                for (n, _) in &cp.live_locals {
+                    let _ = writeln!(out, "          const {n} = frame.{n};");
+                }
+                emit_ts_actions(&mut out, &intr.actions, ir, &state_fields, &mut ilocals, 10);
+                let _ = writeln!(out, "          break;");
+                let _ = writeln!(out, "        }}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        default: throw new Error(\"interrupt not enabled at current checkpoint\");"
+        );
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      break;");
+        let _ = writeln!(out, "    }}");
+    }
     let _ = writeln!(out, "  }}");
     let _ = writeln!(
         out,
@@ -293,7 +551,13 @@ fn emit_ts_actions(
                 locals.insert(name.clone(), TypeExpr::U64);
             }
             IrAction::Assign { field, expr } => {
-                let code = emit_ts_expr(expr, ir, state_fields, locals, "state.");
+                let code = if matches!(expr, Expr::SetLit(v) if v.is_empty())
+                    && matches!(state_fields.get(field), Some(TypeExpr::Map(_, _)))
+                {
+                    "{}".to_string()
+                } else {
+                    emit_ts_expr(expr, ir, state_fields, locals, "state.")
+                };
                 let _ = writeln!(out, "{pad}state.{field} = {code};");
             }
             IrAction::SetInsert { field, expr } => {
@@ -303,12 +567,21 @@ fn emit_ts_actions(
                     "{pad}if (!state.{field}.includes({code})) state.{field}.push({code});"
                 );
             }
+            IrAction::MapInsert { field, key, value } => {
+                let kcode = emit_ts_expr(key, ir, state_fields, locals, "state.");
+                let vcode = emit_ts_expr(value, ir, state_fields, locals, "state.");
+                let _ = writeln!(out, "{pad}state.{field}[{kcode}] = {vcode};");
+            }
             IrAction::SetRemove { field, expr } => {
                 let code = emit_ts_expr(expr, ir, state_fields, locals, "state.");
-                let _ = writeln!(
-                    out,
-                    "{pad}state.{field} = state.{field}.filter((x) => x !== {code});"
-                );
+                if matches!(state_fields.get(field), Some(TypeExpr::Map(_, _))) {
+                    let _ = writeln!(out, "{pad}delete state.{field}[{code}];");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{pad}state.{field} = state.{field}.filter((x) => x !== {code});"
+                    );
+                }
             }
             IrAction::If {
                 cond,
@@ -368,6 +641,49 @@ fn emit_ts_actions(
                     );
                 }
             }
+            IrAction::ParkQuorum {
+                checkpoint,
+                captured_locals,
+                branches,
+                ..
+            } => {
+                for b in branches {
+                    let eff = &ir.effects[&b.effect];
+                    let vname = to_pascal_case(&eff.name);
+                    if eff.params.is_empty() {
+                        let _ = writeln!(out, "{pad}effects.push({{ kind: \"{vname}\" }});");
+                    } else {
+                        let fields = eff
+                            .params
+                            .iter()
+                            .zip(b.args.iter())
+                            .map(|(p, a)| {
+                                format!(
+                                    "{}: {}",
+                                    p.name,
+                                    emit_ts_expr(a, ir, state_fields, locals, "state.")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(
+                            out,
+                            "{pad}effects.push({{ kind: \"{vname}\", {fields} }});"
+                        );
+                    }
+                }
+                let tag = format!("v{}_{}", ir.version, checkpoint);
+                let mut flds = vec![
+                    format!("step: \"{tag}\""),
+                    "quorumOkMask: 0".to_string(),
+                    "quorumRejMask: 0".to_string(),
+                    "quorumAmbMask: 0".to_string(),
+                ];
+                for n in captured_locals {
+                    flds.push(n.clone());
+                }
+                let _ = writeln!(out, "{pad}activeFrame = {{ {} }};", flds.join(", "));
+            }
             IrAction::ReturnOk(_) => {
                 let _ = writeln!(out, "{pad}finished = {{ ok: true }};");
             }
@@ -385,7 +701,9 @@ fn ts_type(ty: &TypeExpr) -> String {
         TypeExpr::String => "string".to_string(),
         TypeExpr::Unit => "void".to_string(),
         TypeExpr::Set(inner) => format!("{}[]", ts_type(inner)),
+        TypeExpr::Map(k, v) => format!("Partial<Record<{}, {}>>", ts_type(k), ts_type(v)),
         TypeExpr::Option(inner) => format!("{} | null", ts_type(inner)),
+        TypeExpr::Secret(inner) => format!("Secret<{}>", ts_type(inner)),
         TypeExpr::Named(name) => name.clone(),
     }
 }
@@ -404,12 +722,102 @@ fn emit_ts_expr(
         Expr::Unit => "undefined".to_string(),
         Expr::None => "null".to_string(),
         Expr::Some(inner) => emit_ts_expr(inner, ir, state_fields, locals, state_prefix),
+        Expr::Secret(inner) => format!(
+            "secret({})",
+            emit_ts_expr(inner, ir, state_fields, locals, state_prefix)
+        ),
         Expr::SetLit(elems) => {
             let items: Vec<String> = elems
                 .iter()
                 .map(|e| emit_ts_expr(e, ir, state_fields, locals, state_prefix))
                 .collect();
             format!("[{}]", items.join(", "))
+        }
+        Expr::MapLit(entries) => {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "[{}]: {}",
+                        emit_ts_expr(k, ir, state_fields, locals, state_prefix),
+                        emit_ts_expr(v, ir, state_fields, locals, state_prefix)
+                    )
+                })
+                .collect();
+            format!("{{ {} }}", items.join(", "))
+        }
+        Expr::StructLit { fields, .. } => {
+            let items: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{k}: {}",
+                        emit_ts_expr(v, ir, state_fields, locals, state_prefix)
+                    )
+                })
+                .collect();
+            format!("{{ {} }}", items.join(", "))
+        }
+        Expr::FieldAccess { receiver, field } => {
+            format!(
+                "{}.{field}",
+                emit_ts_expr(receiver, ir, state_fields, locals, state_prefix)
+            )
+        }
+        Expr::FnCall { name, args } => {
+            let items: Vec<String> = args
+                .iter()
+                .map(|a| emit_ts_expr(a, ir, state_fields, locals, state_prefix))
+                .collect();
+            format!("{name}({})", items.join(", "))
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let c = emit_ts_expr(cond, ir, state_fields, locals, state_prefix);
+            let t = emit_ts_expr(then_expr, ir, state_fields, locals, state_prefix);
+            let e = emit_ts_expr(else_expr, ir, state_fields, locals, state_prefix);
+            format!("(({c}) ? ({t}) : ({e}))")
+        }
+        Expr::Quantifier {
+            kind,
+            var,
+            domain,
+            body,
+        } => {
+            let qfn = match kind {
+                QuantifierKind::ForAll => "every",
+                QuantifierKind::Exists => "some",
+            };
+            let mut q_locals = locals.clone();
+            match domain {
+                QuantifierDomain::EnumType(ename) => {
+                    q_locals.insert(var.clone(), TypeExpr::Named(ename.clone()));
+                    let vs: Vec<String> = ir
+                        .enums
+                        .get(ename)
+                        .map(|variants| variants.iter().map(|v| format!("\"{v}\"")).collect())
+                        .unwrap_or_default();
+                    let b = emit_ts_expr(body, ir, state_fields, &q_locals, state_prefix);
+                    format!("([{}] as const).{qfn}(({var}) => {b})", vs.join(", "))
+                }
+                QuantifierDomain::Expr(dom_expr) => {
+                    let dom_code = emit_ts_expr(dom_expr, ir, state_fields, locals, state_prefix);
+                    let is_map = matches!(
+                        dom_expr.as_ref(),
+                        Expr::Ident(n) if matches!(state_fields.get(n).or_else(|| locals.get(n)), Some(TypeExpr::Map(_, _)))
+                    );
+                    q_locals.insert(var.clone(), TypeExpr::String);
+                    let b = emit_ts_expr(body, ir, state_fields, &q_locals, state_prefix);
+                    if is_map {
+                        format!("Object.keys({dom_code}).{qfn}(({var}) => {b})")
+                    } else {
+                        format!("{dom_code}.{qfn}(({var}) => {b})")
+                    }
+                }
+            }
         }
         Expr::Ident(name) => {
             if locals.contains_key(name) {
@@ -450,11 +858,29 @@ fn emit_ts_expr(
             args,
         } => {
             let r = emit_ts_expr(receiver, ir, state_fields, locals, state_prefix);
+            let is_map = matches!(
+                receiver.as_ref(),
+                Expr::Ident(n) if matches!(state_fields.get(n).or_else(|| locals.get(n)), Some(TypeExpr::Map(_, _)))
+            );
             match method.as_str() {
-                "len" => format!("{r}.length"),
+                "len" => {
+                    if is_map {
+                        format!("Object.keys({r}).length")
+                    } else {
+                        format!("{r}.length")
+                    }
+                }
                 "contains" => {
                     let a = emit_ts_expr(&args[0], ir, state_fields, locals, state_prefix);
                     format!("{r}.includes({a})")
+                }
+                "contains_key" => {
+                    let a = emit_ts_expr(&args[0], ir, state_fields, locals, state_prefix);
+                    format!("Object.prototype.hasOwnProperty.call({r}, {a})")
+                }
+                "get" => {
+                    let a = emit_ts_expr(&args[0], ir, state_fields, locals, state_prefix);
+                    format!("({r}[{a}] ?? null)")
                 }
                 other => format!("{r}.{other}()"),
             }

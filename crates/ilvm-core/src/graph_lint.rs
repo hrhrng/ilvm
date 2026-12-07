@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ast::{Diagnostic, TypeExpr};
 use crate::checker::{
-    CheckConfig, MachineState, TraceStep, Value, build_initial_state, check_all_invariants,
-    check_monotonicity, json_esc, next_transitions, reconstruct_trace,
+    CheckConfig, ConcurrencyFootprints, MachineState, TraceStep, Value, build_initial_state,
+    check_all_invariants, check_monotonicity, json_esc, next_transitions,
+    next_transitions_with_por, reconstruct_trace, step_active_frames_only,
+    targeted_concurrent_spawns,
 };
 use crate::ir::IrModule;
 
@@ -38,6 +40,8 @@ pub enum GraphLintKind {
     StateSpaceExplosion,
     GhostStateRatio,
     Deadlock,
+    LivelockTrap,
+    LivenessViolation,
     TerminalResurrection,
     UnreachableFlow,
     UnreachableCheckpoint,
@@ -51,6 +55,8 @@ impl GraphLintKind {
             Self::StateSpaceExplosion => "STATE_SPACE_EXPLOSION",
             Self::GhostStateRatio => "GHOST_STATE_RATIO",
             Self::Deadlock => "DEADLOCK",
+            Self::LivelockTrap => "LIVELOCK_TRAP",
+            Self::LivenessViolation => "LIVENESS_VIOLATION",
             Self::TerminalResurrection => "TERMINAL_RESURRECTION",
             Self::UnreachableFlow => "UNREACHABLE_FLOW",
             Self::UnreachableCheckpoint => "UNREACHABLE_CHECKPOINT",
@@ -63,6 +69,9 @@ impl GraphLintKind {
 pub struct GraphLintConfig {
     pub max_states: usize,
     pub max_u64_bound: u64,
+    /// Maximum concurrent active frames allowed to interleave across `@io` / `.await` checkpoints.
+    /// Default = 1 (sequential). Set >= 2 (`--concurrency 2`) to catch async re-entrancy & close races!
+    pub max_concurrent_frames: usize,
     /// Maximum allowed distinct reachable `Idle` states before raising `STATE_SPACE_EXPLOSION`.
     pub max_reachable_states: usize,
     /// Minimum ghost-state ratio `(cartesian - reachable) / cartesian` (for `cartesian >= 16`)
@@ -75,6 +84,7 @@ impl Default for GraphLintConfig {
         Self {
             max_states: 8_192,
             max_u64_bound: 4,
+            max_concurrent_frames: 1,
             max_reachable_states: 256,
             max_ghost_ratio: 0.90,
         }
@@ -137,6 +147,8 @@ impl StateGraphAnalysis {
                 GraphLintKind::InvariantViolation
                     | GraphLintKind::StateSpaceExplosion
                     | GraphLintKind::Deadlock
+                    | GraphLintKind::LivelockTrap
+                    | GraphLintKind::LivenessViolation
                     | GraphLintKind::TerminalResurrection
                     | GraphLintKind::ContractDrift
             )
@@ -152,18 +164,32 @@ pub fn analyze_state_graph(
     ir: &IrModule,
     cfg: &GraphLintConfig,
 ) -> Result<StateGraphAnalysis, Diagnostic> {
-    let bfs_cfg = CheckConfig {
+    let seq_cfg = CheckConfig {
         max_states: cfg.max_states,
         max_u64_bound: cfg.max_u64_bound,
+        max_concurrent_frames: 1,
+        concurrent_por: false,
+        ..CheckConfig::default()
+    };
+    let conc_cfg = CheckConfig {
+        max_states: cfg.max_states,
+        max_u64_bound: cfg.max_u64_bound,
+        max_concurrent_frames: cfg.max_concurrent_frames.max(1),
+        concurrent_por: cfg.max_concurrent_frames >= 2,
+        ..CheckConfig::default()
     };
     let init = build_initial_state(ir)?;
 
     let mut visited: BTreeSet<MachineState> = BTreeSet::new();
     let mut parents: BTreeMap<MachineState, (Option<MachineState>, String)> = BTreeMap::new();
+    let mut state_index: BTreeMap<MachineState, usize> = BTreeMap::new();
+    let mut indexed_states: Vec<MachineState> = Vec::new();
+    let mut adj: Vec<Vec<(String, usize)>> = Vec::new();
     let mut queue: VecDeque<MachineState> = VecDeque::new();
     let mut reachable_checkpoints: BTreeSet<String> = BTreeSet::new();
     let mut called_flows: BTreeSet<String> = BTreeSet::new();
     let mut edges_explored = 0usize;
+    let mut seq_truncated = false;
     let mut truncated = false;
 
     // Track per-idle-state incoming/outgoing flows and whether any transition changes state.
@@ -198,139 +224,297 @@ pub fn analyze_state_graph(
 
     visited.insert(init.clone());
     parents.insert(init.clone(), (None, "Init".to_string()));
+    state_index.insert(init.clone(), 0);
+    indexed_states.push(init.clone());
+    adj.push(Vec::new());
     idle_first_state.insert(init.fields.clone(), init.clone());
     queue.push_back(init.clone());
 
+    // Phase 1: Complete sequential skeleton BFS (`k = 1`).
+    // Discovers every reachable `@checkpoint` and sequential violation cleanly before concurrent fan-out.
     while let Some(state) = queue.pop_front() {
-        if let Some(frame) = &state.active_frame {
-            reachable_checkpoints.insert(frame.checkpoint.clone());
-        } else {
+        let u_idx = state_index[&state];
+        if state.is_idle() {
             idle_first_state
                 .entry(state.fields.clone())
                 .or_insert_with(|| state.clone());
+        } else {
+            for frame in &state.active_frames {
+                reachable_checkpoints.insert(frame.checkpoint.clone());
+            }
         }
 
         if visited.len() >= cfg.max_states {
+            seq_truncated = true;
             truncated = true;
             break;
         }
 
-        let transitions = next_transitions(ir, &state, &bfs_cfg)?;
+        let transitions = next_transitions(ir, &state, &seq_cfg)?;
         let prev_torn_down = is_torn_down_state(&state.fields);
         let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
 
         for (event, _outcome_tag, next_state) in transitions {
             edges_explored += 1;
+            record_idle_flow_bookkeeping(
+                &state,
+                &event,
+                &next_state,
+                &mut called_flows,
+                &mut idle_incoming,
+                &mut idle_outgoing,
+                &mut idle_has_progress,
+            );
+            check_transition_violations(
+                ir,
+                &state,
+                &event,
+                &next_state,
+                prev_torn_down,
+                &prev_non_ghost,
+                &non_ghost_fields,
+                &parents,
+                &mut seen_violations,
+                &mut violations,
+            )?;
 
-            if state.active_frame.is_none()
-                && let Some(flow_name) = parse_called_flow_name(&event)
-            {
-                called_flows.insert(flow_name.clone());
-                idle_outgoing
-                    .entry(state.fields.clone())
-                    .or_default()
-                    .insert(flow_name.clone());
-                if next_state.active_frame.is_some() || next_state.fields != state.fields {
-                    idle_has_progress.insert(state.fields.clone());
-                }
-                if next_state.active_frame.is_none() {
-                    idle_incoming
-                        .entry(next_state.fields.clone())
-                        .or_default()
-                        .insert(flow_name);
-                }
-            } else if let Some(frame) = &state.active_frame
-                && next_state.active_frame.is_none()
-            {
-                idle_incoming
-                    .entry(next_state.fields.clone())
-                    .or_default()
-                    .insert(frame.flow.clone());
-            }
-
-            // 1. Monotonicity check
-            if let Some(mono_msg) = check_monotonicity(ir, &state, &next_state)
-                && seen_violations.insert("CALM_MONOTONIC".to_string())
-            {
-                let mut trace = reconstruct_trace(&parents, &state);
-                trace.push(TraceStep {
-                    event: event.clone(),
-                    state_summary: next_state.format_summary(),
-                });
-                let conf = classify_trace_confidence(ir, &trace);
-                violations.push(GraphLintViolation {
-                    kind: GraphLintKind::InvariantViolation,
-                    id: "CALM_MONOTONIC".to_string(),
-                    confidence: conf,
-                    message: mono_msg,
-                    fix_hint: "Ensure monotonic counters/epochs never decrease.".to_string(),
-                    trace,
-                });
-            }
-
-            // 2. Declared invariants:
-            // - Skip `INV_TEARDOWN_CLEAN` on post-teardown resurrections (reported separately as `TERMINAL_RESURRECTION`).
-            // - `INV_CANCEL_SAFE_*` checks that paired in-flight guards are clean at `Idle` (not while suspended at `@io_*`).
-            if let Some((inv_id, desc)) = check_all_invariants(ir, &next_state)? {
-                let is_post_teardown_resurrection =
-                    inv_id == "INV_TEARDOWN_CLEAN" && prev_torn_down;
-                let is_inflight_cancel_guard =
-                    inv_id.starts_with("INV_CANCEL_SAFE_") && next_state.active_frame.is_some();
-                if !is_post_teardown_resurrection
-                    && !is_inflight_cancel_guard
-                    && seen_violations.insert(inv_id.clone())
-                {
-                    let mut trace = reconstruct_trace(&parents, &state);
-                    trace.push(TraceStep {
-                        event: event.clone(),
-                        state_summary: next_state.format_summary(),
-                    });
-                    let conf = classify_trace_confidence(ir, &trace);
-                    violations.push(GraphLintViolation {
-                        kind: GraphLintKind::InvariantViolation,
-                        id: inv_id,
-                        confidence: conf,
-                        message: desc,
-                        fix_hint:
-                            "Guard state mutation or perform cleanup across error/cancel paths."
-                                .to_string(),
-                        trace,
-                    });
-                }
-            }
-
-            // 3. Terminal-state resurrection check: once `torn_down == true`, a non-ghost
-            // resource/state field flipping from false -> true without clearing torn_down
-            // (or mutating state while torn down) indicates zombie resurrection.
-            if prev_torn_down
-                && state.active_frame.is_none()
-                && !is_teardown_flow_event(&event)
-                && project_non_ghost(&next_state.fields, &non_ghost_fields) != prev_non_ghost
-                && seen_violations.insert("TERMINAL_RESURRECTION".to_string())
-            {
-                let mut trace = reconstruct_trace(&parents, &state);
-                trace.push(TraceStep {
-                    event: event.clone(),
-                    state_summary: next_state.format_summary(),
-                });
-                let conf = classify_trace_confidence(ir, &trace);
-                violations.push(GraphLintViolation {
-                    kind: GraphLintKind::TerminalResurrection,
-                    id: "TERMINAL_RESURRECTION".to_string(),
-                    confidence: conf,
-                    message: format!(
-                        "State mutated after teardown via `{event}` (zombie resurrection from terminal state)."
-                    ),
-                    fix_hint: "Add an explicit closed/terminal guard at method entry before mutating state."
-                        .to_string(),
-                    trace,
-                });
-            }
-
-            if !visited.contains(&next_state) && visited.len() < cfg.max_states {
+            let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                Some(existing)
+            } else if visited.len() < cfg.max_states {
+                let new_idx = indexed_states.len();
                 visited.insert(next_state.clone());
-                parents.insert(next_state.clone(), (Some(state.clone()), event));
+                parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
+                state_index.insert(next_state.clone(), new_idx);
+                indexed_states.push(next_state.clone());
+                adj.push(Vec::new());
                 queue.push_back(next_state);
+                Some(new_idx)
+            } else {
+                seq_truncated = true;
+                truncated = true;
+                None
+            };
+            if let Some(v_idx) = v_idx_opt {
+                adj[u_idx].push((event, v_idx));
+            }
+        }
+    }
+
+    // Phase 2 & 3 (only when `--concurrency >= 2`):
+    // - Phase 2: Targeted `@checkpoint × Teardown/Conflict` race probe across EVERY suspended
+    //   checkpoint discovered in Phase 1, immediately resuming parked frames after concurrent
+    //   teardown/mutation so post-`.await` TOCTOU races are caught BEFORE O(C^2) frame blowup.
+    // - Phase 3: General conflict-POR `k >= 2` BFS over the remaining budget.
+    if cfg.max_concurrent_frames >= 2 && !seq_truncated {
+        let footprints = ConcurrencyFootprints::compute(ir);
+        let suspended_seeds: Vec<MachineState> = indexed_states
+            .iter()
+            .filter(|st| !st.is_idle())
+            .cloned()
+            .collect();
+        let mut probe_queue: VecDeque<MachineState> = VecDeque::new();
+        let mut general_queue: VecDeque<MachineState> = VecDeque::new();
+
+        // Phase 2a: inject teardown & conflicting mutators into every suspended checkpoint
+        for seed in &suspended_seeds {
+            if visited.len() >= cfg.max_states {
+                truncated = true;
+                break;
+            }
+            let u_idx = state_index[seed];
+            let prev_torn_down = is_torn_down_state(&seed.fields);
+            let prev_non_ghost = project_non_ghost(&seed.fields, &non_ghost_fields);
+            let spawns = targeted_concurrent_spawns(ir, seed, &conc_cfg, &footprints)?;
+            for (event, _outcome_tag, next_state) in spawns {
+                edges_explored += 1;
+                record_idle_flow_bookkeeping(
+                    seed,
+                    &event,
+                    &next_state,
+                    &mut called_flows,
+                    &mut idle_incoming,
+                    &mut idle_outgoing,
+                    &mut idle_has_progress,
+                );
+                check_transition_violations(
+                    ir,
+                    seed,
+                    &event,
+                    &next_state,
+                    prev_torn_down,
+                    &prev_non_ghost,
+                    &non_ghost_fields,
+                    &parents,
+                    &mut seen_violations,
+                    &mut violations,
+                )?;
+                let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                    Some(existing)
+                } else if visited.len() < cfg.max_states {
+                    let new_idx = indexed_states.len();
+                    visited.insert(next_state.clone());
+                    parents.insert(next_state.clone(), (Some(seed.clone()), event.clone()));
+                    state_index.insert(next_state.clone(), new_idx);
+                    indexed_states.push(next_state.clone());
+                    adj.push(Vec::new());
+                    if next_state.is_idle() {
+                        idle_first_state
+                            .entry(next_state.fields.clone())
+                            .or_insert_with(|| next_state.clone());
+                    } else {
+                        for frame in &next_state.active_frames {
+                            reachable_checkpoints.insert(frame.checkpoint.clone());
+                        }
+                        probe_queue.push_back(next_state.clone());
+                    }
+                    general_queue.push_back(next_state);
+                    Some(new_idx)
+                } else {
+                    truncated = true;
+                    None
+                };
+                if let Some(v_idx) = v_idx_opt {
+                    adj[u_idx].push((event, v_idx));
+                }
+            }
+        }
+
+        // Phase 2b: resume parked frames right after concurrent teardown/mutation (no extra spawning)
+        let probe_limit = visited.len().saturating_add((cfg.max_states / 2).max(256)).min(cfg.max_states);
+        while let Some(state) = probe_queue.pop_front() {
+            if visited.len() >= probe_limit {
+                if visited.len() >= cfg.max_states {
+                    truncated = true;
+                }
+                break;
+            }
+            let u_idx = state_index[&state];
+            let prev_torn_down = is_torn_down_state(&state.fields);
+            let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
+            let steps = step_active_frames_only(ir, &state, &conc_cfg)?;
+            for (event, _outcome_tag, next_state) in steps {
+                edges_explored += 1;
+                record_idle_flow_bookkeeping(
+                    &state,
+                    &event,
+                    &next_state,
+                    &mut called_flows,
+                    &mut idle_incoming,
+                    &mut idle_outgoing,
+                    &mut idle_has_progress,
+                );
+                check_transition_violations(
+                    ir,
+                    &state,
+                    &event,
+                    &next_state,
+                    prev_torn_down,
+                    &prev_non_ghost,
+                    &non_ghost_fields,
+                    &parents,
+                    &mut seen_violations,
+                    &mut violations,
+                )?;
+                let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                    Some(existing)
+                } else if visited.len() < probe_limit {
+                    let new_idx = indexed_states.len();
+                    visited.insert(next_state.clone());
+                    parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
+                    state_index.insert(next_state.clone(), new_idx);
+                    indexed_states.push(next_state.clone());
+                    adj.push(Vec::new());
+                    if next_state.is_idle() {
+                        idle_first_state
+                            .entry(next_state.fields.clone())
+                            .or_insert_with(|| next_state.clone());
+                    } else {
+                        for frame in &next_state.active_frames {
+                            reachable_checkpoints.insert(frame.checkpoint.clone());
+                        }
+                        probe_queue.push_back(next_state.clone());
+                    }
+                    general_queue.push_back(next_state);
+                    Some(new_idx)
+                } else {
+                    if visited.len() >= cfg.max_states {
+                        truncated = true;
+                    }
+                    None
+                };
+                if let Some(v_idx) = v_idx_opt {
+                    adj[u_idx].push((event, v_idx));
+                }
+            }
+        }
+
+        // Phase 3: General conflict-POR `k >= 2` BFS over remaining budget
+        for seed in suspended_seeds {
+            general_queue.push_back(seed);
+        }
+        let mut expanded_por: BTreeSet<MachineState> = BTreeSet::new();
+        while let Some(state) = general_queue.pop_front() {
+            if !expanded_por.insert(state.clone()) {
+                continue;
+            }
+            if visited.len() >= cfg.max_states {
+                truncated = true;
+                break;
+            }
+            let u_idx = state_index[&state];
+            if state.is_idle() {
+                idle_first_state
+                    .entry(state.fields.clone())
+                    .or_insert_with(|| state.clone());
+            } else {
+                for frame in &state.active_frames {
+                    reachable_checkpoints.insert(frame.checkpoint.clone());
+                }
+            }
+            let prev_torn_down = is_torn_down_state(&state.fields);
+            let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
+            let transitions = next_transitions_with_por(ir, &state, &conc_cfg, &footprints)?;
+            for (event, _outcome_tag, next_state) in transitions {
+                edges_explored += 1;
+                record_idle_flow_bookkeeping(
+                    &state,
+                    &event,
+                    &next_state,
+                    &mut called_flows,
+                    &mut idle_incoming,
+                    &mut idle_outgoing,
+                    &mut idle_has_progress,
+                );
+                check_transition_violations(
+                    ir,
+                    &state,
+                    &event,
+                    &next_state,
+                    prev_torn_down,
+                    &prev_non_ghost,
+                    &non_ghost_fields,
+                    &parents,
+                    &mut seen_violations,
+                    &mut violations,
+                )?;
+                let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                    Some(existing)
+                } else if visited.len() < cfg.max_states {
+                    let new_idx = indexed_states.len();
+                    visited.insert(next_state.clone());
+                    parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
+                    state_index.insert(next_state.clone(), new_idx);
+                    indexed_states.push(next_state.clone());
+                    adj.push(Vec::new());
+                    general_queue.push_back(next_state);
+                    Some(new_idx)
+                } else {
+                    truncated = true;
+                    None
+                };
+                if let Some(v_idx) = v_idx_opt {
+                    adj[u_idx].push((event, v_idx));
+                }
             }
         }
     }
@@ -441,6 +625,115 @@ pub fn analyze_state_graph(
         });
     }
 
+    // 3b. Native Tarjan SCC multi-state `LIVELOCK_TRAP` + declared `eventually` Liveness check
+    if !truncated && !indexed_states.is_empty() {
+        let terminal_projs: BTreeSet<BTreeMap<String, Value>> = distinct_non_ghost
+            .keys()
+            .zip(discovered_states.iter())
+            .filter(|(_, ds)| ds.is_terminal)
+            .map(|(proj, _)| proj.clone())
+            .collect();
+        let fault_only_projs: BTreeSet<BTreeMap<String, Value>> = distinct_non_ghost
+            .keys()
+            .zip(discovered_states.iter())
+            .filter(|(_, ds)| ds.fault_only)
+            .map(|(proj, _)| proj.clone())
+            .collect();
+        let is_safe_anchor: Vec<bool> = indexed_states
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                if i == 0 || is_torn_down_state(&st.fields) {
+                    return true;
+                }
+                let proj = project_non_ghost(&st.fields, &non_ghost_fields);
+                proj == init_proj || terminal_projs.contains(&proj)
+            })
+            .collect();
+        let traps = crate::liveness::find_non_terminal_livelock_sccs(
+            indexed_states.len(),
+            &adj,
+            &is_safe_anchor,
+        );
+        let mut emitted_traps = 0usize;
+        for (comp, cycle_edges) in traps {
+            // Pure structural precision gate (zero identifier wordlists):
+            // 1. `0` idle states in SCC => pure in-flight infinite checkpoint spin (always genuine).
+            // 2. `1` idle state in SCC => steady-state server handling async calls (`S -> @io -> S`)
+            //    is ONLY a livelock trap if fault-induced (cannot recover from fault).
+            // 3. `>= 2` distinct idle states => genuine multi-state trap when the FSM has a
+            //    teardown/terminal lifecycle OR every idle state in the SCC is fault-induced.
+            let idle_projs_in_scc: BTreeSet<BTreeMap<String, Value>> = comp
+                .iter()
+                .filter(|&&u| indexed_states[u].is_idle())
+                .map(|&u| project_non_ghost(&indexed_states[u].fields, &non_ghost_fields))
+                .collect();
+            let all_idle_fault_only = !idle_projs_in_scc.is_empty()
+                && idle_projs_in_scc
+                    .iter()
+                    .all(|p| fault_only_projs.contains(p));
+            let is_genuine_livelock = if idle_projs_in_scc.is_empty() {
+                true
+            } else if idle_projs_in_scc.len() == 1 {
+                all_idle_fault_only
+            } else {
+                has_torn_down_field || !terminal_projs.is_empty() || all_idle_fault_only
+            };
+            if !is_genuine_livelock {
+                continue;
+            }
+            emitted_traps += 1;
+            let id = format!("LIVELOCK_TRAP_{emitted_traps}");
+            if seen_violations.insert(id.clone()) {
+                let entry = comp[0];
+                let mut trace = reconstruct_trace(&parents, &indexed_states[entry]);
+                for (ev, dst) in cycle_edges {
+                    trace.push(TraceStep {
+                        event: format!("[CYCLE] {ev}"),
+                        state_summary: indexed_states[dst].format_summary(),
+                    });
+                }
+                let conf = classify_trace_confidence(ir, &trace);
+                violations.push(GraphLintViolation {
+                    kind: GraphLintKind::LivelockTrap,
+                    id,
+                    confidence: conf,
+                    message: format!(
+                        "Inescapable {}-state non-terminal livelock SCC trap discovered (zero escape path to Init or Terminal).",
+                        comp.len()
+                    ),
+                    fix_hint: "Add a bounded retry/escape transition or teardown path exiting this oscillating state cycle."
+                        .to_string(),
+                    trace,
+                });
+            }
+        }
+
+        if !ir.liveness.is_empty()
+            && let Some(lv) =
+                crate::liveness::check_liveness_properties(ir, &indexed_states, &adj, &parents)?
+            && seen_violations.insert(lv.property_id.clone())
+        {
+            let mut trace = lv.stem;
+            for step in lv.cycle {
+                trace.push(TraceStep {
+                    event: format!("[CYCLE] {}", step.event),
+                    state_summary: step.state_summary,
+                });
+            }
+            let conf = classify_trace_confidence(ir, &trace);
+            violations.push(GraphLintViolation {
+                kind: GraphLintKind::LivenessViolation,
+                id: lv.property_id,
+                confidence: conf,
+                message: format!("[{}] {}", lv.kind, lv.business_description),
+                fix_hint: "Ensure every reachable state after the trigger has a fair path reaching the declared `eventually` goal."
+                    .to_string(),
+                trace,
+            });
+        }
+    }
+
     // 4. Discover mutually exclusive boolean flag cliques (direct enum folding advice)
     let bool_field_names: Vec<String> = non_ghost_fields
         .iter()
@@ -454,7 +747,10 @@ pub fn analyze_state_graph(
     let implied_invariants = find_implied_invariants(&bool_field_names, &distinct_non_ghost);
 
     // 6. State-Space Complexity first-class lints
-    if truncated || reachable_idle_states > cfg.max_reachable_states {
+    // Only flag God-FSM `STATE_SPACE_EXPLOSION` when sequential exploration itself truncated
+    // OR the number of distinct reachable Idle states exceeds budget (never solely because
+    // `--concurrency >= 2` paired checkpoints on a compact idle-state class).
+    if seq_truncated || reachable_idle_states > cfg.max_reachable_states {
         let mut msg = format!(
             "Reachable state space ({reachable_idle_states}{} idle states; {visited_len} total frames explored) exceeds budget of {} — God FSM detected.",
             if truncated { "+" } else { "" },
@@ -775,6 +1071,187 @@ pub fn format_graph_analysis_json(a: &StateGraphAnalysis) -> String {
     out
 }
 
+fn record_idle_flow_bookkeeping(
+    state: &MachineState,
+    event: &str,
+    next_state: &MachineState,
+    called_flows: &mut BTreeSet<String>,
+    idle_incoming: &mut BTreeMap<BTreeMap<String, Value>, BTreeSet<String>>,
+    idle_outgoing: &mut BTreeMap<BTreeMap<String, Value>, BTreeSet<String>>,
+    idle_has_progress: &mut BTreeSet<BTreeMap<String, Value>>,
+) {
+    if let Some(flow_name) = parse_called_flow_name(event) {
+        called_flows.insert(flow_name.clone());
+        if state.is_idle() {
+            idle_outgoing
+                .entry(state.fields.clone())
+                .or_default()
+                .insert(flow_name.clone());
+            if !next_state.is_idle() || next_state.fields != state.fields {
+                idle_has_progress.insert(state.fields.clone());
+            }
+            if next_state.is_idle() {
+                idle_incoming
+                    .entry(next_state.fields.clone())
+                    .or_default()
+                    .insert(flow_name);
+            }
+        }
+    } else if let Some(frame) = state.primary_frame()
+        && next_state.is_idle()
+    {
+        idle_incoming
+            .entry(next_state.fields.clone())
+            .or_default()
+            .insert(frame.flow.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_transition_violations(
+    ir: &IrModule,
+    state: &MachineState,
+    event: &str,
+    next_state: &MachineState,
+    prev_torn_down: bool,
+    prev_non_ghost: &BTreeMap<String, Value>,
+    non_ghost_fields: &[&crate::ast::StateField],
+    parents: &BTreeMap<MachineState, (Option<MachineState>, String)>,
+    seen_violations: &mut BTreeSet<String>,
+    violations: &mut Vec<GraphLintViolation>,
+) -> Result<(), Diagnostic> {
+    // 1. Monotonicity check
+    if let Some(mono_msg) = check_monotonicity(ir, state, next_state)
+        && seen_violations.insert("CALM_MONOTONIC".to_string())
+    {
+        let mut trace = reconstruct_trace(parents, state);
+        trace.push(TraceStep {
+            event: event.to_string(),
+            state_summary: next_state.format_summary(),
+        });
+        let conf = classify_trace_confidence(ir, &trace);
+        violations.push(GraphLintViolation {
+            kind: GraphLintKind::InvariantViolation,
+            id: "CALM_MONOTONIC".to_string(),
+            confidence: conf,
+            message: mono_msg,
+            fix_hint: "Ensure monotonic counters/epochs never decrease.".to_string(),
+            trace,
+        });
+    }
+
+    // 2. Declared invariants:
+    // - Skip `INV_TEARDOWN_CLEAN` on sequential post-teardown resurrections (reported as `TERMINAL_RESURRECTION`),
+    //   EXCEPT when a concurrent suspended task wakes up after teardown and leaks a resource!
+    // - `INV_CANCEL_SAFE_*` checks that paired in-flight guards are clean at `Idle`.
+    if let Some((inv_id, desc)) = check_all_invariants(ir, next_state)? {
+        let is_seq_post_teardown_resurrection =
+            inv_id == "INV_TEARDOWN_CLEAN" && prev_torn_down && state.is_idle();
+        let is_inflight_cancel_guard =
+            inv_id.starts_with("INV_CANCEL_SAFE_") && !next_state.is_idle();
+        if !is_seq_post_teardown_resurrection && !is_inflight_cancel_guard {
+            let mut trace = reconstruct_trace(parents, state);
+            trace.push(TraceStep {
+                event: event.to_string(),
+                state_summary: next_state.format_summary(),
+            });
+            let is_concurrent_trace = trace
+                .iter()
+                .any(|s| s.event.starts_with("concurrent call "));
+            // Distinct concurrent race only when either:
+            // (a) a parked `@checkpoint` resumes after a concurrent interleaving (`event.starts_with('@')`), OR
+            // (b) a concurrent teardown executes mid-flight while another frame is parked (`!prev_torn_down`).
+            let is_genuine_concurrent_race = is_concurrent_trace
+                && (event.starts_with('@')
+                    || (!prev_torn_down
+                        && event.starts_with("concurrent call ")
+                        && is_teardown_flow_event(event)));
+            let emit_id = if !seen_violations.contains(&inv_id) {
+                Some(inv_id.clone())
+            } else if is_genuine_concurrent_race {
+                let cid = format!("CONCURRENT_{inv_id}");
+                if !seen_violations.contains(&cid) {
+                    Some(cid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(final_id) = emit_id {
+                seen_violations.insert(final_id.clone());
+                let conf = classify_trace_confidence(ir, &trace);
+                let msg = if final_id.starts_with("CONCURRENT_") {
+                    format!("Concurrent async interleaving violates `{inv_id}`: {desc}")
+                } else {
+                    desc
+                };
+                violations.push(GraphLintViolation {
+                    kind: GraphLintKind::InvariantViolation,
+                    id: final_id,
+                    confidence: conf,
+                    message: msg,
+                    fix_hint:
+                        "Guard state mutation or perform cleanup across error/cancel/post-await paths."
+                            .to_string(),
+                    trace,
+                });
+            }
+        }
+    }
+
+    // 3. Terminal-state resurrection check (catches BOTH sequential zombie calls AND
+    //    distinct post-`.await` concurrent suspended tasks waking up after `close()` finished!).
+    if prev_torn_down
+        && !is_teardown_flow_event(event)
+        && project_non_ghost(&next_state.fields, non_ghost_fields) != *prev_non_ghost
+    {
+        let mut trace = reconstruct_trace(parents, state);
+        trace.push(TraceStep {
+            event: event.to_string(),
+            state_summary: next_state.format_summary(),
+        });
+        let is_concurrent_trace = trace
+            .iter()
+            .any(|s| s.event.starts_with("concurrent call "));
+        // Distinct post-`.await` concurrent resurrection: a frame that was already past its entry
+        // guard wakes up at `@checkpoint` AFTER a concurrent teardown and mutates state.
+        let emit_id = if !seen_violations.contains("TERMINAL_RESURRECTION") {
+            Some("TERMINAL_RESURRECTION".to_string())
+        } else if is_concurrent_trace
+            && event.starts_with('@')
+            && !seen_violations.contains("CONCURRENT_TERMINAL_RESURRECTION")
+        {
+            Some("CONCURRENT_TERMINAL_RESURRECTION".to_string())
+        } else {
+            None
+        };
+        if let Some(final_id) = emit_id {
+            seen_violations.insert(final_id.clone());
+            let conf = classify_trace_confidence(ir, &trace);
+            let msg = if final_id == "CONCURRENT_TERMINAL_RESURRECTION" {
+                format!(
+                    "Concurrent suspended task mutated state after teardown via `{event}` (post-await TOCTOU zombie resurrection)."
+                )
+            } else {
+                format!(
+                    "State mutated after teardown via `{event}` (zombie resurrection from terminal state)."
+                )
+            };
+            violations.push(GraphLintViolation {
+                kind: GraphLintKind::TerminalResurrection,
+                id: final_id,
+                confidence: conf,
+                message: msg,
+                fix_hint: "Add an explicit closed/terminal guard at method entry (and re-check after `.await`) before mutating state."
+                    .to_string(),
+                trace,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn project_non_ghost(
     fields: &BTreeMap<String, Value>,
     non_ghost: &[&crate::ast::StateField],
@@ -793,7 +1270,9 @@ fn is_torn_down_state(fields: &BTreeMap<String, Value>) -> bool {
 }
 
 fn parse_called_flow_name(event: &str) -> Option<String> {
-    let rest = event.strip_prefix("call ")?;
+    let rest = event
+        .strip_prefix("call ")
+        .or_else(|| event.strip_prefix("concurrent call "))?;
     let (fname, _) = rest.split_once('(')?;
     Some(fname.to_string())
 }

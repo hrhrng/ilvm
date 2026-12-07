@@ -1,0 +1,38 @@
+// Demonstrates multi-frame concurrency checking (`--concurrency 2`).
+//
+// - Sequential check (`ilvm check examples/async_close_race.ilvm`): PASSES (misses the race).
+// - Concurrent check (`ilvm check examples/async_close_race.ilvm --concurrency 2`): FAILS!
+//   `connect()` suspends at `@await_dial`, `close()` races concurrently and sets `closed = true`,
+//   then `connect()` resumes and installs `has_conn = true` on an already-closed connection.
+module async_close_race version 1
+
+state Conn {
+  closed: bool = false,
+  has_conn: bool = false,
+}
+
+effects {
+  mutating dial() -> ();
+}
+
+invariant INV_NO_ZOMBIE_CONN "A closed connection must never hold a live handle" {
+  closed => !has_conn
+}
+
+flow connect() {
+  if closed {
+    return Err("closed");
+  }
+  @await_dial
+  perform dial() on {
+    Rejected  => { return Err("dial_failed"); }
+    Ambiguous => { return Err("dial_cancelled"); }
+  };
+  // Bug: missing `if !closed` re-check after resuming from `@await_dial`!
+  has_conn = true;
+}
+
+flow close() {
+  closed = true;
+  has_conn = false;
+}

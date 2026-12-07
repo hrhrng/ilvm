@@ -1,15 +1,18 @@
 # ILVM Roadmap — From Zero-Intrusion FVDD Small Tools to a Verifiable Intent Language
 
-> **Core Strategy**: Build a **single zero-dependency, zero-TLA+/JVM binary** spanning a zero-friction 3-tier ladder — (1) **Structural AST/CFG Lint** (`ilvm fsm-scan --ast`, millisecond zero-build radar across Rust/TS/Python), (2) **Code-First Abstract `.ilvm` Extraction & Semantic Model-Checking Lint** (`ilvm fsm-extract` / `ilvm fsm-check`, projecting **both pure-core and impure I/O** existing code directly into `.ilvm` to catch multi-step deadlocks, terminal-state resurrection, cancel/error tears, and **state-space explosion itself** as a first-class lint), and (3) **Spec-First `.ilvm` Core & Zero-Alloc Codegen** (`ilvm build`) for P0 systems cores. Keep the language core razor-thin (**6 irreducible primitives**), and verify ILVM's own soundness at every stage.
+> **Core Strategy**: Build a **single zero-dependency, zero-TLA+/JVM binary** spanning a zero-friction 4-tier ladder — (1) **Structural AST/CFG Lint** (`ilvm fsm-scan --ast`, millisecond zero-build radar across Rust/TS/Python), (2) **Code-First Abstract `.ilvm` Extraction & Semantic Model-Checking Lint** (`ilvm fsm-extract` / `ilvm fsm-check`, projecting **both pure-core and impure I/O** existing code directly into `.ilvm` to discover hidden implicit states and catch deadlocks, terminal resurrection, cancel/error tears, and **state-space explosion itself**), (2.8) **Zero-Production-Intrusion Concrete Verification Layer** (`--emit-repro` / `--emit-replay`, concretizing BFS counterexamples into runnable Rust/TS/Python real-code tests to eliminate `SYMBOLIC` abstraction loss + emitting coverage-guided **Stateless Replay / DST** drivers that run real business logic with **zero `Clone + Hash + Eq` or `Model` trait intrusion**), and (3) **Spec-First `.ilvm` Core & Zero-Alloc Codegen** (`ilvm build`) for P0 systems cores. Keep the language core razor-thin (**6 irreducible primitives**), and verify ILVM's own soundness at every stage.
 
 ---
 
 ## 1. Guiding Principles & Architectural Boundaries
 
-1. **Zero-Friction 3-Tier Lint-to-Codegen Ladder (No TLA+, No Forced Rewrite)**  
+1. **Zero-Friction 4-Tier Lint-to-Codegen Ladder (No TLA+, No Forced Rewrite)**  
    Teams rarely adopt a brand-new specification language or JVM/TLA+ toolchain on day one, but they *will* run a 0.1-second single binary that catches real bugs in existing code immediately:
    - **Tier 1 · Structural Lint (`ilvm fsm-scan --ast`)**: Zero-build cross-file AST + intra-procedural CFG radar catching implicit multi-flag FSMs, asymmetric/missing cleanups, `?`/`throw`/`raise` state tears, and `.await` cancel hazards in ~100 ms.
-   - **Tier 2 · Code-First Semantic Model-Checking Lint (`ilvm fsm-extract` / `ilvm fsm-check`)**: Projects existing **pure-core AND non-pure-core (impure I/O)** Rust/TS/Python types directly into clean, human-readable **`.ilvm`** (no `.tla` or JVM needed!) via SLAM-style Predicate/Domain Abstraction, then runs `ilvm-core`'s native pure-Rust BFS to lint **multi-step protocol bugs** (deadlocks, unreachable dead branches, terminal resurrection, multi-step cancel/error tears), **state-space complexity itself** (`STATE_SPACE_EXPLOSION`, `GHOST_STATE_RATIO`), and **Code ⇄ `.ilvm` drift** (`--sync`).
+   - **Tier 2 · Code-First Semantic Model-Checking Lint (`ilvm fsm-extract` / `ilvm fsm-check`)**: Projects existing **pure-core AND non-pure-core (impure I/O)** Rust/TS/Python types directly into clean, human-readable **`.ilvm`** (no `.tla` or JVM needed!) via SLAM-style Predicate/Domain Abstraction, then runs `ilvm-core`'s native pure-Rust BFS to discover **hidden reachable implicit states**, lint **multi-step protocol bugs** (deadlocks, unreachable dead branches, terminal resurrection, multi-step cancel/error tears), **state-space complexity itself** (`STATE_SPACE_EXPLOSION`, `GHOST_STATE_RATIO`), and **Code ⇄ `.ilvm` drift** (`--sync`).
+   - **Tier 2.8 · Zero-Production-Intrusion Concrete Verification Layer (`--emit-repro` / `--emit-replay`)**: Closes the "abstraction gap" *without* forcing `Stateright`-style production intrusion (`Clone + Hash + Eq` or `impl Model/Actor`):
+     1. **Counterexample Concretization (CEGAR Verdict)**: Automatically emits runnable host tests (Rust `#[test]`, TypeScript/Node `.mjs`, Python `asyncio`/`pytest`) that instantiate the real target class, execute every BFS counterexample sequence (with test-side fault/`CancelledError`/`AbortError` injection), and separate **CONFIRMED real bugs** (0 abstraction loss) from **SPURIOUS abstract paths** (`SYMBOLIC` pruning).
+     2. **Abstract-Guided Stateless Replay & Seeded DST**: Emits test-side coverage-guided explorers across **Rust, TypeScript, and Python** that construct fresh real instances per prefix (no `Clone + Hash + Eq` required on production structs!), replay real business logic + data-plane arithmetic, and use the projected control-plane fingerprint to steer exploration toward uncovered states — catching pure data-plane/arithmetic bugs while keeping production code untouched.
    - **Tier 3 · Optional Spec-First Sanctuary (`ilvm build`)**: For the critical 5–10% P0 cores needing verified multi-language generation or unbounded Lean 4 proofs, refine the extracted `.ilvm` and compile directly to zero-alloc Rust/TS.
 2. **State-Space Explosion Is a First-Class Lint Defect (Not a Verifier Failure)**  
    Traditional formal tools treat state explosion as a tool timeout; ILVM inverts it into an architectural complexity gate (state-space analog of cyclomatic complexity):
@@ -86,8 +89,9 @@ A buggy verifier is worse than no verifier. ILVM validates its own soundness pro
 | :--- | :--- | :--- |
 | **v0.1 *(Done ✅)*** | Parser, validator, single-flow BFS, Rust/TS emitters | **Paired Anti-Vacuity Tests** (every invariant has safe-pass + buggy-fail dual tests); **3-Way Cross-Language DRT** (`ilvm-core` interpreter vs. `rustc` Rust vs. `node` TS on identical JSON traces); **Self-Dogfooding** (`ilvm ledger-check` + `ilvm fsm-scan --purity-check` on `ilvm-core`). |
 | **v0.2 *(Done ✅)*** | `ilvm-scan` (Rust/TS/Python Workspace AST+CFG), `trace-mine`, `ilvm-ql` | **3-Split 54-PR Open-Source Benchmark** (Dev + Validation-1 + Permanently Blind Hold-Out-2 across 26 repos, zero wordlists, alpha-invariant); **4 Zero-Mock E2E Live 0-Days**; **8-Repo Head-to-Head vs. CodeQL 2.27.6 (`ilvm-ql`)** (`15/17 = 88.2%` vs. `14/17 = 82.4%` at **413× speedup**). |
-| **v0.2.5 *(Next)*** | Code-First `.ilvm` extractor (`fsm-extract` / `fsm-check`) & State-Complexity Lint | **Round-Trip Soundness**: every extracted `.ilvm` must parse, validate, and pass/counterexample cleanly in `ilvm check`; **Spurious-Path Audit** (`EXACT` vs. `SYMBOLIC` separation + same-expression predicate binding); **Real Multi-Step Bug Reproduction** on ≥ 3 impure open-source classes (`h2`, `aiohttp`, `mcp-py`/`socketio`) without writing `.ilvm` or `.tla` by hand. |
-| **v0.3** | Optimizing codegen (`&mut self`, bitmasks, `--no-std`), `quorum`, lenses | **4-Way Translation Validation**: identical random traces replayed across (`ilvm-core` reference interpreter == standard Rust == `--no-std` bitmask/table Rust == TypeScript), proving zero semantic drift from optimizations; **`cargo-mutants` on `ilvm-core`** proving every validator/checker branch is load-bearing. |
+| **v0.2.5 *(Done ✅)*** | Code-First `.ilvm` extractor (`fsm-extract` / `fsm-check`), implicit-state discovery & State-Complexity Lint | **Round-Trip Soundness**: every extracted `.ilvm` parses, validates, and BFS-checks cleanly; **Spurious-Path Audit** (`EXACT` vs. `SYMBOLIC` separation + same-expression predicate binding); **6-Repo Real Impure OSS Benchmark** (`h2::GoAway`, `hyper::State`, `socketio::Server`, `mcp-ts`, `aiohttp::StreamWriter`, `mcp-py::ClientSessionGroup`, 24–85 ms each, 0 TLA+); `--sync` drift CI gate. |
+| **v0.2.8 *(Done ✅)*** | Zero-Intrusion Concrete Verification Layer (`--emit-repro` / `--verify-repro` / `--emit-replay`) + Core Concurrency/Liveness/DST Slice | **Live 3-Language Concrete Execution E2E**: compiled/ran emitted Rust (`rustc`), Node (`.mjs`), and Python (`python3`) harnesses on untouched non-`Clone`/non-`Hash` classes (`CONFIRMED_REAL_BUG`, one-command `--verify-repro` CEGAR refutation `SPURIOUS_ABSTRACT_PATH`, and Zero-`Clone` Stateless Replay catching concrete arithmetic bugs) + **Multi-Frame Concurrency (`--concurrency K`)**, **Native Tarjan SCC Liveness (`eventually` + `LIVELOCK_TRAP`)**, and **Seeded Native DST (`--seed u64`)** in pure `ilvm-core`. |
+| **v0.3 *(Shipped ✅ — Complete Core + Self-Hosting)*** | Complete 6-primitive core (`struct`, `map`, `secret<T>`, pure `fn`, `forall`/`exists`, `quorum(k of n)`, `Rejected(code)`, `idempotent(key)`, `requires_cap`, `StaleRead`, TrueTime `lease`, `on <sig> while @cp`), zero-alloc `#![no_std]`/`--layout fvdd` Rust + TS codegen, `ilvm validate`, `ilvm test-harness` Outbox crash simulator, bidirectional `v1 ↔ v2`, pragmatic self-hosting | **4-Way Translation Validation (`INV-ILVM-22`)** + `#[global_allocator]` **0-alloc / ~38 ns/step** proof + **`quorum`/`StaleRead`/`v1 ↔ v2` (`INV-ILVM-23`)** + **Pragmatic Self-Hosting (`INV-ILVM-24`, zero drift + 100% mutate)** + **Value Types / `secret<T>` / Leases / Interrupts / Outbox Crash-Point Simulator (`INV-ILVM-25..26`)** + End-to-end **TS Agent Harness (`examples/codex_agent_harness.ilvm`)** live-tested on `rustc` & `node`! |
 | **v0.4** | Native Rust Distributed/Liveness Checker (TLC replacement) | **Cross-Verifier Differential Testing against Official TLC/Quint**: feed identical `.ilvm` specs to both ILVM's native Rust checker and official TLC (25-year battle-tested oracle), asserting exact agreement on reachable states (pre-reduction), Safety verdicts, and Liveness verdicts. |
 | **v1.0** | Unbounded Proofs & Full Compiler Soundness | **De Bruijn Trusted Kernel**: Lean 4 / Z3 independently check exported proof certificates (a bug in `ilvm` cannot forge a Lean 4 proof); **Csmith-Style Random `.ilvm` Program Fuzzer** cross-checking native checker vs. TLC vs. Z3 vs. compiled Rust/TS execution. |
 
@@ -133,7 +137,7 @@ A buggy verifier is worse than no verifier. ILVM validates its own soundness pro
 
 ---
 
-### Phase 2.5 — v0.2.5: Code-First Abstract `.ilvm` Extraction, State-Complexity Lint & Zero-TLA+ Multi-Step BFS Linter *(Active Next Milestone)*
+### Phase 2.5 — v0.2.5: Code-First Abstract `.ilvm` Extraction, Implicit-State Discovery & Zero-TLA+ Multi-Step BFS Linter *(Shipped ✅)*
 
 > **Goal**: Close the gap between Tier 1 structural scanning and formal model checking **without forcing users to rewrite code or install TLA+/JVM** — directly project **both pure-core AND non-pure-core (impure I/O)** existing Rust, TypeScript, and Python classes into valid `.ilvm` and run `ilvm-core`'s native pure-Rust BFS as a millisecond semantic linter.
 
@@ -164,33 +168,61 @@ A buggy verifier is worse than no verifier. ILVM validates its own soundness pro
 3. **Zero-TLA+ Code ⇄ `.ilvm` Sync & Drift CI Gate (`ilvm fsm-check <path> --type <T> --sync <contract.ilvm>`)**:
    - Re-extracts `.ilvm` from current production code and runs structural/behavioral diff (`ilvm diff`) against the checked-in `<contract.ilvm>` (plus optional `--update-sync` to refresh intentional changes). If a PR alters state transitions in impure production code without updating the contract — or breaks a checked-in invariant — CI fails immediately, **with zero TLA+, zero TLC, and zero JVM**.
 
-**v0.2.5 Exit Criteria**:
+**v0.2.5 Exit Criteria (Met ✅)**:
 - **Rust, TypeScript, and Python** non-pure-core types extract cleanly into valid `.ilvm` that passes `ilvm-core` parse + type/validate with 0 syntax errors;
-- On real open-source impure classes (e.g., `aiohttp::StreamWriter`, `mcp-py::ClientSessionGroup`, `socketio::Polling`/`Server`, `hyper::State`, `h2::GoAway`/`PingPong`), `ilvm fsm-check` computes exact `Cartesian vs. Reachable vs. Ghost Ratio` metrics in `< 200 ms` per class and reproduces **≥ 3 genuine multi-step / cancel-tear / deadlock counterexamples** purely via native Rust BFS (0 TLA+);
-- `--sync` catches an injected transition-drift mutation in CI (`exit != 0`) and clears cleanly when synchronized.
+- On 6 real open-source impure classes (`h2::GoAway`, `hyper::State`, `socketio::Server`, `mcp-ts::WebStandardStreamableHTTPServerTransport`, `aiohttp::StreamWriter`, `mcp-py::ClientSessionGroup`), `ilvm fsm-check` computes exact `Cartesian vs. Reachable vs. Ghost Ratio`, discovers implicit states & mutex flag cliques in `24–86 ms` per class, and reproduces genuine multi-step deadlock / terminal-resurrection / cancel-tear counterexamples purely via native Rust BFS (0 TLA+);
+- `--sync` catches injected transition-drift mutations in CI (`exit != 0`) and clears cleanly when synchronized.
 
 ---
 
-### Phase 3 — v0.3: Production `.ilvm` Core, `quorum`, Zero-Alloc Codegen & Differential TCK
+### Phase 2.8 — v0.2.8: Zero-Production-Intrusion Concrete Verification Layer, Multi-Frame Concurrency, Tarjan SCC Liveness & Seeded DST *(Shipped ✅)*
+
+> **Goal**: Close the abstraction gap between Tier 2 abstract `.ilvm` BFS and `Stateright`-grade **real business code execution (0 abstraction loss)** — *without* forcing production classes to implement `Model`/`Actor`, derive `Clone + Hash + Eq`, or rewrite I/O into `Out<Self>`. All instrumentation lives strictly in emitted test-side harnesses across **Rust, TypeScript/JS, and Python**.
 
 **P0 Must-Haves**:
-1. **Complete the 6 Core Primitives in `FlowIR`**:
-   - Value types (`struct`, `map<K, V>`, `Option`, `Result`, bounded `list`, `secret<T>`), pure `fn`, `forall` / `exists`;
-   - Unified **`quorum(k of n)`** structured concurrency (`1 of n` = race, `n of n` = all);
-   - 3-class `IoOutcome` (`Ok | Rejected(code) | Ambiguous`) + `mutating idempotent(op_id)` vs. non-idempotent + `requires_cap(...)` + adversarial **`StaleRead`** on `readonly stale_allowed`;
-   - Logical timers & TrueTime 3-state leases (`Valid | Expired | Uncertain`) with Lamport boundary-jumping;
-   - Checkpoint interrupts (`on <event> while @label`) & **bidirectional canary rollback (`v1 ↔ v2`)** in `ilvm diff`.
-2. **High-Performance Unified Codegen, FVDD 5-File Layout & Online RV Monitor**:
-   - In-place `&mut self`, `u64` bitmask sets, stack/callback zero-heap effects, `--no-std` table-driven Rust profile, `--layout fvdd` emitting standard 5-file FVDD `core/fsm/<subsys>/{state,input,effect,transition,invariants}.rs`, and unified `step()` + `observe()` + `OnViolation::{Log, FailFast}` (plus `criterion` 0-alloc / `<50ns` CI gate).
-3. **Thin Port Interfaces & Differential TCK (`ilvm test-harness`)**:
-   - Auto-generate thin Port traits/interfaces (~30 LOC), **Reference In-Memory Port + Multi-Backend Differential Oracle TCK + Outbox Crash-Point Simulator**, and one-click export of any counterexample to a host `#[test]` / `vitest` regression test (no bloated ORM/Outbox framework).
-4. **4-Way Translation Validation + `cargo-mutants`** gating `ilvm-core` itself.
+1. **AST Signature & Constructor Extraction (`crates/ilvm-scan/src/extract.rs`)**:
+   - Capture real constructor names & parameter lists (`new(...)`, `Default`, `constructor(...)`, `__init__(...)`) and per-method concrete signatures (parameter names/types, defaults, `&mut self` vs. `self`, `async`, `Result`) without any identifier wordlists.
+2. **Counterexample Concretization / CEGAR Verdict Emitter (`ilvm fsm-check ... --emit-repro <dir>`)**:
+   - Translates every `GraphLintViolation` trace (`Init -> start() -> @io_* [Ambiguous/Rejected] -> close() -> write()`) into a standalone runnable host test (`repro_<type>.{rs,mjs,py}`) that:
+     - Instantiates the real unmodified target class and invokes its real methods;
+     - Injects real test-side `asyncio.CancelledError` / JS `AbortError` / fallible mock errors at `.await`/I/O fault checkpoints;
+     - Evaluates concrete runtime field projections (`project_control_state`) and asserts concrete invariants (`INV_TEARDOWN_CLEAN`, `INV_CANCEL_SAFE_*`, no terminal resurrection);
+     - Reports explicit **CEGAR verdicts**: `CONFIRMED_REAL_BUG` (real code broke the invariant with 0 abstraction loss) vs. `SPURIOUS_ABSTRACT_PATH` (concrete data-plane guard blocked the `SYMBOLIC` trace).
+3. **Zero-`Clone` Abstract-Guided Stateless Replay & Seeded DST Emitter (`ilvm fsm-check ... --emit-replay <dir> [--replay-seed N] [--replay-depth D]`)**:
+   - Emits a standalone runnable test-side explorer (`replay_<type>.{rs,mjs,py}`) across **Rust, TypeScript/JS, and Python**:
+     - **Stateless Prefix Replay (Zero Production Intrusion)**: Requires **no `Clone`, `Hash`, or `Eq`** on the production struct/class — replays each action prefix from a fresh real constructor call with concrete business arguments and seeded fault/cancel injection;
+     - **Control-Plane Coverage Guidance**: Uses the real object's projected control-plane state fingerprint (derived from `fsm.fields`) to prioritize prefixes reaching **new control states** instead of blind random fuzzing;
+     - **Real Data-Plane & Arithmetic Bug Discovery**: Catches concrete counter/threshold/collection bugs invisible to boolean abstraction and emits ILVM-compatible JSONL counterexample traces (`replay_counterexample.jsonl`).
 
-*Stretch / Deferred*: Transitional `ilvm verify --backend quint|tlc|lean` runner before v0.4 lands.
+**v0.2.8 Exit Criteria (Met ✅)**:
+- **Live 3-Language Execution E2E (`rustc --test`, `node`, `python3`)** against unmodified non-`Clone`/non-`Hash` impure classes verified:
+  1. Genuine multi-step / async-cancel / resurrection bugs **CONFIRM** on real code (`CONFIRMED_REAL_BUG`), including one-command `--verify-repro` live CEGAR execution;
+  2. Data-plane-infeasible `SYMBOLIC` traces are **REFUTED** on real code (`--verify-repro` -> `[CEGAR-REFUTED]`, exit 0);
+  3. **Stateless Coverage-Guided Replay + Seeded DST** discovers a pure data-plane arithmetic bug (`ticks == 3`) on an untouched non-`Clone` struct without any `impl Model` or production edits;
+- **Core Concurrency, Liveness & Native DST Slice Landed in `ilvm-core`**:
+  4. **Multi-Frame Concurrent Interleaving (`--concurrency K`)** with canonical-order task-ID symmetry reduction catches async `.await` TOCTOU / concurrent `close()` races on both `.ilvm` specs and untouched Rust source code (`fsm-check --concurrency 2`);
+  5. **Native Pure-Rust Iterative Tarjan SCC Liveness (`eventually` `<> Q` / `P ~> Q` Leads-To + automatic `LIVELOCK_TRAP` SCC detection)** catches deadlocks & multi-state livelock cycles with stem+cycle lasso witnesses while yielding 0 false positives on fair retry loops;
+  6. **Seed-Reproducible Native SplitMix64 DST (`--seed u64`)** deterministically catches deep bugs beyond BFS truncation.
 
-**v0.3 Exit Criteria**:
-- Replace **≥ 2 real P0 state machines in `mabox`** with `.ilvm`-generated Rust passing 100% of tests + mutation gates at **0 allocs/step & <50ns/step**;
-- Ship **1 end-to-end TypeScript Agent Harness reference** (`quorum` tool calls + stop cancel + pure-`fn` permission check + `secret<T>`).
+---
+
+### Phase 3 — v0.3.0: Complete 6-Primitive Core, Zero-Alloc Codegen, Outbox Crash-Point TCK, Bidirectional Lenses & Pragmatic Self-Hosting *(Shipped ✅)*
+
+**Delivered**:
+1. **High-Performance Unified Codegen, FVDD 5-File Layout & Online RV Monitor (`INV-ILVM-22`)**:
+   - In-place `&mut self`, automatic `u64` bitmask sets (`<Enum>Set(u64)`), zero-heap callback dispatch (`step_into` / `step_batch`), `--no-std` pure Rust profile, `--layout fvdd` emitting standard 5-file FVDD `{mod,state,input,invariants,transition,effect}.rs`, unified `observe()` RV monitor (`OnViolation::{Log, FailFast}`), thin `<State>Port` + `InMemoryPort` TCK, and `#[global_allocator]` **0-alloc / <50 ns/step** CI proof + 4-Way Translation Validation.
+2. **Distributed Concurrency, Adversarial Cache & Rollback Primitives (`INV-ILVM-23`)**:
+   - Unified **`quorum(k of n)`** structured concurrency (`1 of n` = race, `n of n` = parallel, `k of n` = MinIO EC / Raft majority) across parser, validator (Fail-Closed `Ambiguous`), FlowIR, partial-write BFS, and `#![no_std]` `u64` bitmask Rust + TS codegen (`examples/quorum_ec_write.ilvm`, 100% mutation score);
+   - Adversarial **`StaleRead`** on `readonly stale_allowed` effects catching Kubernetes Informer / cache TOCTOU bugs (`examples/stale_read_buggy.ilvm`);
+   - **Bidirectional Canary Rollback (`v1 ↔ v2`)** in `ilvm diff --bidirectional` proving both forward migration and safe rollback (`migrate v2 -> v1`).
+3. **Pragmatic Control-Plane Self-Hosting (`INV-ILVM-24`)**:
+   - `ilvm` verifies its own `--verify-repro` CEGAR decision FSM ([`spec/cegar_verifier.ilvm`](../spec/cegar_verifier.ilvm): Safety + Tarjan SCC Liveness + 100% mutation kill), compiles it via `ilvm build --emit rust --layout fvdd` into `crates/ilvm-cli/src/cegar_verifier_v1/`, drives it at runtime in `ilvm-cli` via `CegarStatePort` + `observe(OnViolation::FailFast)`, and gates CI on byte-for-byte zero drift.
+4. **Complete Value Model, Security Flow, Leases, Interrupts & Outbox Crash-Point TCK (`INV-ILVM-25..26`)**:
+   - `struct`, `map<K, V>`, `secret<T>` (static `E_SECRET_LEAK` non-leakage + `<REDACTED>` Debug), pure `fn` (`if` expressions), and bounded quantifiers `forall` / `exists` across BFS, Rust, TS, Quint, and Lean 4;
+   - Typed `Rejected(code)` (`rejects ErrEnum`), `mutating idempotent(key)` at-most-once BFS deduplication, `requires_cap(...)` Fail-Closed capability propagation, TrueTime 3-state `lease` (`Valid | Expired | Uncertain`) adversarial `@clock` drift, and `on <signal> while @<label>` checkpoint interrupts;
+   - `ilvm validate` fast static gate + `ilvm test-harness --lang rust|ts --run` (Differential TCK + Outbox Crash-Point Simulator + Counterexample Regression Exporter) + end-to-end **TypeScript Agent Harness reference** ([`examples/codex_agent_harness.ilvm`](../examples/codex_agent_harness.ilvm)).
+
+*External Integration / Stretch*: Adopting generated cores into external downstream repos (`mabox`) and optional `cargo-mutants` source-level mutation runs when installed in CI.
 
 ---
 

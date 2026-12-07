@@ -1,6 +1,7 @@
 pub mod extract;
 pub mod model;
 pub mod py_ast;
+pub mod repro;
 pub mod rust_ast;
 pub mod scaffold;
 pub mod ts_ast;

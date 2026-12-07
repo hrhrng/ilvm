@@ -1,4 +1,4 @@
-use crate::ast::{Diagnostic, EffectKind};
+use crate::ast::Diagnostic;
 use crate::checker::{CheckConfig, check_module};
 use crate::ir::{IrAction, IrModule};
 
@@ -70,11 +70,7 @@ pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport,
 
         // Checkpoints inside this flow
         for (ci, cp) in flow.checkpoints.iter().enumerate() {
-            let is_mutating = ir
-                .effects
-                .get(&cp.effect)
-                .is_some_and(|e| e.kind == EffectKind::Mutating);
-            if !is_mutating {
+            if !cp.is_mutating(ir) {
                 continue;
             }
 
@@ -88,6 +84,9 @@ pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport,
                     rewrite_suspend_target(&mut other_cp.on_ok, &cp.label, &on_ok);
                     rewrite_suspend_target(&mut other_cp.on_rejected, &cp.label, &on_ok);
                     rewrite_suspend_target(&mut other_cp.on_ambiguous, &cp.label, &on_ok);
+                    for intr in &mut other_cp.interrupts {
+                        rewrite_suspend_target(&mut intr.actions, &cp.label, &on_ok);
+                    }
                 }
                 mutants.push((
                     format!("M_SKIP_CP_{}", cp.label),
@@ -158,7 +157,8 @@ fn rewrite_suspend_target(actions: &mut Vec<IrAction>, target_cp: &str, replacem
     while i < actions.len() {
         let matches_target = matches!(
             &actions[i],
-            IrAction::ParkAt { checkpoint, .. } if checkpoint == target_cp
+            IrAction::ParkAt { checkpoint, .. } | IrAction::ParkQuorum { checkpoint, .. }
+                if checkpoint == target_cp
         );
         if matches_target {
             actions.splice(i..=i, replacement.iter().cloned());

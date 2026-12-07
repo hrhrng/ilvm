@@ -21,6 +21,18 @@ impl UpgradeReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidirectionalUpgradeReport {
+    pub forward: UpgradeReport,
+    pub rollback: UpgradeReport,
+}
+
+impl BidirectionalUpgradeReport {
+    pub fn is_compatible(&self) -> bool {
+        self.forward.is_compatible() && self.rollback.is_compatible()
+    }
+}
+
 /// Verify rolling-upgrade safety from `v1` to `v2`:
 /// 1. Every live checkpoint `@label` in `v1` must exist compatibly in `v2` or be mapped via `migrate v1 -> v2`.
 /// 2. State schema evolution must not silently drop or change the type of existing persisted fields.
@@ -30,39 +42,106 @@ pub fn verify_upgrade(
     v2: &IrModule,
     cfg: &CheckConfig,
 ) -> Result<UpgradeReport, Diagnostic> {
+    verify_upgrade_direction(v1, v2, cfg, false)
+}
+
+/// Verify bidirectional canary upgrade & rollback safety (`v1 ↔ v2`):
+/// proves BOTH forward migration (`v1 -> v2`) AND safe rollback (`v2 -> v1`),
+/// using `migrate v1 -> v2` and `migrate v2 -> v1` rules declared on either module
+/// (typically both live in `v2.ilvm` so deployed `v1` never needs retroactive edits).
+pub fn verify_bidirectional_upgrade(
+    v1: &IrModule,
+    v2: &IrModule,
+    cfg: &CheckConfig,
+) -> Result<BidirectionalUpgradeReport, Diagnostic> {
+    let forward = verify_upgrade_direction(v1, v2, cfg, false)?;
+    let rollback = verify_upgrade_direction(v2, v1, cfg, true)?;
+    Ok(BidirectionalUpgradeReport { forward, rollback })
+}
+
+fn verify_upgrade_direction(
+    from: &IrModule,
+    to: &IrModule,
+    cfg: &CheckConfig,
+    allow_rollback: bool,
+) -> Result<UpgradeReport, Diagnostic> {
     let mut issues = Vec::new();
     let mut checkpoint_mappings = BTreeMap::new();
 
-    if v2.version <= v1.version {
+    if !allow_rollback && to.version <= from.version {
         issues.push(Diagnostic::new(
             None,
             "E_UPGRADE_VERSION",
             format!(
                 "target version v{} must be strictly greater than source version v{}",
-                v2.version, v1.version
+                to.version, from.version
+            ),
+        ));
+    } else if allow_rollback && to.version >= from.version {
+        issues.push(Diagnostic::new(
+            None,
+            "E_UPGRADE_VERSION",
+            format!(
+                "rollback target version v{} must be strictly less than source version v{}",
+                to.version, from.version
             ),
         ));
     }
 
-    // Collect explicit migrate rules in v2 matching v1 -> v2
+    // Collect explicit migrate rules matching from.version -> to.version from either module
+    // (`to` takes precedence over `from`, while allowing `v2.ilvm` to host `migrate v2 -> v1` for rollback).
     let mut explicit_rules: BTreeMap<String, String> = BTreeMap::new();
-    for m in &v2.migrations {
-        if m.from_version == v1.version && m.to_version == v2.version {
+    for m in &from.migrations {
+        if m.from_version == from.version && m.to_version == to.version {
+            for r in &m.rules {
+                explicit_rules.insert(r.from_label.clone(), r.to_label.clone());
+            }
+        }
+    }
+    for m in &to.migrations {
+        if m.from_version == from.version && m.to_version == to.version {
             for r in &m.rules {
                 explicit_rules.insert(r.from_label.clone(), r.to_label.clone());
             }
         }
     }
 
-    // 1. Verify every v1 checkpoint maps cleanly to a v2 checkpoint
-    for (_, cp1) in v1.all_checkpoints() {
+    // 1. Verify every source checkpoint maps cleanly to a target checkpoint
+    for (_, cp1) in from.all_checkpoints() {
         let target_label = explicit_rules
             .get(&cp1.label)
             .cloned()
             .unwrap_or_else(|| cp1.label.clone());
 
-        match v2.find_checkpoint(&target_label) {
+        match to.find_checkpoint(&target_label) {
             Some((_, cp2)) => {
+                // Ensure quorum arity/shape compatibility
+                match (&cp1.quorum, &cp2.quorum) {
+                    (Some(q1), Some(q2)) if q1.branches.len() != q2.branches.len() => {
+                        issues.push(Diagnostic::new(
+                            None,
+                            "E_UPGRADE_QUORUM_MISMATCH",
+                            format!(
+                                "checkpoint '@{}' -> '@{}': quorum branch count changed from {} to {}",
+                                cp1.label,
+                                target_label,
+                                q1.branches.len(),
+                                q2.branches.len()
+                            ),
+                        ));
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        issues.push(Diagnostic::new(
+                            None,
+                            "E_UPGRADE_QUORUM_MISMATCH",
+                            format!(
+                                "checkpoint '@{}' -> '@{}': incompatible single-effect vs quorum checkpoint shape",
+                                cp1.label, target_label
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
                 // Ensure every local required by cp2 is present in cp1 with the same type
                 let cp1_locals: BTreeMap<&str, _> = cp1
                     .live_locals
@@ -84,8 +163,8 @@ pub fn verify_upgrade(
                             None,
                             "E_UPGRADE_MISSING_LOCAL",
                             format!(
-                                "checkpoint '@{}' -> '@{}': v2 requires captured local '{}' which does not exist in v1",
-                                cp1.label, target_label, req_name
+                                "checkpoint '@{}' -> '@{}': v{} requires captured local '{}' which does not exist in v{}",
+                                cp1.label, target_label, to.version, req_name, from.version
                             ),
                         )),
                     }
@@ -93,12 +172,17 @@ pub fn verify_upgrade(
                 checkpoint_mappings.insert(cp1.label.clone(), target_label);
             }
             None => {
+                let kind = if allow_rollback {
+                    "breaking canary rollback"
+                } else {
+                    "breaking rolling upgrade"
+                };
                 issues.push(Diagnostic::new(
                     None,
                     "E_UPGRADE_DROPPED_CHECKPOINT",
                     format!(
-                        "breaking rolling upgrade: v1 checkpoint '@{}' has no target in v{} (add 'migrate v{} -> v{} {{ @{} => @... }}')",
-                        cp1.label, v2.version, v1.version, v2.version, cp1.label
+                        "{kind}: v{} checkpoint '@{}' has no target in v{} (add 'migrate v{} -> v{} {{ @{} => @... }}')",
+                        from.version, cp1.label, to.version, from.version, to.version, cp1.label
                     ),
                 ));
             }
@@ -106,9 +190,9 @@ pub fn verify_upgrade(
     }
 
     // 2. Verify state field schema compatibility
-    let v2_fields: BTreeMap<&str, _> = v2.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-    for f1 in &v1.fields {
-        match v2_fields.get(f1.name.as_str()) {
+    let to_fields: BTreeMap<&str, _> = to.fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    for f1 in &from.fields {
+        match to_fields.get(f1.name.as_str()) {
             Some(f2) => {
                 if f1.ty != f2.ty {
                     issues.push(Diagnostic::new(
@@ -126,7 +210,7 @@ pub fn verify_upgrade(
                         "E_UPGRADE_DROPPED_MONOTONIC",
                         format!(
                             "monotonic field '{}' in v{} lost 'monotonic' qualifier in v{}",
-                            f1.name, v1.version, v2.version
+                            f1.name, from.version, to.version
                         ),
                     ));
                 }
@@ -137,7 +221,7 @@ pub fn verify_upgrade(
                     "E_UPGRADE_DROPPED_FIELD",
                     format!(
                         "persisted state field '{}' in v{} was removed in v{} (breaks rolling upgrade / rollback)",
-                        f1.name, v1.version, v2.version
+                        f1.name, from.version, to.version
                     ),
                 ));
             }
@@ -145,52 +229,59 @@ pub fn verify_upgrade(
         }
     }
 
-    // 3. Invariant-preservation lens proof over all reachable v1 states
-    let v1_check = check_module(v1, cfg)?;
-    let v2_init = build_initial_state(v2)?;
+    // 3. Invariant-preservation lens proof over all reachable source states
+    let from_check = check_module(from, cfg)?;
+    let to_init = build_initial_state(to)?;
     let mut states_migrated_and_verified = 0usize;
 
     if issues.is_empty() {
-        for s1 in &v1_check.reachable_states {
-            let mut migrated_fields = v2_init.fields.clone();
+        for s1 in &from_check.reachable_states {
+            let mut migrated_fields = to_init.fields.clone();
             for (k, v) in &s1.fields {
                 if migrated_fields.contains_key(k) {
                     migrated_fields.insert(k.clone(), v.clone());
                 }
             }
-            let migrated_frame = s1.active_frame.as_ref().and_then(|f| {
-                let mapped_label = checkpoint_mappings.get(&f.checkpoint)?;
-                let (flow2, cp2) = v2.find_checkpoint(mapped_label)?;
-                let mut locals = BTreeMap::new();
-                for (name, _) in &cp2.live_locals {
-                    if let Some(val) = f.locals.get(name) {
-                        locals.insert(name.clone(), val.clone());
+            let mut migrated_frames: Vec<ActiveFrame> = s1
+                .active_frames
+                .iter()
+                .filter_map(|f| {
+                    let mapped_label = checkpoint_mappings.get(&f.checkpoint)?;
+                    let (flow2, cp2) = to.find_checkpoint(mapped_label)?;
+                    let mut locals = BTreeMap::new();
+                    for (name, _) in &cp2.live_locals {
+                        if let Some(val) = f.locals.get(name) {
+                            locals.insert(name.clone(), val.clone());
+                        }
                     }
-                }
-                Some(ActiveFrame {
-                    flow: flow2.name.clone(),
-                    checkpoint: cp2.label.clone(),
-                    locals,
-                    pending_effect: cp2.effect.clone(),
-                    pending_args: f.pending_args.clone(),
+                    Some(ActiveFrame {
+                        flow: flow2.name.clone(),
+                        checkpoint: cp2.label.clone(),
+                        locals,
+                        pending_effect: cp2.effect.clone(),
+                        pending_args: f.pending_args.clone(),
+                        quorum_branches: f.quorum_branches.clone(),
+                    })
                 })
-            });
+                .collect();
+            migrated_frames.sort();
 
             let s2 = MachineState {
                 fields: migrated_fields,
-                active_frame: migrated_frame,
+                active_frames: migrated_frames,
+                applied_idempotent_ops: s1.applied_idempotent_ops.clone(),
             };
             states_migrated_and_verified += 1;
 
-            if let Some((inv_id, desc)) = check_all_invariants(v2, &s2)? {
+            if let Some((inv_id, desc)) = check_all_invariants(to, &s2)? {
                 issues.push(Diagnostic::new(
                     None,
                     "E_UPGRADE_INVARIANT_BROKEN",
                     format!(
                         "migrated v{} state ({}) violates v{} invariant {} ({})",
-                        v1.version,
+                        from.version,
                         s1.format_summary(),
-                        v2.version,
+                        to.version,
                         inv_id,
                         desc
                     ),
@@ -201,8 +292,8 @@ pub fn verify_upgrade(
     }
 
     Ok(UpgradeReport {
-        from_version: v1.version,
-        to_version: v2.version,
+        from_version: from.version,
+        to_version: to.version,
         checkpoint_mappings,
         states_migrated_and_verified,
         issues,

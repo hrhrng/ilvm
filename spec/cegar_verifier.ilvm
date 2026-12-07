@@ -1,0 +1,83 @@
+// Pragmatic Control-Plane Self-Hosting Spec for `ilvm-cli` (`--verify-repro` CEGAR engine).
+//
+// `ilvm` verifies this spec with Multi-shot BFS + Tarjan SCC Liveness + 100% Mutation Testing,
+// then compiles it via `ilvm build spec/cegar_verifier.ilvm --emit rust --layout fvdd` into
+// `crates/ilvm-cli/src/cegar_verifier_v1/` and drives it directly at runtime through `CegarStatePort`.
+
+module cegar_verifier version 1
+
+type Confidence = enum { Exact, Symbolic }
+type HarnessVerdict = enum { ConfirmedRealBug, SpuriousAbstractPath, Unobserved }
+type CegarPhase = enum { Idle, Ready, Confirmed, Refuted, Inconclusive }
+
+state CegarState {
+  phase: CegarPhase = Idle,
+  input_confidence: Confidence = Symbolic,
+  harness_ready: bool = false,
+  harness_fault: bool = false,
+  monotonic run_epoch: u64 = 0,
+}
+
+effects {
+  mutating prepare_harness() -> () apply { harness_ready = true; };
+  mutating execute_harness() -> HarnessVerdict;
+}
+
+invariant INV_CEGAR_EXACT_NEVER_REFUTED "an EXACT abstract violation must never be downgraded to Refuted" {
+  input_confidence == Exact => phase != Refuted
+}
+
+invariant INV_CEGAR_FAIL_CLOSED_ON_FAULT "any compile, toolchain, runtime, or timeout fault must fail closed to Inconclusive (never Refuted or Confirmed)" {
+  harness_fault == true => (phase != Refuted && phase != Confirmed)
+}
+
+invariant INV_CEGAR_READY_BEFORE_DECISION "Confirmed or Refuted verdicts require the concrete repro harness to have been prepared cleanly" {
+  (phase == Confirmed || phase == Refuted) => harness_ready == true
+}
+
+eventually LIVE_CEGAR_DECIDES "once the concrete harness is ready, CEGAR always reaches a terminal verdict" {
+  phase == Ready ~> (phase == Confirmed || phase == Refuted || phase == Inconclusive)
+}
+
+flow verify_finding(conf: Confidence) requires phase == Idle {
+  input_confidence = conf;
+  run_epoch = run_epoch + 1;
+
+  @prepare_harness
+  perform prepare_harness() on {
+    Rejected | Ambiguous => {
+      harness_fault = true;
+      phase = Inconclusive;
+      return Err("harness_prepare_failed");
+    }
+  };
+
+  phase = Ready;
+
+  @exec_harness
+  let verdict = perform execute_harness() on {
+    Rejected | Ambiguous => {
+      harness_fault = true;
+      phase = Inconclusive;
+      return Err("harness_exec_failed");
+    }
+  };
+
+  if verdict == ConfirmedRealBug {
+    phase = Confirmed;
+    return Ok();
+  } else {
+    if verdict == SpuriousAbstractPath {
+      if input_confidence == Symbolic {
+        phase = Refuted;
+        return Ok();
+      } else {
+        phase = Inconclusive;
+        return Ok();
+      }
+    } else {
+      phase = Inconclusive;
+      return Ok();
+    }
+  }
+}
