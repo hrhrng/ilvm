@@ -461,7 +461,10 @@ fn analyze_ts_class(
     let mut armed_local_timers_in: BTreeSet<String> = BTreeSet::new();
     let mut cleared_timers_anywhere = false;
     let mut effectful_removed_cols: BTreeSet<String> = BTreeSet::new();
+    let mut self_clearing_finally_fields: BTreeSet<String> = BTreeSet::new();
+    let mut non_self_clearing_populates: BTreeSet<String> = BTreeSet::new();
     let mut closure_fsm_methods: Vec<(usize, String, Vec<String>)> = Vec::new();
+    let mut deferred_early_throws: Vec<(usize, String, &'static str, Vec<String>)> = Vec::new();
 
     // 3. Analyze every method with path-sensitive intra-procedural CFG + guard tracking
     for elem in &class.body.body {
@@ -502,6 +505,10 @@ fn analyze_ts_class(
         let mut cfg = TsMethodCfg::new(&known_fields, lines);
         cfg.analyze_stmts(&body.statements, false);
         effectful_removed_cols.extend(cfg.effectful_removed_fields.iter().cloned());
+        if !is_ctor {
+            self_clearing_finally_fields.extend(cfg.self_clearing_finally_fields.iter().cloned());
+            non_self_clearing_populates.extend(cfg.non_self_clearing_populates.iter().cloned());
+        }
 
         if cfg.armed_timer {
             armed_local_timers_in.insert(mname.clone());
@@ -556,26 +563,16 @@ fn analyze_ts_class(
             early_exits: cfg.early_exits,
         });
 
-        // Pass C: Path-sensitive early `throw` state tear outside `try/finally`
+        // Defer Pass C until all methods are scanned so class-wide monotonic terminal bool latches
+        // (fields written `true` and never reset `false` anywhere in the class) can be filtered out.
         if !cfg.early_throw_torn_fields.is_empty() && !is_ctor {
             let fields: Vec<String> = cfg.early_throw_torn_fields.iter().cloned().collect();
-            report.findings.push(AstFinding {
-                severity: Severity::High,
-                kind: FindingKind::EarlyReturnStateTear,
-                patterns: Vec::new(),
-                language: Language::TypeScript,
-                file: file.to_string(),
-                line: cfg.first_throw_line.unwrap_or(mline),
-                type_name: class_name.clone(),
-                method_name: Some(mname.clone()),
-                caller_scope: Some(method_scope.to_string()),
-                fields: fields.clone(),
-                summary: format!(
-                    "`{class_name}.{mname}()` mutates [{}] before an unguarded `throw` without `try/finally` rollback",
-                    fields.join(", ")
-                ),
-                fix_hint: "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds.".to_string(),
-            });
+            deferred_early_throws.push((
+                cfg.first_throw_line.unwrap_or(mline),
+                mname.clone(),
+                method_scope,
+                fields,
+            ));
         }
 
         // Pass D: Async `await` cancel-safety CFG hazard
@@ -665,6 +662,43 @@ fn analyze_ts_class(
             if whole_clears_res && !populates_res && (bulk_clears_res || multi_field_teardown) {
                 m.is_teardown = true;
             }
+        }
+    }
+
+    // Pass C (deferred): Path-sensitive early `throw` state tear outside `try/finally`,
+    // excluding pure monotonic one-way bool latches (set `true`, never reset `false` in class or ancestors).
+    for (tline, mname, method_scope, raw_fields) in deferred_early_throws {
+        let fields: Vec<String> = raw_fields
+            .into_iter()
+            .filter(|f| {
+                let is_monotonic_bool_latch = field_tracks.get(f).is_some_and(|sf| {
+                    sf.kind == "bool"
+                        && !sf.populated_in.is_empty()
+                        && sf.cleared_in.is_empty()
+                        && !methods.iter().any(|m| m.clears.contains(f))
+                        && !ancestor_clears.values().any(|(_, sub)| sub.clears.contains(f))
+                });
+                !is_monotonic_bool_latch
+            })
+            .collect();
+        if !fields.is_empty() {
+            report.findings.push(AstFinding {
+                severity: Severity::High,
+                kind: FindingKind::EarlyReturnStateTear,
+                patterns: Vec::new(),
+                language: Language::TypeScript,
+                file: file.to_string(),
+                line: tline,
+                type_name: class_name.clone(),
+                method_name: Some(mname.clone()),
+                caller_scope: Some(method_scope.to_string()),
+                fields: fields.clone(),
+                summary: format!(
+                    "`{class_name}.{mname}()` mutates [{}] before an unguarded `throw` without `try/finally` rollback",
+                    fields.join(", ")
+                ),
+                fix_hint: "Wrap state mutation + fallible operations in `try { ... } finally { ... }` or defer state commit until after validation/I/O succeeds.".to_string(),
+            });
         }
     }
 
@@ -763,7 +797,10 @@ fn analyze_ts_class(
         let tracked_resources: Vec<String> = field_tracks
             .values()
             .filter(|f| {
-                matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                let is_self_clearing_single_flight = self_clearing_finally_fields.contains(&f.name)
+                    && !non_self_clearing_populates.contains(&f.name);
+                !is_self_clearing_single_flight
+                    && matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
                     && !f.populated_in.is_empty()
                     && (matches!(f.kind.as_str(), "timer" | "handle")
                         || !f.cleared_in.is_empty()
@@ -957,6 +994,8 @@ struct TsMethodCfg<'a> {
     local_aliases: BTreeMap<String, String>,
     fetched_col_vars: BTreeMap<String, String>,
     effectful_removed_fields: BTreeSet<String>,
+    self_clearing_finally_fields: BTreeSet<String>,
+    non_self_clearing_populates: BTreeSet<String>,
     await_points: usize,
     early_exits: usize,
     armed_timer: bool,
@@ -987,6 +1026,8 @@ impl<'a> TsMethodCfg<'a> {
             local_aliases: BTreeMap::new(),
             fetched_col_vars: BTreeMap::new(),
             effectful_removed_fields: BTreeSet::new(),
+            self_clearing_finally_fields: BTreeSet::new(),
+            non_self_clearing_populates: BTreeSet::new(),
             await_points: 0,
             early_exits: 0,
             armed_timer: false,
@@ -1080,19 +1121,48 @@ impl<'a> TsMethodCfg<'a> {
             }
             Statement::TryStatement(ts) => {
                 let has_finally = ts.finalizer.is_some();
+                let has_catch = ts.handler.is_some();
                 let mut catch_clears = BTreeSet::new();
                 if let Some(handler) = &ts.handler {
                     let mut sub = TsMethodCfg::new(self.known_fields, self.lines);
                     sub.analyze_stmts(&handler.body.body, true);
                     catch_clears = sub.clears;
                 }
-                self.analyze_stmts(&ts.block.body, in_try_finally || has_finally);
+                let before_try = self.currently_mutated.clone();
+                let mut catch_entry_mutated = before_try;
+                let try_guard = in_try_finally || has_finally || has_catch;
+                for s in &ts.block.body {
+                    let can_throw = stmt_can_throw_ts(s);
+                    let is_this_assign = stmt_is_this_field_assignment(s);
+                    if can_throw {
+                        catch_entry_mutated.extend(self.currently_mutated.iter().cloned());
+                    }
+                    self.analyze_stmt(s, try_guard);
+                    // For compound statements (if/for/while/try/block) that can throw after an inner
+                    // mutation, include post-statement mutated state in catch entry too; skip pure
+                    // tail assignments (`this.x = val` or `this.x = await rpc()`) where RHS throws
+                    // before LHS is written.
+                    if can_throw && !is_this_assign && stmt_is_compound_ts(s) {
+                        catch_entry_mutated.extend(self.currently_mutated.iter().cloned());
+                    }
+                }
+                let try_after = self.currently_mutated.clone();
+                let try_div = stmts_definitely_diverge(&ts.block.body);
                 if let Some(handler) = &ts.handler {
+                    self.currently_mutated = catch_entry_mutated;
                     for f in &catch_clears {
                         self.mutated_before_await.remove(f);
                         self.currently_mutated.remove(f);
                     }
                     self.analyze_stmts(&handler.body.body, in_try_finally || has_finally);
+                    let catch_after = self.currently_mutated.clone();
+                    let catch_div = stmts_definitely_diverge(&handler.body.body);
+                    self.currently_mutated = match (try_div, catch_div) {
+                        (true, true) => BTreeSet::new(),
+                        (true, false) => catch_after,
+                        (false, true) => try_after,
+                        (false, false) => try_after.union(&catch_after).cloned().collect(),
+                    };
                 }
                 if let Some(fin) = &ts.finalizer {
                     self.analyze_stmts(&fin.body, true);
@@ -1145,7 +1215,19 @@ impl<'a> TsMethodCfg<'a> {
                         let is_bulk = matches!(&ae.right, Expression::NewExpression(_));
                         self.record_clear(&prop, line, in_try_finally, true, is_bulk);
                     } else {
-                        self.record_populate(&prop);
+                        let is_swallowed = expr_is_swallowed_promise_chain(&ae.right);
+                        if is_swallowed || expr_has_finally_self_clear(&ae.right, &prop) {
+                            self.self_clearing_finally_fields.insert(prop.clone());
+                        } else {
+                            self.non_self_clearing_populates.insert(prop.clone());
+                        }
+                        if is_swallowed {
+                            if self.known_fields.contains_key(&prop) {
+                                self.populates.insert(prop);
+                            }
+                        } else {
+                            self.record_populate(&prop);
+                        }
                     }
                 }
             }
@@ -1718,13 +1800,210 @@ fn extract_member_call<'a>(callee: &'a Expression<'a>) -> Option<(&'a Expression
         Expression::StaticMemberExpression(sm) => {
             Some((&sm.object, sm.property.name.as_str().to_string()))
         }
+        Expression::PrivateFieldExpression(pf) => {
+            Some((&pf.object, format!("#{}", pf.field.name.as_str())))
+        }
         Expression::ChainExpression(ch) => match &ch.expression {
             oxc_ast::ast::ChainElement::StaticMemberExpression(sm) => {
                 Some((&sm.object, sm.property.name.as_str().to_string()))
             }
+            oxc_ast::ast::ChainElement::PrivateFieldExpression(pf) => {
+                Some((&pf.object, format!("#{}", pf.field.name.as_str())))
+            }
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn stmt_is_compound_ts(stmt: &Statement<'_>) -> bool {
+    matches!(
+        stmt,
+        Statement::BlockStatement(_)
+            | Statement::IfStatement(_)
+            | Statement::ForStatement(_)
+            | Statement::ForOfStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+            | Statement::SwitchStatement(_)
+            | Statement::TryStatement(_)
+    )
+}
+
+fn stmt_is_this_field_assignment(stmt: &Statement<'_>) -> bool {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return false;
+    };
+    let Expression::AssignmentExpression(ae) = &es.expression else {
+        return false;
+    };
+    extract_this_assign_prop(&ae.left).is_some()
+}
+
+fn stmt_can_throw_ts(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ThrowStatement(_) => true,
+        Statement::ExpressionStatement(es) => expr_can_throw_ts(&es.expression),
+        Statement::VariableDeclaration(vd) => vd
+            .declarations
+            .iter()
+            .any(|d| d.init.as_ref().is_some_and(expr_can_throw_ts)),
+        Statement::ReturnStatement(r) => r.argument.as_ref().is_some_and(expr_can_throw_ts),
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_can_throw_ts),
+        Statement::IfStatement(ifs) => {
+            expr_can_throw_ts(&ifs.test)
+                || stmt_can_throw_ts(&ifs.consequent)
+                || ifs.alternate.as_ref().is_some_and(stmt_can_throw_ts)
+        }
+        Statement::ForStatement(fs) => {
+            fs.test.as_ref().is_some_and(expr_can_throw_ts) || stmt_can_throw_ts(&fs.body)
+        }
+        Statement::ForOfStatement(fo) => {
+            expr_can_throw_ts(&fo.right) || stmt_can_throw_ts(&fo.body)
+        }
+        Statement::ForInStatement(fi) => {
+            expr_can_throw_ts(&fi.right) || stmt_can_throw_ts(&fi.body)
+        }
+        Statement::WhileStatement(ws) => {
+            expr_can_throw_ts(&ws.test) || stmt_can_throw_ts(&ws.body)
+        }
+        Statement::DoWhileStatement(dw) => {
+            expr_can_throw_ts(&dw.test) || stmt_can_throw_ts(&dw.body)
+        }
+        Statement::SwitchStatement(sw) => {
+            expr_can_throw_ts(&sw.discriminant)
+                || sw
+                    .cases
+                    .iter()
+                    .any(|c| c.consequent.iter().any(stmt_can_throw_ts))
+        }
+        Statement::TryStatement(ts) => {
+            ts.block.body.iter().any(stmt_can_throw_ts)
+                || ts
+                    .handler
+                    .as_ref()
+                    .is_some_and(|h| h.body.body.iter().any(stmt_can_throw_ts))
+                || ts
+                    .finalizer
+                    .as_ref()
+                    .is_some_and(|f| f.body.iter().any(stmt_can_throw_ts))
+        }
+        _ => false,
+    }
+}
+
+fn expr_can_throw_ts(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::ChainExpression(_) => true,
+        Expression::AssignmentExpression(ae) => expr_can_throw_ts(&ae.right),
+        Expression::BinaryExpression(be) => {
+            expr_can_throw_ts(&be.left) || expr_can_throw_ts(&be.right)
+        }
+        Expression::LogicalExpression(le) => {
+            expr_can_throw_ts(&le.left) || expr_can_throw_ts(&le.right)
+        }
+        Expression::ConditionalExpression(ce) => {
+            expr_can_throw_ts(&ce.test)
+                || expr_can_throw_ts(&ce.consequent)
+                || expr_can_throw_ts(&ce.alternate)
+        }
+        Expression::UnaryExpression(ue) => expr_can_throw_ts(&ue.argument),
+        Expression::ParenthesizedExpression(pe) => expr_can_throw_ts(&pe.expression),
+        Expression::SequenceExpression(se) => se.expressions.iter().any(expr_can_throw_ts),
+        Expression::TSAsExpression(t) => expr_can_throw_ts(&t.expression),
+        Expression::TSNonNullExpression(t) => expr_can_throw_ts(&t.expression),
+        _ => false,
+    }
+}
+
+/// Pure AST check: RHS is a `.catch(...)`-swallowed promise chain (e.g. `promise.catch(() => undefined)`).
+fn expr_is_swallowed_promise_chain(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(pe) => expr_is_swallowed_promise_chain(&pe.expression),
+        Expression::TSAsExpression(t) => expr_is_swallowed_promise_chain(&t.expression),
+        Expression::CallExpression(call) => {
+            extract_member_call(&call.callee).is_some_and(|(_, m)| m == "catch")
+        }
+        _ => false,
+    }
+}
+
+/// Pure AST check: RHS is a single-flight Promise chain ending in `.finally(() => { this.<prop> = undefined | null })`.
+fn expr_has_finally_self_clear(expr: &Expression<'_>, prop: &str) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(pe) => expr_has_finally_self_clear(&pe.expression, prop),
+        Expression::TSAsExpression(t) => expr_has_finally_self_clear(&t.expression, prop),
+        Expression::CallExpression(call) => {
+            if let Some((obj, method)) = extract_member_call(&call.callee) {
+                if method == "finally"
+                    && call.arguments.first().and_then(|a| a.as_expression()).is_some_and(|cb| {
+                        callback_clears_this_prop(cb, prop)
+                    })
+                {
+                    return true;
+                }
+                return expr_has_finally_self_clear(obj, prop);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn callback_clears_this_prop(expr: &Expression<'_>, prop: &str) -> bool {
+    match expr {
+        Expression::ArrowFunctionExpression(af) => match &af.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                fb.statements.iter().any(|s| stmt_clears_this_prop(s, prop))
+            }
+            other => other
+                .as_expression()
+                .is_some_and(|e| expr_clears_this_prop(e, prop)),
+        },
+        Expression::FunctionExpression(fe) => fe
+            .body
+            .as_ref()
+            .is_some_and(|b| b.statements.iter().any(|s| stmt_clears_this_prop(s, prop))),
+        Expression::ParenthesizedExpression(pe) => callback_clears_this_prop(&pe.expression, prop),
+        _ => false,
+    }
+}
+
+fn stmt_clears_this_prop(stmt: &Statement<'_>, prop: &str) -> bool {
+    match stmt {
+        Statement::ExpressionStatement(es) => expr_clears_this_prop(&es.expression, prop),
+        Statement::ReturnStatement(r) => r
+            .argument
+            .as_ref()
+            .is_some_and(|e| expr_clears_this_prop(e, prop)),
+        Statement::BlockStatement(b) => b.body.iter().any(|s| stmt_clears_this_prop(s, prop)),
+        Statement::IfStatement(ifs) => {
+            stmt_clears_this_prop(&ifs.consequent, prop)
+                || ifs
+                    .alternate
+                    .as_ref()
+                    .is_some_and(|a| stmt_clears_this_prop(a, prop))
+        }
+        _ => false,
+    }
+}
+
+fn expr_clears_this_prop(expr: &Expression<'_>, prop: &str) -> bool {
+    match expr {
+        Expression::AssignmentExpression(ae) => {
+            extract_this_assign_prop(&ae.left).as_deref() == Some(prop)
+                && expr_is_ts_clear(&ae.right)
+        }
+        Expression::ParenthesizedExpression(pe) => expr_clears_this_prop(&pe.expression, prop),
+        Expression::SequenceExpression(se) => {
+            se.expressions.iter().any(|e| expr_clears_this_prop(e, prop))
+        }
+        _ => false,
     }
 }
 

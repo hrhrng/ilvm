@@ -262,7 +262,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     )
 
     md_lines = [
-        f"# ILVM v0.2.3 Open-Source Historical Bug Evaluation ({stem})",
+        f"# ILVM v0.2.5 Open-Source Historical Bug Evaluation ({stem})",
         "",
         f"- **Repositories**: {summary['repos_covered']} ({', '.join(repos_covered)})",
         f"- **Total Real Merged PRs**: {total} (Rust={len(rust_rows)}, TypeScript={len(ts_rows)}, Python={len(py_rows)})",

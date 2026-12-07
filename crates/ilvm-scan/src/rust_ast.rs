@@ -1279,6 +1279,63 @@ pub fn scan_rust_workspace(
             }
         }
     }
+
+    // Pass 4: Pure structural CFG checks across all free functions and impl methods:
+    // (A) Sibling `match` arm cleanup asymmetry (≥2 shared cleanup anchors, missing slot call)
+    // (B) Phase-2 unraced `.await` while holding a workspace-verified `impl Drop` RAII guard
+    for &(file_idx, func) in &file_free_fns {
+        let file = files[file_idx].0;
+        let fn_name = func.sig.ident.to_string();
+        check_rust_sibling_arm_cleanup_asymmetry(file, &fn_name, &fn_name, &func.block, report);
+        if func.sig.asyncness.is_some() {
+            check_rust_phase2_unraced_await(
+                file,
+                &fn_name,
+                &fn_name,
+                &func.sig,
+                &func.block,
+                file_idx,
+                files,
+                &structs_by_name,
+                &has_drop_map,
+                report,
+            );
+        }
+    }
+    for &(file_idx, imp) in &file_impls {
+        let file = files[file_idx].0;
+        let owner_name = extract_impl_type_name(&imp.self_ty).unwrap_or_else(|| "impl".to_string());
+        for impl_item in &imp.items {
+            let ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            if has_cfg_test(&method.attrs) {
+                continue;
+            }
+            let mname = method.sig.ident.to_string();
+            check_rust_sibling_arm_cleanup_asymmetry(
+                file,
+                &owner_name,
+                &mname,
+                &method.block,
+                report,
+            );
+            if method.sig.asyncness.is_some() {
+                check_rust_phase2_unraced_await(
+                    file,
+                    &owner_name,
+                    &mname,
+                    &method.sig,
+                    &method.block,
+                    file_idx,
+                    files,
+                    &structs_by_name,
+                    &has_drop_map,
+                    report,
+                );
+            }
+        }
+    }
 }
 
 fn collect_prod_items<'a>(
@@ -2137,10 +2194,7 @@ impl<'a> MethodCfgAnalysis<'a> {
     fn extract_wrapper_col_remove_call(&self, expr: &Expr) -> Option<(StructKey, String)> {
         match expr {
             Expr::MethodCall(mc)
-                if matches!(
-                    mc.method.to_string().as_str(),
-                    "remove" | "pop" | "pop_front" | "pop_back"
-                ) =>
+                if matches!(mc.method.to_string().as_str(), "remove" | "remove_entry") =>
             {
                 let (wfield, tkey, ifield) =
                     self.extract_wrapper_inner_field_through_lock(&mc.receiver)?;
@@ -2452,12 +2506,17 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
             callee_name = seg.ident.to_string();
             self.cfg.called_free_fns.insert(callee_name.clone());
         }
-        // Detect effectful calls consuming a removed collection element (e.g. `close_backing(v)` / `libc::close(fd)`)
-        let is_pure_wrapper = matches!(
-            callee_name.as_str(),
-            "Some" | "Ok" | "Err" | "new" | "from" | "into"
-        );
-        if !is_pure_wrapper {
+        // Detect effectful calls consuming a removed collection element (e.g. `close_backing(v)` / `libc::close(fd)`).
+        // Ignore tuple-struct / enum variant constructors (uppercase initial) and pure value conversions.
+        let is_constructor_or_pure = callee_name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            || matches!(
+                callee_name.as_str(),
+                "new" | "from" | "into" | "try_from" | "try_into"
+            );
+        if !is_constructor_or_pure {
             for arg in &node.args {
                 if let Some(col) = extract_self_col_remove_call(arg)
                     && self.cfg.known_fields.get(&col) == Some(&"collection")
@@ -2551,44 +2610,12 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
             }
             // Removed collection element receiving an effectful method call (`v.close()`, `v.abort()`, `v.kill()`, ...)
             if let Some(col) = self.cfg.removed_col_vars.get(&recv_id).cloned()
-                && !matches!(
-                    mname.as_str(),
-                    "clone"
-                        | "len"
-                        | "is_empty"
-                        | "as_ref"
-                        | "as_str"
-                        | "to_string"
-                        | "to_owned"
-                        | "deref"
-                        | "is_some"
-                        | "is_none"
-                        | "unwrap"
-                        | "expect"
-                        | "ok"
-                        | "map"
-                )
+                && !is_non_release_method(&mname)
             {
                 self.cfg.effectful_removed_fields.insert(col);
             }
             if let Some((tkey, col)) = self.cfg.inner_removed_col_vars.get(&recv_id).cloned()
-                && !matches!(
-                    mname.as_str(),
-                    "clone"
-                        | "len"
-                        | "is_empty"
-                        | "as_ref"
-                        | "as_str"
-                        | "to_string"
-                        | "to_owned"
-                        | "deref"
-                        | "is_some"
-                        | "is_none"
-                        | "unwrap"
-                        | "expect"
-                        | "ok"
-                        | "map"
-                )
+                && !is_non_release_method(&mname)
             {
                 self.cfg
                     .inner_effectful_removed
@@ -2624,7 +2651,20 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                 .insert(mname.clone());
         }
         // Removed collection element passed as argument to a method call (`self.close_backing(v)`)
-        if !matches!(mname.as_str(), "push" | "push_back" | "insert" | "extend") {
+        if !matches!(
+            mname.as_str(),
+            "push"
+                | "push_back"
+                | "push_front"
+                | "insert"
+                | "extend"
+                | "send"
+                | "try_send"
+                | "unbounded_send"
+                | "start_send"
+                | "from"
+                | "into"
+        ) {
             for arg in &node.args {
                 for ident in collect_expr_idents(arg) {
                     if let Some(col) = self.cfg.removed_col_vars.get(&ident).cloned() {
@@ -3119,13 +3159,657 @@ fn extract_if_let_some_self_field(cond: &Expr) -> Option<String> {
 
 fn extract_self_col_remove_call(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::MethodCall(mc) if matches!(mc.method.to_string().as_str(), "remove" | "pop" | "pop_front" | "pop_back") => {
+        Expr::MethodCall(mc)
+            if matches!(mc.method.to_string().as_str(), "remove" | "remove_entry") =>
+        {
             extract_self_field_through_lock(&mc.receiver)
         }
         Expr::Paren(p) => extract_self_col_remove_call(&p.expr),
         Expr::Try(t) => extract_self_col_remove_call(&t.expr),
         _ => None,
     }
+}
+
+fn is_non_release_method(mname: &str) -> bool {
+    matches!(
+        mname,
+        "clone"
+            | "len"
+            | "is_empty"
+            | "as_ref"
+            | "as_str"
+            | "as_bytes"
+            | "to_string"
+            | "to_owned"
+            | "deref"
+            | "is_some"
+            | "is_none"
+            | "unwrap"
+            | "expect"
+            | "ok"
+            | "map"
+            | "into"
+            | "from"
+            | "try_into"
+            | "fmt"
+            | "eq"
+            | "cmp"
+            | "partial_cmp"
+            | "hash"
+            | "iter"
+            | "into_iter"
+            | "send"
+            | "try_send"
+            | "unbounded_send"
+            | "start_send"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4A: Sibling `match` Arm Cleanup Asymmetry (zero-wordlist, α-invariant)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct ArmEffectSignature {
+    arm_idx: usize,
+    line: usize,
+    removed_cols: BTreeSet<String>,
+    /// `(normalized_signal_anchor, optional_slot_var_ident)`
+    sent_signals: BTreeMap<String, Option<String>>,
+    /// `slot_var_ident -> set of 0-arg method names invoked on it`
+    slot_zero_arg_calls: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn check_rust_sibling_arm_cleanup_asymmetry(
+    file: &str,
+    owner_name: &str,
+    fn_name: &str,
+    block: &Block,
+    report: &mut AstScanReport,
+) {
+    struct MatchFinder<'a> {
+        file: &'a str,
+        owner_name: &'a str,
+        fn_name: &'a str,
+        report: &'a mut AstScanReport,
+        reported_lines: BTreeSet<usize>,
+    }
+
+    impl<'ast> Visit<'ast> for MatchFinder<'_> {
+        fn visit_expr_match(&mut self, node: &'ast ExprMatch) {
+            if node.arms.len() >= 2 {
+                let mut sigs: Vec<ArmEffectSignature> = Vec::new();
+                for (arm_idx, arm) in node.arms.iter().enumerate() {
+                    collect_arm_effect_blocks(arm_idx, &arm.body, 0, &mut sigs);
+                }
+                // Filter to blocks that perform both a collection removal and a channel signal send
+                let active: Vec<&ArmEffectSignature> = sigs
+                    .iter()
+                    .filter(|s| !s.removed_cols.is_empty() && !s.sent_signals.is_empty())
+                    .collect();
+                for cand in &active {
+                    if self.reported_lines.contains(&cand.line) {
+                        continue;
+                    }
+                    let mut missing_calls: BTreeSet<String> = BTreeSet::new();
+                    for reference in &active {
+                        if reference.arm_idx == cand.arm_idx {
+                            continue;
+                        }
+                        let shared_rem = reference
+                            .removed_cols
+                            .intersection(&cand.removed_cols)
+                            .next()
+                            .is_some();
+                        if !shared_rem {
+                            continue;
+                        }
+                        for (sig_anchor, ref_slot_opt) in &reference.sent_signals {
+                            let Some(cand_slot_opt) = cand.sent_signals.get(sig_anchor) else {
+                                continue;
+                            };
+                            let (Some(ref_slot), Some(cand_slot)) = (ref_slot_opt, cand_slot_opt)
+                            else {
+                                continue;
+                            };
+                            let Some(ref_calls) = reference.slot_zero_arg_calls.get(ref_slot)
+                            else {
+                                continue;
+                            };
+                            let cand_calls = cand.slot_zero_arg_calls.get(cand_slot);
+                            for m in ref_calls {
+                                if !cand_calls.is_some_and(|s| s.contains(m)) {
+                                    missing_calls.insert(m.clone());
+                                }
+                            }
+                        }
+                    }
+                    if !missing_calls.is_empty() {
+                        self.reported_lines.insert(cand.line);
+                        let fields: Vec<String> = missing_calls.into_iter().collect();
+                        self.report.findings.push(AstFinding {
+                            severity: Severity::High,
+                            kind: FindingKind::AsymmetricCleanup,
+                            patterns: vec!["sibling_arm_asymmetry".to_string()],
+                            language: Language::Rust,
+                            file: self.file.to_string(),
+                            line: cand.line,
+                            type_name: self.owner_name.to_string(),
+                            method_name: Some(self.fn_name.to_string()),
+                            caller_scope: None,
+                            fields: fields.clone(),
+                            summary: format!(
+                                "`{}` [sibling_arm_asymmetry]: match arm performs identical collection removal + channel signal as sibling arm but omits slot cleanup call(s) [{}]",
+                                self.fn_name,
+                                fields.join(", ")
+                            ),
+                            fix_hint: "Align teardown side-effects across sibling abort/reset arms (or extract a single shared close helper).".to_string(),
+                        });
+                    }
+                }
+            }
+            visit::visit_expr_match(self, node);
+        }
+    }
+
+    let mut finder = MatchFinder {
+        file,
+        owner_name,
+        fn_name,
+        report,
+        reported_lines: BTreeSet::new(),
+    };
+    finder.visit_block(block);
+}
+
+fn collect_arm_effect_blocks(
+    arm_idx: usize,
+    expr: &Expr,
+    depth: usize,
+    out: &mut Vec<ArmEffectSignature>,
+) {
+    if depth > 3 {
+        return;
+    }
+    match expr {
+        Expr::Block(b) => {
+            let mut sig = ArmEffectSignature {
+                arm_idx,
+                line: b.block.brace_token.span.open().start().line,
+                ..Default::default()
+            };
+            extract_block_cleanup_signature(&b.block.stmts, &mut sig);
+            if !sig.removed_cols.is_empty() && !sig.sent_signals.is_empty() {
+                out.push(sig);
+            }
+            for stmt in &b.block.stmts {
+                match stmt {
+                    Stmt::Expr(e, _) => collect_arm_effect_blocks(arm_idx, e, depth + 1, out),
+                    Stmt::Local(loc) => {
+                        if let Some(init) = &loc.init {
+                            collect_arm_effect_blocks(arm_idx, &init.expr, depth + 1, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expr::If(ifs) => {
+            // Recurse into then-block and else-block; also handle `if let Some(slot) = col.remove(k) { ... }`
+            let mut then_sig = ArmEffectSignature {
+                arm_idx,
+                line: ifs.then_branch.brace_token.span.open().start().line,
+                ..Default::default()
+            };
+            extract_expr_cleanup_signature(&ifs.cond, &mut then_sig);
+            extract_block_cleanup_signature(&ifs.then_branch.stmts, &mut then_sig);
+            if !then_sig.removed_cols.is_empty() && !then_sig.sent_signals.is_empty() {
+                out.push(then_sig);
+            }
+            for stmt in &ifs.then_branch.stmts {
+                if let Stmt::Expr(e, _) = stmt {
+                    collect_arm_effect_blocks(arm_idx, e, depth + 1, out);
+                }
+            }
+            if let Some((_, else_expr)) = &ifs.else_branch {
+                collect_arm_effect_blocks(arm_idx, else_expr, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_block_cleanup_signature(stmts: &[Stmt], sig: &mut ArmEffectSignature) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Local(loc) => {
+                if let Some(init) = &loc.init {
+                    extract_expr_cleanup_signature(&init.expr, sig);
+                }
+            }
+            Stmt::Expr(e, _) => {
+                // Only inspect direct statements of this block (and `if let Some(...)` guard wrapper),
+                // not unrelated nested `if/else` sub-branches which are extracted separately.
+                if let Expr::If(ifs) = e {
+                    if matches!(&*ifs.cond, Expr::Let(_)) && ifs.else_branch.is_none() {
+                        extract_expr_cleanup_signature(&ifs.cond, sig);
+                        extract_block_cleanup_signature(&ifs.then_branch.stmts, sig);
+                    }
+                } else {
+                    extract_expr_cleanup_signature(e, sig);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_expr_cleanup_signature(expr: &Expr, sig: &mut ArmEffectSignature) {
+    match expr {
+        Expr::MethodCall(mc) => {
+            let mname = mc.method.to_string();
+            if mname == "remove" && mc.args.len() == 1 {
+                if let Some(col_root) = root_receiver_ident(&mc.receiver) {
+                    let arg_norm = compact_expr_key(&mc.args[0]);
+                    sig.removed_cols.insert(format!("{col_root}::remove({arg_norm})"));
+                }
+            } else if matches!(mname.as_str(), "send" | "try_send" | "unbounded_send")
+                && mc.args.len() == 1
+                && let Some(variant) = extract_signal_variant_key(&mc.args[0])
+            {
+                let (slot_opt, field_tail) = extract_slot_channel_receiver(&mc.receiver);
+                let anchor = if let Some(ft) = field_tail {
+                    format!("$SLOT.{ft}::send({variant})")
+                } else if let Some(ref s) = slot_opt {
+                    format!("{s}::send({variant})")
+                } else {
+                    format!("_::send({variant})")
+                };
+                sig.sent_signals.insert(anchor, slot_opt);
+            } else if mc.args.is_empty()
+                && !is_non_release_method(&mname)
+                && let Expr::Path(p) = &*mc.receiver
+                && let Some(id) = p.path.get_ident()
+            {
+                sig.slot_zero_arg_calls
+                    .entry(id.to_string())
+                    .or_default()
+                    .insert(mname);
+            }
+            extract_expr_cleanup_signature(&mc.receiver, sig);
+            for a in &mc.args {
+                extract_expr_cleanup_signature(a, sig);
+            }
+        }
+        Expr::Let(el) => extract_expr_cleanup_signature(&el.expr, sig),
+        Expr::Await(a) => extract_expr_cleanup_signature(&a.base, sig),
+        Expr::Try(t) => extract_expr_cleanup_signature(&t.expr, sig),
+        Expr::Paren(p) => extract_expr_cleanup_signature(&p.expr, sig),
+        Expr::Reference(r) => extract_expr_cleanup_signature(&r.expr, sig),
+        Expr::Assign(a) => extract_expr_cleanup_signature(&a.right, sig),
+        _ => {}
+    }
+}
+
+fn root_receiver_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Path(p) => p.path.get_ident().map(|id| id.to_string()),
+        Expr::Field(f) => {
+            let base = root_receiver_ident(&f.base)?;
+            if let syn::Member::Named(id) = &f.member {
+                Some(format!("{base}.{id}"))
+            } else {
+                Some(base)
+            }
+        }
+        Expr::MethodCall(mc)
+            if matches!(
+                mc.method.to_string().as_str(),
+                "pin" | "lock" | "write" | "borrow_mut" | "unwrap" | "expect"
+            ) =>
+        {
+            root_receiver_ident(&mc.receiver)
+        }
+        Expr::Reference(r) => root_receiver_ident(&r.expr),
+        Expr::Paren(p) => root_receiver_ident(&p.expr),
+        _ => None,
+    }
+}
+
+fn extract_slot_channel_receiver(expr: &Expr) -> (Option<String>, Option<String>) {
+    match expr {
+        Expr::Field(f) => {
+            if let syn::Member::Named(member) = &f.member
+                && let Expr::Path(p) = &*f.base
+                && let Some(slot) = p.path.get_ident()
+            {
+                return (Some(slot.to_string()), Some(member.to_string()));
+            }
+            (None, None)
+        }
+        Expr::Path(p) => (p.path.get_ident().map(|i| i.to_string()), None),
+        Expr::Reference(r) => extract_slot_channel_receiver(&r.expr),
+        Expr::Paren(p) => extract_slot_channel_receiver(&p.expr),
+        _ => (None, None),
+    }
+}
+
+fn extract_signal_variant_key(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Path(p) => {
+            let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            if segs.len() >= 2 {
+                Some(segs.join("::"))
+            } else {
+                None
+            }
+        }
+        Expr::Call(c) => {
+            if let Expr::Path(p) = &*c.func {
+                let segs: Vec<String> =
+                    p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                if segs.len() >= 2 {
+                    return Some(segs.join("::"));
+                }
+            }
+            None
+        }
+        Expr::Tuple(t) if t.elems.is_empty() => Some("()".to_string()),
+        Expr::Paren(p) => extract_signal_variant_key(&p.expr),
+        _ => None,
+    }
+}
+
+fn compact_expr_key(expr: &Expr) -> String {
+    match expr {
+        Expr::Reference(r) => format!("&{}", compact_expr_key(&r.expr)),
+        Expr::Path(p) => p
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::"),
+        Expr::Field(f) => {
+            let base = compact_expr_key(&f.base);
+            match &f.member {
+                syn::Member::Named(id) => format!("{base}.{id}"),
+                syn::Member::Unnamed(idx) => format!("{base}.{}", idx.index),
+            }
+        }
+        Expr::Paren(p) => compact_expr_key(&p.expr),
+        _ => "_".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4B: Phase-2 Unraced `.await` Holding Workspace-Verified `impl Drop` Guard
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn check_rust_phase2_unraced_await(
+    file: &str,
+    owner_name: &str,
+    fn_name: &str,
+    sig: &syn::Signature,
+    block: &Block,
+    file_idx: usize,
+    files: &[(&str, &str)],
+    structs_by_name: &BTreeMap<String, Vec<usize>>,
+    has_drop_map: &BTreeMap<StructKey, bool>,
+    report: &mut AstScanReport,
+) {
+    // Collect by-value parameters whose type is proven to implement `Drop` in the workspace (zero wordlists!)
+    let mut live_drop_params: BTreeSet<String> = BTreeSet::new();
+    for input in &sig.inputs {
+        let FnArg::Typed(pt) = input else {
+            continue;
+        };
+        if matches!(&*pt.ty, Type::Reference(_)) {
+            continue;
+        }
+        let Pat::Ident(pi) = &*pt.pat else {
+            continue;
+        };
+        let ty_str = compact_type(&pt.ty);
+        if let Some(base_ty) = peel_rust_wrapper_inner_type(&ty_str)
+            && let Some(skey) = resolve_rust_key(file_idx, &base_ty, files, structs_by_name)
+            && has_drop_map.get(&skey).copied().unwrap_or(false)
+        {
+            live_drop_params.insert(pi.ident.to_string());
+        }
+    }
+    if live_drop_params.is_empty() {
+        return;
+    }
+
+    let mut seen_phase1_select = false;
+    for stmt in &block.stmts {
+        // Track explicit `drop(g)` or by-value move `foo(g)` of a RAII guard param
+        remove_moved_or_dropped_params(stmt, &mut live_drop_params);
+        if live_drop_params.is_empty() {
+            return;
+        }
+
+        if stmt_contains_select_macro(stmt) {
+            if stmt_select_has_diverging_arm(stmt) {
+                seen_phase1_select = true;
+            }
+            continue;
+        }
+
+        if !seen_phase1_select {
+            continue;
+        }
+
+        // Skip short early-exit control handshakes (`if tx.send(...).await.is_err() { return; }`)
+        // and error-only arms of `let x = match res { Ok(v) => v, Err(e) => { ... return; } };`.
+        if stmt_is_early_exit_handshake(stmt) {
+            continue;
+        }
+
+        if let Some(await_line) = find_phase2_long_unraced_await(stmt) {
+            let fields: Vec<String> = live_drop_params.iter().cloned().collect();
+            report.findings.push(AstFinding {
+                severity: Severity::High,
+                kind: FindingKind::AsyncAwaitCancelUnsafe,
+                patterns: vec!["phase2_unraced_await".to_string()],
+                language: Language::Rust,
+                file: file.to_string(),
+                line: await_line,
+                type_name: owner_name.to_string(),
+                method_name: Some(fn_name.to_string()),
+                caller_scope: None,
+                fields: fields.clone(),
+                summary: format!(
+                    "async `{fn_name}()` [phase2_unraced_await]: Phase 1 raced a `select!` cancellation arm, but Phase 2 executes an unraced `.await` while still holding `impl Drop` guard(s) [{}]",
+                    fields.join(", ")
+                ),
+                fix_hint: "Race the Phase-2 `.await` inside `select!` against the same cancellation signal (or release the `Drop` guard before awaiting) so stalled peers cannot leak resources or hang drain.".to_string(),
+            });
+            return;
+        }
+    }
+}
+
+fn stmt_contains_select_macro(stmt: &Stmt) -> bool {
+    struct SelectFinder(bool);
+    impl<'ast> Visit<'ast> for SelectFinder {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "select")
+            {
+                self.0 = true;
+            }
+        }
+    }
+    let mut f = SelectFinder(false);
+    f.visit_stmt(stmt);
+    f.0
+}
+
+fn stmt_select_has_diverging_arm(stmt: &Stmt) -> bool {
+    struct DivSelectFinder(bool);
+    impl<'ast> Visit<'ast> for DivSelectFinder {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "select")
+            {
+                let ts = mac.tokens.to_string();
+                if ts.contains("return") || ts.contains("break") {
+                    self.0 = true;
+                }
+            }
+        }
+    }
+    let mut f = DivSelectFinder(false);
+    f.visit_stmt(stmt);
+    f.0
+}
+
+fn remove_moved_or_dropped_params(stmt: &Stmt, live: &mut BTreeSet<String>) {
+    struct MoveFinder<'a>(&'a mut BTreeSet<String>);
+    impl<'ast> Visit<'ast> for MoveFinder<'_> {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            for arg in &node.args {
+                if let Expr::Path(p) = arg
+                    && let Some(id) = p.path.get_ident()
+                {
+                    self.0.remove(&id.to_string());
+                }
+            }
+            visit::visit_expr_call(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+            for arg in &node.args {
+                if let Expr::Path(p) = arg
+                    && let Some(id) = p.path.get_ident()
+                {
+                    self.0.remove(&id.to_string());
+                }
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+    }
+    MoveFinder(live).visit_stmt(stmt);
+}
+
+fn stmt_is_early_exit_handshake(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(Expr::If(ifs), _) => {
+            ifs.else_branch.is_none() && block_definitely_diverges(&ifs.then_branch)
+        }
+        Stmt::Local(loc) => {
+            if let Some(init) = &loc.init
+                && let Expr::Match(m) = &*init.expr
+            {
+                // `let x = match y { Ok(v) => v, Err(e) => { ... return; } };`
+                // Only non-diverging arms are checked; if all `.await`s sit inside diverging arms, skip!
+                return m
+                    .arms
+                    .iter()
+                    .all(|a| expr_definitely_diverges(&a.body) || find_first_await_line(&a.body).is_none());
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn find_phase2_long_unraced_await(stmt: &Stmt) -> Option<usize> {
+    match stmt {
+        // Match / Loop / While / For containing an unraced `.await`
+        Stmt::Expr(Expr::Match(m), _) => {
+            for arm in &m.arms {
+                if !expr_definitely_diverges(&arm.body)
+                    && let Some(line) = find_first_await_line(&arm.body)
+                {
+                    return Some(line);
+                }
+            }
+            None
+        }
+        Stmt::Expr(Expr::Loop(l), _) => find_first_await_line_in_block(&l.body),
+        Stmt::Expr(Expr::While(w), _) => find_first_await_line_in_block(&w.body),
+        Stmt::Expr(Expr::ForLoop(f), _) => find_first_await_line_in_block(&f.body),
+        // Standalone `.await` taking `&mut` I/O stream arguments (e.g. `copy_bidirectional(&mut a, &mut b).await`)
+        Stmt::Expr(e, _) => find_mut_ref_await_line(e),
+        Stmt::Local(loc) => loc
+            .init
+            .as_ref()
+            .and_then(|init| find_mut_ref_await_line(&init.expr)),
+        _ => None,
+    }
+}
+
+fn find_first_await_line(expr: &Expr) -> Option<usize> {
+    struct AwaitLine(Option<usize>);
+    impl<'ast> Visit<'ast> for AwaitLine {
+        fn visit_expr_await(&mut self, node: &'ast syn::ExprAwait) {
+            if self.0.is_none() {
+                self.0 = Some(node.await_token.span.start().line);
+            }
+        }
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+    }
+    let mut f = AwaitLine(None);
+    f.visit_expr(expr);
+    f.0
+}
+
+fn find_first_await_line_in_block(block: &Block) -> Option<usize> {
+    for stmt in &block.stmts {
+        if stmt_contains_select_macro(stmt) {
+            continue;
+        }
+        if let Stmt::Expr(e, _) = stmt
+            && let Some(l) = find_first_await_line(e)
+        {
+            return Some(l);
+        }
+        if let Stmt::Local(loc) = stmt
+            && let Some(init) = &loc.init
+            && let Some(l) = find_first_await_line(&init.expr)
+        {
+            return Some(l);
+        }
+    }
+    None
+}
+
+fn find_mut_ref_await_line(expr: &Expr) -> Option<usize> {
+    struct MutAwaitFinder(Option<usize>);
+    impl<'ast> Visit<'ast> for MutAwaitFinder {
+        fn visit_expr_await(&mut self, node: &'ast syn::ExprAwait) {
+            if self.0.is_some() {
+                return;
+            }
+            let has_mut_arg = match &*node.base {
+                Expr::Call(c) => c.args.iter().any(|a| {
+                    matches!(a, Expr::Reference(r) if r.mutability.is_some())
+                }),
+                Expr::MethodCall(mc) => mc.args.iter().any(|a| {
+                    matches!(a, Expr::Reference(r) if r.mutability.is_some())
+                }),
+                _ => false,
+            };
+            if has_mut_arg {
+                self.0 = Some(node.await_token.span.start().line);
+            }
+        }
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+    }
+    let mut f = MutAwaitFinder(None);
+    f.visit_expr(expr);
+    f.0
 }
 
 fn expr_calls_constructor_or_fn(expr: &Expr) -> bool {

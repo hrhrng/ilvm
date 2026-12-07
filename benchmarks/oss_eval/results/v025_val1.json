@@ -1,0 +1,403 @@
+{
+  "summary": {
+    "total_cases": 14,
+    "repos_covered": 6,
+    "repo_list": [
+      "aio-libs/aiohttp",
+      "modelcontextprotocol/python-sdk",
+      "openai/openai-node",
+      "rustls/rustls",
+      "socketio/socket.io",
+      "tower-rs/tower"
+    ],
+    "ast_cfg_hits": 9,
+    "ast_cfg_recall_pct": 64.3,
+    "rust_hits": 1,
+    "rust_total": 4,
+    "ts_hits": 2,
+    "ts_total": 4,
+    "py_hits": 6,
+    "py_total": 6,
+    "l1_lexer_ablation_hits": 1,
+    "l1_lexer_ablation_recall_pct": 7.1,
+    "localized_cfg_fix_cleared": 0,
+    "localized_cfg_total": 6,
+    "avg_scan_ms": 2.95
+  },
+  "cases": [
+    {
+      "id": "rustls-3380",
+      "repo": "rustls/rustls",
+      "pr": 3380,
+      "language": "rust",
+      "domain": "tls_protocol",
+      "bug_class": "implicit_fsm_flag",
+      "target_type": "CommonState",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": true,
+      "pre_ms": 4.87,
+      "post_ms": 4.28,
+      "parse_errors": []
+    },
+    {
+      "id": "rustls-3440",
+      "repo": "rustls/rustls",
+      "pr": 3440,
+      "language": "rust",
+      "domain": "tls_protocol",
+      "bug_class": "session_expiry",
+      "target_type": "Retrieved",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.44,
+      "post_ms": 3.1,
+      "parse_errors": []
+    },
+    {
+      "id": "tower-874",
+      "repo": "tower-rs/tower",
+      "pr": 874,
+      "language": "rust",
+      "domain": "service_load_balancer",
+      "bug_class": "stale_cached_state",
+      "target_type": "Balance",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.59,
+      "post_ms": 2.45,
+      "parse_errors": []
+    },
+    {
+      "id": "tower-668",
+      "repo": "tower-rs/tower",
+      "pr": 668,
+      "language": "rust",
+      "domain": "service_load_balancer",
+      "bug_class": "cancellation_liveness",
+      "target_type": "ReadyCache",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.97,
+      "post_ms": 2.93,
+      "parse_errors": []
+    },
+    {
+      "id": "socketio-5540",
+      "repo": "socketio/socket.io",
+      "pr": 5540,
+      "language": "typescript",
+      "domain": "realtime_transport",
+      "bug_class": "abort_callback_leak",
+      "target_type": "Polling",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP"
+      ],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 2,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.02,
+      "post_ms": 2.12,
+      "parse_errors": []
+    },
+    {
+      "id": "socketio-4971",
+      "repo": "socketio/socket.io",
+      "pr": 4971,
+      "language": "typescript",
+      "domain": "realtime_transport",
+      "bug_class": "asymmetric_cleanup",
+      "target_type": "Server",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 1,
+      "post_all_file_findings": 1,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.13,
+      "post_ms": 2.34,
+      "parse_errors": []
+    },
+    {
+      "id": "openai-node-2613",
+      "repo": "openai/openai-node",
+      "pr": 2613,
+      "language": "typescript",
+      "domain": "ai_sdk_streaming",
+      "bug_class": "early_exit_cleanup",
+      "target_type": "Stream",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.16,
+      "post_ms": 2.45,
+      "parse_errors": []
+    },
+    {
+      "id": "openai-node-2745",
+      "repo": "openai/openai-node",
+      "pr": 2745,
+      "language": "typescript",
+      "domain": "ai_sdk_client",
+      "bug_class": "listener_leak",
+      "target_type": "OpenAI",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": false,
+      "pre_matched_kinds": [],
+      "pre_matched_patterns": [],
+      "pre_all_file_findings": 0,
+      "post_all_file_findings": 0,
+      "fix_status": "MISSED",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.59,
+      "post_ms": 2.71,
+      "parse_errors": []
+    },
+    {
+      "id": "mcp-py-3395",
+      "repo": "modelcontextprotocol/python-sdk",
+      "pr": 3395,
+      "language": "python",
+      "domain": "mcp_protocol",
+      "bug_class": "session_lifecycle",
+      "target_type": "StreamableHTTPServerTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "coupled_collections",
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 2,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.44,
+      "post_ms": 3.4,
+      "parse_errors": []
+    },
+    {
+      "id": "mcp-py-3188",
+      "repo": "modelcontextprotocol/python-sdk",
+      "pr": 3188,
+      "language": "python",
+      "domain": "mcp_protocol",
+      "bug_class": "async_cancel_race",
+      "target_type": "JSONRPCDispatcher",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 3,
+      "post_all_file_findings": 3,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.53,
+      "post_ms": 3.32,
+      "parse_errors": []
+    },
+    {
+      "id": "aiohttp-14492",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14492,
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "async_cancel_corruption",
+      "target_type": "StreamWriter",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 2,
+      "post_all_file_findings": 4,
+      "fix_status": "STRUCTURAL_REMAINS",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.43,
+      "post_ms": 2.66,
+      "parse_errors": []
+    },
+    {
+      "id": "aiohttp-14519",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14519,
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "implicit_fsm_reentrancy",
+      "target_type": "StreamWriter",
+      "target_method": null,
+      "expected_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 4,
+      "post_all_file_findings": 4,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.7,
+      "post_ms": 2.72,
+      "parse_errors": []
+    },
+    {
+      "id": "aiohttp-14552",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14552,
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "partial_init_state_tear",
+      "target_type": "StreamWriter",
+      "target_method": null,
+      "expected_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "EARLY_RETURN_STATE_TEAR",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 4,
+      "post_all_file_findings": 3,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 2.71,
+      "post_ms": 2.65,
+      "parse_errors": []
+    },
+    {
+      "id": "aiohttp-14524",
+      "repo": "aio-libs/aiohttp",
+      "pr": 14524,
+      "language": "python",
+      "domain": "http_framework",
+      "bug_class": "implicit_fsm_reentrancy",
+      "target_type": "Response",
+      "target_method": null,
+      "expected_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_hit": true,
+      "pre_matched_kinds": [
+        "ASYMMETRIC_CLEANUP",
+        "IMPLICIT_FSM"
+      ],
+      "pre_matched_patterns": [
+        "multi_flag"
+      ],
+      "pre_all_file_findings": 5,
+      "post_all_file_findings": 5,
+      "fix_status": "STILL_PRESENT",
+      "l1_ablation_hit": false,
+      "pre_ms": 3.76,
+      "post_ms": 3.64,
+      "parse_errors": []
+    }
+  ]
+}

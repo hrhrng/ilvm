@@ -1513,3 +1513,325 @@ class LeakySubProto(BaseProto):
         py_rep.findings
     );
 }
+
+#[test]
+fn test_v025_mabox_and_oma_upgrades_and_alpha_invariance() {
+    // 1. Rust Sibling Match Arm Cleanup Asymmetry (pre-fix -> caught, post-fix -> cleared, alpha-renamed -> caught)
+    let rs_sibling_bug = r#"
+        fn dispatch_frame(frame: Frame, streams: &Map<u32, Slot>) {
+            match frame.kind {
+                FRAME_DATA => {
+                    if let Some(slot) = streams.pin().get(&frame.id).cloned() {
+                        if slot.take_credit(frame.len) {
+                            let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
+                        } else {
+                            let _ = streams.pin().remove(&frame.id);
+                            let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                        }
+                    }
+                }
+                FRAME_RST => {
+                    if let Some(slot) = streams.pin().remove(&frame.id).cloned() {
+                        slot.mark_closed();
+                        let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    "#;
+    let rs_sibling_fixed = r#"
+        fn dispatch_frame(frame: Frame, streams: &Map<u32, Slot>) {
+            match frame.kind {
+                FRAME_DATA => {
+                    if let Some(slot) = streams.pin().get(&frame.id).cloned() {
+                        if slot.take_credit(frame.len) {
+                            let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
+                        } else {
+                            let _ = streams.pin().remove(&frame.id);
+                            slot.mark_closed();
+                            let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                        }
+                    }
+                }
+                FRAME_RST => {
+                    if let Some(slot) = streams.pin().remove(&frame.id).cloned() {
+                        slot.mark_closed();
+                        let _ = slot.inbound_tx.send(InboundEvent::Rst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    "#;
+    let rs_sibling_alpha = r#"
+        fn fn_a(pkt: Pkt, q9: &Map<u32, Boxed>) {
+            match pkt.tag {
+                K1 => {
+                    if let Some(x7) = q9.pin().get(&pkt.k).cloned() {
+                        if x7.step(pkt.n) {
+                            let _ = x7.ch3.send(Ev::V1(pkt.body));
+                        } else {
+                            let _ = q9.pin().remove(&pkt.k);
+                            let _ = x7.ch3.send(Ev::V2);
+                        }
+                    }
+                }
+                K2 => {
+                    if let Some(y4) = q9.pin().remove(&pkt.k).cloned() {
+                        y4.op4();
+                        let _ = y4.ch3.send(Ev::V2);
+                    }
+                }
+                _ => {}
+            }
+        }
+    "#;
+
+    let rep_sb = scan_sources([("src/tunnel.rs", rs_sibling_bug)]);
+    assert!(
+        rep_sb.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup
+                && f.patterns.contains(&"sibling_arm_asymmetry".to_string())
+                && f.fields == vec!["mark_closed".to_string()]
+        }),
+        "must detect missing slot.mark_closed() in sibling arm: {:?}",
+        rep_sb.findings
+    );
+    let rep_sf = scan_sources([("src/tunnel.rs", rs_sibling_fixed)]);
+    assert!(
+        !rep_sf
+            .findings
+            .iter()
+            .any(|f| f.patterns.contains(&"sibling_arm_asymmetry".to_string())),
+        "fixed sibling arm must clear sibling_arm_asymmetry: {:?}",
+        rep_sf.findings
+    );
+    let rep_sa = scan_sources([("src/alpha.rs", rs_sibling_alpha)]);
+    assert!(
+        rep_sa.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup
+                && f.patterns.contains(&"sibling_arm_asymmetry".to_string())
+                && f.fields == vec!["op4".to_string()]
+        }),
+        "alpha-renamed sibling arm must still detect missing op4(): {:?}",
+        rep_sa.findings
+    );
+
+    // 2. Rust Phase-2 Unraced Await Holding Workspace-Verified `impl Drop` Guard (+ alpha invariance)
+    let rs_phase2_bug = r#"
+        struct Z9 { counter: AtomicU64 }
+        impl Drop for Z9 {
+            fn drop(&mut self) { self.counter.fetch_sub(1, Ordering::AcqRel); }
+        }
+        async fn fn_splice(slot: Arc<Slot>, tx: Sender<Frame>, g0: Z9) {
+            let res = tokio::select! {
+                () = wait_sig(&slot) => { return; }
+                r = dial_peer() => r,
+            };
+            let backend = match res {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = tx.send(Frame::Err).await;
+                    return;
+                }
+            };
+            if tx.send(Frame::Ok).await.is_err() {
+                return;
+            }
+            match backend {
+                Backend::Tcp(mut s) => {
+                    let _ = copy_bidi(&mut local, &mut s).await;
+                }
+            }
+        }
+    "#;
+    let rs_phase2_fixed = r#"
+        struct Z9 { counter: AtomicU64 }
+        impl Drop for Z9 {
+            fn drop(&mut self) { self.counter.fetch_sub(1, Ordering::AcqRel); }
+        }
+        async fn fn_splice(slot: Arc<Slot>, tx: Sender<Frame>, g0: Z9) {
+            let res = tokio::select! {
+                () = wait_sig(&slot) => { return; }
+                r = dial_peer() => r,
+            };
+            let backend = match res {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = tx.send(Frame::Err).await;
+                    return;
+                }
+            };
+            if tx.send(Frame::Ok).await.is_err() {
+                return;
+            }
+            tokio::select! {
+                () = wait_sig(&slot) => {}
+                () = async {
+                    match backend {
+                        Backend::Tcp(mut s) => {
+                            let _ = copy_bidi(&mut local, &mut s).await;
+                        }
+                    }
+                } => {}
+            }
+        }
+    "#;
+
+    let rep_p2b = scan_sources([("src/splice.rs", rs_phase2_bug)]);
+    assert!(
+        rep_p2b.findings.iter().any(|f| {
+            f.kind == FindingKind::AsyncAwaitCancelUnsafe
+                && f.patterns.contains(&"phase2_unraced_await".to_string())
+                && f.fields == vec!["g0".to_string()]
+        }),
+        "must detect Phase-2 unraced await holding workspace-verified impl Drop param `g0`: {:?}",
+        rep_p2b.findings
+    );
+    let rep_p2f = scan_sources([("src/splice.rs", rs_phase2_fixed)]);
+    assert!(
+        !rep_p2f
+            .findings
+            .iter()
+            .any(|f| f.patterns.contains(&"phase2_unraced_await".to_string())),
+        "Phase-2 raced inside select! must clear phase2_unraced_await: {:?}",
+        rep_p2f.findings
+    );
+
+    // 3. Rust event-queue VecDeque::pop_front -> Poll::Ready(ev) must NOT trigger MissingTeardownCleanup
+    let rs_event_queue = r#"
+        struct EventLoop {
+            pending_events: VecDeque<SwarmEvent>,
+        }
+        impl EventLoop {
+            fn enqueue(&mut self, ev: SwarmEvent) {
+                self.pending_events.push_back(ev);
+            }
+            fn poll(&mut self) -> Poll<SwarmEvent> {
+                if let Some(ev) = self.pending_events.pop_front() {
+                    return Poll::Ready(ev);
+                }
+                Poll::Pending
+            }
+        }
+    "#;
+    let rep_eq = scan_sources([("src/events.rs", rs_event_queue)]);
+    assert!(
+        !rep_eq
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::MissingTeardownCleanup),
+        "VecDeque::pop_front returning Poll::Ready(ev) must not emit MissingTeardownCleanup: {:?}",
+        rep_eq.findings
+    );
+
+    // 4. TypeScript OMA precision fixes (TryStatement CFG, monotonic bool latch, .catch() chain,
+    //    single-flight .finally() self-clear, private #helper 1-hop teardown)
+    let ts_oma_clean = r#"
+        export class CleanRouter {
+            private readonly cache = new Map<string, string>();
+            private destroyed = false;
+            private enqueueChain: Promise<void> = Promise.resolve();
+            private inflight: Promise<void> | undefined;
+            private #items = new Map<string, string>();
+            private #timer: ReturnType<typeof setInterval> | null = null;
+
+            async resolve(id: string): Promise<string> {
+                let row: string | null = null;
+                try {
+                    row = await lookup(id);
+                } catch {
+                    this.cache.set(id, "default");
+                    return "default";
+                }
+                if (!row) {
+                    throw new Error("missing");
+                }
+                this.cache.set(id, row);
+                return row;
+            }
+
+            async commitTail(v: string): Promise<void> {
+                try {
+                    const checked = await verify(v);
+                    this.#items.set("k", checked);
+                } catch (err) {
+                    throw err;
+                }
+            }
+
+            async destroy(): Promise<void> {
+                this.destroyed = true;
+                try {
+                    await killRemote();
+                } catch (err) {
+                    if (isStrict()) throw err;
+                }
+            }
+
+            async dispatch(p: Promise<string>): Promise<void> {
+                this.enqueueChain = p.catch(() => undefined);
+                const r = await p;
+                if (r === "conflict") throw new Error("conflict");
+            }
+
+            renew(): Promise<void> {
+                return (this.inflight ??= (async () => {
+                    await refresh();
+                })().finally(() => {
+                    this.inflight = undefined;
+                }));
+            }
+
+            #popItem(k: string): void {
+                this.#items.delete(k);
+            }
+
+            close(k: string): void {
+                this.#popItem(k);
+                if (this.#timer) {
+                    clearInterval(this.#timer);
+                    this.#timer = null;
+                }
+            }
+        }
+    "#;
+    let rep_oma = scan_sources([("src/clean_router.ts", ts_oma_clean)]);
+    assert!(
+        !rep_oma.findings.iter().any(|f| {
+            matches!(
+                f.kind,
+                FindingKind::EarlyReturnStateTear | FindingKind::AsymmetricCleanup
+            )
+        }),
+        "TS OMA clean patterns (diverging catch, try-tail commit, monotonic latch, swallowed chain, single-flight .finally, private #helper) must produce 0 EarlyReturnStateTear/AsymmetricCleanup FPs: {:?}",
+        rep_oma.findings
+    );
+
+    // Negative check: real tear BEFORE throwable await inside `try { this.x = 1; await rpc(); } catch (e) { throw e; }` MUST still fire!
+    let ts_real_try_tear = r#"
+        export class RealTryTear {
+            private active = false;
+            async run(): Promise<void> {
+                try {
+                    this.active = true;
+                    await rpc();
+                } catch (err) {
+                    throw err;
+                }
+            }
+            reset(): void {
+                this.active = false;
+            }
+        }
+    "#;
+    let rep_real = scan_sources([("src/real_try_tear.ts", ts_real_try_tear)]);
+    assert!(
+        rep_real.findings.iter().any(|f| {
+            f.kind == FindingKind::EarlyReturnStateTear && f.fields == vec!["active".to_string()]
+        }),
+        "real mutation BEFORE throwable await inside try/catch-rethrow must still fire EarlyReturnStateTear: {:?}",
+        rep_real.findings
+    );
+}

@@ -1195,6 +1195,103 @@ fn py_stmts_definitely_diverge(stmts: &[Stmt]) -> bool {
     }
 }
 
+fn py_stmt_is_compound(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::If(_)
+            | Stmt::For(_)
+            | Stmt::AsyncFor(_)
+            | Stmt::While(_)
+            | Stmt::With(_)
+            | Stmt::AsyncWith(_)
+            | Stmt::Try(_)
+            | Stmt::TryStar(_)
+            | Stmt::Match(_)
+    )
+}
+
+fn py_stmt_is_self_field_assign(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Assign(a) => a.targets.iter().any(|t| extract_self_attr(t).is_some()),
+        Stmt::AnnAssign(a) => extract_self_attr(&a.target).is_some(),
+        _ => false,
+    }
+}
+
+fn py_stmt_can_raise(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Raise(_) | Stmt::Assert(_) => true,
+        Stmt::Expr(e) => py_expr_can_raise(&e.value),
+        Stmt::Assign(a) => py_expr_can_raise(&a.value),
+        Stmt::AnnAssign(a) => a.value.as_deref().is_some_and(py_expr_can_raise),
+        Stmt::AugAssign(a) => py_expr_can_raise(&a.value),
+        Stmt::Return(r) => r.value.as_deref().is_some_and(py_expr_can_raise),
+        Stmt::If(ifs) => {
+            py_expr_can_raise(&ifs.test)
+                || ifs.body.iter().any(py_stmt_can_raise)
+                || ifs.orelse.iter().any(py_stmt_can_raise)
+        }
+        Stmt::For(f) => py_expr_can_raise(&f.iter) || f.body.iter().any(py_stmt_can_raise),
+        Stmt::AsyncFor(f) => py_expr_can_raise(&f.iter) || f.body.iter().any(py_stmt_can_raise),
+        Stmt::While(w) => py_expr_can_raise(&w.test) || w.body.iter().any(py_stmt_can_raise),
+        Stmt::With(w) => {
+            w.items
+                .iter()
+                .any(|it| py_expr_can_raise(&it.context_expr))
+                || w.body.iter().any(py_stmt_can_raise)
+        }
+        Stmt::AsyncWith(w) => {
+            w.items
+                .iter()
+                .any(|it| py_expr_can_raise(&it.context_expr))
+                || w.body.iter().any(py_stmt_can_raise)
+        }
+        Stmt::Try(t) => {
+            t.body.iter().any(py_stmt_can_raise)
+                || t.orelse.iter().any(py_stmt_can_raise)
+                || t.finalbody.iter().any(py_stmt_can_raise)
+        }
+        Stmt::TryStar(t) => {
+            t.body.iter().any(py_stmt_can_raise)
+                || t.orelse.iter().any(py_stmt_can_raise)
+                || t.finalbody.iter().any(py_stmt_can_raise)
+        }
+        Stmt::Match(m) => {
+            py_expr_can_raise(&m.subject)
+                || m.cases.iter().any(|c| c.body.iter().any(py_stmt_can_raise))
+        }
+        _ => false,
+    }
+}
+
+fn py_expr_can_raise(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(_) | Expr::Await(_) | Expr::Subscript(_) => true,
+        Expr::BoolOp(b) => b.values.iter().any(py_expr_can_raise),
+        Expr::BinOp(b) => py_expr_can_raise(&b.left) || py_expr_can_raise(&b.right),
+        Expr::UnaryOp(u) => py_expr_can_raise(&u.operand),
+        Expr::IfExp(i) => {
+            py_expr_can_raise(&i.test)
+                || py_expr_can_raise(&i.body)
+                || py_expr_can_raise(&i.orelse)
+        }
+        Expr::Compare(c) => {
+            py_expr_can_raise(&c.left) || c.comparators.iter().any(py_expr_can_raise)
+        }
+        Expr::List(l) => l.elts.iter().any(py_expr_can_raise),
+        Expr::Tuple(t) => t.elts.iter().any(py_expr_can_raise),
+        Expr::Set(s) => s.elts.iter().any(py_expr_can_raise),
+        Expr::Dict(d) => {
+            d.keys
+                .iter()
+                .flatten()
+                .any(py_expr_can_raise)
+                || d.values.iter().any(py_expr_can_raise)
+        }
+        _ => false,
+    }
+}
+
 fn handler_catches_cancelled_error(eh: &ast::ExceptHandlerExceptHandler) -> bool {
     match eh.type_.as_deref() {
         None => true, // bare `except:` catches BaseException including CancelledError
@@ -1533,11 +1630,29 @@ impl<'a> PyMethodCfg<'a> {
         }
 
         let awaits_before_body = self.await_points;
-        self.analyze_stmts(
-            body,
-            in_try_finally || has_finally,
-            in_cancel_safe_try || has_finally,
-        );
+        let has_catch_all = handlers.iter().any(|h| {
+            let ExceptHandler::ExceptHandler(eh) = h;
+            match eh.type_.as_deref() {
+                None => true,
+                Some(ty) => {
+                    let s = expr_type_summary(ty);
+                    s == "Exception" || s == "BaseException"
+                }
+            }
+        });
+        let mut catch_entry_mutated = self.currently_mutated.clone();
+        let body_try_guard = in_try_finally || has_finally || has_catch_all;
+        for s in body {
+            let can_raise = py_stmt_can_raise(s);
+            let is_self_assign = py_stmt_is_self_field_assign(s);
+            if can_raise {
+                catch_entry_mutated.extend(self.currently_mutated.iter().cloned());
+            }
+            self.analyze_stmt(s, body_try_guard, in_cancel_safe_try || has_finally);
+            if can_raise && !is_self_assign && py_stmt_is_compound(s) {
+                catch_entry_mutated.extend(self.currently_mutated.iter().cloned());
+            }
+        }
         let body_had_await = self.await_points > awaits_before_body;
 
         // Dedicated Python 3.8+ `CancelledError` bypass detector:
@@ -1563,8 +1678,9 @@ impl<'a> PyMethodCfg<'a> {
 
         for h in handlers {
             let ExceptHandler::ExceptHandler(eh) = h;
-            // Inside each `except` handler, start from `after_body_mutated` and mark rollback state
-            self.currently_mutated = after_body_mutated.clone();
+            // Inside each `except` handler, start from `catch_entry_mutated` (state live at
+            // potentially-raising points inside `try`, excluding non-raising tail assignments).
+            self.currently_mutated = catch_entry_mutated.clone();
             let prev_in_except = self.in_except_rollback_handler;
             let mut sub = PyMethodCfg::new(
                 self.known_fields,
@@ -1581,8 +1697,8 @@ impl<'a> PyMethodCfg<'a> {
             }
             // Only mark as rollback handler if every currently mutated field is actually rolled back
             // inside this handler (via direct clear or 1-hop helper clear).
-            self.in_except_rollback_handler = !after_body_mutated.is_empty()
-                && after_body_mutated.iter().all(|f| eh_clears.contains(f));
+            self.in_except_rollback_handler = !catch_entry_mutated.is_empty()
+                && catch_entry_mutated.iter().all(|f| eh_clears.contains(f));
             self.analyze_stmts(
                 &eh.body,
                 in_try_finally || has_finally,
