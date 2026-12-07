@@ -15,8 +15,10 @@ Zero third-party Python dependencies (standard library only).
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -147,6 +149,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "EARLY_RETURN_STATE_TEAR",
             "ASYNC_AWAIT_CANCEL_UNSAFE",
             "ASYMMETRIC_CLEANUP",
+            "MISSING_TEARDOWN_CLEANUP",
         }
 
         pre_target_findings = [
@@ -161,7 +164,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ]
         pre_hit = len(pre_expected_hits) > 0
 
-        # Check fix sensitivity on localized CFG/cleanup findings
+        # Compute exact PR diff changed lines (+/- only, excluding headers/context) and changed base hunks
+        base_lines = base_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        fix_lines = fix_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        diff_lines = list(difflib.unified_diff(base_lines, fix_lines, n=0))
+        changed_code_lines = [
+            dl[1:]
+            for dl in diff_lines
+            if (dl.startswith("+") or dl.startswith("-"))
+            and not dl.startswith("+++")
+            and not dl.startswith("---")
+        ]
+        changed_code_text = "\n".join(changed_code_lines)
+        touched_base_lines: set[int] = set()
+        for dl in diff_lines:
+            m = re.match(r"^@@ -(\d+)(?:,(\d+))?", dl)
+            if m:
+                start = int(m.group(1))
+                cnt = int(m.group(2)) if m.group(2) else 1
+                for ln in range(max(1, start - 3), start + max(1, cnt) + 4):
+                    touched_base_lines.add(ln)
+
+        # Check fix sensitivity and strict PR-diff causality on localized CFG/cleanup findings
         pre_cfg_hits = [
             f for f in pre_expected_hits if f["kind"] in cfg_or_cleanup_kinds
         ]
@@ -170,9 +194,33 @@ def cmd_eval(args: argparse.Namespace) -> int:
             for f in post_target_findings
             if f["kind"] in {h["kind"] for h in pre_cfg_hits}
         ]
+        causal_matched_fields: set[str] = set()
+        causal_line_hit = False
+        field_cleared_fields: set[str] = set()
+        for pf in pre_cfg_hits:
+            if pf.get("line") in touched_base_lines:
+                causal_line_hit = True
+            post_same_kind_fields = {
+                fld
+                for qf in post_cfg_hits
+                if qf["kind"] == pf["kind"]
+                for fld in qf.get("fields", [])
+            }
+            for fld in pf.get("fields", []):
+                clean_fld = fld.split(":")[0].lstrip("#")
+                if clean_fld and re.search(r"\b" + re.escape(clean_fld) + r"\b", changed_code_text):
+                    causal_matched_fields.add(fld)
+                    if fld not in post_same_kind_fields:
+                        field_cleared_fields.add(fld)
+        causal_field_hit = len(causal_matched_fields) > 0
+        causal_field_or_line_hit = causal_field_hit or causal_line_hit
+        field_level_cleared = len(field_cleared_fields) > 0
+
         if pre_cfg_hits:
             if not post_cfg_hits:
                 fix_status = "CLEARED"
+            elif field_level_cleared:
+                fix_status = "PARTIAL_CLEARED"
             else:
                 fix_status = "STILL_PRESENT"
         elif pre_hit:
@@ -209,6 +257,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "pre_matched_patterns": sorted(
                     {p for f in pre_expected_hits for p in f.get("patterns", [])}
                 ),
+                "localized_cfg_hit": len(pre_cfg_hits) > 0,
+                "causal_field_hit": causal_field_hit,
+                "causal_field_or_line_hit": causal_field_or_line_hit,
+                "causal_matched_fields": sorted(causal_matched_fields),
+                "field_level_cleared": field_level_cleared,
+                "field_cleared_fields": sorted(field_cleared_fields),
                 "pre_all_file_findings": len(pre_rep["findings"]),
                 "post_all_file_findings": len(post_rep["findings"]),
                 "fix_status": fix_status,
@@ -229,8 +283,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     ts_hits = sum(1 for r in ts_rows if r["pre_hit"])
     py_hits = sum(1 for r in py_rows if r["pre_hit"])
     l1_hits = sum(1 for r in rows if r["l1_ablation_hit"])
-    cfg_rows = [r for r in rows if r["fix_status"] in ("CLEARED", "STILL_PRESENT")]
+    cfg_rows = [r for r in rows if r["localized_cfg_hit"]]
     cfg_cleared = sum(1 for r in cfg_rows if r["fix_status"] == "CLEARED")
+    causal_field_hits = sum(1 for r in rows if r["causal_field_hit"])
+    causal_field_or_line_hits = sum(1 for r in rows if r["causal_field_or_line_hit"])
+    field_cleared_hits = sum(1 for r in rows if r["field_level_cleared"])
     repos_covered = sorted({r["repo"] for r in rows})
     avg_ms = sum(r["pre_ms"] for r in rows) / max(1, total)
 
@@ -240,6 +297,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "repo_list": repos_covered,
         "ast_cfg_hits": hits,
         "ast_cfg_recall_pct": round(100.0 * hits / max(1, total), 1),
+        "localized_cfg_total": len(cfg_rows),
+        "localized_cfg_recall_pct": round(100.0 * len(cfg_rows) / max(1, total), 1),
+        "causal_field_hits": causal_field_hits,
+        "causal_field_recall_pct": round(100.0 * causal_field_hits / max(1, total), 1),
+        "causal_field_or_line_hits": causal_field_or_line_hits,
+        "causal_field_or_line_recall_pct": round(
+            100.0 * causal_field_or_line_hits / max(1, total), 1
+        ),
+        "field_level_cleared_hits": field_cleared_hits,
+        "field_level_cleared_pct": round(100.0 * field_cleared_hits / max(1, total), 1),
         "rust_hits": rust_hits,
         "rust_total": len(rust_rows),
         "ts_hits": ts_hits,
@@ -249,7 +316,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "l1_lexer_ablation_hits": l1_hits,
         "l1_lexer_ablation_recall_pct": round(100.0 * l1_hits / max(1, total), 1),
         "localized_cfg_fix_cleared": cfg_cleared,
-        "localized_cfg_total": len(cfg_rows),
         "avg_scan_ms": round(avg_ms, 2),
     }
 
@@ -265,15 +331,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
         f"# ILVM v0.2.5 Open-Source Historical Bug Evaluation ({stem})",
         "",
         f"- **Repositories**: {summary['repos_covered']} ({', '.join(repos_covered)})",
-        f"- **Total Real Merged PRs**: {total} (Rust={len(rust_rows)}, TypeScript={len(ts_rows)}, Python={len(py_rows)})",
-        f"- **L2/L3 AST+CFG Recall**: **{hits}/{total} ({summary['ast_cfg_recall_pct']}%)** "
+        f"- **Denominator (Total Real Merged Bug-Fix PRs)**: {total} (Rust={len(rust_rows)}, TypeScript={len(ts_rows)}, Python={len(py_rows)})",
+        f"- **Tier 1 — Class Radar Recall (`IMPLICIT_FSM` + CFG)**: **{hits}/{total} ({summary['ast_cfg_recall_pct']}%)** "
         f"(Rust={rust_hits}/{len(rust_rows)}, TypeScript={ts_hits}/{len(ts_rows)}, Python={py_hits}/{len(py_rows)})",
+        f"- **Tier 2 — Localized CFG/Cleanup Recall (excl. `IMPLICIT_FSM`)**: **{len(cfg_rows)}/{total} ({summary['localized_cfg_recall_pct']}%)**",
+        f"- **Tier 3 — Causal PR-Diff Overlap Recall**: field-exact **{causal_field_hits}/{total} ({summary['causal_field_recall_pct']}%)** | "
+        f"field-or-line **{causal_field_or_line_hits}/{total} ({summary['causal_field_or_line_recall_pct']}%)**",
+        f"- **Tier 4 — Field-Level Fix-Cleared Recall**: **{field_cleared_hits}/{total} ({summary['field_level_cleared_pct']}%)** "
+        f"(whole-alert cleared: {cfg_cleared}/{len(cfg_rows)})",
         f"- **L1 Lexer Ablation Recall**: {l1_hits}/{total} ({summary['l1_lexer_ablation_recall_pct']}%)",
-        f"- **Localized CFG/Cleanup Fix-Cleared Rate**: {cfg_cleared}/{len(cfg_rows)}",
         f"- **Average Scan Latency**: {summary['avg_scan_ms']} ms/file",
         "",
-        "| ID | Repo | PR | Lang | Target | Expected | Pre-Fix | Post-Fix | L1 Ablation | Time |",
-        "|---|---|---:|---|---|---|---|---|---|---:|",
+        "| ID | Repo | PR | Lang | Target | Expected | Pre-Fix | Causal Diff | Post-Fix | L1 | Time |",
+        "|---|---|---:|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         tgt = (
@@ -286,10 +356,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
             if r["pre_hit"]
             else "MISS"
         )
+        if r["field_level_cleared"]:
+            causal = f"CLEARED ({','.join(r['field_cleared_fields'])})"
+        elif r["causal_field_hit"]:
+            causal = f"FIELD ({','.join(r['causal_matched_fields'])})"
+        elif r["causal_field_or_line_hit"]:
+            causal = "LINE_NEAR"
+        elif r["localized_cfg_hit"]:
+            causal = "UNRELATED"
+        elif r["pre_hit"]:
+            causal = "RADAR_ONLY"
+        else:
+            causal = "-"
         l1 = "HIT" if r["l1_ablation_hit"] else "MISS"
         md_lines.append(
             f"| `{r['id']}` | `{r['repo']}` | #{r['pr']} | {r['language']} | {tgt} | "
-            f"{','.join(r['expected_kinds'])} | {matched} | {r['fix_status']} | {l1} | {r['pre_ms']}ms |"
+            f"{','.join(r['expected_kinds'])} | {matched} | {causal} | {r['fix_status']} | {l1} | {r['pre_ms']}ms |"
         )
     out_md = RESULTS_DIR / f"{stem}.md"
     out_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")

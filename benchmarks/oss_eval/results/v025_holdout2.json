@@ -13,6 +13,14 @@
     ],
     "ast_cfg_hits": 9,
     "ast_cfg_recall_pct": 60.0,
+    "localized_cfg_total": 5,
+    "localized_cfg_recall_pct": 33.3,
+    "causal_field_hits": 1,
+    "causal_field_recall_pct": 6.7,
+    "causal_field_or_line_hits": 1,
+    "causal_field_or_line_recall_pct": 6.7,
+    "field_level_cleared_hits": 1,
+    "field_level_cleared_pct": 6.7,
     "rust_hits": 0,
     "rust_total": 4,
     "ts_hits": 4,
@@ -22,7 +30,6 @@
     "l1_lexer_ablation_hits": 0,
     "l1_lexer_ablation_recall_pct": 0.0,
     "localized_cfg_fix_cleared": 1,
-    "localized_cfg_total": 5,
     "avg_scan_ms": 3.28
   },
   "cases": [
@@ -42,12 +49,18 @@
       "pre_hit": false,
       "pre_matched_kinds": [],
       "pre_matched_patterns": [],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 1,
       "post_all_file_findings": 1,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 6.15,
-      "post_ms": 5.61,
+      "pre_ms": 5.99,
+      "post_ms": 5.5,
       "parse_errors": []
     },
     {
@@ -66,12 +79,18 @@
       "pre_hit": false,
       "pre_matched_kinds": [],
       "pre_matched_patterns": [],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 1,
       "post_all_file_findings": 1,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 4.53,
-      "post_ms": 4.76,
+      "pre_ms": 4.6,
+      "post_ms": 4.78,
       "parse_errors": []
     },
     {
@@ -89,11 +108,17 @@
       "pre_hit": false,
       "pre_matched_kinds": [],
       "pre_matched_patterns": [],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 0,
       "post_all_file_findings": 0,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 6.31,
+      "pre_ms": 6.04,
       "post_ms": 5.88,
       "parse_errors": []
     },
@@ -113,12 +138,18 @@
       "pre_hit": false,
       "pre_matched_kinds": [],
       "pre_matched_patterns": [],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 0,
       "post_all_file_findings": 0,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 2.31,
-      "post_ms": 2.51,
+      "pre_ms": 2.36,
+      "post_ms": 2.33,
       "parse_errors": []
     },
     {
@@ -141,12 +172,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 1,
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.24,
-      "post_ms": 2.18,
+      "pre_ms": 2.54,
+      "post_ms": 2.27,
       "parse_errors": []
     },
     {
@@ -165,12 +202,18 @@
       "pre_hit": false,
       "pre_matched_kinds": [],
       "pre_matched_patterns": [],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 3,
       "post_all_file_findings": 3,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 2.52,
-      "post_ms": 2.74,
+      "pre_ms": 2.43,
+      "post_ms": 2.51,
       "parse_errors": []
     },
     {
@@ -194,12 +237,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": true,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 2,
       "post_all_file_findings": 2,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 2.6,
-      "post_ms": 2.39,
+      "pre_ms": 2.37,
+      "post_ms": 2.48,
       "parse_errors": []
     },
     {
@@ -223,12 +272,22 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": true,
+      "causal_field_hit": true,
+      "causal_field_or_line_hit": true,
+      "causal_matched_fields": [
+        "reconnecting"
+      ],
+      "field_level_cleared": true,
+      "field_cleared_fields": [
+        "reconnecting"
+      ],
       "pre_all_file_findings": 2,
       "post_all_file_findings": 1,
       "fix_status": "CLEARED",
       "l1_ablation_hit": false,
-      "pre_ms": 2.36,
-      "post_ms": 2.26,
+      "pre_ms": 2.25,
+      "post_ms": 2.21,
       "parse_errors": []
     },
     {
@@ -250,12 +309,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 2,
       "post_all_file_findings": 2,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.23,
-      "post_ms": 2.15,
+      "pre_ms": 2.14,
+      "post_ms": 2.48,
       "parse_errors": []
     },
     {
@@ -279,12 +344,18 @@
         "coupled_collections",
         "multi_flag"
       ],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 1,
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.13,
-      "post_ms": 2.25,
+      "pre_ms": 2.33,
+      "post_ms": 2.26,
       "parse_errors": []
     },
     {
@@ -302,12 +373,18 @@
       "pre_hit": false,
       "pre_matched_kinds": [],
       "pre_matched_patterns": [],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 6,
       "post_all_file_findings": 6,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 3.86,
-      "post_ms": 3.86,
+      "pre_ms": 3.91,
+      "post_ms": 3.81,
       "parse_errors": []
     },
     {
@@ -331,12 +408,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": true,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 3,
       "post_all_file_findings": 3,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 3.08,
-      "post_ms": 2.95,
+      "pre_ms": 3.05,
+      "post_ms": 2.93,
       "parse_errors": []
     },
     {
@@ -360,12 +443,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": true,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 3,
       "post_all_file_findings": 3,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 2.9,
-      "post_ms": 2.83,
+      "pre_ms": 2.8,
+      "post_ms": 2.99,
       "parse_errors": []
     },
     {
@@ -387,12 +476,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": false,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 3,
       "post_all_file_findings": 3,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.79,
-      "post_ms": 2.79,
+      "pre_ms": 2.93,
+      "post_ms": 2.82,
       "parse_errors": []
     },
     {
@@ -416,12 +511,18 @@
       "pre_matched_patterns": [
         "multi_flag"
       ],
+      "localized_cfg_hit": true,
+      "causal_field_hit": false,
+      "causal_field_or_line_hit": false,
+      "causal_matched_fields": [],
+      "field_level_cleared": false,
+      "field_cleared_fields": [],
       "pre_all_file_findings": 4,
       "post_all_file_findings": 4,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 3.24,
-      "post_ms": 3.56,
+      "pre_ms": 3.39,
+      "post_ms": 3.41,
       "parse_errors": []
     }
   ]
