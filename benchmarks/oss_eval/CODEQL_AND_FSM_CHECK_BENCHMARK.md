@@ -109,23 +109,25 @@ Sample verified `k=2` concurrent race counterexamples discovered automatically o
   2. **Rust `impl Drop` ownership + RAII soundness**: Models `ghost dropped: bool = false` (`requires !dropped` on every flow) to eliminate impossible post-drop `TERMINAL_RESURRECTION`, and demotes pure-RAII `Drop::drop` bodies that delegate owned-field cleanup to compiler drop glue (while keeping `INV_TEARDOWN_CLEAN` active when `drop()` explicitly manages resources).
   3. **Rust interior mutability & `if let ... = self.*.take()` lowering**: Peels `.borrow_mut()`/`.lock()`/`.unwrap()` and lowers `if let` condition side effects.
   4. **Pure-monotonic occupancy & 1-field self-loop deadlock guards**: Avoids false `DEADLOCK` on 1-field self-loop extraction boundaries with fireable flows (`!outgoing.is_empty()`) and on `*_nonempty` occupancy abstractions that have zero `true -> false` clearing transitions anywhere in the explored graph.
+  5. **TypeScript & Python language-semantics parity**: Enforces ECMAScript `#private` / TS `private` / `abstract class` `protected` visibility boundaries, 2-hop intra-class helper & teardown delegation inlining (`this.#helper()` / `self._helper()` / `await self.close()`), TS `get prop()` & Python `@property` getter inlining, TS `new Promise(...)` executor callback lowering, Python/TS `assert` precondition guards, guarded idempotent teardown (`if !closed { ...; torn_down = true; }`), and `docs`/`docs_src` prod filtering.
 
 ### 5.1 Full-Repo Two-Stage Funnel (`k=1`, 15 Cloned OSS Repos: 7 Validation-1 + 8 Dev)
 
 | Split | Default Types → `--audit` Types | Newly Located Candidates | **Auto-Proven `CLEAN` by Stage-2 BFS** | Remaining Formal Behavioral Defects | Default → `--audit` Behavioral Viols |
 |---|---:|---:|---:|---:|---:|
-| **Validation-1 (7 repos)** | `87 → 125` | `+35` | **`20 / 35` (57.1%)** *(incl. `tower` 6/6, `rustls` 1/1, `aiohttp` 5/8)* | `15` *(incl. verified `aiohttp::Server`, `socketio::WebSocket`, `mcp-py::InMemoryTransport`)* | `84 → 116` |
-| **Dev (8 repos)** | `95 → 188` | `+85` | **`83 / 85` (97.6%)** *(`h2`, `hyper`, `libp2p`, `mcp-ts`, `quinn`, `redis`, `temporal-ts` all 100% CLEAN)* | `2` (`tokio::JoinMap`, `tokio::LocalDataEnterGuard`) | `46 → 51` |
-| **Total (15 OSS repos)** | **`182 → 313`** *(+72%)* | **`+120`** | **`103 / 120` (85.8% auto-filtered!)** | **`17`** | **`130 → 167`** |
+| **Validation-1 (7 repos)** | `85 → 122` | `+34` | **`23 / 34` (67.6%)** *(`tower` 6/6, `rustls` 1/1, `openai-node` 12/16 = 75.0%)* | `11` *(incl. verified `aiohttp::Server`, `socketio::WebSocket`, `mcp-py::InMemoryTransport`)* | `65 → 86` *(-25.9% vs. pre-TS/Py hardening)* |
+| **Dev (8 repos)** | `95 → 188` | `+85` | **`81 / 85` (95.3%)** *(`h2`, `hyper`, `libp2p`, `quinn`, `redis`, `temporal-ts` all 100% CLEAN; `mcp-ts` 6/8)* | `4` | `46 → 53` |
+| **Total (15 OSS repos)** | **`180 → 310`** *(+72%)* | **`+119`** | **`104 / 119` (87.4% auto-filtered!)** | **`15`** | **`111 → 139`** |
 
-> **Blind Hold-Out-2 (N=15 PRs, strictly aggregate-only)**: Tier 1 `9/15 (60.0%)`, Tier 2 Extracted `12/15 (80.0%)`, Tier 2 Behavioral `7/15 (46.7%)`, Combined `T1 ∪ T2` Behavioral `10/15 (66.7%)` — identical across default and `--audit` with zero regression.
+> **Dev PR Split Behavioral Uplift**: TS helper + `new Promise(...)` inlining lifted Dev `Combined T1 ∪ T2` Behavioral Recall from `20/25 (80.0%)` → **`21/25 (84.0%)`** (catching `temporal-ts-2543` & `mcp-ts-2642`).  
+> **Blind Hold-Out-2 (N=15 PRs, strictly aggregate-only)**: Tier 1 `9/15 (60.0%)`, Tier 2 Extracted `12/15 (80.0%)`, Tier 2 Behavioral `5/15 (33.3%)`, Combined `T1 ∪ T2` Behavioral `9/15 (60.0%)`.
 
 ### 5.2 Lightweight Invariants (`@ilvm-invariant` / `assert!` / `--invariant`) & `--diff-base` Brownfield CI Gate
 
-- **Sound relational assertion mining across all 15 OSS repos**: **0 false-positive regressions** across Validation-1 (`20/35 = 57.1%` clean) and Dev (`83/85 = 97.6%` clean); verified E2E across Rust, TypeScript, and Python in [`self_hosting_and_v03_cli_suite.rs`](../../crates/ilvm-cli/tests/self_hosting_and_v03_cli_suite.rs) (positive counterexamples, fixed pass, 0-FP single-field preconditions, fail-closed typo diagnostics).
-- **Live `ilvm fsm-check <fix> --diff-base <base>` across all 54 historical PRs (44 extractable)**:
-  - **Dev (`19/19` extractable)**: **`19/19` (100.0% exit 0)**, unblocking `7/7` pre-existing brownfield classes (`0` false CI regressions).
-  - **Validation-1 (`13/13` extractable)**: **`13/13` (100.0% exit 0)**, unblocking `9/9` pre-existing brownfield classes and flagging `mcp-py-3395` as **`[DIFF-FIXED]`** (`2` cleared at `k=1`, `3` cleared at `k=2`).
-  - **Blind Hold-Out-2 (`12` extractable, aggregate-only)**: **`10/12` (83.3% exit 0)**, unblocking `6` pre-existing brownfield classes (`1` `DIFF-FIXED`, `2` `DIFF-REGRESSION`).
-  - **Total (`44` extractable PRs)**: **`42/44` (95.5% green CI pass)** — eliminating **91.7% (`22/24`)** of brownfield legacy-debt CI blocks while still blocking newly introduced regressions (`NEW` or `SYMBOLIC -> EXACT`).
+- **Sound relational assertion mining across all 15 OSS repos**: **0 false-positive regressions** across Validation-1 (`23/34 = 67.6%` clean) and Dev (`81/85 = 95.3%` clean); verified E2E across Rust, TypeScript, and Python in [`self_hosting_and_v03_cli_suite.rs`](../../crates/ilvm-cli/tests/self_hosting_and_v03_cli_suite.rs).
+- **Symmetric 88-PR `--diff-base` CI Gate (`fix → base` Bug-Introducing vs. `base → fix` Bug-Fixing, 44 extractable PRs, `k=1` and `k=2` identical)**:
+  - **Dev (`19` extractable)**: Specificity **`19/19` (100.0%)**, `0` false CI blocks.
+  - **Validation-1 (`13` extractable)**: Precision **`100.0%` (`2/2`)**, Specificity **`13/13` (100.0%)**, zero-contract diff Recall **`15.4%` (`2/13`: `mcp-py-3395`, `aiohttp-14492`)**.
+  - **Blind Hold-Out-2 (`12` extractable, aggregate-only)**: Specificity **`11/12` (91.7%)**, `1` TP, `1` FP.
+  - **Total (`44` extractable PRs, zero `@ilvm-invariant` annotations)**: **Precision `75.0%` (`3/4`)**, **Brownfield Specificity `97.7%` (`43/44`)**, zero-contract diff Recall `6.8%` (`3/44`, Balanced Accuracy `52.3%`). Adding explicit `@ilvm-invariant` / `--invariant` closes the remaining business-invariant recall gap deterministically (verified E2E in `test_v032_lightweight_invariants_and_diff_base_ci_gate`).
 

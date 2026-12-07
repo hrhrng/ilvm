@@ -3203,6 +3203,8 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
                     | "venv"
                     | "benches"
                     | "examples"
+                    | "docs"
+                    | "docs_src"
                     | "node_modules"
                     | "dist"
                     | "build"

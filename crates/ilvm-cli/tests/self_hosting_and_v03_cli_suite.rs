@@ -1269,5 +1269,140 @@ impl LegacyConn {
         String::from_utf8_lossy(&out_git_fix.stderr)
     );
 
+    // ------------------------------------------------------------------
+    // 5. TS visibility/getter/helper-inlining & Python @property/assert-guard/idempotent teardown
+    // ------------------------------------------------------------------
+    // 5a. TS `#private` cleanup helper inlined into `public close()` + `get closed()` guard -> CLEAN
+    let ts_clean_hub = tmp.join("ts_clean_hub.ts");
+    fs::write(
+        &ts_clean_hub,
+        r#"
+export class CleanEventHub {
+  #closed: boolean = false;
+  #pending = new Set<string>();
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  public enqueue(ev: string): void {
+    if (this.closed) return;
+    this.#record(ev);
+  }
+
+  #record(ev: string): void {
+    this.#pending.add(ev);
+  }
+
+  #clearPending(): void {
+    this.#pending.clear();
+  }
+
+  public close(): void {
+    if (!this.closed) {
+      this.#closed = true;
+      this.#clearPending();
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let out_ts_clean = Command::new(bin)
+        .args([
+            "fsm-check",
+            ts_clean_hub.to_str().unwrap(),
+            "--type",
+            "CleanEventHub",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on TS CleanEventHub");
+    assert!(
+        out_ts_clean.status.success(),
+        "TS CleanEventHub with #private helper inlining & get closed() must pass CLEAN!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_ts_clean.stdout),
+        String::from_utf8_lossy(&out_ts_clean.stderr)
+    );
+
+    // 5b. Python `@property closed` + guarded idempotent `close()` + `self._release()` helper -> CLEAN
+    let py_clean_sess = tmp.join("py_clean_session.py");
+    fs::write(
+        &py_clean_sess,
+        r#"
+class CleanPySession:
+    def __init__(self):
+        self._connector = object()
+
+    @property
+    def closed(self) -> bool:
+        return self._connector is None
+
+    def _release(self) -> None:
+        self._connector = None
+
+    async def close(self) -> None:
+        if not self.closed:
+            self._release()
+"#,
+    )
+    .unwrap();
+    let out_py_clean = Command::new(bin)
+        .args([
+            "fsm-check",
+            py_clean_sess.to_str().unwrap(),
+            "--type",
+            "CleanPySession",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on Python CleanPySession");
+    assert!(
+        out_py_clean.status.success(),
+        "Python CleanPySession with @property + guarded idempotent close + _release() must pass CLEAN!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_py_clean.stdout),
+        String::from_utf8_lossy(&out_py_clean.stderr)
+    );
+
+    // 5c. Python `assert self._resp is not None` precondition guard prevents bogus Init -> __aexit__!
+    let py_cm_assert = tmp.join("py_cm_assert.py");
+    fs::write(
+        &py_cm_assert,
+        r#"
+class CleanAsyncCm:
+    def __init__(self):
+        self._resp = None
+        self._closed = False
+
+    async def __aenter__(self):
+        if self._closed:
+            return None
+        self._resp = object()
+        return self._resp
+
+    async def __aexit__(self, exc_type, exc, tb):
+        assert self._resp is not None
+        self._resp.close()
+        self._closed = True
+"#,
+    )
+    .unwrap();
+    let out_py_cm = Command::new(bin)
+        .args([
+            "fsm-check",
+            py_cm_assert.to_str().unwrap(),
+            "--type",
+            "CleanAsyncCm",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on Python CleanAsyncCm");
+    assert!(
+        out_py_cm.status.success(),
+        "Python CleanAsyncCm with assert precondition guard must pass CLEAN!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_py_cm.stdout),
+        String::from_utf8_lossy(&out_py_cm.stderr)
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }

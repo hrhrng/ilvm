@@ -2523,7 +2523,7 @@ fn extract_ts_fsm(
             matrix.type_name
         ));
     }
-    let field_map: BTreeMap<String, ExtractedField> = fields
+    let mut field_map: BTreeMap<String, ExtractedField> = fields
         .iter()
         .map(|f| (f.source_name.clone(), f.clone()))
         .collect();
@@ -2600,9 +2600,133 @@ fn extract_ts_fsm(
             continue;
         }
 
+        // Merge direct non-static boolean class properties (e.g. `#closed: boolean = false`
+        // guarded through `get closed()`) so TS has full parity with Rust's struct field scan;
+        // unused synthetic fields are pruned after lowering flows.
+        let mut synthetic_ts_fields: BTreeSet<String> = BTreeSet::new();
+        let mut used_ilvm_names: BTreeSet<String> =
+            fields.iter().map(|f| f.ilvm_name.clone()).collect();
+        for elem in &cls.body.body {
+            if let ClassElement::PropertyDefinition(pd) = elem
+                && !pd.r#static
+                && let Some(pname) = ts_prop_key_name(&pd.key)
+                && !field_map.contains_key(&pname)
+            {
+                let bool_init = match &pd.value {
+                    Some(Expression::BooleanLiteral(b)) => Some(if b.value { "true" } else { "false" }),
+                    _ => None,
+                };
+                let is_bool_ann = pd.type_annotation.as_ref().is_some_and(|ta| {
+                    matches!(ta.type_annotation, oxc_ast::ast::TSType::TSBooleanKeyword(_))
+                });
+                if let Some(init) = bool_init.or(if is_bool_ann { Some("false") } else { None }) {
+                    let mut ilvm_name = sanitize_lower_ident(&pname, "f");
+                    let base = ilvm_name.clone();
+                    let mut k = 2usize;
+                    while !used_ilvm_names.insert(ilvm_name.clone()) {
+                        ilvm_name = format!("{base}_{k}");
+                        k += 1;
+                    }
+                    let ef = ExtractedField {
+                        source_name: pname.clone(),
+                        ilvm_name: ilvm_name.clone(),
+                        domain: ExtractedFieldDomain::Bool,
+                        init_expr: init.to_string(),
+                        is_resource: false,
+                        is_atomic_bool: false,
+                    };
+                    synthetic_ts_fields.insert(ilvm_name);
+                    fields.push(ef.clone());
+                    field_map.insert(pname, ef);
+                }
+            }
+        }
+
         // Collect 1-hop superclass method clear assignments if superclass is in workspace
         let super_clears = collect_ts_super_clears(cls, &imported_from, &stem_to_src, &field_map);
         let mut ts_ctor_params: Vec<ExtractedParam> = Vec::new();
+
+        // Collect `get prop()` single-return getters for condition inlining (e.g. `get closed() { return this._closed; }`)
+        let mut ts_getters: BTreeMap<String, &Expression<'_>> = BTreeMap::new();
+        for elem in &cls.body.body {
+            if let ClassElement::MethodDefinition(md) = elem
+                && md.kind == oxc_ast::ast::MethodDefinitionKind::Get
+                && let Some(gname) = ts_prop_key_name(&md.key)
+                && let Some(body) = &md.value.body
+                && let Some(Statement::ReturnStatement(ret)) = body.statements.last()
+                && let Some(arg) = &ret.argument
+            {
+                ts_getters.insert(gname, arg);
+            }
+        }
+
+        // Pre-lower private / `#private` / protected helper methods (2 passes for 2-hop chains)
+        // so public callers inline their state transitions cleanly.
+        let mut ts_helpers: BTreeMap<String, Vec<AbsStmt>> = BTreeMap::new();
+        for _pass in 0..2 {
+            let snapshot = ts_helpers.clone();
+            let env = TsLowerEnv {
+                src,
+                field_map: &field_map,
+                super_clears: &super_clears,
+                getters: &ts_getters,
+                helpers: &snapshot,
+            };
+            for elem in &cls.body.body {
+                let ClassElement::MethodDefinition(md) = elem else {
+                    continue;
+                };
+                if !matches!(md.kind, oxc_ast::ast::MethodDefinitionKind::Method) {
+                    continue;
+                }
+                let is_private_or_protected =
+                    matches!(md.key, oxc_ast::ast::PropertyKey::PrivateIdentifier(_))
+                        || matches!(
+                            md.accessibility,
+                            Some(
+                                oxc_ast::ast::TSAccessibility::Private
+                                    | oxc_ast::ast::TSAccessibility::Protected
+                            )
+                        );
+                let Some(mname) = ts_prop_key_name(&md.key) else {
+                    continue;
+                };
+                let is_teardown_delegate = matrix_methods
+                    .get(mname.as_str())
+                    .is_some_and(|m| m.is_teardown);
+                if !is_private_or_protected && !is_teardown_delegate {
+                    continue;
+                }
+                let Some(body) = &md.value.body else {
+                    continue;
+                };
+                let mut binder = ExtCondBinder::new();
+                let mut cp_count = 0usize;
+                let mut abs_body = Vec::new();
+                let mut ctx = TsTryCtx::default();
+                lower_ts_stmts(
+                    &body.statements,
+                    &env,
+                    Some(&mname),
+                    &mut ctx,
+                    &mut binder,
+                    &mut cp_count,
+                    &mut abs_body,
+                );
+                let abs_body = prune_noop_stmts(abs_body);
+                if has_effect_or_assign(&abs_body) {
+                    ts_helpers.insert(mname, abs_body);
+                }
+            }
+        }
+
+        let ts_env = TsLowerEnv {
+            src,
+            field_map: &field_map,
+            super_clears: &super_clears,
+            getters: &ts_getters,
+            helpers: &ts_helpers,
+        };
 
         for elem in &cls.body.body {
             if let ClassElement::PropertyDefinition(pd) = elem
@@ -2627,16 +2751,39 @@ fn extract_ts_fsm(
                     }
                     continue;
                 }
+                if matches!(
+                    md.kind,
+                    oxc_ast::ast::MethodDefinitionKind::Get
+                        | oxc_ast::ast::MethodDefinitionKind::Set
+                ) {
+                    continue;
+                }
+                // Respect ECMAScript `#private` and TypeScript `private` visibility: external
+                // callers cannot invoke private helpers directly; their effects are already
+                // inlined into public callers via `ts_helpers`.
+                let is_ecmascript_private =
+                    matches!(md.key, oxc_ast::ast::PropertyKey::PrivateIdentifier(_));
+                let is_ts_private =
+                    matches!(md.accessibility, Some(oxc_ast::ast::TSAccessibility::Private));
+                let is_ts_protected =
+                    matches!(md.accessibility, Some(oxc_ast::ast::TSAccessibility::Protected));
+                if is_ecmascript_private || is_ts_private {
+                    continue;
+                }
                 let meta = matrix_methods.get(mname.as_str()).copied();
+                // On `abstract class`, `protected` non-teardown hooks (e.g. `_connectInitial`)
+                // are subclass-only initializers, not standalone public adversary entrypoints.
+                if cls.r#abstract && is_ts_protected && !meta.is_some_and(|m| m.is_teardown) {
+                    continue;
+                }
                 let mut binder = ExtCondBinder::new();
                 let mut cp_count = 0usize;
                 let mut abs_body = Vec::new();
                 let mut ctx = TsTryCtx::default();
                 lower_ts_stmts(
                     &body.statements,
-                    src,
-                    &field_map,
-                    &super_clears,
+                    &ts_env,
+                    Some(&mname),
                     &mut ctx,
                     &mut binder,
                     &mut cp_count,
@@ -2720,6 +2867,18 @@ fn extract_ts_fsm(
                 &mut seen_inv_exprs,
                 &mut user_invariants,
             );
+        }
+        let mut ts_ref_fields = BTreeSet::new();
+        for fl in &flows {
+            collect_referenced_fields_stmts(&fl.body, &mut ts_ref_fields);
+        }
+        for inv in &user_invariants {
+            collect_ident_tokens(&inv.expr, &mut ts_ref_fields);
+        }
+        if !synthetic_ts_fields.is_empty() {
+            fields.retain(|f| {
+                !synthetic_ts_fields.contains(&f.ilvm_name) || ts_ref_fields.contains(&f.ilvm_name)
+            });
         }
         flows.truncate(MAX_FLOWS_PER_TYPE);
 
@@ -2840,11 +2999,19 @@ fn collect_ts_super_clears(
                 let mut stmts = Vec::new();
                 let mut ctx = TsTryCtx::default();
                 let empty_super = BTreeMap::new();
+                let empty_getters = BTreeMap::new();
+                let empty_helpers = BTreeMap::new();
+                let sup_env = TsLowerEnv {
+                    src: sup_src,
+                    field_map,
+                    super_clears: &empty_super,
+                    getters: &empty_getters,
+                    helpers: &empty_helpers,
+                };
                 lower_ts_stmts(
                     &body.statements,
-                    sup_src,
-                    field_map,
-                    &empty_super,
+                    &sup_env,
+                    Some(&mname),
                     &mut ctx,
                     &mut binder,
                     &mut cp,
@@ -2909,11 +3076,18 @@ fn extract_ts_ctor_init(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct TsLowerEnv<'a, 'b> {
+    src: &'a str,
+    field_map: &'b BTreeMap<String, ExtractedField>,
+    super_clears: &'b BTreeMap<String, Vec<AbsStmt>>,
+    getters: &'b BTreeMap<String, &'a Expression<'a>>,
+    helpers: &'b BTreeMap<String, Vec<AbsStmt>>,
+}
+
 fn lower_ts_stmts(
     stmts: &[Statement<'_>],
-    src: &str,
-    field_map: &BTreeMap<String, ExtractedField>,
-    super_clears: &BTreeMap<String, Vec<AbsStmt>>,
+    env: &TsLowerEnv<'_, '_>,
+    current_method: Option<&str>,
     ctx: &mut TsTryCtx,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
@@ -2923,9 +3097,8 @@ fn lower_ts_stmts(
         match stmt {
             Statement::BlockStatement(bs) => lower_ts_stmts(
                 &bs.body,
-                src,
-                field_map,
-                super_clears,
+                env,
+                current_method,
                 ctx,
                 binder,
                 cp_count,
@@ -2933,9 +3106,8 @@ fn lower_ts_stmts(
             ),
             Statement::ExpressionStatement(es) => lower_ts_expr(
                 &es.expression,
-                src,
-                field_map,
-                super_clears,
+                env,
+                current_method,
                 ctx,
                 binder,
                 cp_count,
@@ -2944,27 +3116,18 @@ fn lower_ts_stmts(
             Statement::VariableDeclaration(vd) => {
                 for decl in &vd.declarations {
                     if let Some(init) = &decl.init {
-                        lower_ts_expr(
-                            init,
-                            src,
-                            field_map,
-                            super_clears,
-                            ctx,
-                            binder,
-                            cp_count,
-                            out,
-                        );
+                        lower_ts_expr(init, env, current_method, ctx, binder, cp_count, out);
                     }
                 }
             }
             Statement::IfStatement(ifs) => {
-                let cond = extract_ts_cond(&ifs.test, src, field_map, binder);
+                let cond =
+                    extract_ts_cond_with_getters(&ifs.test, env.src, env.field_map, env.getters, binder, 0);
                 let mut then_body = Vec::new();
                 lower_ts_stmts(
                     std::slice::from_ref(&ifs.consequent),
-                    src,
-                    field_map,
-                    super_clears,
+                    env,
+                    current_method,
                     ctx,
                     binder,
                     cp_count,
@@ -2974,9 +3137,8 @@ fn lower_ts_stmts(
                 if let Some(alt) = &ifs.alternate {
                     lower_ts_stmts(
                         std::slice::from_ref(alt),
-                        src,
-                        field_map,
-                        super_clears,
+                        env,
+                        current_method,
                         ctx,
                         binder,
                         cp_count,
@@ -3002,9 +3164,8 @@ fn lower_ts_stmts(
                     let mut dummy_cp = *cp_count;
                     lower_ts_stmts(
                         &fin.body,
-                        src,
-                        field_map,
-                        super_clears,
+                        env,
+                        current_method,
                         ctx,
                         binder,
                         &mut dummy_cp,
@@ -3016,9 +3177,8 @@ fn lower_ts_stmts(
                     let mut dummy_cp = *cp_count;
                     lower_ts_stmts(
                         &handler.body.body,
-                        src,
-                        field_map,
-                        super_clears,
+                        env,
+                        current_method,
                         ctx,
                         binder,
                         &mut dummy_cp,
@@ -3033,9 +3193,8 @@ fn lower_ts_stmts(
                 }
                 lower_ts_stmts(
                     &ts.block.body,
-                    src,
-                    field_map,
-                    super_clears,
+                    env,
+                    current_method,
                     ctx,
                     binder,
                     cp_count,
@@ -3057,22 +3216,13 @@ fn lower_ts_stmts(
                 } else {
                     out.push(AbsStmt::ReturnErr(format!(
                         "throw_L{}",
-                        byte_offset_to_line(src, th.span.start as usize)
+                        byte_offset_to_line(env.src, th.span.start as usize)
                     )));
                 }
             }
             Statement::ReturnStatement(ret) => {
                 if let Some(arg) = &ret.argument {
-                    lower_ts_expr(
-                        arg,
-                        src,
-                        field_map,
-                        super_clears,
-                        ctx,
-                        binder,
-                        cp_count,
-                        out,
-                    );
+                    lower_ts_expr(arg, env, current_method, ctx, binder, cp_count, out);
                 }
                 for f in ctx.finally_stack.iter().rev() {
                     out.extend(f.clone());
@@ -3084,12 +3234,10 @@ fn lower_ts_stmts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_ts_expr(
     expr: &Expression<'_>,
-    src: &str,
-    field_map: &BTreeMap<String, ExtractedField>,
-    super_clears: &BTreeMap<String, Vec<AbsStmt>>,
+    env: &TsLowerEnv<'_, '_>,
+    current_method: Option<&str>,
     ctx: &mut TsTryCtx,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
@@ -3097,18 +3245,9 @@ fn lower_ts_expr(
 ) {
     match expr {
         Expression::AssignmentExpression(ae) => {
-            lower_ts_expr(
-                &ae.right,
-                src,
-                field_map,
-                super_clears,
-                ctx,
-                binder,
-                cp_count,
-                out,
-            );
+            lower_ts_expr(&ae.right, env, current_method, ctx, binder, cp_count, out);
             if let Some(fname) = ts_assign_target_this_prop(&ae.left)
-                && let Some(fld) = field_map.get(&fname)
+                && let Some(fld) = env.field_map.get(&fname)
                 && let Some(val) = ts_rhs_for_field(&ae.right, fld)
             {
                 out.push(AbsStmt::Assign {
@@ -3118,20 +3257,11 @@ fn lower_ts_expr(
             }
         }
         Expression::AwaitExpression(aw) => {
-            lower_ts_expr(
-                &aw.argument,
-                src,
-                field_map,
-                super_clears,
-                ctx,
-                binder,
-                cp_count,
-                out,
-            );
+            lower_ts_expr(&aw.argument, env, current_method, ctx, binder, cp_count, out);
             if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
                 *cp_count += 1;
                 out.push(AbsStmt::IoCheckpoint {
-                    line: byte_offset_to_line(src, aw.span.start as usize),
+                    line: byte_offset_to_line(env.src, aw.span.start as usize),
                     reason: "await".to_string(),
                     on_error: ctx.error_cleanup(),
                     on_cancel: ctx.cancel_cleanup(),
@@ -3139,48 +3269,101 @@ fn lower_ts_expr(
             }
         }
         Expression::CallExpression(ce) => {
-            lower_ts_call(
-                ce,
-                src,
-                field_map,
-                super_clears,
-                ctx,
-                binder,
-                cp_count,
-                out,
-            );
+            lower_ts_call(ce, env, current_method, ctx, binder, cp_count, out);
         }
-        Expression::ParenthesizedExpression(pe) => lower_ts_expr(
-            &pe.expression,
-            src,
-            field_map,
-            super_clears,
-            ctx,
-            binder,
-            cp_count,
-            out,
-        ),
+        Expression::NewExpression(ne) => {
+            // Lower `new Promise((resolve, reject) => { ... })` executor callbacks so async TS
+            // methods wrapping child_process/socket init in `new Promise(...)` preserve state writes.
+            let is_promise_ctor = matches!(
+                &ne.callee,
+                Expression::Identifier(id) if id.name == "Promise"
+            );
+            for arg in &ne.arguments {
+                if let Some(e) = arg.as_expression() {
+                    if is_promise_ctor {
+                        match e {
+                            Expression::ArrowFunctionExpression(af) => {
+                                match &af.body {
+                                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                                        lower_ts_stmts(
+                                            &fb.statements,
+                                            env,
+                                            current_method,
+                                            ctx,
+                                            binder,
+                                            cp_count,
+                                            out,
+                                        );
+                                    }
+                                    other => {
+                                        if let Some(ex) = other.as_expression() {
+                                            lower_ts_expr(
+                                                ex,
+                                                env,
+                                                current_method,
+                                                ctx,
+                                                binder,
+                                                cp_count,
+                                                out,
+                                            );
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            Expression::FunctionExpression(fe) => {
+                                if let Some(body) = &fe.body {
+                                    lower_ts_stmts(
+                                        &body.statements,
+                                        env,
+                                        current_method,
+                                        ctx,
+                                        binder,
+                                        cp_count,
+                                        out,
+                                    );
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    lower_ts_expr(e, env, current_method, ctx, binder, cp_count, out);
+                }
+            }
+        }
+        Expression::ParenthesizedExpression(pe) => {
+            lower_ts_expr(&pe.expression, env, current_method, ctx, binder, cp_count, out)
+        }
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_ts_call(
     ce: &CallExpression<'_>,
-    src: &str,
-    field_map: &BTreeMap<String, ExtractedField>,
-    super_clears: &BTreeMap<String, Vec<AbsStmt>>,
+    env: &TsLowerEnv<'_, '_>,
+    current_method: Option<&str>,
     ctx: &mut TsTryCtx,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
     out: &mut Vec<AbsStmt>,
 ) {
+    // assert(cond) / invariant(cond) precondition guard on tracked fields
+    if let Some((cond, _)) = extract_ts_assert_call(ce, env.src, env.field_map) {
+        out.push(AbsStmt::If {
+            cond: AbsCond::Not(Box::new(cond)),
+            then_body: vec![AbsStmt::ReturnErr("assert_failed".to_string())],
+            else_body: Vec::new(),
+        });
+        return;
+    }
+
     // clearTimeout(this.t) / clearInterval(this.t)
     if let Expression::Identifier(id) = &ce.callee
         && matches!(id.name.as_str(), "clearTimeout" | "clearInterval")
         && let Some(oxc_ast::ast::Argument::StaticMemberExpression(sm)) = ce.arguments.first()
         && matches!(sm.object, Expression::ThisExpression(_))
-        && let Some(fld) = field_map.get(sm.property.name.as_str())
+        && let Some(fld) = env.field_map.get(sm.property.name.as_str())
     {
         out.push(AbsStmt::Assign {
             ilvm_field: fld.ilvm_name.clone(),
@@ -3190,23 +3373,32 @@ fn lower_ts_call(
     }
 
     if let Some(mem) = ce.callee.as_member_expression() {
-        let mname = match mem {
-            MemberExpression::StaticMemberExpression(s) => Some(s.property.name.as_str()),
+        let mname: Option<String> = match mem {
+            MemberExpression::StaticMemberExpression(s) => Some(s.property.name.to_string()),
+            MemberExpression::PrivateFieldExpression(p) => Some(format!("#{}", p.field.name)),
             _ => None,
         };
         if let Some(mname) = mname {
             // super.close() -> inline ancestor clears
             if matches!(mem.object(), Expression::Super(_)) {
-                if let Some(stmts) = super_clears.get(mname) {
+                if let Some(stmts) = env.super_clears.get(mname.as_str()) {
                     out.extend(stmts.clone());
                 }
                 return;
             }
+            // Intra-class private/protected helper inlining: `this._helper()` / `this.#helper()`
+            if matches!(mem.object(), Expression::ThisExpression(_))
+                && current_method != Some(mname.as_str())
+                && let Some(helper_stmts) = env.helpers.get(mname.as_str())
+            {
+                inline_helper_stmts(helper_stmts, binder, out);
+                return;
+            }
             // this.<field>.<method>(...)
             if let Some(fname) = ts_expr_this_prop(mem.object())
-                && let Some(fld) = field_map.get(&fname)
+                && let Some(fld) = env.field_map.get(&fname)
             {
-                match (&fld.domain, mname) {
+                match (&fld.domain, mname.as_str()) {
                     (ExtractedFieldDomain::Occupancy, "set" | "add" | "push" | "unshift") => {
                         out.push(AbsStmt::Assign {
                             ilvm_field: fld.ilvm_name.clone(),
@@ -3244,16 +3436,7 @@ fn lower_ts_call(
 
     for arg in &ce.arguments {
         if let Some(e) = arg.as_expression() {
-            lower_ts_expr(
-                e,
-                src,
-                field_map,
-                super_clears,
-                ctx,
-                binder,
-                cp_count,
-                out,
-            );
+            lower_ts_expr(e, env, current_method, ctx, binder, cp_count, out);
         }
     }
 }
@@ -3264,15 +3447,31 @@ fn extract_ts_cond(
     field_map: &BTreeMap<String, ExtractedField>,
     binder: &mut ExtCondBinder,
 ) -> Option<AbsCond> {
+    let empty_getters = BTreeMap::new();
+    extract_ts_cond_with_getters(expr, src, field_map, &empty_getters, binder, 0)
+}
+
+fn extract_ts_cond_with_getters(
+    expr: &Expression<'_>,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    getters: &BTreeMap<String, &Expression<'_>>,
+    binder: &mut ExtCondBinder,
+    depth: usize,
+) -> Option<AbsCond> {
     match expr {
-        Expression::ParenthesizedExpression(p) => extract_ts_cond(&p.expression, src, field_map, binder),
+        Expression::ParenthesizedExpression(p) => {
+            extract_ts_cond_with_getters(&p.expression, src, field_map, getters, binder, depth)
+        }
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
-            let inner = extract_ts_cond(&u.argument, src, field_map, binder)?;
+            let inner =
+                extract_ts_cond_with_getters(&u.argument, src, field_map, getters, binder, depth)?;
             Some(AbsCond::Not(Box::new(inner)))
         }
         Expression::LogicalExpression(le) => {
-            let l = extract_ts_cond(&le.left, src, field_map, binder)?;
-            let r = extract_ts_cond(&le.right, src, field_map, binder)?;
+            let l = extract_ts_cond_with_getters(&le.left, src, field_map, getters, binder, depth)?;
+            let r =
+                extract_ts_cond_with_getters(&le.right, src, field_map, getters, binder, depth)?;
             match le.operator {
                 LogicalOperator::And => Some(AbsCond::And(Box::new(l), Box::new(r))),
                 LogicalOperator::Or => Some(AbsCond::Or(Box::new(l), Box::new(r))),
@@ -3306,13 +3505,25 @@ fn extract_ts_cond(
             binder.bind(slice.to_string())
         }
         _ => {
-            if let Some(fname) = ts_expr_this_prop(expr)
-                && let Some(fld) = field_map.get(&fname)
-            {
-                return Some(AbsCond::FieldBool {
-                    ilvm_field: fld.ilvm_name.clone(),
-                    expected: true,
-                });
+            if let Some(fname) = ts_expr_this_prop(expr) {
+                if let Some(fld) = field_map.get(&fname) {
+                    return Some(AbsCond::FieldBool {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expected: true,
+                    });
+                }
+                if depth < 2
+                    && let Some(g_expr) = getters.get(&fname)
+                {
+                    return extract_ts_cond_with_getters(
+                        g_expr,
+                        src,
+                        field_map,
+                        getters,
+                        binder,
+                        depth + 1,
+                    );
+                }
             }
             let span = oxc_span::GetSpan::span(expr);
             let slice = src
@@ -3432,7 +3643,7 @@ fn extract_py_fsm(
             matrix.type_name
         ));
     }
-    let field_map: BTreeMap<String, ExtractedField> = fields
+    let mut field_map: BTreeMap<String, ExtractedField> = fields
         .iter()
         .map(|f| (f.source_name.clone(), f.clone()))
         .collect();
@@ -3499,17 +3710,146 @@ fn extract_py_fsm(
             continue;
         }
 
+        // Merge direct `__init__` boolean fields (e.g. `self._closed = False` read via `@property`)
+        // so Python has parity with Rust/TS; unused synthetic fields are pruned after lowering.
+        let mut synthetic_py_fields: BTreeSet<String> = BTreeSet::new();
+        let mut used_py_ilvm: BTreeSet<String> =
+            fields.iter().map(|f| f.ilvm_name.clone()).collect();
+        for item in &cls.body {
+            if let PyStmt::FunctionDef(f) = item
+                && matches!(f.name.as_str(), "__init__" | "__post_init__")
+            {
+                for bs in &f.body {
+                    let (target_opt, val_opt) = match bs {
+                        PyStmt::Assign(a) if a.targets.len() == 1 => {
+                            (py_expr_self_attr(&a.targets[0]), Some(&*a.value))
+                        }
+                        PyStmt::AnnAssign(a) => {
+                            (py_expr_self_attr(&a.target), a.value.as_deref())
+                        }
+                        _ => (None, None),
+                    };
+                    if let (Some(fname), Some(PyExpr::Constant(c))) = (target_opt, val_opt)
+                        && let py::Constant::Bool(b) = c.value
+                        && !field_map.contains_key(&fname)
+                    {
+                        let mut ilvm_name = sanitize_lower_ident(&fname, "f");
+                        let base = ilvm_name.clone();
+                        let mut k = 2usize;
+                        while !used_py_ilvm.insert(ilvm_name.clone()) {
+                            ilvm_name = format!("{base}_{k}");
+                            k += 1;
+                        }
+                        let ef = ExtractedField {
+                            source_name: fname.clone(),
+                            ilvm_name: ilvm_name.clone(),
+                            domain: ExtractedFieldDomain::Bool,
+                            init_expr: if b { "true" } else { "false" }.to_string(),
+                            is_resource: false,
+                            is_atomic_bool: false,
+                        };
+                        synthetic_py_fields.insert(ilvm_name);
+                        fields.push(ef.clone());
+                        field_map.insert(fname, ef);
+                    }
+                }
+            }
+        }
+
         let super_clears = collect_py_super_clears(cls, &py_imports, all_files, &field_map);
         let mut py_ctor_params: Vec<ExtractedParam> = Vec::new();
 
+        // Collect `@property` single-return getters (e.g. `aiohttp::ClientSession.closed`)
+        let mut py_properties: BTreeMap<String, &PyExpr> = BTreeMap::new();
         for item in &cls.body {
-            let (mname, is_async, args, body, range_start) = match item {
+            if let PyStmt::FunctionDef(f) = item
+                && py_has_property_decorator(&f.decorator_list)
+                && let Some(PyStmt::Return(ret)) = f.body.last()
+                && let Some(val) = ret.value.as_deref()
+            {
+                py_properties.insert(f.name.to_string(), val);
+            }
+        }
+
+        // Scan which single-underscore `_helper` methods are called internally via `self._helper(...)`
+        let mut called_internal_helpers: BTreeSet<String> = BTreeSet::new();
+        for item in &cls.body {
+            let (mname, body) = match item {
+                PyStmt::FunctionDef(f) => (f.name.as_str(), &f.body),
+                PyStmt::AsyncFunctionDef(f) => (f.name.as_str(), &f.body),
+                _ => continue,
+            };
+            if matches!(mname, "__init__" | "__post_init__") {
+                continue;
+            }
+            collect_py_called_self_methods(body, mname, &mut called_internal_helpers);
+        }
+
+        // Pre-lower private `_helper` methods (2 passes for 2-hop chains) for inlining into public callers
+        let mut py_helpers: BTreeMap<String, Vec<AbsStmt>> = BTreeMap::new();
+        for _pass in 0..2 {
+            let snapshot = py_helpers.clone();
+            let env = PyLowerEnv {
+                src,
+                field_map: &field_map,
+                super_clears: &super_clears,
+                properties: &py_properties,
+                helpers: &snapshot,
+            };
+            for item in &cls.body {
+                let (mname, body, is_prop) = match item {
+                    PyStmt::FunctionDef(f) => (
+                        f.name.to_string(),
+                        &f.body,
+                        py_has_property_decorator(&f.decorator_list),
+                    ),
+                    PyStmt::AsyncFunctionDef(f) => (f.name.to_string(), &f.body, false),
+                    _ => continue,
+                };
+                let is_private_helper = mname.starts_with('_') && !mname.starts_with("__");
+                let is_teardown_delegate = matrix_methods
+                    .get(mname.as_str())
+                    .is_some_and(|m| m.is_teardown);
+                if is_prop || (!is_private_helper && !is_teardown_delegate) {
+                    continue;
+                }
+                let mut binder = ExtCondBinder::new();
+                let mut cp_count = 0usize;
+                let mut abs_body = Vec::new();
+                let mut ctx = PyTryCtx::default();
+                lower_py_stmts(
+                    body,
+                    &env,
+                    Some(&mname),
+                    &mut ctx,
+                    &mut binder,
+                    &mut cp_count,
+                    &mut abs_body,
+                );
+                let abs_body = prune_noop_stmts(abs_body);
+                if has_effect_or_assign(&abs_body) {
+                    py_helpers.insert(mname, abs_body);
+                }
+            }
+        }
+
+        let py_env = PyLowerEnv {
+            src,
+            field_map: &field_map,
+            super_clears: &super_clears,
+            properties: &py_properties,
+            helpers: &py_helpers,
+        };
+
+        for item in &cls.body {
+            let (mname, is_async, args, body, range_start, is_prop) = match item {
                 PyStmt::FunctionDef(f) => (
                     f.name.to_string(),
                     false,
                     f.args.as_ref(),
                     &f.body,
                     f.range.start().to_usize(),
+                    py_has_property_decorator(&f.decorator_list),
                 ),
                 PyStmt::AsyncFunctionDef(f) => (
                     f.name.to_string(),
@@ -3517,10 +3857,14 @@ fn extract_py_fsm(
                     f.args.as_ref(),
                     &f.body,
                     f.range.start().to_usize(),
+                    false,
                 ),
                 _ => continue,
             };
 
+            if is_prop {
+                continue;
+            }
             if matches!(mname.as_str(), "__init__" | "__post_init__") {
                 if mname == "__init__" {
                     py_ctor_params = extract_py_params(args, src);
@@ -3528,6 +3872,15 @@ fn extract_py_fsm(
                 for bs in body {
                     extract_py_ctor_init(bs, &field_map, &mut init_overrides);
                 }
+                continue;
+            }
+            // If a private `_helper` is called internally by another method in this class, its
+            // state effects are already inlined into its callers — do not expose it as a separate
+            // standalone public adversary entrypoint.
+            if mname.starts_with('_')
+                && !mname.starts_with("__")
+                && called_internal_helpers.contains(&mname)
+            {
                 continue;
             }
 
@@ -3538,9 +3891,8 @@ fn extract_py_fsm(
             let mut ctx = PyTryCtx::default();
             lower_py_stmts(
                 body,
-                src,
-                &field_map,
-                &super_clears,
+                &py_env,
+                Some(&mname),
                 &mut ctx,
                 &mut binder,
                 &mut cp_count,
@@ -3622,6 +3974,18 @@ fn extract_py_fsm(
                 &mut seen_inv_exprs,
                 &mut user_invariants,
             );
+        }
+        let mut py_ref_fields = BTreeSet::new();
+        for fl in &flows {
+            collect_referenced_fields_stmts(&fl.body, &mut py_ref_fields);
+        }
+        for inv in &user_invariants {
+            collect_ident_tokens(&inv.expr, &mut py_ref_fields);
+        }
+        if !synthetic_py_fields.is_empty() {
+            fields.retain(|f| {
+                !synthetic_py_fields.contains(&f.ilvm_name) || py_ref_fields.contains(&f.ilvm_name)
+            });
         }
         flows.truncate(MAX_FLOWS_PER_TYPE);
 
@@ -3748,11 +4112,19 @@ fn collect_py_super_clears(
                 let mut stmts = Vec::new();
                 let mut ctx = PyTryCtx::default();
                 let empty_super = BTreeMap::new();
+                let empty_props = BTreeMap::new();
+                let empty_helpers = BTreeMap::new();
+                let sup_env = PyLowerEnv {
+                    src: bsrc,
+                    field_map,
+                    super_clears: &empty_super,
+                    properties: &empty_props,
+                    helpers: &empty_helpers,
+                };
                 lower_py_stmts(
                     body,
-                    bsrc,
-                    field_map,
-                    &empty_super,
+                    &sup_env,
+                    Some(&mname),
                     &mut ctx,
                     &mut binder,
                     &mut cp,
@@ -3839,11 +4211,177 @@ fn extract_py_ctor_init(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct PyLowerEnv<'a, 'b> {
+    src: &'a str,
+    field_map: &'b BTreeMap<String, ExtractedField>,
+    super_clears: &'b BTreeMap<String, Vec<AbsStmt>>,
+    properties: &'b BTreeMap<String, &'a PyExpr>,
+    helpers: &'b BTreeMap<String, Vec<AbsStmt>>,
+}
+
+fn py_has_property_decorator(decorators: &[PyExpr]) -> bool {
+    decorators.iter().any(|d| match d {
+        PyExpr::Name(n) => matches!(n.id.as_str(), "property" | "cached_property"),
+        PyExpr::Attribute(a) => matches!(a.attr.as_str(), "property" | "cached_property"),
+        _ => false,
+    })
+}
+
+fn collect_py_called_self_methods(
+    stmts: &[PyStmt],
+    current_method: &str,
+    out: &mut BTreeSet<String>,
+) {
+    fn walk_expr(expr: &PyExpr, current_method: &str, out: &mut BTreeSet<String>) {
+        match expr {
+            PyExpr::Call(call) => {
+                if let Some(mname) = py_expr_self_attr(&call.func)
+                    && mname != current_method
+                {
+                    out.insert(mname);
+                }
+                walk_expr(&call.func, current_method, out);
+                for arg in &call.args {
+                    walk_expr(arg, current_method, out);
+                }
+                for kw in &call.keywords {
+                    walk_expr(&kw.value, current_method, out);
+                }
+            }
+            PyExpr::Await(aw) => walk_expr(&aw.value, current_method, out),
+            PyExpr::Attribute(a) => walk_expr(&a.value, current_method, out),
+            PyExpr::UnaryOp(u) => walk_expr(&u.operand, current_method, out),
+            PyExpr::BinOp(b) => {
+                walk_expr(&b.left, current_method, out);
+                walk_expr(&b.right, current_method, out);
+            }
+            PyExpr::BoolOp(bo) => {
+                for v in &bo.values {
+                    walk_expr(v, current_method, out);
+                }
+            }
+            PyExpr::IfExp(ie) => {
+                walk_expr(&ie.test, current_method, out);
+                walk_expr(&ie.body, current_method, out);
+                walk_expr(&ie.orelse, current_method, out);
+            }
+            _ => {}
+        }
+    }
+    for st in stmts {
+        match st {
+            PyStmt::Expr(e) => walk_expr(&e.value, current_method, out),
+            PyStmt::Assign(a) => walk_expr(&a.value, current_method, out),
+            PyStmt::AnnAssign(a) => {
+                if let Some(v) = &a.value {
+                    walk_expr(v, current_method, out);
+                }
+            }
+            PyStmt::Return(r) => {
+                if let Some(v) = &r.value {
+                    walk_expr(v, current_method, out);
+                }
+            }
+            PyStmt::If(i) => {
+                walk_expr(&i.test, current_method, out);
+                collect_py_called_self_methods(&i.body, current_method, out);
+                collect_py_called_self_methods(&i.orelse, current_method, out);
+            }
+            PyStmt::Try(t) => {
+                collect_py_called_self_methods(&t.body, current_method, out);
+                for h in &t.handlers {
+                    let py::ExceptHandler::ExceptHandler(eh) = h;
+                    collect_py_called_self_methods(&eh.body, current_method, out);
+                }
+                collect_py_called_self_methods(&t.orelse, current_method, out);
+                collect_py_called_self_methods(&t.finalbody, current_method, out);
+            }
+            PyStmt::With(w) => {
+                for it in &w.items {
+                    walk_expr(&it.context_expr, current_method, out);
+                }
+                collect_py_called_self_methods(&w.body, current_method, out);
+            }
+            PyStmt::AsyncWith(w) => {
+                for it in &w.items {
+                    walk_expr(&it.context_expr, current_method, out);
+                }
+                collect_py_called_self_methods(&w.body, current_method, out);
+            }
+            PyStmt::For(f) => {
+                collect_py_called_self_methods(&f.body, current_method, out);
+                collect_py_called_self_methods(&f.orelse, current_method, out);
+            }
+            PyStmt::While(w) => {
+                collect_py_called_self_methods(&w.body, current_method, out);
+                collect_py_called_self_methods(&w.orelse, current_method, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inline a pre-lowered private helper's abstract statements into a caller, remapping any
+/// `ExternalParam` names through the caller's `ExtCondBinder` and stripping void `ReturnOk`
+/// statements so the helper never returns early from the caller.
+fn inline_helper_stmts(
+    stmts: &[AbsStmt],
+    binder: &mut ExtCondBinder,
+    out: &mut Vec<AbsStmt>,
+) {
+    fn remap_cond(cond: &AbsCond, binder: &mut ExtCondBinder) -> Option<AbsCond> {
+        match cond {
+            AbsCond::ExternalParam { source_hint, .. } => binder.bind(source_hint.clone()),
+            AbsCond::Not(inner) => Some(AbsCond::Not(Box::new(remap_cond(inner, binder)?))),
+            AbsCond::And(l, r) => Some(AbsCond::And(
+                Box::new(remap_cond(l, binder)?),
+                Box::new(remap_cond(r, binder)?),
+            )),
+            AbsCond::Or(l, r) => Some(AbsCond::Or(
+                Box::new(remap_cond(l, binder)?),
+                Box::new(remap_cond(r, binder)?),
+            )),
+            other => Some(other.clone()),
+        }
+    }
+
+    for st in stmts {
+        match st {
+            AbsStmt::Assign { .. } | AbsStmt::IoCheckpoint { .. } => {
+                out.push(st.clone());
+            }
+            AbsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut tb = Vec::new();
+                inline_helper_stmts(then_body, binder, &mut tb);
+                let mut eb = Vec::new();
+                inline_helper_stmts(else_body, binder, &mut eb);
+                if tb.is_empty() && eb.is_empty() {
+                    continue;
+                }
+                if let Some(rc) = remap_cond(cond, binder) {
+                    out.push(AbsStmt::If {
+                        cond: rc,
+                        then_body: tb,
+                        else_body: eb,
+                    });
+                } else {
+                    out.extend(tb);
+                    out.extend(eb);
+                }
+            }
+            AbsStmt::ReturnOk | AbsStmt::ReturnErr(_) => {}
+        }
+    }
+}
+
 fn lower_py_stmts(
     stmts: &[PyStmt],
-    src: &str,
-    field_map: &BTreeMap<String, ExtractedField>,
-    super_clears: &BTreeMap<String, Vec<AbsStmt>>,
+    env: &PyLowerEnv<'_, '_>,
+    current_method: Option<&str>,
     ctx: &mut PyTryCtx,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
@@ -3852,18 +4390,10 @@ fn lower_py_stmts(
     for stmt in stmts {
         match stmt {
             PyStmt::Assign(a) => {
-                lower_py_expr(
-                    &a.value,
-                    src,
-                    field_map,
-                    super_clears,
-                    ctx,
-                    cp_count,
-                    out,
-                );
+                lower_py_expr(&a.value, env, current_method, ctx, binder, cp_count, out);
                 for target in &a.targets {
                     if let Some(fname) = py_expr_self_attr(target)
-                        && let Some(fld) = field_map.get(&fname)
+                        && let Some(fld) = env.field_map.get(&fname)
                         && let Some(v) = py_rhs_for_field(&a.value, fld)
                     {
                         out.push(AbsStmt::Assign {
@@ -3872,7 +4402,7 @@ fn lower_py_stmts(
                         });
                     } else if let PyExpr::Subscript(sub) = target
                         && let Some(fname) = py_expr_self_attr(&sub.value)
-                        && let Some(fld) = field_map.get(&fname)
+                        && let Some(fld) = env.field_map.get(&fname)
                         && matches!(fld.domain, ExtractedFieldDomain::Occupancy)
                     {
                         out.push(AbsStmt::Assign {
@@ -3884,17 +4414,9 @@ fn lower_py_stmts(
             }
             PyStmt::AnnAssign(a) => {
                 if let Some(val) = &a.value {
-                    lower_py_expr(
-                        val,
-                        src,
-                        field_map,
-                        super_clears,
-                        ctx,
-                        cp_count,
-                        out,
-                    );
+                    lower_py_expr(val, env, current_method, ctx, binder, cp_count, out);
                     if let Some(fname) = py_expr_self_attr(&a.target)
-                        && let Some(fld) = field_map.get(&fname)
+                        && let Some(fld) = env.field_map.get(&fname)
                         && let Some(v) = py_rhs_for_field(val, fld)
                     {
                         out.push(AbsStmt::Assign {
@@ -3904,23 +4426,43 @@ fn lower_py_stmts(
                     }
                 }
             }
-            PyStmt::Expr(es) => lower_py_expr(
-                &es.value,
-                src,
-                field_map,
-                super_clears,
-                ctx,
-                cp_count,
-                out,
-            ),
+            PyStmt::Assert(sa) => {
+                // Precondition runtime guard: `assert self._resp is not None` raises
+                // AssertionError before executing the rest of the method!
+                let mut tmp_binder = ExtCondBinder::new();
+                if let Some(cond) = extract_py_cond_with_props(
+                    &sa.test,
+                    env.src,
+                    env.field_map,
+                    env.properties,
+                    &mut tmp_binder,
+                    0,
+                ) && !cond_has_external_param(&cond)
+                {
+                    out.push(AbsStmt::If {
+                        cond: AbsCond::Not(Box::new(cond)),
+                        then_body: vec![AbsStmt::ReturnErr("assert_failed".to_string())],
+                        else_body: Vec::new(),
+                    });
+                }
+            }
+            PyStmt::Expr(es) => {
+                lower_py_expr(&es.value, env, current_method, ctx, binder, cp_count, out)
+            }
             PyStmt::If(ifs) => {
-                let cond = extract_py_cond(&ifs.test, src, field_map, binder);
+                let cond = extract_py_cond_with_props(
+                    &ifs.test,
+                    env.src,
+                    env.field_map,
+                    env.properties,
+                    binder,
+                    0,
+                );
                 let mut then_body = Vec::new();
                 lower_py_stmts(
                     &ifs.body,
-                    src,
-                    field_map,
-                    super_clears,
+                    env,
+                    current_method,
                     ctx,
                     binder,
                     cp_count,
@@ -3929,9 +4471,8 @@ fn lower_py_stmts(
                 let mut else_body = Vec::new();
                 lower_py_stmts(
                     &ifs.orelse,
-                    src,
-                    field_map,
-                    super_clears,
+                    env,
+                    current_method,
                     ctx,
                     binder,
                     cp_count,
@@ -3956,9 +4497,8 @@ fn lower_py_stmts(
                     let mut dummy_cp = *cp_count;
                     lower_py_stmts(
                         &t.finalbody,
-                        src,
-                        field_map,
-                        super_clears,
+                        env,
+                        current_method,
                         ctx,
                         binder,
                         &mut dummy_cp,
@@ -3975,9 +4515,8 @@ fn lower_py_stmts(
                     let mut dummy_cp = *cp_count;
                     lower_py_stmts(
                         &eh.body,
-                        src,
-                        field_map,
-                        super_clears,
+                        env,
+                        current_method,
                         ctx,
                         binder,
                         &mut dummy_cp,
@@ -3992,16 +4531,7 @@ fn lower_py_stmts(
                 if pushed_exc {
                     ctx.except_stack.push((catches_cancel, except_stmts));
                 }
-                lower_py_stmts(
-                    &t.body,
-                    src,
-                    field_map,
-                    super_clears,
-                    ctx,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_py_stmts(&t.body, env, current_method, ctx, binder, cp_count, out);
                 if pushed_exc {
                     ctx.except_stack.pop();
                 }
@@ -4011,28 +4541,10 @@ fn lower_py_stmts(
                 }
             }
             PyStmt::With(w) => {
-                lower_py_stmts(
-                    &w.body,
-                    src,
-                    field_map,
-                    super_clears,
-                    ctx,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_py_stmts(&w.body, env, current_method, ctx, binder, cp_count, out);
             }
             PyStmt::AsyncWith(w) => {
-                lower_py_stmts(
-                    &w.body,
-                    src,
-                    field_map,
-                    super_clears,
-                    ctx,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_py_stmts(&w.body, env, current_method, ctx, binder, cp_count, out);
             }
             PyStmt::Raise(_) => {
                 let mut err_path = ctx.error_cleanup();
@@ -4040,15 +4552,7 @@ fn lower_py_stmts(
             }
             PyStmt::Return(ret) => {
                 if let Some(val) = &ret.value {
-                    lower_py_expr(
-                        val,
-                        src,
-                        field_map,
-                        super_clears,
-                        ctx,
-                        cp_count,
-                        out,
-                    );
+                    lower_py_expr(val, env, current_method, ctx, binder, cp_count, out);
                 }
                 for f in ctx.finally_stack.iter().rev() {
                     out.extend(f.clone());
@@ -4060,31 +4564,22 @@ fn lower_py_stmts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_py_expr(
     expr: &PyExpr,
-    src: &str,
-    field_map: &BTreeMap<String, ExtractedField>,
-    super_clears: &BTreeMap<String, Vec<AbsStmt>>,
+    env: &PyLowerEnv<'_, '_>,
+    current_method: Option<&str>,
     ctx: &mut PyTryCtx,
+    binder: &mut ExtCondBinder,
     cp_count: &mut usize,
     out: &mut Vec<AbsStmt>,
 ) {
     match expr {
         PyExpr::Await(aw) => {
-            lower_py_expr(
-                &aw.value,
-                src,
-                field_map,
-                super_clears,
-                ctx,
-                cp_count,
-                out,
-            );
+            lower_py_expr(&aw.value, env, current_method, ctx, binder, cp_count, out);
             if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
                 *cp_count += 1;
                 out.push(AbsStmt::IoCheckpoint {
-                    line: byte_offset_to_line(src, aw.range.start().to_usize()),
+                    line: byte_offset_to_line(env.src, aw.range.start().to_usize()),
                     reason: "await".to_string(),
                     on_error: ctx.error_cleanup(),
                     on_cancel: ctx.cancel_cleanup(),
@@ -4099,13 +4594,22 @@ fn lower_py_expr(
                     && let PyExpr::Name(n) = &*inner_call.func
                     && n.id.as_str() == "super"
                 {
-                    if let Some(stmts) = super_clears.get(mname) {
+                    if let Some(stmts) = env.super_clears.get(mname) {
                         out.extend(stmts.clone());
                     }
                     return;
                 }
+                // Intra-class private helper inlining: `self._helper(...)`
+                if let PyExpr::Name(n) = &*attr.value
+                    && n.id.as_str() == "self"
+                    && current_method != Some(mname)
+                    && let Some(helper_stmts) = env.helpers.get(mname)
+                {
+                    inline_helper_stmts(helper_stmts, binder, out);
+                    return;
+                }
                 if let Some(fname) = py_expr_self_attr(&attr.value)
-                    && let Some(fld) = field_map.get(&fname)
+                    && let Some(fld) = env.field_map.get(&fname)
                 {
                     match (&fld.domain, mname) {
                         (
@@ -4133,15 +4637,7 @@ fn lower_py_expr(
                 }
             }
             for arg in &call.args {
-                lower_py_expr(
-                    arg,
-                    src,
-                    field_map,
-                    super_clears,
-                    ctx,
-                    cp_count,
-                    out,
-                );
+                lower_py_expr(arg, env, current_method, ctx, binder, cp_count, out);
             }
         }
         _ => {}
@@ -4166,16 +4662,31 @@ fn extract_py_cond(
     field_map: &BTreeMap<String, ExtractedField>,
     binder: &mut ExtCondBinder,
 ) -> Option<AbsCond> {
+    let empty_props = BTreeMap::new();
+    extract_py_cond_with_props(expr, src, field_map, &empty_props, binder, 0)
+}
+
+fn extract_py_cond_with_props(
+    expr: &PyExpr,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    properties: &BTreeMap<String, &PyExpr>,
+    binder: &mut ExtCondBinder,
+    depth: usize,
+) -> Option<AbsCond> {
     match expr {
         PyExpr::UnaryOp(u) if matches!(u.op, py::UnaryOp::Not) => {
-            let inner = extract_py_cond(&u.operand, src, field_map, binder)?;
+            let inner =
+                extract_py_cond_with_props(&u.operand, src, field_map, properties, binder, depth)?;
             Some(AbsCond::Not(Box::new(inner)))
         }
         PyExpr::BoolOp(bo) => {
             let mut iter = bo.values.iter();
-            let mut acc = extract_py_cond(iter.next()?, src, field_map, binder)?;
+            let mut acc =
+                extract_py_cond_with_props(iter.next()?, src, field_map, properties, binder, depth)?;
             for next in iter {
-                let rhs = extract_py_cond(next, src, field_map, binder)?;
+                let rhs =
+                    extract_py_cond_with_props(next, src, field_map, properties, binder, depth)?;
                 acc = match bo.op {
                     py::BoolOp::And => AbsCond::And(Box::new(acc), Box::new(rhs)),
                     py::BoolOp::Or => AbsCond::Or(Box::new(acc), Box::new(rhs)),
@@ -4212,13 +4723,25 @@ fn extract_py_cond(
             binder.bind(slice.to_string())
         }
         _ => {
-            if let Some(fname) = py_expr_self_attr(expr)
-                && let Some(fld) = field_map.get(&fname)
-            {
-                return Some(AbsCond::FieldBool {
-                    ilvm_field: fld.ilvm_name.clone(),
-                    expected: true,
-                });
+            if let Some(fname) = py_expr_self_attr(expr) {
+                if let Some(fld) = field_map.get(&fname) {
+                    return Some(AbsCond::FieldBool {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expected: true,
+                    });
+                }
+                if depth < 2
+                    && let Some(prop_expr) = properties.get(&fname)
+                {
+                    return extract_py_cond_with_props(
+                        prop_expr,
+                        src,
+                        field_map,
+                        properties,
+                        binder,
+                        depth + 1,
+                    );
+                }
             }
             let r = expr.range();
             let slice = src
@@ -4444,32 +4967,34 @@ fn is_structural_teardown_body(stmts: &[AbsStmt], fields: &[ExtractedField]) -> 
     }
     let mut clears_res = false;
     let mut pops_res = false;
-    scan_res_polarity(stmts, &res_names, &mut clears_res, &mut pops_res);
+    scan_res_polarity(stmts, &res_names, false, &mut clears_res, &mut pops_res);
     clears_res && !pops_res
 }
 
 fn scan_res_polarity(
     stmts: &[AbsStmt],
     res_names: &BTreeSet<&str>,
+    under_external_guard: bool,
     clears_res: &mut bool,
     pops_res: &mut bool,
 ) {
     for s in stmts {
         match s {
             AbsStmt::Assign { ilvm_field, expr } if res_names.contains(ilvm_field.as_str()) => {
-                if expr == "false" {
+                if expr == "false" && !under_external_guard {
                     *clears_res = true;
                 } else if expr == "true" {
                     *pops_res = true;
                 }
             }
             AbsStmt::If {
+                cond,
                 then_body,
                 else_body,
-                ..
             } => {
-                scan_res_polarity(then_body, res_names, clears_res, pops_res);
-                scan_res_polarity(else_body, res_names, clears_res, pops_res);
+                let next_ext = under_external_guard || cond_has_external_param(cond);
+                scan_res_polarity(then_body, res_names, next_ext, clears_res, pops_res);
+                scan_res_polarity(else_body, res_names, next_ext, clears_res, pops_res);
             }
             _ => {}
         }
@@ -4823,20 +5348,49 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
         );
         let normalized = linearize_branch_checkpoints(&flow.body);
         let mut mutated_so_far = false;
-        render_stmts(
-            &normalized,
-            2,
-            flow.is_teardown,
-            has_rust_drop && flow.is_drop,
-            &mut mutated_so_far,
-            &mut cp_counter,
-            &mut out,
-        );
-        if flow.is_teardown && !ends_with_abs_return(&normalized) {
-            let _ = writeln!(out, "  torn_down = true;");
-        }
-        if has_rust_drop && flow.is_drop && !ends_with_abs_return(&normalized) {
-            let _ = writeln!(out, "  dropped = true;");
+        // Guarded idempotent teardown (`if !closed { ... }` / `if self._cm is not None: ...`
+        // with empty `else`): mark `torn_down = true;` on the active teardown branch rather than
+        // unconditionally on the skipped no-op branch.
+        let guarded_idempotent_teardown = flow.is_teardown
+            && !(has_rust_drop && flow.is_drop)
+            && matches!(
+                normalized.as_slice(),
+                [AbsStmt::If { else_body, .. }] if else_body.is_empty()
+            );
+        if guarded_idempotent_teardown
+            && let [AbsStmt::If { cond, then_body, .. }] = normalized.as_slice()
+        {
+            let _ = writeln!(out, "  if {} {{", render_cond(cond));
+            let mut m_then = false;
+            render_stmts(
+                then_body,
+                4,
+                true,
+                false,
+                &mut m_then,
+                &mut cp_counter,
+                &mut out,
+            );
+            if !ends_with_abs_return(then_body) {
+                let _ = writeln!(out, "    torn_down = true;");
+            }
+            let _ = writeln!(out, "  }}");
+        } else {
+            render_stmts(
+                &normalized,
+                2,
+                flow.is_teardown,
+                has_rust_drop && flow.is_drop,
+                &mut mutated_so_far,
+                &mut cp_counter,
+                &mut out,
+            );
+            if flow.is_teardown && !ends_with_abs_return(&normalized) {
+                let _ = writeln!(out, "  torn_down = true;");
+            }
+            if has_rust_drop && flow.is_drop && !ends_with_abs_return(&normalized) {
+                let _ = writeln!(out, "  dropped = true;");
+            }
         }
         let _ = writeln!(out, "}}\n");
     }
