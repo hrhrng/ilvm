@@ -39,10 +39,10 @@ pub fn scan_sources_with_options<'a>(
         rust_ast::scan_rust_workspace(&rust_files, options, &mut report);
     }
     if !ts_files.is_empty() {
-        ts_ast::scan_ts_workspace(&ts_files, &mut report);
+        ts_ast::scan_ts_workspace(&ts_files, options, &mut report);
     }
     if !py_files.is_empty() {
-        py_ast::scan_py_workspace(&py_files, &mut report);
+        py_ast::scan_py_workspace(&py_files, options, &mut report);
     }
     report.matrices.sort();
     report.outer_stateful_enums.sort();

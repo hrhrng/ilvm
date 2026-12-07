@@ -139,8 +139,18 @@ pub fn extract_fsm_from_sources<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
     target_type: &str,
 ) -> Result<ExtractedFsm, String> {
+    extract_fsm_from_sources_with_options(files, target_type, ScanOptions::default())
+}
+
+/// Extract an abstract `.ilvm` model for `target_type` with explicit Stage-1 [`ScanOptions`]
+/// (e.g. `heuristic_audit: true` widens candidate & field localization for Stage-2 formal BFS).
+pub fn extract_fsm_from_sources_with_options<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    target_type: &str,
+    options: ScanOptions,
+) -> Result<ExtractedFsm, String> {
     let all_files: Vec<(&'a str, &'a str)> = files.into_iter().collect();
-    let report = scan_sources_with_options(all_files.iter().copied(), ScanOptions::default());
+    let report = scan_sources_with_options(all_files.iter().copied(), options);
 
     let matrix = report
         .matrices
@@ -173,8 +183,18 @@ pub fn extract_fsm_from_sources<'a>(
 pub fn extract_all_stateful_fsms<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<ExtractedFsm> {
+    extract_all_stateful_fsms_with_options(files, ScanOptions::default())
+}
+
+/// Two-stage candidate discovery + extraction: Stage-1 [`ScanOptions`] locates candidate types
+/// (including widened ecosystem containers / poll drivers / reactive subjects when
+/// `heuristic_audit: true`), then extracts valid `.ilvm` models for Stage-2 formal BFS judgment.
+pub fn extract_all_stateful_fsms_with_options<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    options: ScanOptions,
+) -> Vec<ExtractedFsm> {
     let all_files: Vec<(&'a str, &'a str)> = files.into_iter().collect();
-    let report = scan_sources_with_options(all_files.iter().copied(), ScanOptions::default());
+    let report = scan_sources_with_options(all_files.iter().copied(), options);
 
     let mut seen_types = BTreeSet::new();
     let mut out = Vec::new();
@@ -184,7 +204,7 @@ pub fn extract_all_stateful_fsms<'a>(
             .iter()
             .filter(|f| f.is_active_state_var())
             .count();
-        if active_count == 0 {
+        if active_count == 0 && !(options.heuristic_audit && !m.state_fields.is_empty()) {
             continue;
         }
         let key = (m.file.clone(), m.type_name.clone());
@@ -210,9 +230,131 @@ fn extract_for_matrix(
         Language::TypeScript => extract_ts_fsm(all_files, matrix)?,
         Language::Python => extract_py_fsm(all_files, matrix)?,
     };
+    demote_reusable_reset_flows(&mut fsm);
+    demote_raii_rust_drop_flows(&mut fsm);
     promote_structural_terminal_latches(&mut fsm);
     fsm.ilvm_source = render_extracted_ilvm(&fsm);
     Ok(fsm)
+}
+
+/// In Rust, `impl Drop for T` runs right before compiler-generated RAII drop glue automatically
+/// drops every owned field of `self` (`Option<Box<..>>`, `Vec`, `HashMap`, etc.).
+/// Thus, if a Rust `Drop::drop` body does NOT explicitly mutate/release ANY tracked resource
+/// field (e.g., it only logs, flushes a header length, or runs an assertion), it relies on Rust
+/// RAII rather than manual teardown — setting `torn_down = true` would falsely report
+/// `INV_TEARDOWN_CLEAN` on compiler-managed owned fields. Conversely, a Rust `Drop::drop` that
+/// DOES manually release a tracked field retains `is_teardown = true` so asymmetric early-return
+/// leaks inside `drop()` are still caught. In both cases `is_drop` stays `true`, so `dropped = true`
+/// still terminates object lifetime cleanly.
+fn demote_raii_rust_drop_flows(fsm: &mut ExtractedFsm) {
+    if fsm.language != Language::Rust {
+        return;
+    }
+    let res_fields: BTreeSet<&str> = fsm
+        .fields
+        .iter()
+        .filter(|f| f.is_resource)
+        .map(|f| f.ilvm_name.as_str())
+        .collect();
+    if res_fields.is_empty() {
+        return;
+    }
+    let mut demoted_any = false;
+    for fl in &mut fsm.flows {
+        if !fl.is_drop || !fl.is_teardown {
+            continue;
+        }
+        if !flow_writes_any_field(&fl.body, &res_fields) {
+            fl.is_teardown = false;
+            demoted_any = true;
+        }
+    }
+    if demoted_any {
+        fsm.has_teardown = fsm.flows.iter().any(|f| f.is_teardown);
+    }
+}
+
+/// Reusable container/cache reset methods (`clear`, `reset*`, `flush`, `evict`, `prune`) that
+/// do NOT set any boolean or enum terminal latch are reusable resets — NOT permanent one-way
+/// destruction. Demoting them prevents false `TERMINAL_RESURRECTION` alarms when callers reuse
+/// a queue/cache after `clear()` or `resetForReconnect()`.
+fn demote_reusable_reset_flows(fsm: &mut ExtractedFsm) {
+    let latch_fields: BTreeSet<&str> = fsm
+        .fields
+        .iter()
+        .filter(|f| {
+            !f.is_resource
+                && matches!(
+                    f.domain,
+                    ExtractedFieldDomain::Bool | ExtractedFieldDomain::Enum { .. }
+                )
+        })
+        .map(|f| f.ilvm_name.as_str())
+        .collect();
+
+    let mut demoted_any = false;
+    for fl in &mut fsm.flows {
+        if !fl.is_teardown || fl.is_drop {
+            continue;
+        }
+        let low = fl.source_name.trim_start_matches('_').to_ascii_lowercase();
+        let is_reusable_reset = matches!(low.as_str(), "clear" | "reset" | "flush" | "evict" | "prune")
+            || low.starts_with("clear_")
+            || low.starts_with("reset");
+        if !is_reusable_reset {
+            continue;
+        }
+        let sets_latch = flow_writes_any_field(&fl.body, &latch_fields);
+        if !sets_latch {
+            fl.is_teardown = false;
+            if let Some(stripped) = fl.ilvm_name.strip_prefix("teardown_") {
+                fl.ilvm_name = stripped.to_string();
+            }
+            demoted_any = true;
+        }
+    }
+    if demoted_any {
+        fsm.has_teardown = fsm.flows.iter().any(|f| f.is_teardown);
+    }
+}
+
+fn flow_writes_any_field(stmts: &[AbsStmt], targets: &BTreeSet<&str>) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    for s in stmts {
+        match s {
+            AbsStmt::Assign { ilvm_field, .. } => {
+                if targets.contains(ilvm_field.as_str()) {
+                    return true;
+                }
+            }
+            AbsStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if flow_writes_any_field(then_body, targets)
+                    || flow_writes_any_field(else_body, targets)
+                {
+                    return true;
+                }
+            }
+            AbsStmt::IoCheckpoint {
+                on_error,
+                on_cancel,
+                ..
+            } => {
+                if flow_writes_any_field(on_error, targets)
+                    || flow_writes_any_field(on_cancel, targets)
+                {
+                    return true;
+                }
+            }
+            AbsStmt::ReturnOk | AbsStmt::ReturnErr(_) => {}
+        }
+    }
+    false
 }
 
 /// Purely structural (zero-wordlist, alpha-invariant) terminal-latch detector:
@@ -406,6 +548,7 @@ fn is_ilvm_keyword(s: &str) -> bool {
             | "set"
             | "option"
             | "torn_down"
+            | "dropped"
             | "io_step"
     )
 }
@@ -1446,6 +1589,18 @@ fn lower_rust_expr(
         }
         Expr::If(eif) => {
             let cond = extract_rust_cond(&eif.cond, field_map, wrapper_fields, guard_aliases, binder);
+            let mut cond_effects = Vec::new();
+            if let Expr::Let(el) = &*eif.cond {
+                lower_rust_expr(
+                    &el.expr,
+                    field_map,
+                    wrapper_fields,
+                    guard_aliases,
+                    binder,
+                    cp_count,
+                    &mut cond_effects,
+                );
+            }
             let mut then_body = Vec::new();
             lower_rust_block(
                 &eif.then_branch,
@@ -1467,6 +1622,35 @@ fn lower_rust_expr(
                     cp_count,
                     &mut else_body,
                 );
+            }
+            if !cond_effects.is_empty() {
+                if then_body.is_empty() && else_body.is_empty() {
+                    // Idiomatic `if let Some(x) = self.inner.borrow_mut().take() { x.cleanup(); }`:
+                    // lower the `.take()` effect directly without a dead empty `if`.
+                    out.extend(cond_effects);
+                    return;
+                }
+                let clears_tested_presence = matches!(
+                    (&cond, cond_effects.as_slice()),
+                    (
+                        Some(AbsCond::FieldBool {
+                            ilvm_field: c_fld,
+                            expected: true,
+                        }),
+                        [AbsStmt::Assign {
+                            ilvm_field: a_fld,
+                            expr,
+                        }]
+                    ) if c_fld == a_fld && expr == "false"
+                );
+                if clears_tested_presence {
+                    // Preserve pre-take guard evaluation: test `if has_x`, then clear `has_x = false`
+                    // at the entry of `then_body` (in `else_body`, `has_x` is already `false`).
+                    cond_effects.extend(then_body);
+                    then_body = cond_effects;
+                } else {
+                    out.extend(cond_effects);
+                }
             }
             if let Some(c) = cond {
                 if branch_is_meaningful(&c, &then_body, &else_body) {
@@ -1738,6 +1922,35 @@ fn rust_field_access(
         }
         Expr::Reference(er) => rust_field_access(&er.expr, wrapper_fields, guard_aliases),
         Expr::Paren(ep) => rust_field_access(&ep.expr, wrapper_fields, guard_aliases),
+        Expr::Unary(syn::ExprUnary {
+            op: UnOp::Deref(_),
+            expr: inner,
+            ..
+        }) => rust_field_access(inner, wrapper_fields, guard_aliases),
+        Expr::Try(et) => rust_field_access(&et.expr, wrapper_fields, guard_aliases),
+        Expr::Await(ea) => rust_field_access(&ea.base, wrapper_fields, guard_aliases),
+        Expr::MethodCall(mc) => {
+            let m = mc.method.to_string();
+            if matches!(
+                m.as_str(),
+                "borrow"
+                    | "borrow_mut"
+                    | "get_mut"
+                    | "as_mut"
+                    | "as_ref"
+                    | "lock"
+                    | "try_lock"
+                    | "write"
+                    | "read"
+                    | "unwrap"
+                    | "expect"
+                    | "ok"
+            ) {
+                rust_field_access(&mc.receiver, wrapper_fields, guard_aliases)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1948,7 +2161,11 @@ fn extract_rust_cond(
             _ => binder.bind(compact_rust_expr(expr)),
         },
         Expr::Let(el) => {
-            if let Some(fname) = rust_field_access(&el.expr, wrapper_fields, guard_aliases)
+            let target_expr: &Expr = match &*el.expr {
+                Expr::MethodCall(mc) if mc.method == "take" => &mc.receiver,
+                other => other,
+            };
+            if let Some(fname) = rust_field_access(target_expr, wrapper_fields, guard_aliases)
                 && let Some(fld) = field_map.get(&fname)
                 && let Some(cond) = rust_pat_cond(&el.pat, fld)
             {
@@ -2736,9 +2953,23 @@ fn lower_ts_call(
                             expr: "true".to_string(),
                         });
                     }
+                    (ExtractedFieldDomain::Presence, "next" | "emit") => {
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: "true".to_string(),
+                        });
+                    }
                     (
                         ExtractedFieldDomain::Occupancy | ExtractedFieldDomain::Presence,
-                        "clear" | "abort" | "close" | "cancel" | "dispose" | "destroy",
+                        "clear"
+                        | "abort"
+                        | "close"
+                        | "cancel"
+                        | "dispose"
+                        | "destroy"
+                        | "complete"
+                        | "unsubscribe"
+                        | "removeAllListeners",
                     ) => {
                         out.push(AbsStmt::Assign {
                             ilvm_field: fld.ilvm_name.clone(),
@@ -2848,6 +3079,15 @@ fn ts_expr_this_prop(expr: &Expression<'_>) -> Option<String> {
         Expression::PrivateFieldExpression(pf) if matches!(pf.object, Expression::ThisExpression(_)) => {
             Some(format!("#{}", pf.field.name))
         }
+        Expression::ComputedMemberExpression(cm)
+            if matches!(cm.object, Expression::ThisExpression(_)) =>
+        {
+            if let Expression::Identifier(id) = &cm.expression {
+                Some(format!("[{}]", id.name))
+            } else {
+                None
+            }
+        }
         Expression::ChainExpression(ce) => match &ce.expression {
             oxc_ast::ast::ChainElement::StaticMemberExpression(sm)
                 if matches!(sm.object, Expression::ThisExpression(_)) =>
@@ -2871,6 +3111,15 @@ fn ts_assign_target_this_prop(target: &AssignmentTarget<'_>) -> Option<String> {
             if matches!(pf.object, Expression::ThisExpression(_)) =>
         {
             Some(format!("#{}", pf.field.name))
+        }
+        AssignmentTarget::ComputedMemberExpression(cm)
+            if matches!(cm.object, Expression::ThisExpression(_)) =>
+        {
+            if let Expression::Identifier(id) = &cm.expression {
+                Some(format!("[{}]", id.name))
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -4190,8 +4439,13 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             fld.ilvm_name, ty, fld.init_expr, fld.source_name
         );
     }
+    let has_rust_drop =
+        fsm.language == Language::Rust && fsm.flows.iter().any(|f| f.is_drop);
     if fsm.has_teardown {
         let _ = writeln!(out, "  ghost torn_down: bool = false,");
+    }
+    if has_rust_drop {
+        let _ = writeln!(out, "  ghost dropped: bool = false,");
     }
     let _ = writeln!(out, "}}\n");
 
@@ -4248,9 +4502,14 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             flow.line,
             if flow.is_async { " [async]" } else { "" }
         );
+        let req_clause = if has_rust_drop {
+            " requires !dropped"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "flow {}({}) {{",
+            "flow {}({}){req_clause} {{",
             flow.ilvm_name,
             params_str.join(", ")
         );
@@ -4260,12 +4519,16 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             &normalized,
             2,
             flow.is_teardown,
+            has_rust_drop && flow.is_drop,
             &mut mutated_so_far,
             &mut cp_counter,
             &mut out,
         );
         if flow.is_teardown && !ends_with_abs_return(&normalized) {
             let _ = writeln!(out, "  torn_down = true;");
+        }
+        if has_rust_drop && flow.is_drop && !ends_with_abs_return(&normalized) {
+            let _ = writeln!(out, "  dropped = true;");
         }
         let _ = writeln!(out, "}}\n");
     }
@@ -4277,6 +4540,7 @@ fn render_stmts(
     stmts: &[AbsStmt],
     indent: usize,
     is_teardown: bool,
+    is_rust_drop: bool,
     mutated_so_far: &mut bool,
     cp_counter: &mut usize,
     out: &mut String,
@@ -4295,14 +4559,30 @@ fn render_stmts(
             } => {
                 let _ = writeln!(out, "{pad}if {} {{", render_cond(cond));
                 let mut m_then = *mutated_so_far;
-                render_stmts(then_body, indent + 2, is_teardown, &mut m_then, cp_counter, out);
+                render_stmts(
+                    then_body,
+                    indent + 2,
+                    is_teardown,
+                    is_rust_drop,
+                    &mut m_then,
+                    cp_counter,
+                    out,
+                );
                 if else_body.is_empty() {
                     let _ = writeln!(out, "{pad}}}");
                     *mutated_so_far |= m_then;
                 } else {
                     let _ = writeln!(out, "{pad}}} else {{");
                     let mut m_else = *mutated_so_far;
-                    render_stmts(else_body, indent + 2, is_teardown, &mut m_else, cp_counter, out);
+                    render_stmts(
+                        else_body,
+                        indent + 2,
+                        is_teardown,
+                        is_rust_drop,
+                        &mut m_else,
+                        cp_counter,
+                        out,
+                    );
                     let _ = writeln!(out, "{pad}}}");
                     *mutated_so_far |= m_then || m_else;
                 }
@@ -4330,11 +4610,17 @@ fn render_stmts(
                 if is_teardown && *mutated_so_far {
                     let _ = writeln!(out, "{pad}torn_down = true;");
                 }
+                if is_rust_drop {
+                    let _ = writeln!(out, "{pad}dropped = true;");
+                }
                 let _ = writeln!(out, "{pad}return Ok(());");
             }
             AbsStmt::ReturnErr(msg) => {
                 if is_teardown && *mutated_so_far {
                     let _ = writeln!(out, "{pad}torn_down = true;");
+                }
+                if is_rust_drop {
+                    let _ = writeln!(out, "{pad}dropped = true;");
                 }
                 let _ = writeln!(out, "{pad}return Err(\"{msg}\");");
             }

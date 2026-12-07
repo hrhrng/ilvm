@@ -5,7 +5,7 @@ use rustpython_parser::{Mode, parse};
 
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
-    MethodFieldSummary, Severity, TypeStateMatrix,
+    MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
 };
 use crate::workspace::{MethodClearSummary, py_file_stem, resolve_py_import_file};
 
@@ -13,14 +13,14 @@ type PyClassKey = (usize, String);
 
 /// Pure, zero-I/O single-file Python 3 AST + CFG + data-flow analyzer (`rustpython-parser`).
 pub fn scan_py_file(file: &str, src: &str, report: &mut AstScanReport) {
-    scan_py_workspace(&[(file, src)], report);
+    scan_py_workspace(&[(file, src)], ScanOptions::default(), report);
 }
 
 /// Pure, zero-I/O workspace-level multi-file Python 3 AST + CFG + data-flow analyzer.
 /// Pass 1 parses every `.py` file once and resolves cross-file `from ... import ...` base classes
 /// and ancestor method clear summaries so subclasses inherit parent fields/waiters/locks and
 /// `super().<method>()` / inherited helper cleanup semantics across files without running mypy/pyright.
-pub fn scan_py_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
+pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &mut AstScanReport) {
     if files.is_empty() {
         return;
     }
@@ -181,7 +181,16 @@ pub fn scan_py_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
                 .unwrap_or_default();
             let ancestor_clears =
                 collect_py_ancestor_method_clears(&ckey, &bases_key_map, &class_method_clears);
-            analyze_py_class(file, file_idx, lines, cls, resolved, &ancestor_clears, report);
+            analyze_py_class(
+                file,
+                file_idx,
+                lines,
+                cls,
+                resolved,
+                &ancestor_clears,
+                options,
+                report,
+            );
         }
     }
 }
@@ -408,6 +417,7 @@ fn collect_classes<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a ast::StmtClassDef>) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_py_class(
     file: &str,
     file_idx: usize,
@@ -415,6 +425,7 @@ fn analyze_py_class(
     cls: &ast::StmtClassDef,
     resolved: PyClassDefs,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
+    options: ScanOptions,
     report: &mut AstScanReport,
 ) {
     let class_name = cls.name.as_str().to_string();
@@ -699,6 +710,21 @@ fn analyze_py_class(
                 m.is_teardown = true;
             }
         }
+        if options.heuristic_audit
+            && !m.is_teardown
+            && !m.is_constructor
+            && is_audit_teardown_name(&m.method_name)
+            && !m.clears.is_empty()
+        {
+            let populates_res = m.populates.iter().any(|f| {
+                field_tracks.get(f).is_some_and(|sf| {
+                    matches!(sf.kind.as_str(), "collection" | "handle" | "option")
+                })
+            });
+            if !populates_res {
+                m.is_teardown = true;
+            }
+        }
     }
 
     // Pure Fluent Builder suppression
@@ -788,6 +814,7 @@ fn analyze_py_class(
         fsm_notes.push("sync waiter (Event/Condition/Semaphore) paired with mutable state/lock".to_string());
     }
 
+    let mut matrix_emitted = false;
     if !fsm_patterns.is_empty() {
         let field_list: Vec<String> = fsm_fields
             .into_iter()
@@ -828,7 +855,24 @@ fn analyze_py_class(
                 methods: methods.clone(),
                 combo_states: 1u64 << bits,
             });
+            matrix_emitted = true;
         }
+    }
+
+    // Stage-1 Heuristic Candidate Locator ONLY (never emits raw heuristic alerts!):
+    if options.heuristic_audit && !matrix_emitted && has_teardown && !active_fields.is_empty() {
+        let bits = active_fields.len().clamp(1, 30) as u32;
+        report.matrices.push(TypeStateMatrix {
+            file: file.to_string(),
+            line: class_line,
+            language: Language::Python,
+            type_name: class_name.clone(),
+            suppressed_clippy_bools: false,
+            has_teardown_method: has_teardown,
+            state_fields: field_tracks.values().cloned().collect(),
+            methods: methods.clone(),
+            combo_states: 1u64 << bits,
+        });
     }
 
     // 5. Pass B: Asymmetric Init/Teardown Cleanup

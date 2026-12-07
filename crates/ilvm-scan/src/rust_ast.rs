@@ -10,6 +10,7 @@ use syn::{
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix,
+    is_audit_teardown_name,
 };
 use crate::workspace::{peel_rust_wrapper_inner_type, rust_same_module_family};
 
@@ -138,6 +139,7 @@ pub fn scan_rust_workspace(
             &mut local_impls,
             &mut local_free_fns,
             &mut has_small_int,
+            options.heuristic_audit,
         );
         file_has_small_int_consts[file_idx] = has_small_int;
         for (sname, sinfo) in local_structs {
@@ -823,6 +825,22 @@ pub fn scan_rust_workspace(
                     m.is_teardown = true;
                 }
             }
+            // Opt-in `--audit` heuristic: lifecycle-named teardown methods clearing ≥1 tracked
+            // resource without populating resources.
+            if options.heuristic_audit
+                && !m.is_teardown
+                && !m.is_constructor
+                && is_audit_teardown_name(&m.method_name)
+                && !m.clears.is_empty()
+            {
+                let populates_res = m.populates.iter().any(|f| {
+                    fmap.get(f)
+                        .is_some_and(|sf| matches!(sf.kind.as_str(), "option" | "collection" | "handle"))
+                });
+                if !populates_res {
+                    m.is_teardown = true;
+                }
+            }
         }
 
         let has_teardown = has_drop || methods.iter().any(|m| m.is_teardown);
@@ -959,7 +977,7 @@ pub fn scan_rust_workspace(
             let collection_fields: Vec<(String, String)> = sinfo
                 .all_fields
                 .iter()
-                .filter(|(_, ty)| is_collection_type(ty))
+                .filter(|(_, ty)| is_collection_type_with_audit(ty, options.heuristic_audit))
                 .map(|(n, ty)| (n.clone(), ty.clone()))
                 .collect();
             if collection_fields.len() >= 2 {
@@ -996,29 +1014,48 @@ pub fn scan_rust_workspace(
                 // OR ≥2 concurrent/locked maps.
                 let has_set = collection_fields
                     .iter()
-                    .any(|(_, ty)| ty.contains("HashSet") || ty.contains("BTreeSet"));
+                    .any(|(_, ty)| ty.contains("HashSet") || ty.contains("BTreeSet") || ty.contains("IndexSet"));
                 let has_queue_or_concurrent_map = collection_fields.iter().any(|(_, ty)| {
                     ty.contains("VecDeque")
                         || ty.contains("DashMap")
                         || ty.contains("ConcurrentHashMap")
-                        || (ty.contains("Mutex<") && is_collection_type(ty))
+                        || (ty.contains("Mutex<")
+                            && is_collection_type_with_audit(ty, options.heuristic_audit))
                 });
                 let concurrent_maps = collection_fields
                     .iter()
                     .filter(|(_, ty)| {
                         ty.contains("ConcurrentHashMap")
                             || ty.contains("DashMap")
-                            || (ty.contains("Mutex<") && is_collection_type(ty))
+                            || (ty.contains("Mutex<")
+                                && is_collection_type_with_audit(ty, options.heuristic_audit))
                     })
                     .count();
+
+                // Opt-in `--audit` heuristic: ≥2 ecosystem collections with ≥1 mutated/guarded collection
+                // and co-access across any non-constructor method (catches `IndexMap`/`FuturesUnordered`/`TimeCache`).
+                let audit_col_coupling = options.heuristic_audit
+                    && !active_cols.is_empty()
+                    && methods.iter().any(|m| {
+                        !m.is_constructor
+                            && m.populates
+                                .iter()
+                                .chain(m.clears.iter())
+                                .chain(m.reads.iter())
+                                .filter(|f| col_names.contains(f.as_str()))
+                                .collect::<BTreeSet<_>>()
+                                .len()
+                                >= 2
+                    });
 
                 if has_transfer_edge
                     || has_active_comutation
                     || (methods.is_empty() && has_set && has_queue_or_concurrent_map)
                     || concurrent_maps >= 2
+                    || audit_col_coupling
                 {
                     // Keep only active collections when methods exist; otherwise report the structural set
-                    let reported_cols: Vec<(String, String)> = if !active_cols.is_empty() {
+                    let reported_cols: Vec<(String, String)> = if active_cols.len() >= 2 {
                         collection_fields
                             .into_iter()
                             .filter(|(n, _)| active_cols.contains(n.as_str()))
@@ -1027,13 +1064,26 @@ pub fn scan_rust_workspace(
                         collection_fields
                     };
                     if reported_cols.len() >= 2 {
-                        fsm_patterns.push("coupled_collections".to_string());
+                        let is_audit_only = !has_transfer_edge
+                            && !has_active_comutation
+                            && !(methods.is_empty() && has_set && has_queue_or_concurrent_map)
+                            && concurrent_maps < 2;
+                        fsm_patterns.push(if is_audit_only {
+                            "audit_coupled_collections".to_string()
+                        } else {
+                            "coupled_collections".to_string()
+                        });
                         for (n, ty) in &reported_cols {
                             fsm_fields.insert(n.clone(), ty.clone());
                         }
                         fsm_notes.push(format!(
-                            "{} data-flow-coupled collections",
-                            reported_cols.len()
+                            "{} {}collections",
+                            reported_cols.len(),
+                            if is_audit_only {
+                                "audit-coupled "
+                            } else {
+                                "data-flow-coupled "
+                            }
                         ));
                     }
                 }
@@ -1080,40 +1130,55 @@ pub fn scan_rust_workspace(
             }
         }
 
+        // Pattern 5 (Stage-1 Heuristic Candidate Locator ONLY — never emits a direct finding!):
+        // Under `--audit`, widen Stage-1 candidate matrices to include async poll drivers
+        // (`poll`/`poll_next`/`poll_ready`) and ecosystem collection structs (`IndexMap`/
+        // `FuturesUnordered`/`TimeCache`) so Stage-2 formal BFS (`fsm-check`) renders the verdict.
+        let mut matrix_emitted = false;
         if !fsm_patterns.is_empty() {
+            let audit_only_fsm = fsm_patterns.iter().all(|p| p.starts_with("audit_"));
             let field_list: Vec<String> = fsm_fields
                 .into_iter()
                 .map(|(n, ty)| format!("{n}:{ty}"))
                 .collect();
-            report.findings.push(AstFinding {
-                severity: Severity::High,
-                kind: FindingKind::ImplicitFsm,
-                patterns: fsm_patterns.clone(),
-                language: Language::Rust,
-                file: file.to_string(),
-                line: sinfo.line,
-                type_name: sname.clone(),
-                method_name: None,
-                caller_scope: None,
-                fields: field_list.clone(),
-                summary: format!(
-                    "struct `{sname}` [{}]: {} [{}]",
-                    fsm_patterns.join("+"),
-                    fsm_notes.join("; "),
-                    field_list.join(", ")
-                ),
-                fix_hint: format!(
-                    "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold {sname}` for a starter `.ilvm` spec)."
-                ),
-            });
+            if !audit_only_fsm {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::ImplicitFsm,
+                    patterns: fsm_patterns.clone(),
+                    language: Language::Rust,
+                    file: file.to_string(),
+                    line: sinfo.line,
+                    type_name: sname.clone(),
+                    method_name: None,
+                    caller_scope: None,
+                    fields: field_list.clone(),
+                    summary: format!(
+                        "struct `{sname}` [{}]: {} [{}]",
+                        fsm_patterns.join("+"),
+                        fsm_notes.join("; "),
+                        field_list.join(", ")
+                    ),
+                    fix_hint: format!(
+                        "Consolidate implicit lifecycle state into an explicit pure FSM (run `ilvm fsm-scan --scaffold {sname}` for a starter `.ilvm` spec)."
+                    ),
+                });
+            }
 
             if let Some(combo_states) = combo_states_opt.or_else(|| {
                 if active_fields.len() >= 2 {
                     Some(1u64 << (active_fields.len().min(30) as u32))
+                } else if audit_only_fsm && !fmap.is_empty() {
+                    Some(1u64 << (fmap.len().clamp(1, 30) as u32))
                 } else {
                     None
                 }
             }) {
+                let candidate_fields: Vec<AstStateField> = if active_fields.len() >= 2 {
+                    active_fields.clone()
+                } else {
+                    fmap.values().cloned().collect()
+                };
                 report.matrices.push(TypeStateMatrix {
                     file: file.to_string(),
                     line: sinfo.line,
@@ -1121,7 +1186,35 @@ pub fn scan_rust_workspace(
                     type_name: sname.clone(),
                     suppressed_clippy_bools: sinfo.suppressed_clippy_bools,
                     has_teardown_method: has_teardown,
-                    state_fields: active_fields.clone(),
+                    state_fields: candidate_fields,
+                    methods: methods.clone(),
+                    combo_states,
+                });
+                matrix_emitted = true;
+            }
+        }
+
+        if options.heuristic_audit && !matrix_emitted && !governed_and_clean && !pure_raii_handle {
+            let has_poll_driver = methods.iter().any(|m| {
+                matches!(
+                    m.method_name.as_str(),
+                    "poll" | "poll_next" | "poll_ready" | "poll_close" | "poll_flush"
+                )
+            });
+            let mutated_state_fields: Vec<AstStateField> =
+                fmap.values().filter(|sf| sf.is_mutated()).cloned().collect();
+            if (has_poll_driver && !mutated_state_fields.is_empty())
+                || (has_teardown && !mutated_state_fields.is_empty())
+            {
+                let combo_states = 1u64 << (mutated_state_fields.len().clamp(1, 30) as u32);
+                report.matrices.push(TypeStateMatrix {
+                    file: file.to_string(),
+                    line: sinfo.line,
+                    language: Language::Rust,
+                    type_name: sname.clone(),
+                    suppressed_clippy_bools: sinfo.suppressed_clippy_bools,
+                    has_teardown_method: has_teardown,
+                    state_fields: fmap.values().cloned().collect(),
                     methods: methods.clone(),
                     combo_states,
                 });
@@ -1345,6 +1438,7 @@ fn collect_prod_items<'a>(
     impls: &mut Vec<&'a ItemImpl>,
     free_fns: &mut Vec<&'a ItemFn>,
     has_small_int_consts: &mut bool,
+    heuristic_audit: bool,
 ) {
     for item in items {
         match item {
@@ -1360,6 +1454,7 @@ fn collect_prod_items<'a>(
                         impls,
                         free_fns,
                         has_small_int_consts,
+                        heuristic_audit,
                     );
                 }
             }
@@ -1397,7 +1492,7 @@ fn collect_prod_items<'a>(
                         if let Some(ident) = &f.ident {
                             let fname = ident.to_string();
                             let fty = compact_type(&f.ty);
-                            if let Some(kind) = classify_rust_type(&fty) {
+                            if let Some(kind) = classify_rust_type_with_audit(&fty, heuristic_audit) {
                                 fields.insert(fname.clone(), (fty.clone(), kind));
                             }
                             all_fields.insert(fname, fty);
@@ -1609,14 +1704,30 @@ fn block_has_bit_shift(block: &Block) -> bool {
 }
 
 fn is_collection_type(ty: &str) -> bool {
-    ty.contains("HashMap")
+    is_collection_type_with_audit(ty, false)
+}
+
+fn is_collection_type_with_audit(ty: &str, audit: bool) -> bool {
+    let std_col = ty.contains("HashMap")
         || ty.contains("FxHashMap")
         || ty.contains("BTreeMap")
         || ty.contains("DashMap")
         || ty.contains("ConcurrentHashMap")
         || ty.contains("HashSet")
         || ty.contains("BTreeSet")
-        || ty.contains("VecDeque")
+        || ty.contains("VecDeque");
+    if std_col || !audit {
+        return std_col;
+    }
+    ty.contains("IndexMap")
+        || ty.contains("IndexSet")
+        || ty.contains("FuturesUnordered")
+        || ty.contains("FuturesOrdered")
+        || ty.contains("SlotMap")
+        || ty.contains("Slab")
+        || ty.contains("TimeCache")
+        || ty.contains("LruCache")
+        || ty.contains("SmallVec")
 }
 
 fn is_sync_waiter_type(ty: &str) -> bool {
@@ -1633,7 +1744,8 @@ fn has_sync_waiter_field(all_fields: &BTreeMap<String, String>) -> bool {
 }
 
 /// Pure AST-type classifier (uses stdlib type constructors only — zero field-name inspection!).
-fn classify_rust_type(ty: &str) -> Option<&'static str> {
+/// When `audit` is true (`--audit`), also includes common ecosystem stateful collections.
+fn classify_rust_type_with_audit(ty: &str, audit: bool) -> Option<&'static str> {
     if ty == "bool" {
         return Some("bool");
     }
@@ -1643,7 +1755,7 @@ fn classify_rust_type(ty: &str) -> Option<&'static str> {
     if ty.contains("OnceLock") || ty.contains("OnceCell") {
         return Some("once_lock");
     }
-    if is_collection_type(ty) {
+    if is_collection_type_with_audit(ty, audit) {
         return Some("collection");
     }
     if let Some(opt_pos) = ty.find("Option<")

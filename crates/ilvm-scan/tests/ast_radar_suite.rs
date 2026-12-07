@@ -451,6 +451,7 @@ pub struct PersistedNode {
         [("blindspots.rs", blindspots_src)],
         ScanOptions {
             audit_outer_enums: true,
+            ..ScanOptions::default()
         },
     );
     assert!(

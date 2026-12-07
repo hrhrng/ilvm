@@ -90,16 +90,17 @@ Clusters observed runtime JSONL logs into a Mermaid transition graph, infers can
 ### `ilvm fsm-extract`
 
 ```bash
-ilvm fsm-extract <file_or_dir> --type <Type> [--out <file.ilvm>]
+ilvm fsm-extract <file_or_dir> --type <Type> [--audit] [--out <file.ilvm>]
 ```
 
-Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS class, or Python class directly into valid, validated `.ilvm` (zero TLA+, zero JVM). Verifies internally with `ilvm-core::compile_source` before writing.
+Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS class, or Python class directly into valid, validated `.ilvm` (zero TLA+, zero JVM). Verifies internally with `ilvm-core::compile_source` before writing. Pass `--audit` to enable Stage-1 heuristic candidate/field localization (Rust ecosystem collections & async poll drivers, TS reactive `Subject`/`WeakMap`/`this[k*]`, Python single-resource teardowns).
 
 ### `ilvm fsm-check`
 
 ```bash
 ilvm fsm-check <file_or_dir> \
   [--type <Type>] \
+  [--audit] \
   [--concurrency K] \
   [--max-reachable-states N] \
   [--max-ghost-ratio P] \
@@ -112,6 +113,10 @@ ilvm fsm-check <file_or_dir> \
 ```
 
 Runs `fsm-extract` in-memory and feeds directly into `ilvm-core`'s pure-Rust BFS + Tarjan SCC analyzer:
+
+- **Two-Stage Heuristic Locator → Strict Formal Judge (`--audit`, default off)**:
+  - **Stage 1 (Locator ONLY, 0 raw heuristic alerts)**: widens candidate discovery to Rust ecosystem collections (`IndexMap`/`FuturesUnordered`/`TimeCache`/`Slab`/`SlotMap`) & async `Future`/`Stream`/`Service` poll drivers, TS/JS reactive `Subject`/`EventEmitter`/`WeakMap`/`this[k*]` classes, and single-resource teardown classes.
+  - **Stage 2 (Strict Formal Judge)**: extracts every located candidate into `.ilvm` and applies exact BFS / Tarjan SCC / POR judgment — candidates proven clean by BFS pass silently with zero false alarms, while genuine defects are reported with formal multi-step counterexamples.
 
 - **Implicit-State Discovery & Folding**: Enumerates every reachable `Idle` state combination (`INIT`, `TERMINAL`, `DEADLOCK`, `FAULT-ONLY`), discovers **mutually exclusive boolean flag cliques** (direct `enum` folding candidates), and infers observed implication invariants (`a => b`).
 - **State-Complexity Lints**:

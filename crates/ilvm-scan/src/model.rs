@@ -41,6 +41,39 @@ pub struct ScanOptions {
     /// state-transition/validation logic. Disabled by default so generic third-party scans stay
     /// focused on implicit state machines and CFG hazards.
     pub audit_outer_enums: bool,
+    /// Opt-in high-recall audit heuristic mode (`--audit`, default `false`).
+    /// Keeps default CI mode strictly zero-wordlist & alpha-invariant while allowing human/AI
+    /// auditors to opt into ecosystem container/reactive-subject/poll-FSM & lifecycle-teardown
+    /// advisory heuristics (`Severity::Medium`).
+    pub heuristic_audit: bool,
+}
+
+/// Lifecycle teardown method-name heuristic, strictly gated behind `ScanOptions::heuristic_audit`.
+/// Intentionally excludes reusable container resets (`clear`, `reset`, `remove_*`, `flush`, `evict`).
+pub(crate) fn is_audit_teardown_name(name: &str) -> bool {
+    let low = name.trim_start_matches('_').to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "close"
+            | "aclose"
+            | "doclose"
+            | "shutdown"
+            | "destroy"
+            | "dispose"
+            | "disconnect"
+            | "cleanup"
+            | "abort"
+            | "cancel"
+            | "terminate"
+            | "aexit__"
+            | "exit__"
+    ) || low.starts_with("close_")
+        || low.starts_with("shutdown_")
+        || low.starts_with("destroy_")
+        || low.starts_with("cleanup_")
+        || low.ends_with("_close")
+        || low.ends_with("_cleanup")
+        || low.ends_with("_shutdown")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

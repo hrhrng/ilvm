@@ -97,3 +97,26 @@ Sample verified `k=2` concurrent race counterexamples discovered automatically o
   - `encode/httpx::Response` → `[CEGAR-INCONCLUSIVE] runner 'python3' failed: ModuleNotFoundError: No module named 'idna'` *(relative package import chain resolved cleanly)*
   - `mcp-py::StreamableHTTPServerTransport` → `[CEGAR-INCONCLUSIVE] runner 'python3' failed: ModuleNotFoundError: No module named 'anyio'`
   - `socketio::Polling` → `[CEGAR-INCONCLUSIVE] runner 'node --experimental-strip-types' failed: code: 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX'`
+
+---
+
+## 5. Two-Stage `--audit` Architecture (Heuristic Locator → Strict Formal Academic Judge)
+
+`ilvm fsm-check --audit` and `ilvm fsm-extract --audit` split discovery from proof along a strict two-stage funnel:
+- **Stage 1 (Heuristic Candidate Locator)**: Widens candidate discovery across ecosystem containers (`IndexMap`, `FuturesUnordered`, `SlotMap`, `Slab`, `LruCache`, `SmallVec`, `WeakMap`/`WeakSet`, `Subject`/`EventEmitter`, `AbortController`, Symbol-keyed `this[k*]`), async `Future`/`Stream`/`Service` poll drivers, and single-resource teardown classes — **emitting zero raw heuristic alerts**.
+- **Stage 2 (Strict Formal Academic Judge)**: Runs the unmodified `ilvm-core` Multi-Shot BFS + Tarjan SCC + Mazurkiewicz Conflict POR verifier over the extracted `.ilvm` models, hardened with four language-semantics and graph-theoretic precision fixes:
+  1. **Reusable container resets**: `clear`/`reset*`/`flush`/`evict`/`prune` without a boolean/enum terminal latch are demoted from permanent `torn_down`.
+  2. **Rust `impl Drop` ownership + RAII soundness**: Models `ghost dropped: bool = false` (`requires !dropped` on every flow) to eliminate impossible post-drop `TERMINAL_RESURRECTION`, and demotes pure-RAII `Drop::drop` bodies that delegate owned-field cleanup to compiler drop glue (while keeping `INV_TEARDOWN_CLEAN` active when `drop()` explicitly manages resources).
+  3. **Rust interior mutability & `if let ... = self.*.take()` lowering**: Peels `.borrow_mut()`/`.lock()`/`.unwrap()` and lowers `if let` condition side effects.
+  4. **Pure-monotonic occupancy & 1-field self-loop deadlock guards**: Avoids false `DEADLOCK` on 1-field self-loop extraction boundaries with fireable flows (`!outgoing.is_empty()`) and on `*_nonempty` occupancy abstractions that have zero `true -> false` clearing transitions anywhere in the explored graph.
+
+### 5.1 Full-Repo Two-Stage Funnel (`k=1`, 15 Cloned OSS Repos: 7 Validation-1 + 8 Dev)
+
+| Split | Default Types → `--audit` Types | Newly Located Candidates | **Auto-Proven `CLEAN` by Stage-2 BFS** | Remaining Formal Behavioral Defects | Default → `--audit` Behavioral Viols |
+|---|---:|---:|---:|---:|---:|
+| **Validation-1 (7 repos)** | `87 → 125` | `+35` | **`20 / 35` (57.1%)** *(incl. `tower` 6/6, `rustls` 1/1, `aiohttp` 5/8)* | `15` *(incl. verified `aiohttp::Server`, `socketio::WebSocket`, `mcp-py::InMemoryTransport`)* | `84 → 116` |
+| **Dev (8 repos)** | `95 → 188` | `+85` | **`83 / 85` (97.6%)** *(`h2`, `hyper`, `libp2p`, `mcp-ts`, `quinn`, `redis`, `temporal-ts` all 100% CLEAN)* | `2` (`tokio::JoinMap`, `tokio::LocalDataEnterGuard`) | `46 → 51` |
+| **Total (15 OSS repos)** | **`182 → 313`** *(+72%)* | **`+120`** | **`103 / 120` (85.8% auto-filtered!)** | **`17`** | **`130 → 167`** |
+
+> **Blind Hold-Out-2 (N=15 PRs, strictly aggregate-only)**: Tier 1 `9/15 (60.0%)`, Tier 2 Extracted `12/15 (80.0%)`, Tier 2 Behavioral `7/15 (46.7%)`, Combined `T1 ∪ T2` Behavioral `10/15 (66.7%)` — identical across default and `--audit` with zero regression.
+

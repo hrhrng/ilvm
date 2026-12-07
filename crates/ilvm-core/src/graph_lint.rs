@@ -536,6 +536,25 @@ pub fn analyze_state_graph(
         0.0
     };
 
+    // Track which `bool` fields ever transition `true -> false` along any explored edge.
+    // A `*_nonempty` collection-occupancy abstraction with ZERO `true -> false` edges in the
+    // entire explored graph (e.g., per-item `pop()`/`poll_next()` without bulk `.clear()`) is
+    // purely monotonic; its supremum `(true, ...)` is an extraction boundary rather than a deadlock.
+    let mut cleared_bool_fields: BTreeSet<String> = BTreeSet::new();
+    for (u_idx, edges) in adj.iter().enumerate() {
+        let u_fields = &indexed_states[u_idx].fields;
+        for (_, v_idx) in edges {
+            let v_fields = &indexed_states[*v_idx].fields;
+            for (k, u_val) in u_fields {
+                if matches!(u_val, Value::Bool(true))
+                    && matches!(v_fields.get(k), Some(Value::Bool(false)))
+                {
+                    cleared_bool_fields.insert(k.clone());
+                }
+            }
+        }
+    }
+
     // Build discovered implicit state inventory & detect deadlocks
     let init_proj = project_non_ghost(&init.fields, &non_ghost_fields);
     let has_torn_down_field = ir.fields.iter().any(|f| f.name == "torn_down");
@@ -560,21 +579,10 @@ pub fn analyze_state_graph(
             .iter()
             .any(|s| s.event.contains("-> Rejected") || s.event.contains("-> Ambiguous"));
         let has_active_bool_resource = proj.iter().any(|(k, v)| {
-            matches!(v, Value::Bool(true)) && (k.starts_with("has_") || k.ends_with("_nonempty"))
+            matches!(v, Value::Bool(true))
+                && (k.starts_with("has_")
+                    || (k.ends_with("_nonempty") && cleared_bool_fields.contains(k)))
         });
-        // Pure structural terminal vs deadlock classification (zero identifier wordlists):
-        // - `torn_down == true` is an explicit teardown terminal state;
-        // - Otherwise, a state with zero progress is a deadlock if:
-        //   (a) the module has a `torn_down` lifecycle that was never reached, OR
-        //   (b) it was only reached via a fault/cancel edge, OR
-        //   (c) it still holds an active resource (`has_*` / `*_nonempty`), OR
-        //   (d) it is the initial state itself (no flow can ever fire from Init).
-        let is_deadlock = !any_torn
-            && !has_progress
-            && !ir.flows.is_empty()
-            && (has_torn_down_field || fault_only || has_active_bool_resource || is_init);
-        let is_terminal = !is_init && (all_torn || (!has_progress && !is_deadlock));
-
         let mut incoming = BTreeSet::new();
         let mut outgoing = BTreeSet::new();
         for rep in representatives {
@@ -585,6 +593,28 @@ pub fn analyze_state_graph(
                 outgoing.extend(out.iter().cloned());
             }
         }
+
+        // Pure structural terminal vs deadlock classification (zero identifier wordlists):
+        // - `torn_down == true` / `dropped == true` is an explicit teardown terminal state;
+        // - A 1-field monotonic/self-loop projection without teardown or fault edge
+        //   (`non_ghost_fields.len() == 1`, where flows CAN fire from Init) is treated as a
+        //   partial extraction boundary rather than a spurious deadlock;
+        // - Otherwise, a state with zero progress is a deadlock if:
+        //   (a) the module has a `torn_down` lifecycle that was never reached, OR
+        //   (b) it was only reached via a fault/cancel edge, OR
+        //   (c) it still holds an active resource (`has_*` / `*_nonempty`) in a multi-field FSM, OR
+        //   (d) it is the initial state and either NO flow can fire (`outgoing.is_empty()`) or
+        //       it is a multi-field FSM where no flow can ever change state from Init.
+        let init_cannot_fire = is_init && outgoing.is_empty();
+        let is_deadlock = !any_torn
+            && !has_progress
+            && !ir.flows.is_empty()
+            && (has_torn_down_field
+                || fault_only
+                || (has_active_bool_resource && non_ghost_fields.len() >= 2)
+                || init_cannot_fire
+                || (is_init && non_ghost_fields.len() >= 2));
+        let is_terminal = !is_init && (all_torn || (!has_progress && !is_deadlock));
 
         let fields_fmt: BTreeMap<String, String> = proj
             .iter()
@@ -1267,6 +1297,7 @@ fn project_non_ghost(
 
 fn is_torn_down_state(fields: &BTreeMap<String, Value>) -> bool {
     matches!(fields.get("torn_down"), Some(Value::Bool(true)))
+        || matches!(fields.get("dropped"), Some(Value::Bool(true)))
 }
 
 fn parse_called_flow_name(event: &str) -> Option<String> {

@@ -11,7 +11,7 @@ use oxc_span::{GetSpan, SourceType};
 
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
-    MethodFieldSummary, Severity, TypeStateMatrix,
+    MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
 };
 use crate::workspace::{
     MethodClearSummary, lookup_ts_stem, resolve_ts_relative_import, ts_file_stem,
@@ -22,14 +22,14 @@ type TsFieldMap = BTreeMap<String, (String, &'static str)>;
 
 /// Pure, zero-I/O single-file TypeScript / JavaScript AST + CFG + data-flow analyzer (`oxc_parser`).
 pub fn scan_ts_file(file: &str, src: &str, report: &mut AstScanReport) {
-    scan_ts_workspace(&[(file, src)], report);
+    scan_ts_workspace(&[(file, src)], ScanOptions::default(), report);
 }
 
 /// Pure, zero-I/O workspace-level multi-file TypeScript / JavaScript AST + CFG + data-flow analyzer.
 /// Pass 1 collects class field definitions, relative ES `import` bindings, and `extends` edges across
 /// all files so subclasses inherit parent state fields and `super.<method>()` / inherited helper
 /// teardown summaries across files without invoking `tsc`.
-pub fn scan_ts_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
+pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &mut AstScanReport) {
     if files.is_empty() {
         return;
     }
@@ -111,7 +111,10 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
                 raw_supers.insert(ckey.clone(), sup_name);
             }
             classes_by_name.entry(cname).or_default().push(file_idx);
-            class_own_fields.insert(ckey, collect_ts_class_fields(src, class));
+            class_own_fields.insert(
+                ckey,
+                collect_ts_class_fields(src, class, options.heuristic_audit),
+            );
         }
     }
 
@@ -186,7 +189,10 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
             };
             let known: BTreeMap<String, &'static str> =
                 fdefs.iter().map(|(k, (_, kind))| (k.clone(), *kind)).collect();
-            class_method_clears.insert(ckey, collect_ts_class_method_clears(class, &known, &line_index));
+            class_method_clears.insert(
+                ckey,
+                collect_ts_class_method_clears(class, &known, &line_index, options.heuristic_audit),
+            );
         }
     }
 
@@ -221,6 +227,7 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], report: &mut AstScanReport) {
                 class,
                 field_defs,
                 &ancestor_clears,
+                options,
                 report,
             );
         }
@@ -240,6 +247,7 @@ fn collect_ts_class_method_clears(
     class: &Class<'_>,
     known_fields: &BTreeMap<String, &'static str>,
     lines: &LineIndex,
+    heuristic_audit: bool,
 ) -> BTreeMap<String, MethodClearSummary> {
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -257,7 +265,7 @@ fn collect_ts_class_method_clears(
             continue;
         };
         let empty_bool_true = BTreeSet::new();
-        let mut cfg = TsMethodCfg::new(known_fields, &empty_bool_true, lines);
+        let mut cfg = TsMethodCfg::new(known_fields, &empty_bool_true, lines, heuristic_audit);
         cfg.analyze_stmts(&body.statements, false);
         raw.insert(
             mname.clone(),
@@ -360,6 +368,7 @@ fn collect_classes<'a>(stmts: &'a [Statement<'a>], out: &mut Vec<&'a Class<'a>>)
 fn collect_ts_class_fields(
     src: &str,
     class: &Class<'_>,
+    heuristic_audit: bool,
 ) -> BTreeMap<String, (String, &'static str)> {
     let mut field_defs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for elem in &class.body.body {
@@ -376,7 +385,7 @@ fn collect_ts_class_fields(
                         .map(infer_ts_expr_type)
                         .unwrap_or_else(|| "unknown".to_string())
                 });
-            if let Some(kind) = classify_ts_type(&ty_str) {
+            if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
                 field_defs.insert(prop_name, (ty_str, kind));
             }
         }
@@ -386,7 +395,7 @@ fn collect_ts_class_fields(
             && md.kind == MethodDefinitionKind::Constructor
             && let Some(body) = &md.value.body
         {
-            collect_ctor_this_fields(&body.statements, &mut field_defs);
+            collect_ctor_this_fields(&body.statements, &mut field_defs, heuristic_audit);
         }
     }
     field_defs
@@ -418,6 +427,7 @@ fn resolve_ts_inherited_fields(
     merged
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_ts_class(
     file: &str,
     file_idx: usize,
@@ -425,6 +435,7 @@ fn analyze_ts_class(
     class: &Class<'_>,
     field_defs: TsFieldMap,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
+    options: ScanOptions,
     report: &mut AstScanReport,
 ) {
     let Some(id) = &class.id else {
@@ -517,7 +528,12 @@ fn analyze_ts_class(
             }
         }
 
-        let mut cfg = TsMethodCfg::new(&known_fields, &bool_initial_true, lines);
+        let mut cfg = TsMethodCfg::new(
+            &known_fields,
+            &bool_initial_true,
+            lines,
+            options.heuristic_audit,
+        );
         cfg.analyze_stmts(&body.statements, false);
         effectful_removed_cols.extend(cfg.effectful_removed_fields.iter().cloned());
         if !is_ctor {
@@ -680,6 +696,21 @@ fn analyze_ts_class(
                 m.is_teardown = true;
             }
         }
+        if options.heuristic_audit
+            && !m.is_teardown
+            && !m.is_constructor
+            && is_audit_teardown_name(&m.method_name)
+            && !m.clears.is_empty()
+        {
+            let populates_res = m.populates.iter().any(|f| {
+                field_tracks.get(f).is_some_and(|sf| {
+                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                })
+            });
+            if !populates_res {
+                m.is_teardown = true;
+            }
+        }
     }
 
     // Pass C (deferred): Path-sensitive early `throw` state tear outside `try/finally`,
@@ -801,6 +832,42 @@ fn analyze_ts_class(
             ),
             fix_hint: "Consolidate closure/generator lifecycle booleans into a single explicit phase enum or state object with single-entry completion.".to_string(),
         });
+    } else if options.heuristic_audit {
+        // Stage-1 Heuristic Candidate Locator ONLY (never emits raw heuristic alerts!):
+        // Pushes reactive Subjects/EventEmitters, AbortController/WeakMap handles, Symbol-keyed
+        // `this[k*]` state classes, and single-resource teardown classes into `report.matrices`
+        // so Stage-2 formal BFS (`ilvm fsm-check --audit`) decides the verdict cleanly.
+        let reactive_or_lifecycle_fields: Vec<&AstStateField> = field_tracks
+            .values()
+            .filter(|f| {
+                let low_ty = f.ty.to_ascii_lowercase();
+                low_ty.contains("subject")
+                    || low_ty.contains("eventemitter")
+                    || low_ty.contains("abortcontroller")
+                    || low_ty.contains("weakmap")
+                    || low_ty.contains("weakset")
+            })
+            .collect();
+        let mutated_fields: Vec<&AstStateField> =
+            field_tracks.values().filter(|f| f.is_mutated()).collect();
+        let audit_triggered = reactive_or_lifecycle_fields.len() >= 2
+            || (!reactive_or_lifecycle_fields.is_empty() && !mutated_fields.is_empty())
+            || (has_teardown && !mutated_fields.is_empty());
+        if audit_triggered && !field_tracks.is_empty() {
+            let candidate_fields: Vec<AstStateField> = field_tracks.values().cloned().collect();
+            let combo_states = 1u64 << (candidate_fields.len().clamp(1, 30) as u32);
+            report.matrices.push(TypeStateMatrix {
+                file: file.to_string(),
+                line: class_line,
+                language: Language::TypeScript,
+                type_name: class_name.clone(),
+                suppressed_clippy_bools: false,
+                has_teardown_method: has_teardown,
+                state_fields: candidate_fields,
+                methods: methods.clone(),
+                combo_states,
+            });
+        }
     }
 
     // Pass B: Asymmetric Init/Teardown Cleanup (tracked lifecycle resources only — zero name blacklists!)
@@ -917,6 +984,7 @@ fn analyze_ts_class(
 fn collect_ctor_this_fields(
     stmts: &[Statement<'_>],
     field_defs: &mut BTreeMap<String, (String, &'static str)>,
+    heuristic_audit: bool,
 ) {
     for stmt in stmts {
         match stmt {
@@ -926,16 +994,29 @@ fn collect_ctor_this_fields(
                     && !field_defs.contains_key(&prop_name)
                 {
                     let ty_str = infer_ts_expr_type(&ae.right);
-                    if let Some(kind) = classify_ts_type(&ty_str) {
+                    if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
                         field_defs.insert(prop_name, (ty_str, kind));
+                    } else if heuristic_audit && prop_name.starts_with('[') && prop_name.ends_with(']') {
+                        // Symbol-keyed private property (`this[kClients]`, `this[kClosed]`, etc.)
+                        field_defs.insert(prop_name, (ty_str, "option"));
                     }
                 }
             }
-            Statement::BlockStatement(b) => collect_ctor_this_fields(&b.body, field_defs),
+            Statement::BlockStatement(b) => {
+                collect_ctor_this_fields(&b.body, field_defs, heuristic_audit)
+            }
             Statement::IfStatement(ifs) => {
-                collect_ctor_this_fields(std::slice::from_ref(&ifs.consequent), field_defs);
+                collect_ctor_this_fields(
+                    std::slice::from_ref(&ifs.consequent),
+                    field_defs,
+                    heuristic_audit,
+                );
                 if let Some(alt) = &ifs.alternate {
-                    collect_ctor_this_fields(std::slice::from_ref(alt), field_defs);
+                    collect_ctor_this_fields(
+                        std::slice::from_ref(alt),
+                        field_defs,
+                        heuristic_audit,
+                    );
                 }
             }
             _ => {}
@@ -1034,6 +1115,7 @@ struct TsMethodCfg<'a> {
     first_throw_line: Option<usize>,
     await_cancel_torn_fields: BTreeSet<String>,
     first_await_hazard_line: Option<usize>,
+    audit: bool,
 }
 
 impl<'a> TsMethodCfg<'a> {
@@ -1041,6 +1123,7 @@ impl<'a> TsMethodCfg<'a> {
         known_fields: &'a BTreeMap<String, &'static str>,
         bool_initial_true: &'a BTreeSet<String>,
         lines: &'a LineIndex,
+        audit: bool,
     ) -> Self {
         Self {
             known_fields,
@@ -1072,6 +1155,7 @@ impl<'a> TsMethodCfg<'a> {
             first_throw_line: None,
             await_cancel_torn_fields: BTreeSet::new(),
             first_await_hazard_line: None,
+            audit,
         }
     }
 
@@ -1158,7 +1242,12 @@ impl<'a> TsMethodCfg<'a> {
                 let mut catch_clears = BTreeSet::new();
                 if let Some(handler) = &ts.handler {
                     let mut sub =
-                        TsMethodCfg::new(self.known_fields, self.bool_initial_true, self.lines);
+                        TsMethodCfg::new(
+                            self.known_fields,
+                            self.bool_initial_true,
+                            self.lines,
+                            self.audit,
+                        );
                     sub.analyze_stmts(&handler.body.body, true);
                     catch_clears = sub.clears;
                 }
@@ -1353,7 +1442,17 @@ impl<'a> TsMethodCfg<'a> {
                                 self.record_populate(&prop);
                                 return;
                             }
+                            "next" | "emit" if self.audit => {
+                                self.record_populate(&prop);
+                                return;
+                            }
                             "clear" | "abort" | "close" | "cancel" | "dispose" => {
+                                self.record_clear(&prop, line, in_try_finally, true, true);
+                                return;
+                            }
+                            "complete" | "unsubscribe" | "removeAllListeners" | "destroy"
+                                if self.audit =>
+                            {
                                 self.record_clear(&prop, line, in_try_finally, true, true);
                                 return;
                             }
@@ -2115,6 +2214,10 @@ fn infer_ts_expr_type(expr: &Expression<'_>) -> String {
 
 /// Pure TypeScript/JS type-constructor classifier (zero field-name inspection!).
 fn classify_ts_type(ty: &str) -> Option<&'static str> {
+    classify_ts_type_with_audit(ty, false)
+}
+
+fn classify_ts_type_with_audit(ty: &str, audit: bool) -> Option<&'static str> {
     let lower_ty = ty.to_ascii_lowercase();
     if lower_ty.contains("=>")
         || lower_ty == "number"
@@ -2142,6 +2245,9 @@ fn classify_ts_type(ty: &str) -> Option<&'static str> {
         || lower_ty == "map"
         || lower_ty.starts_with("set<")
         || lower_ty == "set"
+        || (audit
+            && (lower_ty.starts_with("weakmap")
+                || lower_ty.starts_with("weakset")))
     {
         return Some("collection");
     }
@@ -2156,6 +2262,8 @@ fn classify_ts_type(ty: &str) -> Option<&'static str> {
         || lower_ty.contains("subscription")
         || lower_ty.contains("disposable")
         || lower_ty.contains("promise<")
+        || (audit
+            && (lower_ty.contains("subject") || lower_ty.contains("eventemitter")))
     {
         return Some("handle");
     }

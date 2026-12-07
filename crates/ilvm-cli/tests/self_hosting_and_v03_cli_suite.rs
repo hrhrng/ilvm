@@ -492,5 +492,355 @@ class DualRaceTransport:
         "expected k=2 targeted race probe to surface distinct concurrent post-await race!\nstdout:\n{k2_out}"
     );
 
+    // 4. Two-stage `--audit` architecture ("Heuristic Locator -> Strict Formal Judge"):
+    //    4a. Clean Rust async poll struct (1 Option + proper close guard):
+    //        default `fsm-check` skips it; `--audit` locates it AND formal BFS proves it CLEAN (exit 0)!
+    let clean_poll_rs = tmp.join("clean_poll_driver.rs");
+    fs::write(
+        &clean_poll_rs,
+        r#"
+pub struct InnerTask(u32);
+pub struct CleanPollDriver {
+    pending: Option<InnerTask>,
+}
+impl CleanPollDriver {
+    pub fn new() -> Self { Self { pending: None } }
+    pub fn poll(&mut self) {
+        if self.pending.is_none() {
+            self.pending = Some(InnerTask(1));
+        } else {
+            let _ = self.pending.take();
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let audit_clean = Command::new(bin)
+        .args([
+            "fsm-check",
+            clean_poll_rs.to_str().unwrap(),
+            "--audit",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run --audit on CleanPollDriver");
+    let audit_clean_out = String::from_utf8_lossy(&audit_clean.stdout);
+    assert!(
+        audit_clean.status.success()
+            && audit_clean_out.contains("\"types_checked\": 1")
+            && audit_clean_out.contains("\"blocking_violations\": false"),
+        "expected --audit to locate CleanPollDriver and formal BFS to prove it CLEAN (0 FP)!\nstdout:\n{audit_clean_out}"
+    );
+
+    //    4b. Buggy TS reactive Subject class (`BehaviorSubject` + leaked `WeakMap` on `close()`):
+    //        default `fsm-check` skips it; `--audit` locates it AND formal BFS proves `INV_TEARDOWN_CLEAN`!
+    let buggy_reactive_ts = tmp.join("buggy_reactive_worker.ts");
+    fs::write(
+        &buggy_reactive_ts,
+        r#"
+export class BuggyReactiveWorker {
+  private readonly stateSubject = new BehaviorSubject("INIT");
+  private readonly activeTasks = new WeakMap();
+
+  start(k: object, v: object): void {
+    this.stateSubject.next("RUNNING");
+    this.activeTasks.set(k, v);
+  }
+
+  close(): void {
+    this.stateSubject.complete();
+  }
+}
+"#,
+    )
+    .unwrap();
+    let def_reactive = Command::new(bin)
+        .args([
+            "fsm-check",
+            buggy_reactive_ts.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run default fsm-check on BuggyReactiveWorker");
+    assert!(
+        String::from_utf8_lossy(&def_reactive.stdout).contains("\"types_checked\": 0"),
+        "default mode should remain strict and skip reactive-subject heuristic"
+    );
+    let aud_reactive = Command::new(bin)
+        .args([
+            "fsm-check",
+            buggy_reactive_ts.to_str().unwrap(),
+            "--audit",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run --audit fsm-check on BuggyReactiveWorker");
+    let aud_reactive_out = String::from_utf8_lossy(&aud_reactive.stdout);
+    assert!(
+        !aud_reactive.status.success()
+            && aud_reactive_out.contains("\"types_checked\": 1")
+            && aud_reactive_out.contains("INV_TEARDOWN_CLEAN"),
+        "expected --audit locator + formal BFS judge to catch BuggyReactiveWorker teardown leak!\nstdout:\n{aud_reactive_out}"
+    );
+
+    //    4c. Rust `impl Drop` ownership soundness: safe Rust cannot call methods after `Drop::drop`!
+    //        A clean `Drop` struct must pass with 0 `TERMINAL_RESURRECTION` false alarms.
+    let rust_drop_ok = tmp.join("rust_drop_clean.rs");
+    fs::write(
+        &rust_drop_ok,
+        r#"
+pub struct Handle(u32);
+pub struct CleanDropOwner {
+    handle: Option<Handle>,
+}
+impl CleanDropOwner {
+    pub fn new() -> Self { Self { handle: None } }
+    pub fn acquire(&mut self) { self.handle = Some(Handle(1)); }
+}
+impl Drop for CleanDropOwner {
+    fn drop(&mut self) { let _ = self.handle.take(); }
+}
+"#,
+    )
+    .unwrap();
+    let drop_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            rust_drop_ok.to_str().unwrap(),
+            "--type",
+            "CleanDropOwner",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on CleanDropOwner");
+    let drop_stdout = String::from_utf8_lossy(&drop_out.stdout);
+    assert!(
+        drop_out.status.success() && !drop_stdout.contains("TERMINAL_RESURRECTION"),
+        "Rust Drop::drop must not produce impossible use-after-drop TERMINAL_RESURRECTION!\nstdout:\n{drop_stdout}"
+    );
+
+    //    4d. Reusable container `clear()` without a terminal latch must not trigger `TERMINAL_RESURRECTION`.
+    let reusable_q = tmp.join("reusable_queue.rs");
+    fs::write(
+        &reusable_q,
+        r#"
+use std::collections::VecDeque;
+pub struct ReusableQueue {
+    items: VecDeque<u32>,
+    backup: VecDeque<u32>,
+}
+impl ReusableQueue {
+    pub fn new() -> Self { Self { items: VecDeque::new(), backup: VecDeque::new() } }
+    pub fn push(&mut self, v: u32) { self.items.push_back(v); self.backup.push_back(v); }
+    pub fn clear(&mut self) { self.items.clear(); self.backup.clear(); }
+}
+"#,
+    )
+    .unwrap();
+    let rq_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            reusable_q.to_str().unwrap(),
+            "--type",
+            "ReusableQueue",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on ReusableQueue");
+    let rq_stdout = String::from_utf8_lossy(&rq_out.stdout);
+    assert!(
+        rq_out.status.success() && !rq_stdout.contains("TERMINAL_RESURRECTION"),
+        "reusable clear() without closed latch must not trigger TERMINAL_RESURRECTION!\nstdout:\n{rq_stdout}"
+    );
+
+    //    4e. Rust interior-mutability `if let Some(x) = self.inner.borrow_mut().take()` in `Drop`
+    //        must be recognized as clearing `inner` cleanly (0 false `INV_TEARDOWN_CLEAN`).
+    let refcell_drop = tmp.join("refcell_drop.rs");
+    fs::write(
+        &refcell_drop,
+        r#"
+use std::cell::RefCell;
+pub struct Handle(u32);
+pub struct RefCellTakeDropOwner {
+    inner: RefCell<Option<Handle>>,
+}
+impl RefCellTakeDropOwner {
+    pub fn new() -> Self { Self { inner: RefCell::new(Some(Handle(1))) } }
+}
+impl Drop for RefCellTakeDropOwner {
+    fn drop(&mut self) {
+        if let Some(_h) = self.inner.borrow_mut().take() {}
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rcd_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            refcell_drop.to_str().unwrap(),
+            "--type",
+            "RefCellTakeDropOwner",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on RefCellTakeDropOwner");
+    let rcd_stdout = String::from_utf8_lossy(&rcd_out.stdout);
+    assert!(
+        rcd_out.status.success() && !rcd_stdout.contains("INV_TEARDOWN_CLEAN"),
+        "Rust `if let Some(_) = self.inner.borrow_mut().take()` in Drop must clear inner cleanly!\nstdout:\n{rcd_stdout}"
+    );
+
+    //    4f. Pure-RAII Rust `Drop::drop` (only asserting/logging; compiler drops owned fields)
+    //        must NOT false-alarm `INV_TEARDOWN_CLEAN`, while an explicit asymmetric `Drop` still does.
+    let raii_drop = tmp.join("raii_drop.rs");
+    fs::write(
+        &raii_drop,
+        r#"
+pub struct Sleep(u32);
+pub struct RaiiAssertDropOwner {
+    sleep: Option<Sleep>,
+    count: usize,
+}
+impl RaiiAssertDropOwner {
+    pub fn new() -> Self { Self { sleep: None, count: 0 } }
+    pub fn arm(&mut self) { self.sleep = Some(Sleep(1)); }
+}
+impl Drop for RaiiAssertDropOwner {
+    fn drop(&mut self) {
+        assert_eq!(self.count, 0);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let raii_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            raii_drop.to_str().unwrap(),
+            "--type",
+            "RaiiAssertDropOwner",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on RaiiAssertDropOwner");
+    let raii_stdout = String::from_utf8_lossy(&raii_out.stdout);
+    assert!(
+        raii_out.status.success() && !raii_stdout.contains("INV_TEARDOWN_CLEAN"),
+        "Pure-RAII Rust Drop::drop must not false-alarm INV_TEARDOWN_CLEAN!\nstdout:\n{raii_stdout}"
+    );
+
+    //    4g. 1-field self-loop extraction boundary (`permit = None` only) where flows CAN fire
+    //        from Init must NOT emit spurious `DEADLOCK_S0`.
+    let one_field = tmp.join("one_field_self_loop.rs");
+    fs::write(
+        &one_field,
+        r#"
+pub struct Permit(u32);
+pub struct OneFieldSelfLoopDriver {
+    permit: Option<Permit>,
+}
+impl OneFieldSelfLoopDriver {
+    pub fn new() -> Self { Self { permit: None } }
+    pub fn call(&mut self) { self.permit = None; }
+}
+"#,
+    )
+    .unwrap();
+    let of_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            one_field.to_str().unwrap(),
+            "--type",
+            "OneFieldSelfLoopDriver",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on OneFieldSelfLoopDriver");
+    let of_stdout = String::from_utf8_lossy(&of_out.stdout);
+    assert!(
+        of_out.status.success() && !of_stdout.contains("DEADLOCK"),
+        "1-field self-loop extraction boundary with fireable flows must not emit DEADLOCK_S0!\nstdout:\n{of_stdout}"
+    );
+
+    //    4h. Multi-field pure-monotonic occupancy (`VecDeque` push/pop_front without bulk `.clear()`)
+    //        must NOT emit spurious `DEADLOCK`, while a wedged clearable queue (`.clear()` blocked
+    //        by a guard) MUST still report `DEADLOCK`!
+    let mono_q = tmp.join("monotonic_queues.rs");
+    fs::write(
+        &mono_q,
+        r#"
+use std::collections::VecDeque;
+pub struct MonotonicOccupancyQueues {
+    dial_queue: VecDeque<u32>,
+    events_out: VecDeque<u32>,
+}
+impl MonotonicOccupancyQueues {
+    pub fn new() -> Self { Self { dial_queue: VecDeque::new(), events_out: VecDeque::new() } }
+    pub fn send_request(&mut self, v: u32) { self.dial_queue.push_back(v); }
+    pub fn on_event(&mut self, v: u32) { self.events_out.push_back(v); }
+    pub fn poll_next(&mut self) -> Option<u32> { self.dial_queue.pop_front().or_else(|| self.events_out.pop_front()) }
+}
+"#,
+    )
+    .unwrap();
+    let mq_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            mono_q.to_str().unwrap(),
+            "--type",
+            "MonotonicOccupancyQueues",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on MonotonicOccupancyQueues");
+    let mq_stdout = String::from_utf8_lossy(&mq_out.stdout);
+    assert!(
+        mq_out.status.success() && !mq_stdout.contains("DEADLOCK"),
+        "Pure-monotonic *_nonempty occupancy abstraction without bulk clear must not emit DEADLOCK!\nstdout:\n{mq_stdout}"
+    );
+
+    let wedged_q = tmp.join("wedged_clearable_queue.rs");
+    fs::write(
+        &wedged_q,
+        r#"
+use std::collections::VecDeque;
+pub struct WedgedClearableQueue {
+    locked: bool,
+    items: VecDeque<u32>,
+}
+impl WedgedClearableQueue {
+    pub fn new() -> Self { Self { locked: false, items: VecDeque::new() } }
+    pub fn enqueue(&mut self, v: u32) { self.items.push_back(v); }
+    pub fn lock_forever(&mut self) { self.locked = true; }
+    pub fn reset(&mut self) {
+        if !self.locked {
+            self.items.clear();
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let wq_out = Command::new(bin)
+        .args([
+            "fsm-check",
+            wedged_q.to_str().unwrap(),
+            "--type",
+            "WedgedClearableQueue",
+            "--audit",
+        ])
+        .output()
+        .expect("run fsm-check on WedgedClearableQueue");
+    let wq_stdout = String::from_utf8_lossy(&wq_out.stdout);
+    assert!(
+        !wq_out.status.success() && wq_stdout.contains("DEADLOCK"),
+        "Wedged clearable queue where .clear() is blocked by locked=true must still report DEADLOCK!\nstdout:\n{wq_stdout}"
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }

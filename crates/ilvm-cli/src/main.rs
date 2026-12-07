@@ -23,7 +23,9 @@ use ilvm_core::{
     trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
     validate_trace_from_source,
 };
-use ilvm_scan::extract::{extract_all_stateful_fsms, extract_fsm_from_sources};
+use ilvm_scan::extract::{
+    extract_all_stateful_fsms_with_options, extract_fsm_from_sources_with_options,
+};
 use ilvm_scan::model::ScanOptions;
 use ilvm_scan::repro::{
     ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_replay_harness,
@@ -73,8 +75,8 @@ fn print_usage() {
          ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS/Python repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
            ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
-           ilvm fsm-extract    <file_or_dir> --type <Type> [--out <file.ilvm>]\n\
-           ilvm fsm-check      <file_or_dir> [--type <Type>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]\n\
+           ilvm fsm-extract    <file_or_dir> --type <Type> [--audit] [--out <file.ilvm>]\n\
+           ilvm fsm-check      <file_or_dir> [--type <Type>] [--audit] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
            ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
            ilvm trace-mine     <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]\n\
@@ -1326,6 +1328,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             ast_input,
             ScanOptions {
                 audit_outer_enums: core_canon.is_some(),
+                heuristic_audit: false,
             },
         );
 
@@ -1813,11 +1816,14 @@ fn load_workspace_sources(target: &str) -> Result<Vec<(String, String)>, ExitCod
 
 fn cmd_fsm_extract(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
-        eprintln!("usage: ilvm fsm-extract <file_or_dir> --type <Type> [--out <file.ilvm>]");
+        eprintln!(
+            "usage: ilvm fsm-extract <file_or_dir> --type <Type> [--audit] [--out <file.ilvm>]"
+        );
         return ExitCode::FAILURE;
     };
     let mut target_type: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut audit_locate = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1839,6 +1845,10 @@ fn cmd_fsm_extract(args: &[String]) -> ExitCode {
                 eprintln!("error: --out requires a file path");
                 return ExitCode::FAILURE;
             }
+            "--audit" => {
+                audit_locate = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown fsm-extract option '{other}'");
                 return ExitCode::FAILURE;
@@ -1859,7 +1869,14 @@ fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
 
-    let fsm = match extract_fsm_from_sources(refs, &tname) {
+    let fsm = match extract_fsm_from_sources_with_options(
+        refs,
+        &tname,
+        ScanOptions {
+            audit_outer_enums: false,
+            heuristic_audit: audit_locate,
+        },
+    ) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1898,7 +1915,7 @@ fn cmd_fsm_extract(args: &[String]) -> ExitCode {
 fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]"
+            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--audit] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
@@ -1908,6 +1925,7 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut emit_repro_dir: Option<PathBuf> = None;
     let mut emit_replay_dir: Option<PathBuf> = None;
     let mut verify_repro = false;
+    let mut audit_locate = false;
     let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
     let mut json_output = false;
@@ -1939,6 +1957,10 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
             "--verify-repro" => {
                 verify_repro = true;
+                i += 1;
+            }
+            "--audit" => {
+                audit_locate = true;
                 i += 1;
             }
             "--max-reachable-states" => {
@@ -2058,8 +2080,12 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
 
+    let scan_opts = ScanOptions {
+        audit_outer_enums: false,
+        heuristic_audit: audit_locate,
+    };
     let fsms = if let Some(tname) = target_type {
-        match extract_fsm_from_sources(refs, &tname) {
+        match extract_fsm_from_sources_with_options(refs, &tname, scan_opts) {
             Ok(f) => vec![f],
             Err(e) => {
                 eprintln!("error: {e}");
@@ -2071,7 +2097,7 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             eprintln!("error: --sync requires --type <Type>");
             return ExitCode::FAILURE;
         }
-        extract_all_stateful_fsms(refs)
+        extract_all_stateful_fsms_with_options(refs, scan_opts)
     };
 
     if fsms.is_empty() {
