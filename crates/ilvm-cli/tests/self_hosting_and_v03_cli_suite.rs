@@ -844,3 +844,430 @@ impl WedgedClearableQueue {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v032_lightweight_invariants_and_diff_base_ci_gate() {
+    let bin = env!("CARGO_BIN_EXE_ilvm");
+    let tmp = std::env::temp_dir().join(format!(
+        "ilvm_v032_inv_diff_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // ------------------------------------------------------------------
+    // 1. `@ilvm-invariant` annotations across Rust, TypeScript, and Python
+    //    + Tier 2 -> Tier 3 `fsm-extract` carry-over
+    // ------------------------------------------------------------------
+    let rust_inv_buggy = tmp.join("payment_buggy.rs");
+    fs::write(
+        &rust_inv_buggy,
+        r#"
+/// @ilvm-invariant INV_NO_DOUBLE_FINAL "Settled and cancelled must be mutually exclusive": !(settled && cancelled)
+pub struct PaymentGate {
+    settled: bool,
+    cancelled: bool,
+}
+impl PaymentGate {
+    pub fn new() -> Self { Self { settled: false, cancelled: false } }
+    pub fn settle(&mut self) { self.settled = true; }
+    pub fn cancel(&mut self) { self.cancelled = true; }
+}
+"#,
+    )
+    .unwrap();
+    let out_rb = Command::new(bin)
+        .args([
+            "fsm-check",
+            rust_inv_buggy.to_str().unwrap(),
+            "--type",
+            "PaymentGate",
+        ])
+        .output()
+        .expect("run fsm-check on Rust @ilvm-invariant buggy");
+    let rb_stdout = String::from_utf8_lossy(&out_rb.stdout);
+    assert!(
+        !out_rb.status.success()
+            && rb_stdout.contains("INV_NO_DOUBLE_FINAL")
+            && rb_stdout.contains("EXACT"),
+        "expected @ilvm-invariant INV_NO_DOUBLE_FINAL EXACT counterexample!\nstdout:\n{rb_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_rb.stderr)
+    );
+
+    let ext_rb = Command::new(bin)
+        .args([
+            "fsm-extract",
+            rust_inv_buggy.to_str().unwrap(),
+            "--type",
+            "PaymentGate",
+        ])
+        .output()
+        .expect("run fsm-extract on PaymentGate");
+    let ext_rb_out = String::from_utf8_lossy(&ext_rb.stdout);
+    assert!(
+        ext_rb.status.success() && ext_rb_out.contains("invariant INV_NO_DOUBLE_FINAL"),
+        "expected fsm-extract to preserve @ilvm-invariant into generated .ilvm!\nstdout:\n{ext_rb_out}"
+    );
+
+    let rust_inv_fixed = tmp.join("payment_fixed.rs");
+    fs::write(
+        &rust_inv_fixed,
+        r#"
+/// @ilvm-invariant INV_NO_DOUBLE_FINAL "Settled and cancelled must be mutually exclusive": !(settled && cancelled)
+pub struct PaymentGate {
+    settled: bool,
+    cancelled: bool,
+}
+impl PaymentGate {
+    pub fn new() -> Self { Self { settled: false, cancelled: false } }
+    pub fn settle(&mut self) {
+        if self.cancelled { return; }
+        self.settled = true;
+    }
+    pub fn cancel(&mut self) {
+        if self.settled { return; }
+        self.cancelled = true;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out_rf = Command::new(bin)
+        .args([
+            "fsm-check",
+            rust_inv_fixed.to_str().unwrap(),
+            "--type",
+            "PaymentGate",
+        ])
+        .output()
+        .expect("run fsm-check on Rust @ilvm-invariant fixed");
+    assert!(
+        out_rf.status.success(),
+        "fixed PaymentGate should pass @ilvm-invariant!\nstdout:\n{}",
+        String::from_utf8_lossy(&out_rf.stdout)
+    );
+
+    // TypeScript annotation with source field names (`this.closed => !this.timer`)
+    let ts_inv = tmp.join("agent_session.ts");
+    fs::write(
+        &ts_inv,
+        r#"
+// @ilvm-invariant INV_TS_TIMER: this.closed => !this.timer
+export class AgentSession {
+  closed: boolean = false;
+  timer: any = null;
+
+  arm(): void {
+    this.timer = setTimeout(() => {}, 10);
+  }
+  stop(): void {
+    this.closed = true;
+  }
+}
+"#,
+    )
+    .unwrap();
+    let out_ts = Command::new(bin)
+        .args(["fsm-check", ts_inv.to_str().unwrap(), "--type", "AgentSession"])
+        .output()
+        .expect("run fsm-check on TS @ilvm-invariant");
+    let ts_stdout = String::from_utf8_lossy(&out_ts.stdout);
+    assert!(
+        !out_ts.status.success() && ts_stdout.contains("INV_TS_TIMER"),
+        "expected TS @ilvm-invariant INV_TS_TIMER violation!\nstdout:\n{ts_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_ts.stderr)
+    );
+
+    // Python annotation with Pythonic `not` / `and` + leading `_` field names
+    let py_inv = tmp.join("stream_pool.py");
+    fs::write(
+        &py_inv,
+        r#"
+# @ilvm-invariant INV_PY_POOL: not (self._closed and self._tasks)
+class StreamPool:
+    def __init__(self):
+        self._closed = False
+        self._tasks = []
+
+    def add(self, t):
+        self._tasks.append(t)
+
+    def mark_closed(self):
+        self._closed = True
+"#,
+    )
+    .unwrap();
+    let out_py = Command::new(bin)
+        .args(["fsm-check", py_inv.to_str().unwrap(), "--type", "StreamPool"])
+        .output()
+        .expect("run fsm-check on Python @ilvm-invariant");
+    let py_stdout = String::from_utf8_lossy(&out_py.stdout);
+    assert!(
+        !out_py.status.success() && py_stdout.contains("INV_PY_POOL"),
+        "expected Python @ilvm-invariant INV_PY_POOL violation!\nstdout:\n{py_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_py.stderr)
+    );
+
+    // ------------------------------------------------------------------
+    // 2. Sound Auto-Mined Relational `debug_assert!` + 0 FP on 1-field precondition
+    // ------------------------------------------------------------------
+    let assert_buggy = tmp.join("lease_buggy.rs");
+    fs::write(
+        &assert_buggy,
+        r#"
+pub struct Lease(u32);
+pub struct LeaseWorker {
+    closed: bool,
+    lease: Option<Lease>,
+}
+impl LeaseWorker {
+    pub fn new() -> Self { Self { closed: false, lease: None } }
+    pub fn acquire(&mut self) {
+        // Local 1-field precondition — must NOT become a bogus global `!closed` invariant!
+        assert!(!self.closed);
+        self.lease = Some(Lease(1));
+    }
+    pub fn mark_done(&mut self) {
+        self.closed = true;
+    }
+    pub fn check_state(&self) {
+        if self.closed {
+            debug_assert!(self.lease.is_none());
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out_ab = Command::new(bin)
+        .args([
+            "fsm-check",
+            assert_buggy.to_str().unwrap(),
+            "--type",
+            "LeaseWorker",
+        ])
+        .output()
+        .expect("run fsm-check on auto-mined debug_assert! buggy");
+    let ab_stdout = String::from_utf8_lossy(&out_ab.stdout);
+    assert!(
+        !out_ab.status.success() && ab_stdout.contains("INV_ASSERT_1"),
+        "expected auto-mined relational debug_assert! INV_ASSERT_1 violation!\nstdout:\n{ab_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_ab.stderr)
+    );
+
+    let assert_clean = tmp.join("lease_clean.rs");
+    fs::write(
+        &assert_clean,
+        r#"
+pub struct Lease(u32);
+pub struct LeaseWorker {
+    closed: bool,
+    lease: Option<Lease>,
+}
+impl LeaseWorker {
+    pub fn new() -> Self { Self { closed: false, lease: None } }
+    pub fn acquire(&mut self) {
+        assert!(!self.closed);
+        if self.closed { return; }
+        self.lease = Some(Lease(1));
+    }
+    pub fn mark_done(&mut self) {
+        self.closed = true;
+        self.lease = None;
+    }
+    pub fn check_state(&self) {
+        if self.closed {
+            debug_assert!(self.lease.is_none());
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out_ac = Command::new(bin)
+        .args([
+            "fsm-check",
+            assert_clean.to_str().unwrap(),
+            "--type",
+            "LeaseWorker",
+        ])
+        .output()
+        .expect("run fsm-check on auto-mined debug_assert! clean");
+    assert!(
+        out_ac.status.success(),
+        "clean LeaseWorker must pass (0 FP on 1-field precondition assert!(!self.closed))!\nstdout:\n{}",
+        String::from_utf8_lossy(&out_ac.stdout)
+    );
+
+    // ------------------------------------------------------------------
+    // 3. CLI `--invariant <expr>` injection + Fail-Closed unknown-field diagnostic
+    // ------------------------------------------------------------------
+    let bare_worker = tmp.join("bare_worker.rs");
+    fs::write(
+        &bare_worker,
+        r#"
+pub struct Lease(u32);
+pub struct BareWorker {
+    closed: bool,
+    lease: Option<Lease>,
+}
+impl BareWorker {
+    pub fn new() -> Self { Self { closed: false, lease: None } }
+    pub fn acquire(&mut self) { self.lease = Some(Lease(1)); }
+    pub fn seal(&mut self) { self.closed = true; }
+}
+"#,
+    )
+    .unwrap();
+    let out_cli_inv = Command::new(bin)
+        .args([
+            "fsm-check",
+            bare_worker.to_str().unwrap(),
+            "--type",
+            "BareWorker",
+            "--invariant",
+            "INV_SEALED_CLEAN: closed => !lease",
+        ])
+        .output()
+        .expect("run fsm-check with --invariant");
+    let cli_inv_out = String::from_utf8_lossy(&out_cli_inv.stdout);
+    assert!(
+        !out_cli_inv.status.success() && cli_inv_out.contains("INV_SEALED_CLEAN"),
+        "expected CLI --invariant INV_SEALED_CLEAN violation!\nstdout:\n{cli_inv_out}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_cli_inv.stderr)
+    );
+
+    let out_cli_bad = Command::new(bin)
+        .args([
+            "fsm-check",
+            bare_worker.to_str().unwrap(),
+            "--type",
+            "BareWorker",
+            "--invariant",
+            "closed => !typo_field",
+        ])
+        .output()
+        .expect("run fsm-check with invalid --invariant");
+    let cli_bad_err = String::from_utf8_lossy(&out_cli_bad.stderr);
+    assert!(
+        !out_cli_bad.status.success()
+            && cli_bad_err.contains("unknown identifier `typo_field`")
+            && cli_bad_err.contains("available fields:"),
+        "invalid --invariant must fail closed with available fields hint!\nstderr:\n{cli_bad_err}"
+    );
+
+    // ------------------------------------------------------------------
+    // 4. Incremental CI Diff Gate (`--diff-base <path>` AND real git `--diff-base HEAD`)
+    // ------------------------------------------------------------------
+    // 4a. File-path diff: pre-existing debt in both base and head -> DIFF-PASS (exit 0)
+    let diff_base_f = tmp.join("brownfield_base.rs");
+    let diff_head_same = tmp.join("brownfield_head_same.rs");
+    let brownfield_src = r#"
+pub struct Sock(u32);
+pub struct LegacyConn {
+    closed: bool,
+    sock: Option<Sock>,
+    extra: bool,
+}
+impl LegacyConn {
+    pub fn new() -> Self { Self { closed: false, sock: None, extra: false } }
+    pub fn open(&mut self) { self.sock = Some(Sock(1)); }
+    pub fn close(&mut self) { self.closed = true; }
+    pub fn ping(&mut self) { self.extra = true; }
+}
+"#;
+    fs::write(&diff_base_f, brownfield_src).unwrap();
+    fs::write(
+        &diff_head_same,
+        brownfield_src.replace("self.extra = true;", "self.extra = false;"),
+    )
+    .unwrap();
+    let out_diff_pass = Command::new(bin)
+        .args([
+            "fsm-check",
+            diff_head_same.to_str().unwrap(),
+            "--type",
+            "LegacyConn",
+            "--diff-base",
+            diff_base_f.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run --diff-base on brownfield unchanged debt");
+    let dp_stdout = String::from_utf8_lossy(&out_diff_pass.stdout);
+    assert!(
+        out_diff_pass.status.success()
+            && dp_stdout.contains("[DIFF-PASS]")
+            && dp_stdout.contains("PRE-EXISTING"),
+        "brownfield pre-existing debt with 0 new regressions must exit 0 [DIFF-PASS]!\nstdout:\n{dp_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_diff_pass.stderr)
+    );
+
+    // 4b. Real Git repository `--diff-base HEAD`:
+    //     - Commit clean PaymentGate -> introduce regression -> DIFF-REGRESSION (exit != 0, JSON)
+    //     - Commit buggy PaymentGate -> fix in working tree -> DIFF-FIXED (exit 0)
+    let repo_dir = tmp.join("git_diff_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .expect("invoke git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "ilvm-test@example.com"]);
+    run_git(&["config", "user.name", "ILVM Test"]);
+    fs::copy(&rust_inv_fixed, repo_dir.join("payment.rs")).unwrap();
+    run_git(&["add", "payment.rs"]);
+    run_git(&["commit", "-q", "-m", "clean baseline"]);
+
+    // Introduce regression in working tree vs HEAD
+    fs::copy(&rust_inv_buggy, repo_dir.join("payment.rs")).unwrap();
+    let out_git_reg = Command::new(bin)
+        .args([
+            "fsm-check",
+            repo_dir.to_str().unwrap(),
+            "--diff-base",
+            "HEAD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run --diff-base HEAD on regression");
+    let gr_stdout = String::from_utf8_lossy(&out_git_reg.stdout);
+    assert!(
+        !out_git_reg.status.success()
+            && gr_stdout.contains("\"diff_mode\": true")
+            && gr_stdout.contains("\"blocking_regressions\": true")
+            && gr_stdout.contains("\"new_count\": 1")
+            && gr_stdout.contains("INV_NO_DOUBLE_FINAL"),
+        "git --diff-base HEAD must block newly introduced regression!\nstdout:\n{gr_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_git_reg.stderr)
+    );
+
+    // Commit buggy state, then apply fix in working tree -> DIFF-FIXED (exit 0)
+    run_git(&["add", "payment.rs"]);
+    run_git(&["commit", "-q", "-m", "buggy state"]);
+    fs::copy(&rust_inv_fixed, repo_dir.join("payment.rs")).unwrap();
+    let out_git_fix = Command::new(bin)
+        .args([
+            "fsm-check",
+            repo_dir.to_str().unwrap(),
+            "--diff-base",
+            "HEAD",
+        ])
+        .output()
+        .expect("run --diff-base HEAD on fix");
+    let gf_stdout = String::from_utf8_lossy(&out_git_fix.stdout);
+    assert!(
+        out_git_fix.status.success()
+            && gf_stdout.contains("[DIFF-FIXED]")
+            && gf_stdout.contains("[FIXED |")
+            && gf_stdout.contains("INV_NO_DOUBLE_FINAL"),
+        "git --diff-base HEAD must report [DIFF-FIXED] and exit 0 when violation is resolved!\nstdout:\n{gf_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_git_fix.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -19,7 +19,7 @@ cargo build --release -p ilvm-cli
 | **Tier 1** | [`trace-coverage`](#ilvm-trace-coverage) | Measure checkpoint & fault/cancel branch coverage of JSONL logs vs. BFS universe | Invalid trace or coverage below `--min-checkpoint-pct` / `--min-outcome-pct` |
 | **Tier 1** | [`trace-mine`](#ilvm-trace-mine) | Cluster runtime JSONL logs into Mermaid graph, monotonic hints & starter `.ilvm` | Invalid JSONL / spec error |
 | **Tier 2** | [`fsm-extract`](#ilvm-fsm-extract) | Project pure or impure Rust / TS / Python class directly into valid `.ilvm` | Type not found, unextractable state, validation failure |
-| **Tier 2 & 2.8** | [`fsm-check`](#ilvm-fsm-check) | Native BFS semantic lint, implicit-state discovery, complexity gates, `--sync`, `--concurrency`, `--emit-repro`, `--verify-repro`, `--emit-replay` | Blocking violation (`INVARIANT_VIOLATION`, `STATE_SPACE_EXPLOSION`, `DEADLOCK`, `LIVELOCK_TRAP`, `LIVENESS_VIOLATION`, `TERMINAL_RESURRECTION`, `CONTRACT_DRIFT`) |
+| **Tier 2 & 2.8** | [`fsm-check`](#ilvm-fsm-check) | Native BFS semantic lint, implicit-state discovery, complexity gates, `--audit`, `--invariant`, `--diff-base`, `--sync`, `--concurrency`, `--emit-repro`, `--verify-repro`, `--emit-replay` | Blocking violation (or new regression under `--diff-base`) |
 | **Tier 3** | [`validate`](#ilvm-validate) | Fast `<1ms` static parse, typecheck, Fail-Closed, CALM, `secret<T>` & `requires_cap` gate (no BFS) | Any static syntax, type, capability, or secret-leak diagnostic |
 | **Tier 3** | [`check`](#ilvm-check) | Multi-shot BFS + `--concurrency K` + Tarjan SCC Liveness + `--seed` DST + CEGIS bank | Invariant, monotonic, or liveness counterexample |
 | **Tier 3** | [`mutate`](#ilvm-mutate) | Anti-vacuity spec mutation testing on `FlowIR` | Mutation score below `--min-score` |
@@ -90,10 +90,10 @@ Clusters observed runtime JSONL logs into a Mermaid transition graph, infers can
 ### `ilvm fsm-extract`
 
 ```bash
-ilvm fsm-extract <file_or_dir> --type <Type> [--audit] [--out <file.ilvm>]
+ilvm fsm-extract <file_or_dir> --type <Type> [--audit] [--invariant <expr>] [--out <file.ilvm>]
 ```
 
-Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS class, or Python class directly into valid, validated `.ilvm` (zero TLA+, zero JVM). Verifies internally with `ilvm-core::compile_source` before writing. Pass `--audit` to enable Stage-1 heuristic candidate/field localization (Rust ecosystem collections & async poll drivers, TS reactive `Subject`/`WeakMap`/`this[k*]`, Python single-resource teardowns).
+Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS class, or Python class directly into valid, validated `.ilvm` (zero TLA+, zero JVM). Automatically extracts `@ilvm-invariant` comment annotations and sound relational `assert!`/`debug_assert!`/`assert` invariants into `.ilvm` `invariant` blocks, and accepts repeatable `--invariant <expr>` flags. Verifies internally with `ilvm-core::compile_source` before writing. Pass `--audit` to enable Stage-1 heuristic candidate/field localization (Rust ecosystem collections & async poll drivers, TS reactive `Subject`/`WeakMap`/`this[k*]`, Python single-resource teardowns).
 
 ### `ilvm fsm-check`
 
@@ -101,6 +101,8 @@ Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS clas
 ilvm fsm-check <file_or_dir> \
   [--type <Type>] \
   [--audit] \
+  [--invariant <expr>] \
+  [--diff-base <git-ref|path>] \
   [--concurrency K] \
   [--max-reachable-states N] \
   [--max-ghost-ratio P] \
@@ -113,6 +115,15 @@ ilvm fsm-check <file_or_dir> \
 ```
 
 Runs `fsm-extract` in-memory and feeds directly into `ilvm-core`'s pure-Rust BFS + Tarjan SCC analyzer:
+
+- **Lightweight Target Invariants (`@ilvm-invariant`, `assert!`/`debug_assert!`, `--invariant <expr>`)**:
+  - **In-code annotations**: Attach `// @ilvm-invariant [ID ["desc"]]: <expr>` (Rust/TS/JS) or `# @ilvm-invariant [ID]: <expr>` (Python) above or inside a type/impl block. Accepts either extracted `.ilvm` names (`has_timer`, `pending_nonempty`) or source field names (`self.timer`, `this.pending`, `not`/`and`/`or`, `Enum::Variant`). Annotated types are auto-discovered even in whole-repo directory scans.
+  - **Sound relational assertion mining**: Automatically mines pure tracked-field relational invariants from `assert!`/`debug_assert!` (Rust), `assert`/`console.assert`/`invariant` (TS), and `assert` (Python) — including `if cond_a { debug_assert!(cond_b); }` (`cond_a => cond_b`) and `*_invariant*` helper methods — while rejecting single-field or precondition assertions that do not hold in `Init`.
+  - **CLI `--invariant <expr>`** *(repeatable, requires `--type <Type>`)*: Inject custom business state-machine invariants directly on the command line without editing source code (fail-closed with available field names on typos).
+- **Incremental Brownfield CI Gate (`--diff-base <git-ref|path>`)**:
+  - Compares `base` (either a filesystem file/directory path or a Git ref such as `HEAD` / `origin/main`, overlaid in-memory without temp checkouts) against the current target using canonical renumbering-invariant violation keys.
+  - Classifies findings into **`NEW`** (absent in base, or upgraded `SYMBOLIC -> EXACT`), **`FIXED`** (cleared in head, or downgraded `EXACT -> SYMBOLIC`), and **`PRE-EXISTING`** (non-blocking legacy debt).
+  - Exits non-zero **only** when `NEW` contains a blocking regression — enabling day-1 CI adoption on legacy repositories.
 
 - **Two-Stage Heuristic Locator → Strict Formal Judge (`--audit`, default off)**:
   - **Stage 1 (Locator ONLY, 0 raw heuristic alerts)**: widens candidate discovery to Rust ecosystem collections (`IndexMap`/`FuturesUnordered`/`TimeCache`/`Slab`/`SlotMap`) & async `Future`/`Stream`/`Service` poll drivers, TS/JS reactive `Subject`/`EventEmitter`/`WeakMap`/`this[k*]` classes, and single-resource teardown classes.

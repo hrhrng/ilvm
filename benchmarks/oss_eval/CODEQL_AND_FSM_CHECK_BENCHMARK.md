@@ -120,3 +120,12 @@ Sample verified `k=2` concurrent race counterexamples discovered automatically o
 
 > **Blind Hold-Out-2 (N=15 PRs, strictly aggregate-only)**: Tier 1 `9/15 (60.0%)`, Tier 2 Extracted `12/15 (80.0%)`, Tier 2 Behavioral `7/15 (46.7%)`, Combined `T1 ∪ T2` Behavioral `10/15 (66.7%)` — identical across default and `--audit` with zero regression.
 
+### 5.2 Lightweight Invariants (`@ilvm-invariant` / `assert!` / `--invariant`) & `--diff-base` Brownfield CI Gate
+
+- **Sound relational assertion mining across all 15 OSS repos**: **0 false-positive regressions** across Validation-1 (`20/35 = 57.1%` clean) and Dev (`83/85 = 97.6%` clean); verified E2E across Rust, TypeScript, and Python in [`self_hosting_and_v03_cli_suite.rs`](../../crates/ilvm-cli/tests/self_hosting_and_v03_cli_suite.rs) (positive counterexamples, fixed pass, 0-FP single-field preconditions, fail-closed typo diagnostics).
+- **Live `ilvm fsm-check <fix> --diff-base <base>` across all 54 historical PRs (44 extractable)**:
+  - **Dev (`19/19` extractable)**: **`19/19` (100.0% exit 0)**, unblocking `7/7` pre-existing brownfield classes (`0` false CI regressions).
+  - **Validation-1 (`13/13` extractable)**: **`13/13` (100.0% exit 0)**, unblocking `9/9` pre-existing brownfield classes and flagging `mcp-py-3395` as **`[DIFF-FIXED]`** (`2` cleared at `k=1`, `3` cleared at `k=2`).
+  - **Blind Hold-Out-2 (`12` extractable, aggregate-only)**: **`10/12` (83.3% exit 0)**, unblocking `6` pre-existing brownfield classes (`1` `DIFF-FIXED`, `2` `DIFF-REGRESSION`).
+  - **Total (`44` extractable PRs)**: **`42/44` (95.5% green CI pass)** — eliminating **91.7% (`22/24`)** of brownfield legacy-debt CI blocks while still blocking newly introduced regressions (`NEW` or `SYMBOLIC -> EXACT`).
+

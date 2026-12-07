@@ -66,10 +66,30 @@ pub enum AbsCond {
     FieldBool { ilvm_field: String, expected: bool },
     FieldEnumEq { ilvm_field: String, variant: String },
     FieldEnumNe { ilvm_field: String, variant: String },
+    FieldCmp { left: String, right: String, eq: bool },
     Not(Box<AbsCond>),
     And(Box<AbsCond>, Box<AbsCond>),
     Or(Box<AbsCond>, Box<AbsCond>),
     ExternalParam { param_name: String, source_hint: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvariantOrigin {
+    /// Declared via `// @ilvm-invariant` or `# @ilvm-invariant` in source code.
+    Annotation,
+    /// Mined automatically from a sound relational `assert!` / `debug_assert!` / `assert` in code.
+    CodeAssertion,
+    /// Supplied via CLI `--invariant <EXPR>`.
+    CliFlag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedInvariant {
+    pub id: String,
+    pub description: String,
+    pub expr: String,
+    pub origin: InvariantOrigin,
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +150,50 @@ pub struct ExtractedFsm {
     pub ctor_params: Vec<ExtractedParam>,
     pub is_default_constructible: bool,
     pub flows: Vec<ExtractedFlow>,
+    pub user_invariants: Vec<ExtractedInvariant>,
     pub ilvm_source: String,
+}
+
+/// Inject one or more CLI `--invariant <EXPR>` specs into an already-extracted [`ExtractedFsm`]
+/// and re-render its `.ilvm` source.
+///
+/// Supported syntax:
+/// - `<expr>` (auto-generates `INV_CLI_1`, `INV_CLI_2`, ...)
+/// - `INV_ID: <expr>`
+/// - `INV_ID "description": <expr>`
+///
+/// Field identifiers may use either the extracted `.ilvm` field names (`has_timer`,
+/// `pending_nonempty`, `closed`) or the original source field names (`timer`, `pending`,
+/// `self.closed`, `this.closed`).
+pub fn inject_cli_invariants(fsm: &mut ExtractedFsm, specs: &[String]) -> Result<(), String> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let mut existing_ids: BTreeSet<String> = fsm
+        .user_invariants
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    let has_rust_drop = fsm.language == Language::Rust && fsm.flows.iter().any(|f| f.is_drop);
+    let mut seq = 1usize;
+    for raw in specs {
+        let inv = parse_and_resolve_user_invariant(
+            raw,
+            "INV_CLI",
+            &mut seq,
+            InvariantOrigin::CliFlag,
+            None,
+            &fsm.fields,
+            &fsm.enums,
+            fsm.has_teardown,
+            has_rust_drop,
+            &mut existing_ids,
+        )
+        .map_err(|e| format!("invalid --invariant for `{}`: {e}", fsm.type_name))?;
+        fsm.user_invariants.push(inv);
+    }
+    fsm.ilvm_source = render_extracted_ilvm(fsm);
+    Ok(())
 }
 
 /// Extract a high-fidelity abstract `.ilvm` model for `target_type` from a workspace of
@@ -218,7 +281,90 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
             out.push(fsm);
         }
     }
+
+    // Also auto-discover any type carrying an explicit `@ilvm-invariant` annotation even if it has
+    // only 1–2 boolean fields (so `ilvm fsm-check <dir>` and `--diff-base` always check annotated types).
+    for &(path, src) in &all_files {
+        if !src.contains("@ilvm-invariant") && !src.contains("@ILVM-INVARIANT") {
+            continue;
+        }
+        for tname in collect_declared_type_names_in_file(path, src) {
+            let key = (path.to_string(), tname.clone());
+            if seen_types.contains(&key) {
+                continue;
+            }
+            if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname)
+                && let Ok(fsm) = extract_for_matrix(&all_files, &m)
+                && !fsm.user_invariants.is_empty()
+                && !fsm.fields.is_empty()
+                && !fsm.flows.is_empty()
+            {
+                seen_types.insert(key);
+                out.push(fsm);
+            }
+        }
+    }
     out
+}
+
+fn collect_declared_type_names_in_file(path: &str, src: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if path.ends_with(".rs") {
+        if let Ok(file) = syn::parse_file(src) {
+            fn walk(items: &[Item], out: &mut Vec<String>) {
+                for item in items {
+                    match item {
+                        Item::Struct(st) => out.push(st.ident.to_string()),
+                        Item::Mod(m) => {
+                            if let Some((_, sub)) = &m.content {
+                                walk(sub, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            walk(&file.items, &mut names);
+        }
+    } else if path.ends_with(".py") {
+        if let Ok(py::Mod::Module(m)) = py_parse(src, Mode::Module, path) {
+            for st in &m.body {
+                if let PyStmt::ClassDef(cls) = st {
+                    names.push(cls.name.to_string());
+                }
+            }
+        }
+    } else if let Some(Language::TypeScript) = crate::detect_language(path) {
+        let alloc = Allocator::default();
+        let st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&alloc, src, st).parse();
+        for stmt in &parsed.program.body {
+            match stmt {
+                Statement::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        names.push(id.name.to_string());
+                    }
+                }
+                Statement::ExportDeclaration(exp) => {
+                    if let oxc_ast::ast::Declaration::ClassDeclaration(c) = &exp.declaration
+                        && let Some(id) = &c.id
+                    {
+                        names.push(id.name.to_string());
+                    }
+                }
+                Statement::ExportDefaultDeclaration(exp) => {
+                    if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) =
+                        &exp.declaration
+                        && let Some(id) = &c.id
+                    {
+                        names.push(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names
 }
 
 fn extract_for_matrix(
@@ -270,7 +416,11 @@ fn demote_raii_rust_drop_flows(fsm: &mut ExtractedFsm) {
         }
     }
     if demoted_any {
-        fsm.has_teardown = fsm.flows.iter().any(|f| f.is_teardown);
+        let user_uses_torn_down = fsm
+            .user_invariants
+            .iter()
+            .any(|inv| inv.expr.contains("torn_down"));
+        fsm.has_teardown = user_uses_torn_down || fsm.flows.iter().any(|f| f.is_teardown);
     }
 }
 
@@ -314,7 +464,11 @@ fn demote_reusable_reset_flows(fsm: &mut ExtractedFsm) {
         }
     }
     if demoted_any {
-        fsm.has_teardown = fsm.flows.iter().any(|f| f.is_teardown);
+        let user_uses_torn_down = fsm
+            .user_invariants
+            .iter()
+            .any(|inv| inv.expr.contains("torn_down"));
+        fsm.has_teardown = user_uses_torn_down || fsm.flows.iter().any(|f| f.is_teardown);
     }
 }
 
@@ -998,6 +1152,8 @@ fn extract_rust_fsm(
     let mut derives_default = false;
     let target_file_norm = normalize_rel_path(&matrix.file);
 
+    let mut struct_line_ranges: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
+    let mut target_struct_ranges: Vec<(usize, usize)> = Vec::new();
     for (path, f) in &parsed_files {
         if normalize_rel_path(path) != target_file_norm {
             continue;
@@ -1006,6 +1162,9 @@ fn extract_rust_fsm(
             if let Item::Struct(st) = item
                 && st.ident == matrix.type_name
             {
+                let start = st.span().start().line;
+                let end = st.span().end().line.max(start);
+                target_struct_ranges.push((start, end));
                 if rust_attrs_derive_default(&st.attrs) {
                     derives_default = true;
                 }
@@ -1133,15 +1292,80 @@ fn extract_rust_fsm(
             (None, Vec::new(), false)
         };
 
-    // Apply constructor initial values and drop fields never referenced by any extracted flow
+    // Apply constructor initial values first so assertion invariant mining evaluates exact `Init`.
     for fld in &mut fields {
         if let Some(init_val) = init_overrides.get(&fld.source_name) {
             fld.init_expr = init_val.clone();
         }
     }
+
+    // Collect `@ilvm-invariant` comment annotations and sound relational `assert!` / `debug_assert!`
+    // invariants across the target struct and all matching `impl` blocks (including read-only methods).
+    let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+    let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
+    let mut inv_seq = 1usize;
+    let has_rust_drop = flows.iter().any(|f| f.is_drop);
+    let mut raw_assert_conds: Vec<(AbsCond, usize, bool)> = Vec::new();
+
+    for (path, f) in &parsed_files {
+        let p_norm = normalize_rel_path(path);
+        if p_norm != target_file_norm && !rust_same_module_family(&p_norm, &target_file_norm) {
+            continue;
+        }
+        let mut ranges: Vec<(usize, usize)> = if p_norm == target_file_norm {
+            target_struct_ranges.clone()
+        } else {
+            Vec::new()
+        };
+        collect_rust_impl_spans_and_asserts(
+            &f.items,
+            &matrix.type_name,
+            &field_map,
+            &wrapper_field_names,
+            &mut ranges,
+            &mut raw_assert_conds,
+        );
+        if !ranges.is_empty() {
+            struct_line_ranges.push((path, ranges));
+        }
+    }
+    for (path, ranges) in &struct_line_ranges {
+        if let Some((_, src_text)) = all_files.iter().find(|(p, _)| *p == *path) {
+            collect_annotation_invariants(
+                src_text,
+                ranges,
+                &fields,
+                &used_enums,
+                has_teardown,
+                has_rust_drop,
+                &mut inv_seq,
+                &mut used_inv_ids,
+                &mut seen_inv_exprs,
+                &mut user_invariants,
+            )?;
+        }
+    }
+    let mut assert_seq = 1usize;
+    for (cond, line, in_inv_method) in raw_assert_conds {
+        push_mined_assertion_cond(
+            &cond,
+            line,
+            in_inv_method,
+            &fields,
+            &mut assert_seq,
+            &mut used_inv_ids,
+            &mut seen_inv_exprs,
+            &mut user_invariants,
+        );
+    }
+
     let mut referenced_fields = BTreeSet::new();
     for fl in &flows {
         collect_referenced_fields_stmts(&fl.body, &mut referenced_fields);
+    }
+    for inv in &user_invariants {
+        collect_ident_tokens(&inv.expr, &mut referenced_fields);
     }
     if !referenced_fields.is_empty() {
         fields.retain(|f| referenced_fields.contains(&f.ilvm_name));
@@ -1162,6 +1386,7 @@ fn extract_rust_fsm(
         ctor_params,
         is_default_constructible,
         flows,
+        user_invariants,
         ilvm_source: String::new(),
     })
 }
@@ -2463,6 +2688,39 @@ fn extract_ts_fsm(
                 fld.init_expr = v.clone();
             }
         }
+        let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+        let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
+        let mut inv_seq = 1usize;
+        let cls_start = byte_offset_to_line(src, cls.span.start as usize);
+        let cls_end = byte_offset_to_line(src, cls.span.end as usize).max(cls_start);
+        collect_annotation_invariants(
+            src,
+            &[(cls_start, cls_end)],
+            &fields,
+            &empty_enums,
+            has_teardown,
+            false,
+            &mut inv_seq,
+            &mut used_inv_ids,
+            &mut seen_inv_exprs,
+            &mut user_invariants,
+        )?;
+        let mut assert_seq = 1usize;
+        let mut ts_asserts: Vec<(AbsCond, usize, bool)> = Vec::new();
+        collect_ts_class_asserts(cls, src, &field_map, &mut ts_asserts);
+        for (cond, line, in_inv_method) in ts_asserts {
+            push_mined_assertion_cond(
+                &cond,
+                line,
+                in_inv_method,
+                &fields,
+                &mut assert_seq,
+                &mut used_inv_ids,
+                &mut seen_inv_exprs,
+                &mut user_invariants,
+            );
+        }
         flows.truncate(MAX_FLOWS_PER_TYPE);
 
         return Ok(ExtractedFsm {
@@ -2478,6 +2736,7 @@ fn extract_ts_fsm(
             ctor_params: ts_ctor_params,
             is_default_constructible: ts_default_ok,
             flows,
+            user_invariants,
             ilvm_source: String::new(),
         });
     }
@@ -2502,6 +2761,7 @@ fn extract_ts_fsm(
         ctor_params: Vec::new(),
         is_default_constructible: true,
         flows,
+        user_invariants: Vec::new(),
         ilvm_source: String::new(),
     })
 }
@@ -3330,6 +3590,39 @@ fn extract_py_fsm(
                 fld.init_expr = v.clone();
             }
         }
+        let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+        let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
+        let mut inv_seq = 1usize;
+        let cls_start = byte_offset_to_line(src, cls.range.start().to_usize());
+        let cls_end = byte_offset_to_line(src, cls.range.end().to_usize()).max(cls_start);
+        collect_annotation_invariants(
+            src,
+            &[(cls_start, cls_end)],
+            &fields,
+            &empty_enums,
+            has_teardown,
+            false,
+            &mut inv_seq,
+            &mut used_inv_ids,
+            &mut seen_inv_exprs,
+            &mut user_invariants,
+        )?;
+        let mut assert_seq = 1usize;
+        let mut py_asserts: Vec<(AbsCond, usize, bool)> = Vec::new();
+        collect_py_class_asserts(cls, src, &field_map, &mut py_asserts);
+        for (cond, line, in_inv_method) in py_asserts {
+            push_mined_assertion_cond(
+                &cond,
+                line,
+                in_inv_method,
+                &fields,
+                &mut assert_seq,
+                &mut used_inv_ids,
+                &mut seen_inv_exprs,
+                &mut user_invariants,
+            );
+        }
         flows.truncate(MAX_FLOWS_PER_TYPE);
 
         return Ok(ExtractedFsm {
@@ -3345,6 +3638,7 @@ fn extract_py_fsm(
             ctor_params: py_ctor_params,
             is_default_constructible: py_default_ok,
             flows,
+            user_invariants,
             ilvm_source: String::new(),
         });
     }
@@ -3369,6 +3663,7 @@ fn extract_py_fsm(
         ctor_params: Vec::new(),
         is_default_constructible: true,
         flows,
+        user_invariants: Vec::new(),
         ilvm_source: String::new(),
     })
 }
@@ -4054,9 +4349,10 @@ fn classify_rust_field_kind(base_ty: &str) -> Option<&'static str> {
 
 fn cond_uses_state_field(cond: &AbsCond) -> bool {
     match cond {
-        AbsCond::FieldBool { .. } | AbsCond::FieldEnumEq { .. } | AbsCond::FieldEnumNe { .. } => {
-            true
-        }
+        AbsCond::FieldBool { .. }
+        | AbsCond::FieldEnumEq { .. }
+        | AbsCond::FieldEnumNe { .. }
+        | AbsCond::FieldCmp { .. } => true,
         AbsCond::Not(inner) => cond_uses_state_field(inner),
         AbsCond::And(l, r) | AbsCond::Or(l, r) => {
             cond_uses_state_field(l) || cond_uses_state_field(r)
@@ -4121,6 +4417,10 @@ fn collect_referenced_fields_cond(cond: &AbsCond, out: &mut BTreeSet<String>) {
         | AbsCond::FieldEnumEq { ilvm_field, .. }
         | AbsCond::FieldEnumNe { ilvm_field, .. } => {
             out.insert(ilvm_field.clone());
+        }
+        AbsCond::FieldCmp { left, right, .. } => {
+            out.insert(left.clone());
+            out.insert(right.clone());
         }
         AbsCond::Not(inner) => collect_referenced_fields_cond(inner, out),
         AbsCond::And(l, r) | AbsCond::Or(l, r) => {
@@ -4487,6 +4787,14 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
         let _ = writeln!(out, "}}\n");
     }
 
+    // 4b. User-declared (`@ilvm-invariant` / `--invariant`) and sound mined (`assert!` / `debug_assert!`) invariants
+    for inv in &fsm.user_invariants {
+        let desc = escape_ilvm_str(&inv.description);
+        let _ = writeln!(out, "invariant {} \"{desc}\" {{", inv.id);
+        let _ = writeln!(out, "  {}", inv.expr);
+        let _ = writeln!(out, "}}\n");
+    }
+
     // 5. Flows
     let mut cp_counter = 0usize;
     for flow in &fsm.flows {
@@ -4673,6 +4981,13 @@ fn render_cond(cond: &AbsCond) -> String {
             ilvm_field,
             variant,
         } => format!("{ilvm_field} != {variant}"),
+        AbsCond::FieldCmp { left, right, eq } => {
+            if *eq {
+                format!("{left} == {right}")
+            } else {
+                format!("{left} != {right}")
+            }
+        }
         AbsCond::Not(inner) => format!("!({})", render_cond(inner)),
         AbsCond::And(l, r) => format!("({} && {})", render_cond(l), render_cond(r)),
         AbsCond::Or(l, r) => format!("({} || {})", render_cond(l), render_cond(r)),
@@ -4683,4 +4998,1198 @@ fn render_cond(cond: &AbsCond) -> String {
 fn byte_offset_to_line(src: &str, offset: usize) -> usize {
     let clamped = offset.min(src.len());
     src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Target Invariants: `@ilvm-invariant`, `--invariant`, and sound
+// relational `assert!` / `debug_assert!` / `assert` invariant extraction
+// ---------------------------------------------------------------------------
+
+fn escape_ilvm_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_ident_tokens(expr: &str, out: &mut BTreeSet<String>) {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.insert(expr[start..i].to_string());
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn is_valid_inv_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parse an invariant specification (`[INV_ID ["desc"]]: <expr>` or bare `<expr>`)
+/// and resolve source/ILVM field identifiers against `fields` + `enums`.
+#[allow(clippy::too_many_arguments)]
+fn parse_and_resolve_user_invariant(
+    raw: &str,
+    default_prefix: &str,
+    seq: &mut usize,
+    origin: InvariantOrigin,
+    line: Option<usize>,
+    fields: &[ExtractedField],
+    enums: &BTreeMap<String, Vec<String>>,
+    has_teardown: bool,
+    has_rust_drop: bool,
+    existing_ids: &mut BTreeSet<String>,
+) -> Result<ExtractedInvariant, String> {
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("empty invariant expression".to_string());
+    }
+
+    let mut custom_id: Option<String> = None;
+    let mut custom_desc: Option<String> = None;
+    let mut expr_part = trimmed;
+
+    // Strip optional leading `:` (`@ilvm-invariant: closed => !timer`)
+    if let Some(rest) = expr_part.strip_prefix(':') {
+        expr_part = rest.trim();
+    } else if let Some(colon_pos) = find_header_colon(expr_part) {
+        let header = expr_part[..colon_pos].trim();
+        let rest = expr_part[colon_pos + 1..].trim();
+        if !rest.is_empty() {
+            if let Some(q1) = header.find('"') {
+                let id_part = header[..q1].trim();
+                let desc_part = header[q1 + 1..].trim();
+                if let Some(desc) = desc_part.strip_suffix('"') {
+                    if is_valid_inv_id(id_part) {
+                        custom_id = Some(id_part.to_string());
+                    }
+                    custom_desc = Some(desc.to_string());
+                    expr_part = rest;
+                }
+            } else if is_valid_inv_id(header) {
+                custom_id = Some(header.to_string());
+                expr_part = rest;
+            }
+        }
+    }
+
+    let normalized = normalize_and_validate_invariant_expr(
+        expr_part,
+        fields,
+        enums,
+        has_teardown,
+        has_rust_drop,
+    )?;
+
+    let mut id = custom_id.unwrap_or_else(|| {
+        let id = format!("{default_prefix}_{}", *seq);
+        *seq += 1;
+        id
+    });
+    let base_id = id.clone();
+    let mut suffix = 2usize;
+    while !existing_ids.insert(id.clone()) {
+        id = format!("{base_id}_{suffix}");
+        suffix += 1;
+    }
+
+    let description = custom_desc.unwrap_or_else(|| match (origin, line) {
+        (InvariantOrigin::Annotation, Some(ln)) => {
+            format!("User @ilvm-invariant (line {ln}): {expr_part}")
+        }
+        (InvariantOrigin::Annotation, None) => format!("User @ilvm-invariant: {expr_part}"),
+        (InvariantOrigin::CodeAssertion, Some(ln)) => {
+            format!("Auto-extracted assertion invariant (line {ln})")
+        }
+        (InvariantOrigin::CodeAssertion, None) => {
+            "Auto-extracted assertion invariant".to_string()
+        }
+        (InvariantOrigin::CliFlag, _) => format!("CLI --invariant: {expr_part}"),
+    });
+
+    Ok(ExtractedInvariant {
+        id,
+        description,
+        expr: normalized,
+        origin,
+        line,
+    })
+}
+
+/// Find a header `:` separator (`ID:` or `ID "desc":`) without matching Rust `::` paths.
+fn find_header_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && bytes[i] == b':' {
+            let prev_colon = i > 0 && bytes[i - 1] == b':';
+            let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev_colon && !next_colon {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn lookup_field_by_name<'a>(
+    name: &str,
+    fields: &'a [ExtractedField],
+) -> Option<&'a ExtractedField> {
+    let clean = name.trim_start_matches(['_', '#']);
+    fields
+        .iter()
+        .find(|f| f.ilvm_name == name)
+        .or_else(|| fields.iter().find(|f| f.source_name == name))
+        .or_else(|| {
+            fields
+                .iter()
+                .find(|f| f.source_name.trim_start_matches(['_', '#']) == clean)
+        })
+        .or_else(|| {
+            let low = clean.to_ascii_lowercase();
+            fields.iter().find(|f| {
+                f.source_name
+                    .trim_start_matches(['_', '#'])
+                    .to_ascii_lowercase()
+                    == low
+            })
+        })
+}
+
+fn normalize_and_validate_invariant_expr(
+    raw: &str,
+    fields: &[ExtractedField],
+    enums: &BTreeMap<String, Vec<String>>,
+    has_teardown: bool,
+    has_rust_drop: bool,
+) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("empty invariant expression".to_string());
+    }
+
+    // Build known enum variant set
+    let mut known_variants: BTreeMap<String, String> = BTreeMap::new();
+    for vars in enums.values() {
+        for v in vars {
+            known_variants.insert(v.clone(), v.clone());
+            known_variants.insert(v.to_ascii_lowercase(), v.clone());
+        }
+    }
+
+    // Tokenize expression cleanly
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Tok {
+        Ident(String),
+        Op(String),
+        Punct(char),
+        Number(String),
+    }
+
+    let mut toks: Vec<Tok> = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' || c == '#' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            toks.push(Tok::Ident(chars[start..i].iter().collect()));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            toks.push(Tok::Number(chars[start..i].iter().collect()));
+            continue;
+        }
+        // Multi-char operators
+        let rem: String = chars[i..chars.len().min(i + 3)].iter().collect();
+        if rem.starts_with("===") {
+            toks.push(Tok::Op("==".to_string()));
+            i += 3;
+            continue;
+        }
+        if rem.starts_with("!==") {
+            toks.push(Tok::Op("!=".to_string()));
+            i += 3;
+            continue;
+        }
+        let two: String = chars[i..chars.len().min(i + 2)].iter().collect();
+        if matches!(
+            two.as_str(),
+            "=>" | "->" | "&&" | "||" | "==" | "!=" | "<=" | ">=" | "::"
+        ) {
+            let mapped = if two == "->" { "=>".to_string() } else { two };
+            toks.push(Tok::Op(mapped));
+            i += 2;
+            continue;
+        }
+        if matches!(c, '!' | '(' | ')' | '.' | '<' | '>' | '+' | '-' | ',') {
+            toks.push(Tok::Punct(c));
+            i += 1;
+            continue;
+        }
+        return Err(format!("unexpected character `{c}` in invariant `{raw}`"));
+    }
+
+    // Rewrite cross-language idioms (`self.x`, `this.x`, `.is_none()`, `Enum::Var`, `is None`, `and`/`or`/`not`)
+    let mut out_parts: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < toks.len() {
+        // Skip `self.` or `this.`
+        if matches!(&toks[idx], Tok::Ident(w) if w == "self" || w == "this")
+            && matches!(toks.get(idx + 1), Some(Tok::Punct('.')))
+        {
+            idx += 2;
+            continue;
+        }
+
+        // `Enum::Variant` or `Enum.Variant`
+        if let Tok::Ident(lhs) = &toks[idx]
+            && (matches!(toks.get(idx + 1), Some(Tok::Op(op)) if op == "::")
+                || (matches!(toks.get(idx + 1), Some(Tok::Punct('.')))
+                    && enums.contains_key(lhs)))
+            && let Some(Tok::Ident(var)) = toks.get(idx + 2)
+        {
+            let resolved = known_variants
+                .get(var)
+                .or_else(|| known_variants.get(&var.to_ascii_lowercase()))
+                .cloned()
+                .ok_or_else(|| format!("unknown enum variant `{lhs}::{var}`"))?;
+            out_parts.push(resolved);
+            idx += 3;
+            continue;
+        }
+
+        // `<field>.is_none()` / `<field>.is_some()` / `<field>.is_empty()`
+        if let Tok::Ident(fname) = &toks[idx]
+            && matches!(toks.get(idx + 1), Some(Tok::Punct('.')))
+            && let Some(Tok::Ident(m)) = toks.get(idx + 2)
+            && matches!(m.as_str(), "is_none" | "is_some" | "is_empty")
+        {
+            let fld = lookup_field_by_name(fname, fields).ok_or_else(|| {
+                format!(
+                    "unknown field `{fname}` in `.{m}()` (available fields: {})",
+                    format_available_fields(fields, has_teardown, has_rust_drop)
+                )
+            })?;
+            let expr_s = match m.as_str() {
+                "is_none" | "is_empty" => format!("!{}", fld.ilvm_name),
+                _ => fld.ilvm_name.clone(),
+            };
+            out_parts.push(expr_s);
+            idx += 3;
+            if matches!(toks.get(idx), Some(Tok::Punct('(')))
+                && matches!(toks.get(idx + 1), Some(Tok::Punct(')')))
+            {
+                idx += 2;
+            }
+            continue;
+        }
+
+        // `<field> is not None` / `<field> is None` / `<field> == None|null|undefined` / `!= None|null|undefined`
+        if let Tok::Ident(fname) = &toks[idx] {
+            if matches!(toks.get(idx + 1), Some(Tok::Ident(w)) if w == "is")
+                && matches!(toks.get(idx + 2), Some(Tok::Ident(w)) if w == "not")
+                && matches!(toks.get(idx + 3), Some(Tok::Ident(w)) if w == "None")
+                && let Some(fld) = lookup_field_by_name(fname, fields)
+            {
+                out_parts.push(fld.ilvm_name.clone());
+                idx += 4;
+                continue;
+            }
+            if matches!(toks.get(idx + 1), Some(Tok::Ident(w)) if w == "is")
+                && matches!(toks.get(idx + 2), Some(Tok::Ident(w)) if w == "None")
+                && let Some(fld) = lookup_field_by_name(fname, fields)
+            {
+                out_parts.push(format!("!{}", fld.ilvm_name));
+                idx += 3;
+                continue;
+            }
+            if let Some(Tok::Op(op)) = toks.get(idx + 1)
+                && (op == "==" || op == "!=")
+                && matches!(toks.get(idx + 2), Some(Tok::Ident(w)) if matches!(w.as_str(), "None" | "null" | "undefined"))
+                && let Some(fld) = lookup_field_by_name(fname, fields)
+            {
+                if op == "==" {
+                    out_parts.push(format!("!{}", fld.ilvm_name));
+                } else {
+                    out_parts.push(fld.ilvm_name.clone());
+                }
+                idx += 3;
+                continue;
+            }
+        }
+
+        match &toks[idx] {
+            Tok::Ident(w) => match w.as_str() {
+                "not" => out_parts.push("!".to_string()),
+                "and" => out_parts.push("&&".to_string()),
+                "or" => out_parts.push("||".to_string()),
+                "True" | "true" => out_parts.push("true".to_string()),
+                "False" | "false" => out_parts.push("false".to_string()),
+                "torn_down" if has_teardown => out_parts.push("torn_down".to_string()),
+                "dropped" if has_rust_drop => out_parts.push("dropped".to_string()),
+                _ => {
+                    if let Some(fld) = lookup_field_by_name(w, fields) {
+                        out_parts.push(fld.ilvm_name.clone());
+                    } else if let Some(var) = known_variants.get(w) {
+                        out_parts.push(var.clone());
+                    } else {
+                        return Err(format!(
+                            "unknown identifier `{w}` in invariant `{raw}` (available fields: {})",
+                            format_available_fields(fields, has_teardown, has_rust_drop)
+                        ));
+                    }
+                }
+            },
+            Tok::Op(op) => out_parts.push(op.clone()),
+            Tok::Punct(ch) => out_parts.push(ch.to_string()),
+            Tok::Number(n) => out_parts.push(n.clone()),
+        }
+        idx += 1;
+    }
+
+    let joined = out_parts.join(" ");
+    if joined.trim().is_empty() {
+        return Err("empty normalized invariant expression".to_string());
+    }
+    Ok(joined)
+}
+
+fn format_available_fields(
+    fields: &[ExtractedField],
+    has_teardown: bool,
+    has_rust_drop: bool,
+) -> String {
+    let mut names: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            if f.ilvm_name == f.source_name {
+                f.ilvm_name.clone()
+            } else {
+                format!("{} (src: {})", f.ilvm_name, f.source_name)
+            }
+        })
+        .collect();
+    if has_teardown {
+        names.push("torn_down".to_string());
+    }
+    if has_rust_drop {
+        names.push("dropped".to_string());
+    }
+    names.join(", ")
+}
+
+/// Extract `@ilvm-invariant` comment directives attached to a type definition's leading
+/// comment/decorator block or inside the type/impl spans.
+#[allow(clippy::too_many_arguments)]
+fn collect_annotation_invariants(
+    src: &str,
+    line_ranges: &[(usize, usize)],
+    fields: &[ExtractedField],
+    enums: &BTreeMap<String, Vec<String>>,
+    has_teardown: bool,
+    has_rust_drop: bool,
+    seq: &mut usize,
+    used_ids: &mut BTreeSet<String>,
+    seen_exprs: &mut BTreeSet<String>,
+    out: &mut Vec<ExtractedInvariant>,
+) -> Result<(), String> {
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() || line_ranges.is_empty() {
+        return Ok(());
+    }
+
+    let mut scan_lines: BTreeSet<usize> = BTreeSet::new();
+    for &(start, end) in line_ranges {
+        let s = start.max(1).min(lines.len());
+        let e = end.max(s).min(lines.len());
+        for ln in s..=e {
+            scan_lines.insert(ln);
+        }
+        // Walk backwards across contiguous leading comments, attributes, or decorators.
+        let mut prev = s.saturating_sub(1);
+        while prev >= 1 {
+            let t = lines[prev - 1].trim();
+            let is_leading_meta = t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.ends_with("*/")
+                || t.starts_with('#')
+                || t.starts_with('@');
+            if is_leading_meta {
+                scan_lines.insert(prev);
+                prev = prev.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    for ln in scan_lines {
+        let line_text = lines[ln - 1];
+        let Some(directive_body) = extract_comment_directive(line_text, "@ilvm-invariant") else {
+            continue;
+        };
+        let inv = parse_and_resolve_user_invariant(
+            directive_body,
+            "INV_USER",
+            seq,
+            InvariantOrigin::Annotation,
+            Some(ln),
+            fields,
+            enums,
+            has_teardown,
+            has_rust_drop,
+            used_ids,
+        )
+        .map_err(|e| format!("invalid @ilvm-invariant at line {ln}: {e}"))?;
+        if seen_exprs.insert(inv.expr.clone()) {
+            out.push(inv);
+        }
+    }
+    Ok(())
+}
+
+/// Return the payload after `tag` if and only if `tag` appears inside a comment on `line`.
+fn extract_comment_directive<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let trimmed = line.trim();
+    let comment_body = if let Some(rest) = trimmed.strip_prefix("///") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//!") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("/*") {
+        rest.trim_end_matches("*/")
+    } else if let Some(rest) = trimmed.strip_prefix('*') {
+        rest.trim_end_matches("*/")
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        rest
+    } else if let Some(pos) = line.find("//") {
+        &line[pos + 2..]
+    } else {
+        let pos = line.find('#')?;
+        &line[pos + 1..]
+    };
+    let lower = comment_body.to_ascii_lowercase();
+    let tag_pos = lower.find(tag)?;
+    let after = comment_body[tag_pos + tag.len()..].trim();
+    let after = after.trim_end_matches("*/").trim();
+    if after.is_empty() {
+        None
+    } else {
+        Some(after)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound Relational Assertion Mining (`assert!` / `debug_assert!` / `assert`)
+// ---------------------------------------------------------------------------
+
+fn cond_has_external_param(cond: &AbsCond) -> bool {
+    match cond {
+        AbsCond::ExternalParam { .. } => true,
+        AbsCond::Not(inner) => cond_has_external_param(inner),
+        AbsCond::And(l, r) | AbsCond::Or(l, r) => {
+            cond_has_external_param(l) || cond_has_external_param(r)
+        }
+        _ => false,
+    }
+}
+
+fn is_relational_safety_shape(cond: &AbsCond) -> bool {
+    match cond {
+        AbsCond::Or(_, _) | AbsCond::FieldCmp { .. } => true,
+        AbsCond::Not(inner) => matches!(inner.as_ref(), AbsCond::And(_, _) | AbsCond::FieldCmp { .. }),
+        _ => false,
+    }
+}
+
+fn eval_abs_cond_on_init(cond: &AbsCond, fields: &[ExtractedField]) -> Option<bool> {
+    match cond {
+        AbsCond::FieldBool {
+            ilvm_field,
+            expected,
+        } => {
+            let fld = fields.iter().find(|f| f.ilvm_name == *ilvm_field)?;
+            let init_bool = match fld.init_expr.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => return None,
+            };
+            Some(init_bool == *expected)
+        }
+        AbsCond::FieldEnumEq {
+            ilvm_field,
+            variant,
+        } => {
+            let fld = fields.iter().find(|f| f.ilvm_name == *ilvm_field)?;
+            Some(fld.init_expr == *variant)
+        }
+        AbsCond::FieldEnumNe {
+            ilvm_field,
+            variant,
+        } => {
+            let fld = fields.iter().find(|f| f.ilvm_name == *ilvm_field)?;
+            Some(fld.init_expr != *variant)
+        }
+        AbsCond::FieldCmp { left, right, eq } => {
+            let fl = fields.iter().find(|f| f.ilvm_name == *left)?;
+            let fr = fields.iter().find(|f| f.ilvm_name == *right)?;
+            Some((fl.init_expr == fr.init_expr) == *eq)
+        }
+        AbsCond::Not(inner) => Some(!eval_abs_cond_on_init(inner, fields)?),
+        AbsCond::And(l, r) => {
+            Some(eval_abs_cond_on_init(l, fields)? && eval_abs_cond_on_init(r, fields)?)
+        }
+        AbsCond::Or(l, r) => {
+            Some(eval_abs_cond_on_init(l, fields)? || eval_abs_cond_on_init(r, fields)?)
+        }
+        AbsCond::ExternalParam { .. } => None,
+    }
+}
+
+fn render_invariant_cond(cond: &AbsCond) -> String {
+    match cond {
+        // Render `!a || b` cleanly as `a => b`
+        AbsCond::Or(l, r) => match l.as_ref() {
+            AbsCond::Not(lhs) => format!("{} => {}", render_cond(lhs), render_cond(r)),
+            AbsCond::FieldBool {
+                ilvm_field,
+                expected: false,
+            } => format!("{ilvm_field} => {}", render_cond(r)),
+            _ => render_cond(cond),
+        },
+        _ => render_cond(cond),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_mined_assertion_cond(
+    cond: &AbsCond,
+    line: usize,
+    in_inv_method: bool,
+    fields: &[ExtractedField],
+    seq: &mut usize,
+    used_ids: &mut BTreeSet<String>,
+    seen_exprs: &mut BTreeSet<String>,
+    out: &mut Vec<ExtractedInvariant>,
+) {
+    if in_inv_method
+        && let AbsCond::And(l, r) = cond
+    {
+        push_mined_assertion_cond(l, line, true, fields, seq, used_ids, seen_exprs, out);
+        push_mined_assertion_cond(r, line, true, fields, seq, used_ids, seen_exprs, out);
+        return;
+    }
+
+    if cond_has_external_param(cond) {
+        return;
+    }
+    let mut ref_fields = BTreeSet::new();
+    collect_referenced_fields_cond(cond, &mut ref_fields);
+    if !in_inv_method && (ref_fields.len() < 2 || !is_relational_safety_shape(cond)) {
+        return;
+    }
+    if ref_fields.is_empty() {
+        return;
+    }
+    // Soundness guard: only auto-promote assertions that actually hold in `Init`
+    // (rejects method preconditions like `assert!(self.open && !self.closed)`).
+    if eval_abs_cond_on_init(cond, fields) != Some(true) {
+        return;
+    }
+
+    let expr_str = render_invariant_cond(cond);
+    if !seen_exprs.insert(expr_str.clone()) {
+        return;
+    }
+    let mut id = format!("INV_ASSERT_{}", *seq);
+    *seq += 1;
+    let base = id.clone();
+    let mut suffix = 2usize;
+    while !used_ids.insert(id.clone()) {
+        id = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    out.push(ExtractedInvariant {
+        id,
+        description: format!("Auto-extracted assertion invariant (line {line})"),
+        expr: expr_str,
+        origin: InvariantOrigin::CodeAssertion,
+        line: Some(line),
+    });
+}
+
+fn collect_rust_impl_spans_and_asserts(
+    items: &[Item],
+    target_type: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    spans_out: &mut Vec<(usize, usize)>,
+    asserts_out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for item in items {
+        match item {
+            Item::Impl(imp) => {
+                let self_ty = compact_rust_type(&imp.self_ty);
+                let base_self = self_ty
+                    .split('<')
+                    .next()
+                    .unwrap_or(&self_ty)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&self_ty)
+                    .trim();
+                if base_self != target_type {
+                    continue;
+                }
+                let start = imp.span().start().line;
+                let end = imp.span().end().line.max(start);
+                spans_out.push((start, end));
+                for assoc in &imp.items {
+                    let ImplItem::Fn(method) = assoc else {
+                        continue;
+                    };
+                    let mname = method.sig.ident.to_string();
+                    let in_inv_method = mname.to_ascii_lowercase().contains("invariant");
+                    let mut guard_aliases = BTreeSet::new();
+                    collect_rust_asserts_block(
+                        &method.block,
+                        field_map,
+                        wrapper_fields,
+                        &mut guard_aliases,
+                        in_inv_method,
+                        asserts_out,
+                    );
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, sub)) = &m.content {
+                    collect_rust_impl_spans_and_asserts(
+                        sub,
+                        target_type,
+                        field_map,
+                        wrapper_fields,
+                        spans_out,
+                        asserts_out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_rust_pure_cond(
+    expr: &Expr,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    guard_aliases: &BTreeSet<String>,
+) -> Option<AbsCond> {
+    // Handle field-vs-field comparisons (`self.a == self.b`, `self.a != self.b`)
+    if let Expr::Binary(eb) = expr
+        && matches!(eb.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_))
+        && let Some(lf) = rust_field_access(&eb.left, wrapper_fields, guard_aliases)
+        && let Some(rf) = rust_field_access(&eb.right, wrapper_fields, guard_aliases)
+        && lf != rf
+        && let (Some(fl), Some(fr)) = (field_map.get(&lf), field_map.get(&rf))
+    {
+        return Some(AbsCond::FieldCmp {
+            left: fl.ilvm_name.clone(),
+            right: fr.ilvm_name.clone(),
+            eq: matches!(eb.op, syn::BinOp::Eq(_)),
+        });
+    }
+    let mut binder = ExtCondBinder::new();
+    let cond = extract_rust_cond(expr, field_map, wrapper_fields, guard_aliases, &mut binder)?;
+    if cond_has_external_param(&cond) {
+        None
+    } else {
+        Some(cond)
+    }
+}
+
+fn extract_rust_macro_assert(
+    mac: &syn::Macro,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    guard_aliases: &BTreeSet<String>,
+) -> Option<(AbsCond, usize)> {
+    let mname = mac.path.segments.last()?.ident.to_string();
+    let line = mac.path.span().start().line;
+    let args: syn::punctuated::Punctuated<Expr, syn::Token![,]> =
+        mac.parse_body_with(syn::punctuated::Punctuated::parse_terminated).ok()?;
+    match mname.as_str() {
+        "assert" | "debug_assert" => {
+            let arg0 = args.first()?;
+            let cond = extract_rust_pure_cond(arg0, field_map, wrapper_fields, guard_aliases)?;
+            Some((cond, line))
+        }
+        "assert_eq" | "debug_assert_eq" | "assert_ne" | "debug_assert_ne" => {
+            let is_eq = mname.ends_with("_eq");
+            let mut iter = args.iter();
+            let lhs = iter.next()?;
+            let rhs = iter.next()?;
+            if let (Some(lf), Some(rf)) = (
+                rust_field_access(lhs, wrapper_fields, guard_aliases),
+                rust_field_access(rhs, wrapper_fields, guard_aliases),
+            ) && lf != rf
+                && let (Some(fl), Some(fr)) = (field_map.get(&lf), field_map.get(&rf))
+            {
+                return Some((
+                    AbsCond::FieldCmp {
+                        left: fl.ilvm_name.clone(),
+                        right: fr.ilvm_name.clone(),
+                        eq: is_eq,
+                    },
+                    line,
+                ));
+            }
+            if let Some(lf) = rust_field_access(lhs, wrapper_fields, guard_aliases)
+                && let Some(fld) = field_map.get(&lf)
+                && let Some(val) = rust_rhs_for_field(rhs, fld)
+            {
+                let cond = match &fld.domain {
+                    ExtractedFieldDomain::Enum { .. } => {
+                        if is_eq {
+                            AbsCond::FieldEnumEq {
+                                ilvm_field: fld.ilvm_name.clone(),
+                                variant: val,
+                            }
+                        } else {
+                            AbsCond::FieldEnumNe {
+                                ilvm_field: fld.ilvm_name.clone(),
+                                variant: val,
+                            }
+                        }
+                    }
+                    _ => AbsCond::FieldBool {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expected: if is_eq { val == "true" } else { val != "true" },
+                    },
+                };
+                return Some((cond, line));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_rust_asserts_block(
+    block: &Block,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    guard_aliases: &mut BTreeSet<String>,
+    in_inv_method: bool,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Local(local) => {
+                if let Some(init) = &local.init
+                    && let Pat::Ident(pi) = &local.pat
+                    && rust_expr_locks_wrapper(&init.expr, wrapper_fields)
+                {
+                    guard_aliases.insert(pi.ident.to_string());
+                }
+            }
+            Stmt::Macro(sm) => {
+                if let Some((cond, line)) =
+                    extract_rust_macro_assert(&sm.mac, field_map, wrapper_fields, guard_aliases)
+                {
+                    out.push((cond, line, in_inv_method));
+                }
+            }
+            Stmt::Expr(expr, _) => {
+                collect_rust_asserts_expr(
+                    expr,
+                    field_map,
+                    wrapper_fields,
+                    guard_aliases,
+                    in_inv_method,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_rust_asserts_expr(
+    expr: &Expr,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    guard_aliases: &mut BTreeSet<String>,
+    in_inv_method: bool,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    match expr {
+        Expr::Macro(em) => {
+            if let Some((cond, line)) =
+                extract_rust_macro_assert(&em.mac, field_map, wrapper_fields, guard_aliases)
+            {
+                out.push((cond, line, in_inv_method));
+            }
+        }
+        Expr::If(eif) => {
+            let pure_assert_then = !eif.then_branch.stmts.is_empty()
+                && eif.then_branch.stmts.iter().all(|s| {
+                    matches!(
+                        s,
+                        Stmt::Macro(sm)
+                            if sm.mac.path.segments.last().is_some_and(|seg| matches!(
+                                seg.ident.to_string().as_str(),
+                                "assert"
+                                    | "debug_assert"
+                                    | "assert_eq"
+                                    | "debug_assert_eq"
+                                    | "assert_ne"
+                                    | "debug_assert_ne"
+                            ))
+                    )
+                });
+            if eif.else_branch.is_none()
+                && pure_assert_then
+                && let Some(guard_cond) =
+                    extract_rust_pure_cond(&eif.cond, field_map, wrapper_fields, guard_aliases)
+            {
+                let mut inner_asserts = Vec::new();
+                collect_rust_asserts_block(
+                    &eif.then_branch,
+                    field_map,
+                    wrapper_fields,
+                    guard_aliases,
+                    true,
+                    &mut inner_asserts,
+                );
+                for (b_cond, line, _) in inner_asserts {
+                    let imp = AbsCond::Or(
+                        Box::new(AbsCond::Not(Box::new(guard_cond.clone()))),
+                        Box::new(b_cond),
+                    );
+                    out.push((imp, line, in_inv_method));
+                }
+            } else {
+                collect_rust_asserts_block(
+                    &eif.then_branch,
+                    field_map,
+                    wrapper_fields,
+                    guard_aliases,
+                    in_inv_method,
+                    out,
+                );
+                if let Some((_, else_expr)) = &eif.else_branch {
+                    collect_rust_asserts_expr(
+                        else_expr,
+                        field_map,
+                        wrapper_fields,
+                        guard_aliases,
+                        in_inv_method,
+                        out,
+                    );
+                }
+            }
+        }
+        Expr::Block(eb) => {
+            collect_rust_asserts_block(
+                &eb.block,
+                field_map,
+                wrapper_fields,
+                guard_aliases,
+                in_inv_method,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn collect_ts_class_asserts(
+    cls: &oxc_ast::ast::Class<'_>,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for elem in &cls.body.body {
+        let ClassElement::MethodDefinition(md) = elem else {
+            continue;
+        };
+        let Some(mname) = ts_prop_key_name(&md.key) else {
+            continue;
+        };
+        let Some(body) = &md.value.body else {
+            continue;
+        };
+        let in_inv_method = mname.to_ascii_lowercase().contains("invariant");
+        collect_ts_asserts_stmts(&body.statements, src, field_map, in_inv_method, out);
+    }
+}
+
+fn extract_ts_pure_cond(
+    expr: &Expression<'_>,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+) -> Option<AbsCond> {
+    if let Expression::BinaryExpression(bin) = expr
+        && matches!(
+            bin.operator,
+            BinaryOperator::Equality
+                | BinaryOperator::StrictEquality
+                | BinaryOperator::Inequality
+                | BinaryOperator::StrictInequality
+        )
+        && let (Some(lf), Some(rf)) = (ts_expr_this_prop(&bin.left), ts_expr_this_prop(&bin.right))
+        && lf != rf
+        && let (Some(fl), Some(fr)) = (field_map.get(&lf), field_map.get(&rf))
+    {
+        let is_eq = matches!(
+            bin.operator,
+            BinaryOperator::Equality | BinaryOperator::StrictEquality
+        );
+        return Some(AbsCond::FieldCmp {
+            left: fl.ilvm_name.clone(),
+            right: fr.ilvm_name.clone(),
+            eq: is_eq,
+        });
+    }
+    let mut binder = ExtCondBinder::new();
+    let cond = extract_ts_cond(expr, src, field_map, &mut binder)?;
+    if cond_has_external_param(&cond) {
+        None
+    } else {
+        Some(cond)
+    }
+}
+
+fn extract_ts_assert_call(
+    call: &CallExpression<'_>,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+) -> Option<(AbsCond, usize)> {
+    let is_assert = match &call.callee {
+        Expression::Identifier(id) => matches!(id.name.as_str(), "assert" | "invariant"),
+        Expression::StaticMemberExpression(mem) => {
+            matches!(mem.property.name.as_str(), "assert" | "ok")
+                && matches!(&mem.object, Expression::Identifier(id) if matches!(id.name.as_str(), "console" | "assert"))
+        }
+        _ => false,
+    };
+    if !is_assert {
+        return None;
+    }
+    let first_arg = call.arguments.first()?.as_expression()?;
+    let cond = extract_ts_pure_cond(first_arg, src, field_map)?;
+    Some((cond, byte_offset_to_line(src, call.span.start as usize)))
+}
+
+fn collect_ts_asserts_stmts(
+    stmts: &[Statement<'_>],
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    in_inv_method: bool,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for st in stmts {
+        match st {
+            Statement::ExpressionStatement(es) => {
+                if let Expression::CallExpression(call) = &es.expression
+                    && let Some((cond, line)) = extract_ts_assert_call(call, src, field_map)
+                {
+                    out.push((cond, line, in_inv_method));
+                }
+            }
+            Statement::BlockStatement(blk) => {
+                collect_ts_asserts_stmts(&blk.body, src, field_map, in_inv_method, out);
+            }
+            Statement::IfStatement(ifs) => {
+                let pure_assert_then = match &ifs.consequent {
+                    Statement::ExpressionStatement(es) => matches!(
+                        &es.expression,
+                        Expression::CallExpression(call)
+                            if extract_ts_assert_call(call, src, field_map).is_some()
+                    ),
+                    Statement::BlockStatement(blk) => {
+                        !blk.body.is_empty()
+                            && blk.body.iter().all(|s| {
+                                matches!(
+                                    s,
+                                    Statement::ExpressionStatement(es)
+                                        if matches!(
+                                            &es.expression,
+                                            Expression::CallExpression(call)
+                                                if extract_ts_assert_call(call, src, field_map).is_some()
+                                        )
+                                )
+                            })
+                    }
+                    _ => false,
+                };
+                if ifs.alternate.is_none()
+                    && pure_assert_then
+                    && let Some(guard_cond) = extract_ts_pure_cond(&ifs.test, src, field_map)
+                {
+                    let mut inner = Vec::new();
+                    collect_ts_asserts_stmts(
+                        std::slice::from_ref(&ifs.consequent),
+                        src,
+                        field_map,
+                        true,
+                        &mut inner,
+                    );
+                    for (b_cond, line, _) in inner {
+                        let imp = AbsCond::Or(
+                            Box::new(AbsCond::Not(Box::new(guard_cond.clone()))),
+                            Box::new(b_cond),
+                        );
+                        out.push((imp, line, in_inv_method));
+                    }
+                } else {
+                    collect_ts_asserts_stmts(
+                        std::slice::from_ref(&ifs.consequent),
+                        src,
+                        field_map,
+                        in_inv_method,
+                        out,
+                    );
+                    if let Some(alt) = &ifs.alternate {
+                        collect_ts_asserts_stmts(
+                            std::slice::from_ref(alt),
+                            src,
+                            field_map,
+                            in_inv_method,
+                            out,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_py_class_asserts(
+    cls: &py::StmtClassDef,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for item in &cls.body {
+        let (mname, body) = match item {
+            PyStmt::FunctionDef(f) => (f.name.as_str(), &f.body),
+            PyStmt::AsyncFunctionDef(f) => (f.name.as_str(), &f.body),
+            _ => continue,
+        };
+        let in_inv_method = mname.to_ascii_lowercase().contains("invariant");
+        collect_py_asserts_stmts(body, src, field_map, in_inv_method, out);
+    }
+}
+
+fn extract_py_pure_cond(
+    expr: &PyExpr,
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+) -> Option<AbsCond> {
+    if let PyExpr::Compare(cmp) = expr
+        && cmp.ops.len() == 1
+        && cmp.comparators.len() == 1
+        && matches!(cmp.ops[0], py::CmpOp::Eq | py::CmpOp::NotEq)
+        && let (Some(lf), Some(rf)) = (py_expr_self_attr(&cmp.left), py_expr_self_attr(&cmp.comparators[0]))
+        && lf != rf
+        && let (Some(fl), Some(fr)) = (field_map.get(&lf), field_map.get(&rf))
+    {
+        return Some(AbsCond::FieldCmp {
+            left: fl.ilvm_name.clone(),
+            right: fr.ilvm_name.clone(),
+            eq: matches!(cmp.ops[0], py::CmpOp::Eq),
+        });
+    }
+    let mut binder = ExtCondBinder::new();
+    let cond = extract_py_cond(expr, src, field_map, &mut binder)?;
+    if cond_has_external_param(&cond) {
+        None
+    } else {
+        Some(cond)
+    }
+}
+
+fn collect_py_asserts_stmts(
+    stmts: &[PyStmt],
+    src: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    in_inv_method: bool,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for st in stmts {
+        match st {
+            PyStmt::Assert(sa) => {
+                if let Some(cond) = extract_py_pure_cond(&sa.test, src, field_map) {
+                    out.push((
+                        cond,
+                        byte_offset_to_line(src, sa.range.start().to_usize()),
+                        in_inv_method,
+                    ));
+                }
+            }
+            PyStmt::If(pif) => {
+                let pure_assert_then = !pif.body.is_empty()
+                    && pif.body.iter().all(|s| matches!(s, PyStmt::Assert(_)));
+                if pif.orelse.is_empty()
+                    && pure_assert_then
+                    && let Some(guard_cond) = extract_py_pure_cond(&pif.test, src, field_map)
+                {
+                    let mut inner = Vec::new();
+                    collect_py_asserts_stmts(&pif.body, src, field_map, true, &mut inner);
+                    for (b_cond, line, _) in inner {
+                        let imp = AbsCond::Or(
+                            Box::new(AbsCond::Not(Box::new(guard_cond.clone()))),
+                            Box::new(b_cond),
+                        );
+                        out.push((imp, line, in_inv_method));
+                    }
+                } else {
+                    collect_py_asserts_stmts(&pif.body, src, field_map, in_inv_method, out);
+                    collect_py_asserts_stmts(&pif.orelse, src, field_map, in_inv_method, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
