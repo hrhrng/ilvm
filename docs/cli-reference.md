@@ -188,7 +188,7 @@ ilvm check <file.ilvm> \
 - `--concurrency K` *(default `1`)* + `--por`: Concurrent active frames with canonical task-ID symmetry reduction and optional sound conflict-based Partial-Order Reduction.
 - `--fairness none|weak|strong` *(default `strong`)*: Controls Emerson-Lei / Tarjan SCC liveness checking for `eventually` properties (`none` = unfair scheduling, `weak` = Weak Fairness `WF`, `strong` = Strong Fairness `SF` / Anvil ESR; can also be set per-property via `eventually weak_fair|strong_fair|unfair`).
 - `--seed N` + `--swarm` + `--dst-trials M` + `--dst-steps S`: Deterministic SplitMix64 native DST with optional Groce-style per-trial Swarm Testing fault/flow diversity.
-- `--suggest-invariants`: Runs the Daikon-on-BFS Invariant Gap Radar (identifying `FAULT_BROKEN_CANDIDATE`, mutant-killing `LOCK_CANDIDATE`, and `LOW_MUTATION_KILL_SCORE` gaps; also available on `ilvm fsm-check <path> --suggest-invariants`).
+- `--suggest-invariants`: Runs the Daikon-on-BFS Invariant Gap Radar & Algebraic ADT Folding Engine (identifying `FAULT_BROKEN_CANDIDATE`, mutant-killing safety & SF liveness `@ilvm-eventually` `LOCK_CANDIDATE`s, `LOW_MUTATION_KILL_SCORE` gaps, and ghost-state-eliminating `ADT_BUNDLE` / `ADT_NEST` / `ADT_MUTEX_ENUM` / `ADT_LIFECYCLE_ENUM` refactorings with target-language skeletons; also available on `ilvm fsm-check <path> --suggest-invariants`).
 - `--counterexamples-dir <dir>`: CEGIS regression bank — replays saved `.jsonl` counterexamples in `<1ms` before BFS, and saves any new violation automatically.
 
 ### `ilvm cluster-check`

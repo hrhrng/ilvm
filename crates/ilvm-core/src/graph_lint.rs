@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::ast::{Diagnostic, FairnessMode, TypeExpr};
 use crate::checker::{
     CheckConfig, ConcurrencyFootprints, MachineState, TraceStep, Value, build_initial_state,
-    check_all_invariants, check_monotonicity, json_esc, next_transitions,
+    check_all_invariants, check_monotonicity, eval_expr, json_esc, next_transitions,
     next_transitions_with_por, reconstruct_trace, step_active_frames_only,
     targeted_concurrent_spawns,
 };
@@ -43,6 +43,7 @@ pub enum GraphLintKind {
     LivelockTrap,
     LivenessViolation,
     TerminalResurrection,
+    FaultBrokenInvariant,
     UnreachableFlow,
     UnreachableCheckpoint,
     ContractDrift,
@@ -58,6 +59,7 @@ impl GraphLintKind {
             Self::LivelockTrap => "LIVELOCK_TRAP",
             Self::LivenessViolation => "LIVENESS_VIOLATION",
             Self::TerminalResurrection => "TERMINAL_RESURRECTION",
+            Self::FaultBrokenInvariant => "FAULT_BROKEN_INVARIANT",
             Self::UnreachableFlow => "UNREACHABLE_FLOW",
             Self::UnreachableCheckpoint => "UNREACHABLE_CHECKPOINT",
             Self::ContractDrift => "CONTRACT_DRIFT",
@@ -160,6 +162,7 @@ impl StateGraphAnalysis {
                     | GraphLintKind::LivelockTrap
                     | GraphLintKind::LivenessViolation
                     | GraphLintKind::TerminalResurrection
+                    | GraphLintKind::FaultBrokenInvariant
                     | GraphLintKind::ContractDrift
             )
         })
@@ -309,6 +312,18 @@ pub fn analyze_state_graph(
             }
         }
     }
+
+    // Snapshot the complete, unpruned sequential (`k = 1`) state graph before Phase 2/3
+    // concurrent POR begins. Mazurkiewicz conflict POR is sound for safety but can prune
+    // non-conflicting concurrent fair-progress edges or saturate `max_states`, so exact
+    // Streett SF liveness (`eventually` / `LIVE_CANCEL_RECOVERY_*`) evaluates on this
+    // complete sequential graph whenever `!seq_truncated`.
+    let seq_states_len = indexed_states.len();
+    let seq_adj: Vec<Vec<(String, usize)>> = if !seq_truncated && cfg.max_concurrent_frames >= 2 {
+        adj.clone()
+    } else {
+        Vec::new()
+    };
 
     // Phase 2 & 3 (only when `--concurrency >= 2`):
     // - Phase 2: Targeted `@checkpoint × Teardown/Conflict` race probe across EVERY suspended
@@ -749,13 +764,25 @@ pub fn analyze_state_graph(
                 });
             }
         }
+    }
+
+    // 3b-liveness. Exact Streett SF Liveness (`eventually` / `LIVE_CANCEL_RECOVERY_*`):
+    // Evaluates on the complete, unpruned Phase-1 sequential graph whenever `!seq_truncated`
+    // so `k >= 2` conflict-POR pruning or budget truncation never drops or falsifies liveness!
+    if !seq_truncated && seq_states_len > 0 {
+        let live_states = &indexed_states[..seq_states_len];
+        let live_adj: &[Vec<(String, usize)>] = if !seq_adj.is_empty() {
+            &seq_adj
+        } else {
+            &adj
+        };
 
         if !ir.liveness.is_empty() {
             let (liveness_violations, liveness_proven) =
                 crate::liveness::evaluate_all_liveness_properties(
                     ir,
-                    &indexed_states,
-                    &adj,
+                    live_states,
+                    live_adj,
                     &parents,
                     FairnessMode::Strong,
                 )?;
@@ -806,8 +833,8 @@ pub fn analyze_state_graph(
                     .find(|f| f.name.eq_ignore_ascii_case(field_upper))
             {
                 let recovers = crate::liveness::field_has_sf_cancel_recovery(
-                    &indexed_states,
-                    &adj,
+                    live_states,
+                    live_adj,
                     &sf.name,
                 );
                 if !recovers {
@@ -819,6 +846,74 @@ pub fn analyze_state_graph(
                     v.message.push_str(
                         " [transient stale flag at idle; fair retry path exists]",
                     );
+                }
+            }
+        }
+    }
+
+    // 3c. Purely semantic Happy-Path Self-Consistency Oracle (`FAULT_BROKEN_INVARIANT`):
+    // Runs whenever sequential exploration did not truncate (`!seq_truncated`) so `k >= 2`
+    // concurrent POR budget truncation never suppresses sequential or concurrent silent tears.
+    if !seq_truncated && !indexed_states.is_empty() {
+        let sf_recovered_fields: BTreeSet<String> = proven_liveness
+            .iter()
+            .filter(|p| p.is_cancel_recovery)
+            .filter_map(|p| p.id.strip_prefix("LIVE_CANCEL_RECOVERY_"))
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let fb_cfg = crate::invariant_gap::InvariantGapConfig {
+            max_states: cfg.max_states,
+            max_u64_bound: cfg.max_u64_bound,
+            max_concurrent_frames: cfg.max_concurrent_frames,
+            max_candidates: 8,
+            check_mutation_score: false,
+            min_mutation_score_pct: 80,
+        };
+        if let Ok(fb_findings) =
+            crate::invariant_gap::mine_fault_broken_invariants(ir, &fb_cfg, &sf_recovered_fields)
+        {
+            for fb in fb_findings {
+                let id = if fb.is_concurrent_tear {
+                    format!("CONCURRENT_FAULT_BROKEN({})", fb.expr)
+                } else {
+                    format!("FAULT_BROKEN({})", fb.expr)
+                };
+                if seen_violations.insert(id.clone()) {
+                    let conf = classify_trace_confidence(ir, &fb.violating_trace);
+                    let mut msg = format!(
+                        "Happy-path invariant `{}` holds across 100% of {} normal-completion idle states, but is SILENTLY TORN on {} path via `{}`.",
+                        fb.expr,
+                        fb.happy_states,
+                        if fb.is_concurrent_tear {
+                            "concurrent"
+                        } else {
+                            "fault/error/cancel"
+                        },
+                        fb.trigger_event
+                    );
+                    if !fb.co_broken_exprs.is_empty() {
+                        let shown: Vec<&str> = fb
+                            .co_broken_exprs
+                            .iter()
+                            .take(3)
+                            .map(|s| s.as_str())
+                            .collect();
+                        msg.push_str(&format!(
+                            " (co-broken on same torn state: {})",
+                            shown.join("; ")
+                        ));
+                    }
+                    violations.push(GraphLintViolation {
+                        kind: GraphLintKind::FaultBrokenInvariant,
+                        id,
+                        confidence: conf,
+                        message: msg,
+                        fix_hint: format!(
+                            "Roll back partial state or transition into an explicit error state on the fault/error/cancel path, or lock `{}` with `@ilvm-invariant`.",
+                            fb.expr
+                        ),
+                        trace: fb.violating_trace,
+                    });
                 }
             }
         }
@@ -1247,16 +1342,36 @@ fn check_transition_violations(
         });
     }
 
-    // 2. Declared invariants:
+    // 2. Declared invariants (evaluate all so one skipped in-flight class contract never masks another):
     // - Skip `INV_TEARDOWN_CLEAN` on sequential post-teardown resurrections (reported as `TERMINAL_RESURRECTION`),
     //   EXCEPT when a concurrent suspended task wakes up after teardown and leaks a resource!
-    // - `INV_CANCEL_SAFE_*` checks that paired in-flight guards are clean at `Idle`.
-    if let Some((inv_id, desc)) = check_all_invariants(ir, next_state)? {
+    // - Code-first class invariants (`INV_CANCEL_SAFE_*`, `INV_USER_*`, `@ilvm-invariant`, `--invariant`,
+    //   mined assertions) are observable Idle-boundary contracts: they must hold on every Idle state
+    //   (method entry, normal return, error return, cancel exit, and concurrent race completion), not
+    //   mid-transaction before a guarded `try/except/finally` rollback executes.
+    let empty_locals = BTreeMap::new();
+    for inv in &ir.invariants {
+        let holds = eval_expr(
+            &inv.expr,
+            ir,
+            &next_state.fields,
+            &empty_locals,
+            Some(&TypeExpr::Bool),
+        )? == Value::Bool(true);
+        if holds {
+            continue;
+        }
+        let inv_id = &inv.id;
+        let desc = &inv.description;
         let is_seq_post_teardown_resurrection =
             inv_id == "INV_TEARDOWN_CLEAN" && prev_torn_down && state.is_idle();
-        let is_inflight_cancel_guard =
-            inv_id.starts_with("INV_CANCEL_SAFE_") && !next_state.is_idle();
-        if !is_seq_post_teardown_resurrection && !is_inflight_cancel_guard {
+        let is_idle_boundary_contract = inv_id.starts_with("INV_CANCEL_SAFE_")
+            || inv_id.starts_with("INV_USER_")
+            || desc.starts_with("User @ilvm-invariant")
+            || desc.starts_with("CLI --invariant")
+            || desc.starts_with("Mined source assertion");
+        let is_inflight_class_contract = is_idle_boundary_contract && !next_state.is_idle();
+        if !is_seq_post_teardown_resurrection && !is_inflight_class_contract {
             let mut trace = reconstruct_trace(parents, state);
             trace.push(TraceStep {
                 event: event.to_string(),
@@ -1273,7 +1388,7 @@ fn check_transition_violations(
                     || (!prev_torn_down
                         && event.starts_with("concurrent call ")
                         && is_teardown_flow_event(event)));
-            let emit_id = if !seen_violations.contains(&inv_id) {
+            let emit_id = if !seen_violations.contains(inv_id) {
                 Some(inv_id.clone())
             } else if is_genuine_concurrent_race {
                 let cid = format!("CONCURRENT_{inv_id}");
@@ -1291,7 +1406,7 @@ fn check_transition_violations(
                 let msg = if final_id.starts_with("CONCURRENT_") {
                     format!("Concurrent async interleaving violates `{inv_id}`: {desc}")
                 } else {
-                    desc
+                    desc.clone()
                 };
                 violations.push(GraphLintViolation {
                     kind: GraphLintKind::InvariantViolation,

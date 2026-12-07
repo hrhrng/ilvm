@@ -951,6 +951,8 @@ pub(crate) fn canonical_frames(base: &[ActiveFrame], extra: Option<ActiveFrame>)
 }
 
 pub(crate) type TransitionStep = (String, Option<(String, String)>, MachineState);
+/// `(event, checkpoint_outcome_tag, returned_err, next_state)`.
+pub(crate) type ClassifiedTransitionStep = (String, Option<(String, String)>, bool, MachineState);
 
 /// Static read/write/invariant footprints per flow for sound conflict-based Partial-Order
 /// Reduction (POR) and targeted concurrent race probing (`--concurrency >= 2`).
@@ -1295,6 +1297,17 @@ pub(crate) fn next_transitions(
     state: &MachineState,
     cfg: &CheckConfig,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
+    Ok(next_transitions_inner(ir, state, cfg, None, true, true)?
+        .into_iter()
+        .map(|(ev, tag, _, st)| (ev, tag, st))
+        .collect())
+}
+
+pub(crate) fn next_transitions_classified(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
     next_transitions_inner(ir, state, cfg, None, true, true)
 }
 
@@ -1304,6 +1317,20 @@ pub(crate) fn next_transitions_with_por(
     cfg: &CheckConfig,
     footprints: &ConcurrencyFootprints,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
+    Ok(
+        next_transitions_inner(ir, state, cfg, Some(footprints), true, true)?
+            .into_iter()
+            .map(|(ev, tag, _, st)| (ev, tag, st))
+            .collect(),
+    )
+}
+
+pub(crate) fn next_transitions_classified_with_por(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+    footprints: &ConcurrencyFootprints,
+) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
     next_transitions_inner(ir, state, cfg, Some(footprints), true, true)
 }
 
@@ -1315,6 +1342,18 @@ pub(crate) fn targeted_concurrent_spawns(
     cfg: &CheckConfig,
     footprints: &ConcurrencyFootprints,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
+    Ok(targeted_concurrent_spawns_classified(ir, state, cfg, footprints)?
+        .into_iter()
+        .map(|(ev, tag, _, st)| (ev, tag, st))
+        .collect())
+}
+
+pub(crate) fn targeted_concurrent_spawns_classified(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+    footprints: &ConcurrencyFootprints,
+) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
     if state.active_frames.is_empty() || state.active_frames.len() >= cfg.max_concurrent_frames {
         return Ok(Vec::new());
     }
@@ -1343,8 +1382,8 @@ pub(crate) fn targeted_concurrent_spawns(
                 }
             }
             let mut fields = state.fields.clone();
-            let next_frame =
-                exec_actions(ir, &flow.name, &flow.start, &mut fields, &mut locals)?;
+            let (next_frame, returned_err) =
+                exec_actions_classified(ir, &flow.name, &flow.start, &mut fields, &mut locals)?;
             if exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                 continue;
             }
@@ -1354,6 +1393,7 @@ pub(crate) fn targeted_concurrent_spawns(
             let step = (
                 format!("concurrent call {}({})", flow.name, arg_strs.join(", ")),
                 None,
+                returned_err,
                 MachineState {
                     fields,
                     active_frames: canonical_frames(&state.active_frames, next_frame),
@@ -1378,6 +1418,17 @@ pub(crate) fn step_active_frames_only(
     state: &MachineState,
     cfg: &CheckConfig,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
+    Ok(next_transitions_inner(ir, state, cfg, None, false, true)?
+        .into_iter()
+        .map(|(ev, tag, _, st)| (ev, tag, st))
+        .collect())
+}
+
+pub(crate) fn step_active_frames_only_classified(
+    ir: &IrModule,
+    state: &MachineState,
+    cfg: &CheckConfig,
+) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
     next_transitions_inner(ir, state, cfg, None, false, true)
 }
 
@@ -1388,7 +1439,7 @@ fn next_transitions_inner(
     footprints: Option<&ConcurrencyFootprints>,
     allow_launch: bool,
     allow_step_frames: bool,
-) -> Result<Vec<TransitionStep>, Diagnostic> {
+) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
     let mut out = Vec::new();
     let max_c = cfg.max_concurrent_frames.max(1);
 
@@ -1414,6 +1465,7 @@ fn next_transitions_inner(
                 out.push((
                     format!("@clock {}: {variant} -> {nv}", sf.name),
                     None,
+                    false,
                     MachineState {
                         fields,
                         active_frames: state.active_frames.clone(),
@@ -1455,7 +1507,7 @@ fn next_transitions_inner(
                     }
                 }
                 let mut fields = state.fields.clone();
-                let next_frame = exec_actions(
+                let (next_frame, returned_err) = exec_actions_classified(
                     ir,
                     &flow.name,
                     &flow.start,
@@ -1473,6 +1525,7 @@ fn next_transitions_inner(
                 out.push((
                     format!("{prefix} {}({})", flow.name, arg_strs.join(", ")),
                     None,
+                    returned_err,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&state.active_frames, next_frame),
@@ -1507,11 +1560,13 @@ fn next_transitions_inner(
         for intr in &cp.interrupts {
             let mut fields = state.fields.clone();
             let mut locals = frame.locals.clone();
-            let next_frame = exec_actions(ir, &frame.flow, &intr.actions, &mut fields, &mut locals)?;
+            let (next_frame, returned_err) =
+                exec_actions_classified(ir, &frame.flow, &intr.actions, &mut fields, &mut locals)?;
             if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                 out.push((
                     format!("@{} interrupt {}", cp.label, intr.name),
                     Some((cp.label.clone(), format!("Interrupt({})", intr.name))),
+                    returned_err,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&other_frames, next_frame),
@@ -1552,12 +1607,13 @@ fn next_transitions_inner(
             if let Some((bname, _)) = &cp.bind {
                 locals.insert(bname.clone(), ret_val.clone());
             }
-            let next_frame =
-                exec_actions(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
+            let (next_frame, returned_err) =
+                exec_actions_classified(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
             if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                 out.push((
                     format!("@{} {} -> Ok({})", cp.label, eff.name, ret_val),
                     Some((cp.label.clone(), "Ok".to_string())),
+                    returned_err,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&other_frames, next_frame),
@@ -1577,12 +1633,13 @@ fn next_transitions_inner(
                 if let Some((bname, _)) = &cp.bind {
                     locals.insert(bname.clone(), stale_val.clone());
                 }
-                let next_frame =
-                    exec_actions(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
+                let (next_frame, returned_err) =
+                    exec_actions_classified(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{} {} -> StaleRead({})", cp.label, eff.name, stale_val),
                         Some((cp.label.clone(), "StaleRead".to_string())),
+                        returned_err,
                         MachineState {
                             fields,
                             active_frames: canonical_frames(&other_frames, next_frame),
@@ -1609,7 +1666,7 @@ fn next_transitions_inner(
                         },
                     );
                 }
-                let next_frame = exec_actions(
+                let (next_frame, returned_err) = exec_actions_classified(
                     ir,
                     &frame.flow,
                     &cp.on_rejected,
@@ -1620,6 +1677,7 @@ fn next_transitions_inner(
                     out.push((
                         format!("@{} {} -> Rejected({variant})", cp.label, eff.name),
                         Some((cp.label.clone(), format!("Rejected({variant})"))),
+                        returned_err,
                         MachineState {
                             fields,
                             active_frames: canonical_frames(&other_frames, next_frame),
@@ -1631,7 +1689,7 @@ fn next_transitions_inner(
         } else {
             let mut fields = state.fields.clone();
             let mut locals = frame.locals.clone();
-            let next_frame = exec_actions(
+            let (next_frame, returned_err) = exec_actions_classified(
                 ir,
                 &frame.flow,
                 &cp.on_rejected,
@@ -1642,6 +1700,7 @@ fn next_transitions_inner(
                 out.push((
                     format!("@{} {} -> Rejected", cp.label, eff.name),
                     Some((cp.label.clone(), "Rejected".to_string())),
+                    returned_err,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&other_frames, next_frame),
@@ -1655,7 +1714,7 @@ fn next_transitions_inner(
         {
             let mut fields = state.fields.clone();
             let mut locals = frame.locals.clone();
-            let next_frame = exec_actions(
+            let (next_frame, returned_err) = exec_actions_classified(
                 ir,
                 &frame.flow,
                 &cp.on_ambiguous,
@@ -1666,6 +1725,7 @@ fn next_transitions_inner(
                 out.push((
                     format!("@{} {} -> Ambiguous(applied=false)", cp.label, eff.name),
                     Some((cp.label.clone(), "Ambiguous(applied=false)".to_string())),
+                    returned_err,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&other_frames, next_frame),
@@ -1681,7 +1741,7 @@ fn next_transitions_inner(
             let mut locals = frame.locals.clone();
             let mut idemp = state.applied_idempotent_ops.clone();
             run_effect_apply_tracked(ir, eff, &frame.pending_args, &mut fields, &mut idemp)?;
-            let next_frame = exec_actions(
+            let (next_frame, returned_err) = exec_actions_classified(
                 ir,
                 &frame.flow,
                 &cp.on_ambiguous,
@@ -1692,6 +1752,7 @@ fn next_transitions_inner(
                 out.push((
                     format!("@{} {} -> Ambiguous(applied=true)", cp.label, eff.name),
                     Some((cp.label.clone(), "Ambiguous(applied=true)".to_string())),
+                    returned_err,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&other_frames, next_frame),
@@ -1712,6 +1773,7 @@ fn next_transitions_inner(
                 out.push((
                     format!("@{} {} -> Cancel(applied=true)", cp.label, eff.name),
                     Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
+                    true,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(&other_frames, Some(frame.clone())),
@@ -1734,7 +1796,7 @@ fn step_quorum_frame(
     required: usize,
     other_frames: &[ActiveFrame],
     cfg: &CheckConfig,
-    out: &mut Vec<TransitionStep>,
+    out: &mut Vec<ClassifiedTransitionStep>,
 ) -> Result<(), Diagnostic> {
     for (bi, branch) in frame.quorum_branches.iter().enumerate() {
         if branch.status != QuorumBranchStatus::Pending {
@@ -1785,12 +1847,13 @@ fn step_quorum_frame(
 
             if ok_cnt >= required {
                 let mut locals = frame.locals.clone();
-                let next_frame =
-                    exec_actions(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
+                let (next_frame, returned_err) =
+                    exec_actions_classified(ir, &frame.flow, &cp.on_ok, &mut fields, &mut locals)?;
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{}[{bi}] {} -> {ev_label} => QuorumMet", cp.label, eff.name),
                         Some((cp.label.clone(), "QuorumMet".to_string())),
+                        returned_err,
                         MachineState {
                             fields,
                             active_frames: canonical_frames(other_frames, next_frame),
@@ -1805,12 +1868,13 @@ fn step_quorum_frame(
                 } else {
                     (&cp.on_rejected, "QuorumFailed")
                 };
-                let next_frame =
-                    exec_actions(ir, &frame.flow, actions, &mut fields, &mut locals)?;
+                let (next_frame, returned_err) =
+                    exec_actions_classified(ir, &frame.flow, actions, &mut fields, &mut locals)?;
                 if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                     out.push((
                         format!("@{}[{bi}] {} -> {ev_label} => {tag}", cp.label, eff.name),
                         Some((cp.label.clone(), tag.to_string())),
+                        returned_err,
                         MachineState {
                             fields,
                             active_frames: canonical_frames(other_frames, next_frame),
@@ -1824,6 +1888,7 @@ fn step_quorum_frame(
                 out.push((
                     format!("@{}[{bi}] {} -> {ev_label}", cp.label, eff.name),
                     None,
+                    false,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(other_frames, Some(updated)),
@@ -1844,6 +1909,7 @@ fn step_quorum_frame(
                 out.push((
                     format!("@{}[{bi}] {} -> Cancel(applied=true)", cp.label, eff.name),
                     Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
+                    true,
                     MachineState {
                         fields,
                         active_frames: canonical_frames(other_frames, Some(frame.clone())),
@@ -1998,6 +2064,7 @@ fn exec_raw_stmts(
 enum ExecControl {
     Continue,
     Returned(Value),
+    ReturnedErr,
     Parked(ActiveFrame),
 }
 
@@ -2008,9 +2075,20 @@ pub(crate) fn exec_actions(
     fields: &mut BTreeMap<String, Value>,
     locals: &mut BTreeMap<String, Value>,
 ) -> Result<Option<ActiveFrame>, Diagnostic> {
+    Ok(exec_actions_classified(ir, flow_name, actions, fields, locals)?.0)
+}
+
+fn exec_actions_classified(
+    ir: &IrModule,
+    flow_name: &str,
+    actions: &[IrAction],
+    fields: &mut BTreeMap<String, Value>,
+    locals: &mut BTreeMap<String, Value>,
+) -> Result<(Option<ActiveFrame>, bool), Diagnostic> {
     match exec_actions_inner(ir, flow_name, actions, fields, locals)? {
-        ExecControl::Parked(frame) => Ok(Some(frame)),
-        ExecControl::Continue | ExecControl::Returned(_) => Ok(None),
+        ExecControl::Parked(frame) => Ok((Some(frame), false)),
+        ExecControl::ReturnedErr => Ok((None, true)),
+        ExecControl::Continue | ExecControl::Returned(_) => Ok((None, false)),
     }
 }
 
@@ -2059,7 +2137,7 @@ pub(crate) fn invoke_flow_returning(
     }
     let (next_frame, ret_val) = match ctrl {
         ExecControl::Parked(frame) => (Some(frame), Value::Unit),
-        ExecControl::Continue => (None, Value::Unit),
+        ExecControl::Continue | ExecControl::ReturnedErr => (None, Value::Unit),
         ExecControl::Returned(v) => (None, v),
     };
     Ok(Some((
@@ -2155,6 +2233,7 @@ fn exec_actions_inner(
                 match exec_actions_inner(ir, flow_name, branch, fields, locals)? {
                     ExecControl::Continue => {}
                     ExecControl::Returned(v) => return Ok(ExecControl::Returned(v)),
+                    ExecControl::ReturnedErr => return Ok(ExecControl::ReturnedErr),
                     ExecControl::Parked(frame) => return Ok(ExecControl::Parked(frame)),
                 }
             }
@@ -2232,8 +2311,11 @@ fn exec_actions_inner(
                 let v = eval_expr(expr, ir, fields, locals, None)?;
                 return Ok(ExecControl::Returned(v));
             }
-            IrAction::ReturnOk(None) | IrAction::ReturnErr(_) => {
+            IrAction::ReturnOk(None) => {
                 return Ok(ExecControl::Returned(Value::Unit));
+            }
+            IrAction::ReturnErr(_) => {
+                return Ok(ExecControl::ReturnedErr);
             }
         }
     }

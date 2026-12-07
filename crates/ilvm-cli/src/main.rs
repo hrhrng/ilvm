@@ -27,7 +27,8 @@ use ilvm_core::hyper::{
     format_hyper_report_json,
 };
 use ilvm_core::invariant_gap::{
-    InvariantGapConfig, SuggestionKind, analyze_invariant_gaps, format_invariant_gap_json,
+    InvariantGapConfig, SuggestionKind, analyze_invariant_gaps, format_adt_skeleton_for_ext,
+    format_invariant_gap_json,
 };
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::mutate::MutantStatus;
@@ -2829,6 +2830,7 @@ fn is_blocking_lint_kind(kind: ilvm_core::graph_lint::GraphLintKind) -> bool {
             | ilvm_core::graph_lint::GraphLintKind::LivelockTrap
             | ilvm_core::graph_lint::GraphLintKind::LivenessViolation
             | ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
+            | ilvm_core::graph_lint::GraphLintKind::FaultBrokenInvariant
             | ilvm_core::graph_lint::GraphLintKind::ContractDrift
     )
 }
@@ -4832,7 +4834,20 @@ fn run_fsm_suggest_invariants_mode(
         {
             let comment_prefix = if fsm.file.ends_with(".py") { "#" } else { "//" };
             for c in &mut gap.candidates {
-                c.annotation_comment = format!("{comment_prefix} @ilvm-invariant: {}", c.expr);
+                let directive = if c.expr.contains("~>") {
+                    "@ilvm-eventually"
+                } else {
+                    "@ilvm-invariant"
+                };
+                c.annotation_comment = format!("{comment_prefix} {directive}: {}", c.expr);
+            }
+            for r in &mut gap.adt_refactors {
+                r.skeleton = format_adt_skeleton_for_ext(
+                    r.kind,
+                    &r.fields,
+                    &r.reachable_variants,
+                    &fsm.file,
+                );
             }
             results.push((fsm.file.clone(), fsm.type_name.clone(), gap));
         }
@@ -4902,6 +4917,24 @@ fn print_invariant_gap_text(
         };
         println!("  - [{tag}] {}", c.annotation_comment);
         println!("      why: {}", c.rationale);
+    }
+    for r in &gap.adt_refactors {
+        let tear_tag = if r.eliminates_fault_tear {
+            " | ELIMINATES_FAULT_TEAR"
+        } else {
+            ""
+        };
+        println!(
+            "  * [{} | {} -> {} states (-{} ghost){}] {{{}}}",
+            r.kind.as_str(),
+            r.cartesian_before,
+            r.adt_states_after,
+            r.ghost_states_eliminated,
+            tear_tag,
+            r.fields.join(", ")
+        );
+        println!("      refactor: {}", r.skeleton);
+        println!("      why: {}", r.rationale);
     }
     println!("  -> {}", gap.agent_prompt_hint);
 }

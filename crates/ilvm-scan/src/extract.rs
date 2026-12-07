@@ -41,6 +41,7 @@ use crate::workspace::{
 
 const MAX_EXT_PARAMS_PER_FLOW: usize = 4;
 const MAX_CHECKPOINTS_PER_FLOW: usize = 4;
+const MAX_INLINED_STMTS: usize = 48;
 const MAX_FLOWS_PER_TYPE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3045,7 +3046,9 @@ fn extract_ts_fsm(
                 let ClassElement::MethodDefinition(md) = elem else {
                     continue;
                 };
-                if !matches!(md.kind, oxc_ast::ast::MethodDefinitionKind::Method) {
+                if !matches!(md.kind, oxc_ast::ast::MethodDefinitionKind::Method)
+                    || md.value.generator
+                {
                     continue;
                 }
                 let is_private_or_protected =
@@ -3438,6 +3441,12 @@ impl TsTryCtx {
 
     fn cancel_cleanup(&self) -> Vec<AbsStmt> {
         let mut out = Vec::new();
+        // In JS/TS, `catch (err)` catches ALL rejected promises and abort errors (unlike Python
+        // `BaseException` CancelledError or Rust Future::drop); include the active `catch` arm
+        // alongside `finally` so guarded JS `try { await ... } catch { rollback(); }` is modeled faithfully.
+        if let Some(c) = self.catch_stack.last() {
+            out.extend(c.clone());
+        }
         for f in self.finally_stack.iter().rev() {
             out.extend(f.clone());
         }
@@ -3507,8 +3516,6 @@ fn lower_ts_stmts(
                 }
             }
             Statement::IfStatement(ifs) => {
-                let cond =
-                    extract_ts_cond_with_getters(&ifs.test, env.src, env.field_map, env.getters, binder, 0);
                 let mut then_body = Vec::new();
                 lower_ts_stmts(
                     std::slice::from_ref(&ifs.consequent),
@@ -3531,6 +3538,17 @@ fn lower_ts_stmts(
                         &mut else_body,
                     );
                 }
+                if then_body.is_empty() && else_body.is_empty() {
+                    continue;
+                }
+                let cond = extract_ts_cond_with_getters(
+                    &ifs.test,
+                    env.src,
+                    env.field_map,
+                    env.getters,
+                    binder,
+                    0,
+                );
                 if let Some(c) = cond {
                     if branch_is_meaningful(&c, &then_body, &else_body) {
                         out.push(AbsStmt::If {
@@ -3777,7 +3795,7 @@ fn lower_ts_call(
                 && current_method != Some(mname.as_str())
                 && let Some(helper_stmts) = env.helpers.get(mname.as_str())
             {
-                inline_helper_stmts(helper_stmts, binder, out);
+                inline_helper_stmts(helper_stmts, binder, cp_count, out);
                 return;
             }
             // this.<field>.<method>(...)
@@ -4725,11 +4743,24 @@ fn collect_py_called_self_methods(
 }
 
 /// Inline a pre-lowered private helper's abstract statements into a caller, remapping any
-/// `ExternalParam` names through the caller's `ExtCondBinder` and stripping void `ReturnOk`
+/// `ExternalParam` names through the caller's `ExtCondBinder`, enforcing `MAX_CHECKPOINTS_PER_FLOW`
+/// and `MAX_INLINED_STMTS` to prevent exponential 2-hop IR blowup, and stripping void `ReturnOk`
 /// statements so the helper never returns early from the caller.
 fn inline_helper_stmts(
     stmts: &[AbsStmt],
     binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    let mut budget = MAX_INLINED_STMTS;
+    inline_helper_stmts_bounded(stmts, binder, cp_count, &mut budget, out);
+}
+
+fn inline_helper_stmts_bounded(
+    stmts: &[AbsStmt],
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    budget: &mut usize,
     out: &mut Vec<AbsStmt>,
 ) {
     fn remap_cond(cond: &AbsCond, binder: &mut ExtCondBinder) -> Option<AbsCond> {
@@ -4749,9 +4780,20 @@ fn inline_helper_stmts(
     }
 
     for st in stmts {
+        if *budget == 0 {
+            break;
+        }
         match st {
-            AbsStmt::Assign { .. } | AbsStmt::IoCheckpoint { .. } => {
+            AbsStmt::Assign { .. } => {
+                *budget -= 1;
                 out.push(st.clone());
+            }
+            AbsStmt::IoCheckpoint { .. } => {
+                if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                    *cp_count += 1;
+                    *budget -= 1;
+                    out.push(st.clone());
+                }
             }
             AbsStmt::If {
                 cond,
@@ -4759,12 +4801,16 @@ fn inline_helper_stmts(
                 else_body,
             } => {
                 let mut tb = Vec::new();
-                inline_helper_stmts(then_body, binder, &mut tb);
+                inline_helper_stmts_bounded(then_body, binder, cp_count, budget, &mut tb);
                 let mut eb = Vec::new();
-                inline_helper_stmts(else_body, binder, &mut eb);
+                inline_helper_stmts_bounded(else_body, binder, cp_count, budget, &mut eb);
                 if tb.is_empty() && eb.is_empty() {
                     continue;
                 }
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
                 if let Some(rc) = remap_cond(cond, binder) {
                     out.push(AbsStmt::If {
                         cond: rc,
@@ -4853,14 +4899,6 @@ fn lower_py_stmts(
                 lower_py_expr(&es.value, env, current_method, ctx, binder, cp_count, out)
             }
             PyStmt::If(ifs) => {
-                let cond = extract_py_cond_with_props(
-                    &ifs.test,
-                    env.src,
-                    env.field_map,
-                    env.properties,
-                    binder,
-                    0,
-                );
                 let mut then_body = Vec::new();
                 lower_py_stmts(
                     &ifs.body,
@@ -4880,6 +4918,17 @@ fn lower_py_stmts(
                     binder,
                     cp_count,
                     &mut else_body,
+                );
+                if then_body.is_empty() && else_body.is_empty() {
+                    continue;
+                }
+                let cond = extract_py_cond_with_props(
+                    &ifs.test,
+                    env.src,
+                    env.field_map,
+                    env.properties,
+                    binder,
+                    0,
                 );
                 if let Some(c) = cond {
                     if branch_is_meaningful(&c, &then_body, &else_body) {
@@ -5008,7 +5057,7 @@ fn lower_py_expr(
                     && current_method != Some(mname)
                     && let Some(helper_stmts) = env.helpers.get(mname)
                 {
-                    inline_helper_stmts(helper_stmts, binder, out);
+                    inline_helper_stmts(helper_stmts, binder, cp_count, out);
                     return;
                 }
                 if let Some(fname) = py_expr_self_attr(&attr.value)
@@ -8238,9 +8287,9 @@ fn lower_go_stmts(
                         append_go_defers_lifo(&err_defers, &mut on_error);
                         on_error.push(AbsStmt::ReturnErr("go_err".to_string()));
                     }
-                    let mut on_cancel = Vec::new();
-                    append_go_defers_lifo(defers, &mut on_cancel);
-                    on_cancel.push(AbsStmt::ReturnErr("go_cancel".to_string()));
+                    // In Go, context cancellation / timeouts return `err != nil` and execute the
+                    // same `if err != nil` handler (Go has no Rust-style silent Future::drop).
+                    let on_cancel = on_error.clone();
                     out.push(AbsStmt::IoCheckpoint {
                         line: *line,
                         reason: "go_io_err".to_string(),
@@ -8254,6 +8303,31 @@ fn lower_go_stmts(
                     continue;
                 }
 
+                let mut t_out = Vec::new();
+                let mut t_defers = defers.clone();
+                lower_go_stmts(
+                    then_body,
+                    env,
+                    current_method,
+                    &mut t_defers,
+                    binder,
+                    cp_count,
+                    &mut t_out,
+                );
+                let mut e_out = Vec::new();
+                let mut e_defers = defers.clone();
+                lower_go_stmts(
+                    else_body,
+                    env,
+                    current_method,
+                    &mut e_defers,
+                    binder,
+                    cp_count,
+                    &mut e_out,
+                );
+                if t_out.is_empty() && e_out.is_empty() {
+                    continue;
+                }
                 if let Some(c) = extract_go_cond(
                     cond,
                     env.recv,
@@ -8261,36 +8335,13 @@ fn lower_go_stmts(
                     env.wrapper_fields,
                     env.enum_variants,
                     binder,
-                ) {
-                    let mut t_out = Vec::new();
-                    let mut t_defers = defers.clone();
-                    lower_go_stmts(
-                        then_body,
-                        env,
-                        current_method,
-                        &mut t_defers,
-                        binder,
-                        cp_count,
-                        &mut t_out,
-                    );
-                    let mut e_out = Vec::new();
-                    let mut e_defers = defers.clone();
-                    lower_go_stmts(
-                        else_body,
-                        env,
-                        current_method,
-                        &mut e_defers,
-                        binder,
-                        cp_count,
-                        &mut e_out,
-                    );
-                    if branch_is_meaningful(&c, &t_out, &e_out) {
-                        out.push(AbsStmt::If {
-                            cond: c,
-                            then_body: t_out,
-                            else_body: e_out,
-                        });
-                    }
+                ) && branch_is_meaningful(&c, &t_out, &e_out)
+                {
+                    out.push(AbsStmt::If {
+                        cond: c,
+                        then_body: t_out,
+                        else_body: e_out,
+                    });
                 }
             }
             GoStmt::Switch {
@@ -8485,7 +8536,8 @@ fn lower_go_call(
             }
             if current_method != Some(field.as_str()) {
                 if let Some(hstmts) = env.helpers.get(field.as_str()) {
-                    inline_helper_stmts(hstmts, binder, out);
+                    let mut helper_cp = 0usize;
+                    inline_helper_stmts(hstmts, binder, &mut helper_cp, out);
                     return;
                 }
                 if let Some(estmts) = env.embedded_clears.get(field.as_str()) {
@@ -9732,7 +9784,7 @@ fn lower_java_expr(
                     if current_method != Some(method.as_str())
                         && let Some(hstmts) = env.helpers.get(method.as_str())
                     {
-                        inline_helper_stmts(hstmts, binder, out);
+                        inline_helper_stmts(hstmts, binder, cp_count, out);
                     }
                 }
                 Some(JavaExpr::Super { .. }) => {

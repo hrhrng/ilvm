@@ -36,26 +36,18 @@ impl MutationReport {
     }
 }
 
-/// Anti-vacuity spec mutation testing directly on `FlowIR`:
-/// injects realistic protocol bugs (skipping a mutating checkpoint, treating `Ambiguous` as `Ok`,
-/// dropping a flow `requires` guard) and checks whether the spec's invariants kill each mutant.
-pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport, Diagnostic> {
-    // Baseline must pass before mutating
-    let base = check_module(ir, cfg)?;
-    if let Some(cex) = base.violation {
-        return Err(Diagnostic::new(
-            None,
-            "E_MUTATE_BROKEN_BASE",
-            format!(
-                "cannot run mutation testing: baseline spec already violates [{}]: {}",
-                cex.invariant_id, cex.business_description
-            ),
-        ));
+/// Generate up to `max_mutants` realistic protocol mutants directly on `FlowIR`
+/// (dropping flow `requires`, skipping a mutating checkpoint, treating `Ambiguous` as `Ok`).
+pub(crate) fn generate_mutants(
+    ir: &IrModule,
+    max_mutants: usize,
+) -> Vec<(String, String, String, IrModule)> {
+    let mut mutants: Vec<(String, String, String, IrModule)> = Vec::new();
+    if max_mutants == 0 {
+        return mutants;
     }
 
-    let mut mutants: Vec<(String, String, String, IrModule)> = Vec::new();
-
-    for (fi, flow) in ir.flows.iter().enumerate() {
+    'outer: for (fi, flow) in ir.flows.iter().enumerate() {
         // Mutant Class 1: Drop `requires` precondition on a flow
         if flow.requires.is_some() {
             let mut m = ir.clone();
@@ -66,6 +58,9 @@ pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport,
                 format!("remove `requires` guard from flow `{}`", flow.name),
                 m,
             ));
+            if mutants.len() >= max_mutants {
+                break 'outer;
+            }
         }
 
         // Checkpoints inside this flow
@@ -97,6 +92,9 @@ pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport,
                     ),
                     m,
                 ));
+                if mutants.len() >= max_mutants {
+                    break 'outer;
+                }
             }
 
             // Mutant Class 3: Optimistically treat `Ambiguous` as `Ok` (only when bind is none so locals stay valid)
@@ -112,9 +110,34 @@ pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport,
                     ),
                     m,
                 ));
+                if mutants.len() >= max_mutants {
+                    break 'outer;
+                }
             }
         }
     }
+
+    mutants
+}
+
+/// Anti-vacuity spec mutation testing directly on `FlowIR`:
+/// injects realistic protocol bugs (skipping a mutating checkpoint, treating `Ambiguous` as `Ok`,
+/// dropping a flow `requires` guard) and checks whether the spec's invariants kill each mutant.
+pub fn mutate_module(ir: &IrModule, cfg: &CheckConfig) -> Result<MutationReport, Diagnostic> {
+    // Baseline must pass before mutating
+    let base = check_module(ir, cfg)?;
+    if let Some(cex) = base.violation {
+        return Err(Diagnostic::new(
+            None,
+            "E_MUTATE_BROKEN_BASE",
+            format!(
+                "cannot run mutation testing: baseline spec already violates [{}]: {}",
+                cex.invariant_id, cex.business_description
+            ),
+        ));
+    }
+
+    let mutants = generate_mutants(ir, usize::MAX);
 
     let mut results = Vec::with_capacity(mutants.len());
     let mut killed = 0usize;
