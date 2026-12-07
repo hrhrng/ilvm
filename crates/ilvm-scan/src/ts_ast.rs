@@ -256,7 +256,8 @@ fn collect_ts_class_method_clears(
         let Some(body) = &md.value.body else {
             continue;
         };
-        let mut cfg = TsMethodCfg::new(known_fields, lines);
+        let empty_bool_true = BTreeSet::new();
+        let mut cfg = TsMethodCfg::new(known_fields, &empty_bool_true, lines);
         cfg.analyze_stmts(&body.statements, false);
         raw.insert(
             mname.clone(),
@@ -456,6 +457,18 @@ fn analyze_ts_class(
         })
         .collect();
 
+    // Pure initial-value polarity: bool fields explicitly initialized to `true`
+    // (e.g. `private closed = true;`) treat `true` as the idle/closed state and `false` as active.
+    let mut bool_initial_true: BTreeSet<String> = BTreeSet::new();
+    for elem in &class.body.body {
+        if let ClassElement::PropertyDefinition(pd) = elem
+            && let Some(name) = property_key_name(&pd.key)
+            && matches!(pd.value, Some(Expression::BooleanLiteral(ref b)) if b.value)
+        {
+            bool_initial_true.insert(name);
+        }
+    }
+
     let mut methods: Vec<MethodFieldSummary> = Vec::new();
     let mut method_super_calls: Vec<BTreeSet<String>> = Vec::new();
     let mut armed_local_timers_in: BTreeSet<String> = BTreeSet::new();
@@ -463,6 +476,8 @@ fn analyze_ts_class(
     let mut effectful_removed_cols: BTreeSet<String> = BTreeSet::new();
     let mut self_clearing_finally_fields: BTreeSet<String> = BTreeSet::new();
     let mut non_self_clearing_populates: BTreeSet<String> = BTreeSet::new();
+    let mut nullish_memoized_fields: BTreeSet<String> = BTreeSet::new();
+    let mut non_nullish_assigned_fields: BTreeSet<String> = BTreeSet::new();
     let mut closure_fsm_methods: Vec<(usize, String, Vec<String>)> = Vec::new();
     let mut deferred_early_throws: Vec<(usize, String, &'static str, Vec<String>)> = Vec::new();
 
@@ -502,12 +517,14 @@ fn analyze_ts_class(
             }
         }
 
-        let mut cfg = TsMethodCfg::new(&known_fields, lines);
+        let mut cfg = TsMethodCfg::new(&known_fields, &bool_initial_true, lines);
         cfg.analyze_stmts(&body.statements, false);
         effectful_removed_cols.extend(cfg.effectful_removed_fields.iter().cloned());
         if !is_ctor {
             self_clearing_finally_fields.extend(cfg.self_clearing_finally_fields.iter().cloned());
             non_self_clearing_populates.extend(cfg.non_self_clearing_populates.iter().cloned());
+            nullish_memoized_fields.extend(cfg.nullish_memoized_fields.iter().cloned());
+            non_nullish_assigned_fields.extend(cfg.non_nullish_assigned_fields.iter().cloned());
         }
 
         if cfg.armed_timer {
@@ -799,7 +816,13 @@ fn analyze_ts_class(
             .filter(|f| {
                 let is_self_clearing_single_flight = self_clearing_finally_fields.contains(&f.name)
                     && !non_self_clearing_populates.contains(&f.name);
+                let is_once_memoized_promise = f.kind == "handle"
+                    && f.ty.contains("Promise")
+                    && f.cleared_in.is_empty()
+                    && nullish_memoized_fields.contains(&f.name)
+                    && !non_nullish_assigned_fields.contains(&f.name);
                 !is_self_clearing_single_flight
+                    && !is_once_memoized_promise
                     && matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
                     && !f.populated_in.is_empty()
                     && (matches!(f.kind.as_str(), "timer" | "handle")
@@ -982,6 +1005,7 @@ fn stmt_definitely_diverges(stmt: &Statement<'_>) -> bool {
 
 struct TsMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
+    bool_initial_true: &'a BTreeSet<String>,
     lines: &'a LineIndex,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
@@ -996,6 +1020,8 @@ struct TsMethodCfg<'a> {
     effectful_removed_fields: BTreeSet<String>,
     self_clearing_finally_fields: BTreeSet<String>,
     non_self_clearing_populates: BTreeSet<String>,
+    nullish_memoized_fields: BTreeSet<String>,
+    non_nullish_assigned_fields: BTreeSet<String>,
     await_points: usize,
     early_exits: usize,
     armed_timer: bool,
@@ -1011,9 +1037,14 @@ struct TsMethodCfg<'a> {
 }
 
 impl<'a> TsMethodCfg<'a> {
-    fn new(known_fields: &'a BTreeMap<String, &'static str>, lines: &'a LineIndex) -> Self {
+    fn new(
+        known_fields: &'a BTreeMap<String, &'static str>,
+        bool_initial_true: &'a BTreeSet<String>,
+        lines: &'a LineIndex,
+    ) -> Self {
         Self {
             known_fields,
+            bool_initial_true,
             lines,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
@@ -1028,6 +1059,8 @@ impl<'a> TsMethodCfg<'a> {
             effectful_removed_fields: BTreeSet::new(),
             self_clearing_finally_fields: BTreeSet::new(),
             non_self_clearing_populates: BTreeSet::new(),
+            nullish_memoized_fields: BTreeSet::new(),
+            non_nullish_assigned_fields: BTreeSet::new(),
             await_points: 0,
             early_exits: 0,
             armed_timer: false,
@@ -1124,7 +1157,8 @@ impl<'a> TsMethodCfg<'a> {
                 let has_catch = ts.handler.is_some();
                 let mut catch_clears = BTreeSet::new();
                 if let Some(handler) = &ts.handler {
-                    let mut sub = TsMethodCfg::new(self.known_fields, self.lines);
+                    let mut sub =
+                        TsMethodCfg::new(self.known_fields, self.bool_initial_true, self.lines);
                     sub.analyze_stmts(&handler.body.body, true);
                     catch_clears = sub.clears;
                 }
@@ -1211,10 +1245,25 @@ impl<'a> TsMethodCfg<'a> {
                 self.analyze_expr(&ae.right, in_try_finally);
                 if let Some(prop) = extract_this_assign_prop(&ae.left) {
                     let line = self.lines.line_of(ae.span.start);
-                    if expr_is_ts_clear(&ae.right) {
+                    let is_clear = match &ae.right {
+                        Expression::BooleanLiteral(b) => {
+                            if self.bool_initial_true.contains(&prop) {
+                                b.value
+                            } else {
+                                !b.value
+                            }
+                        }
+                        _ => expr_is_ts_clear(&ae.right),
+                    };
+                    if is_clear {
                         let is_bulk = matches!(&ae.right, Expression::NewExpression(_));
                         self.record_clear(&prop, line, in_try_finally, true, is_bulk);
                     } else {
+                        if ae.operator == oxc_ast::ast::AssignmentOperator::LogicalNullish {
+                            self.nullish_memoized_fields.insert(prop.clone());
+                        } else {
+                            self.non_nullish_assigned_fields.insert(prop.clone());
+                        }
                         let is_swallowed = expr_is_swallowed_promise_chain(&ae.right);
                         if is_swallowed || expr_has_finally_self_clear(&ae.right, &prop) {
                             self.self_clearing_finally_fields.insert(prop.clone());
@@ -1234,8 +1283,19 @@ impl<'a> TsMethodCfg<'a> {
             Expression::AwaitExpression(aw) => {
                 self.analyze_expr(&aw.argument, in_try_finally);
                 self.await_points += 1;
-                if !in_try_finally && !self.currently_mutated.is_empty() {
-                    let line = self.lines.line_of(aw.span.start);
+                let line = self.lines.line_of(aw.span.start);
+                // `await this.handlePromise` joins/drains a tracked Promise handle (analogous to Rust `handle.await`).
+                if let Some(prop) = extract_this_prop(&aw.argument)
+                    && self.known_fields.get(&prop) == Some(&"handle")
+                {
+                    self.record_clear(&prop, line, in_try_finally, true, false);
+                }
+                // In JS/TS, `await` cannot be silently drop-cancelled mid-flight like Rust `select!`;
+                // a `.catch(...)`-swallowed promise cannot reject and skip cleanup immediately after it.
+                if !in_try_finally
+                    && !expr_is_swallowed_promise_chain(&aw.argument)
+                    && !self.currently_mutated.is_empty()
+                {
                     for f in &self.currently_mutated {
                         self.mutated_before_await.insert(f.clone());
                     }

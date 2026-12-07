@@ -1834,4 +1834,75 @@ fn test_v025_mabox_and_oma_upgrades_and_alpha_invariance() {
         "real mutation BEFORE throwable await inside try/catch-rethrow must still fire EarlyReturnStateTear: {:?}",
         rep_real.findings
     );
+
+    // 5. JS/TS `await p.catch(...)` non-rejecting semantics + `await this.#monitor` join +
+    //    write-once `??=` memoized Promise + bool initial-`true` polarity (`private closed = true;`)
+    let ts_js_semantics = r#"
+        export class JsSemanticsClean {
+            #known = new Set<string>();
+            #monitor: Promise<void> | null = null;
+            private composed: Promise<string> | null = null;
+            private closed = true;
+            private active = new Map<string, string>();
+
+            begin(): void {
+                this.closed = false;
+            }
+
+            async drain(): Promise<void> {
+                this.closed = true;
+                if (this.active.size > 0) {
+                    throw new Error("unproven");
+                }
+            }
+
+            composeOnce(): Promise<string> {
+                return (this.composed ??= Promise.resolve("ok"));
+            }
+
+            startMonitor(): Promise<void> {
+                if (this.#monitor !== null) return this.#monitor;
+                this.#monitor = (async () => {
+                    await tick();
+                })();
+                return this.#monitor;
+            }
+
+            async acquire(id: string): Promise<void> {
+                this.#known.add(id);
+                let ok = false;
+                try {
+                    ok = await startContainer(id);
+                } catch (err) {
+                    await removeContainer(id).catch(() => undefined);
+                    this.#known.delete(id);
+                    throw err;
+                }
+                if (!ok) {
+                    await removeContainer(id).catch(() => undefined);
+                    this.#known.delete(id);
+                    throw new Error("failed");
+                }
+            }
+
+            async close(): Promise<void> {
+                this.active.clear();
+                this.#known.clear();
+                await this.#monitor;
+            }
+        }
+    "#;
+    let rep_js = scan_sources([("src/js_semantics.ts", ts_js_semantics)]);
+    assert!(
+        !rep_js.findings.iter().any(|f| {
+            matches!(
+                f.kind,
+                FindingKind::EarlyReturnStateTear
+                    | FindingKind::AsymmetricCleanup
+                    | FindingKind::AsyncAwaitCancelUnsafe
+            )
+        }),
+        "JS/TS non-rejecting await .catch(), await this.#monitor join, ??= memoized Promise, and initial-true bool polarity must produce 0 CFG/cleanup FPs: {:?}",
+        rep_js.findings
+    );
 }

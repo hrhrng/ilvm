@@ -29,7 +29,7 @@
     "l1_lexer_ablation_recall_pct": 12.0,
     "localized_cfg_fix_cleared": 2,
     "localized_cfg_total": 6,
-    "avg_scan_ms": 3.64
+    "avg_scan_ms": 3.72
   },
   "cases": [
     {
@@ -53,8 +53,8 @@
       "post_all_file_findings": 3,
       "fix_status": "CLEARED",
       "l1_ablation_hit": false,
-      "pre_ms": 5.28,
-      "post_ms": 5.52,
+      "pre_ms": 5.97,
+      "post_ms": 4.68,
       "parse_errors": []
     },
     {
@@ -82,8 +82,8 @@
       "post_all_file_findings": 3,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": true,
-      "pre_ms": 4.86,
-      "post_ms": 4.83,
+      "pre_ms": 4.94,
+      "post_ms": 4.64,
       "parse_errors": []
     },
     {
@@ -111,8 +111,8 @@
       "post_all_file_findings": 3,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 9.0,
-      "post_ms": 8.96,
+      "pre_ms": 8.83,
+      "post_ms": 8.88,
       "parse_errors": []
     },
     {
@@ -138,8 +138,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.74,
-      "post_ms": 2.65,
+      "pre_ms": 2.59,
+      "post_ms": 2.72,
       "parse_errors": []
     },
     {
@@ -165,8 +165,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 4.25,
-      "post_ms": 4.2,
+      "pre_ms": 4.07,
+      "post_ms": 4.63,
       "parse_errors": []
     },
     {
@@ -192,8 +192,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 3.3,
-      "post_ms": 3.26,
+      "pre_ms": 3.24,
+      "post_ms": 3.43,
       "parse_errors": []
     },
     {
@@ -218,8 +218,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 3.84,
-      "post_ms": 4.07,
+      "pre_ms": 4.03,
+      "post_ms": 3.95,
       "parse_errors": []
     },
     {
@@ -241,8 +241,8 @@
       "post_all_file_findings": 0,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 3.42,
-      "post_ms": 3.16,
+      "pre_ms": 3.32,
+      "post_ms": 3.45,
       "parse_errors": []
     },
     {
@@ -268,8 +268,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 3.49,
-      "post_ms": 3.41,
+      "pre_ms": 3.25,
+      "post_ms": 3.74,
       "parse_errors": []
     },
     {
@@ -295,8 +295,8 @@
       "post_all_file_findings": 2,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": true,
-      "pre_ms": 4.47,
-      "post_ms": 4.5,
+      "pre_ms": 5.05,
+      "post_ms": 6.28,
       "parse_errors": []
     },
     {
@@ -324,8 +324,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 7.77,
-      "post_ms": 8.05,
+      "pre_ms": 8.9,
+      "post_ms": 8.08,
       "parse_errors": []
     },
     {
@@ -348,8 +348,8 @@
       "post_all_file_findings": 0,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 3.67,
-      "post_ms": 3.56,
+      "pre_ms": 3.53,
+      "post_ms": 3.92,
       "parse_errors": []
     },
     {
@@ -375,8 +375,8 @@
       "post_all_file_findings": 2,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 4.22,
-      "post_ms": 4.24,
+      "pre_ms": 4.26,
+      "post_ms": 4.5,
       "parse_errors": []
     },
     {
@@ -403,8 +403,8 @@
       "post_all_file_findings": 2,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": true,
-      "pre_ms": 3.36,
-      "post_ms": 3.58,
+      "pre_ms": 3.34,
+      "post_ms": 3.46,
       "parse_errors": []
     },
     {
@@ -429,8 +429,8 @@
       "post_all_file_findings": 0,
       "fix_status": "CLEARED",
       "l1_ablation_hit": false,
-      "pre_ms": 3.55,
-      "post_ms": 3.45,
+      "pre_ms": 3.49,
+      "post_ms": 3.84,
       "parse_errors": []
     },
     {
@@ -460,8 +460,8 @@
       "post_all_file_findings": 3,
       "fix_status": "STILL_PRESENT",
       "l1_ablation_hit": false,
-      "pre_ms": 2.39,
-      "post_ms": 2.25,
+      "pre_ms": 2.21,
+      "post_ms": 2.4,
       "parse_errors": []
     },
     {
@@ -489,8 +489,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.62,
-      "post_ms": 2.54,
+      "pre_ms": 2.49,
+      "post_ms": 2.69,
       "parse_errors": []
     },
     {
@@ -517,8 +517,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.05,
-      "post_ms": 2.02,
+      "pre_ms": 1.96,
+      "post_ms": 2.1,
       "parse_errors": []
     },
     {
@@ -542,8 +542,8 @@
       "post_all_file_findings": 0,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 2.52,
-      "post_ms": 2.57,
+      "pre_ms": 3.15,
+      "post_ms": 2.68,
       "parse_errors": []
     },
     {
@@ -570,8 +570,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.21,
-      "post_ms": 2.28,
+      "pre_ms": 2.27,
+      "post_ms": 2.37,
       "parse_errors": []
     },
     {
@@ -598,8 +598,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 3.14,
-      "post_ms": 3.09,
+      "pre_ms": 2.6,
+      "post_ms": 2.67,
       "parse_errors": []
     },
     {
@@ -626,8 +626,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.47,
-      "post_ms": 2.42,
+      "pre_ms": 2.52,
+      "post_ms": 2.54,
       "parse_errors": []
     },
     {
@@ -654,8 +654,8 @@
       "post_all_file_findings": 1,
       "fix_status": "STRUCTURAL_REMAINS",
       "l1_ablation_hit": false,
-      "pre_ms": 2.21,
-      "post_ms": 1.99,
+      "pre_ms": 2.39,
+      "post_ms": 2.17,
       "parse_errors": []
     },
     {
@@ -679,8 +679,8 @@
       "post_all_file_findings": 2,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 2.16,
-      "post_ms": 2.65,
+      "pre_ms": 2.49,
+      "post_ms": 2.19,
       "parse_errors": []
     },
     {
@@ -703,8 +703,8 @@
       "post_all_file_findings": 0,
       "fix_status": "MISSED",
       "l1_ablation_hit": false,
-      "pre_ms": 2.04,
-      "post_ms": 1.97,
+      "pre_ms": 2.01,
+      "post_ms": 2.13,
       "parse_errors": []
     }
   ]
