@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Real AST + path-sensitive CFG + pure data-flow implicit state-machine radar for Rust (syn), TypeScript/JS (oxc_parser), and Python (rustpython-parser)."
+description = "Real AST + path-sensitive CFG + pure data-flow implicit state-machine radar for Rust (syn), TypeScript/JS (oxc_parser), Python (rustpython-parser), Go (tree-sitter-go), and Java (tree-sitter-java)."
 
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -15,6 +15,12 @@ oxc_ast = "0.161.0"
 oxc_parser = "0.161.0"
 oxc_span = "0.161.0"
 rustpython-parser = "0.4"
+tree-sitter = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23.5"
+
+[dev-dependencies]
+ilvm-core = { path = "../ilvm-core" }
 
 [lints]
 workspace = true

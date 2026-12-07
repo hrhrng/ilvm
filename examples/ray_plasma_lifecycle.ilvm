@@ -1,0 +1,209 @@
+// Authoritative v0.4 Exit-Criterion Benchmark #2:
+// Ray Plasma-style `#![no_std]` Shared-Memory Object Pin / Unpin / Evict / Spill Lifecycle.
+//
+// Proves:
+//   - Zero SIGBUS / use-after-free: pinned objects (`pin_count > 0`) are NEVER evicted from mmap
+//   - Zero silent data loss: objects only enter `SpilledOnDisk` after durable spill commit
+//   - Zero mmap leaks on `Ambiguous(applied=true)` creation failures (routed via `Reclaiming`)
+//   - Liveness (`SF`): spilling completes cleanly & dead-client orphan pins are eventually reclaimed
+//   - Zero-allocation `#![no_std]` Rust core (<50 ns/step) + 100k-step Swarm DST
+
+module ray_plasma_lifecycle version 1
+
+type ObjPhase = enum { Empty, Creating, SealedInMem, Spilling, Evicting, SpilledOnDisk, Reclaiming }
+
+state PlasmaObjectSlot {
+  phase: ObjPhase = Empty,
+  in_memory: bool = false,
+  spill_persisted: bool = false,
+  pin_count: u64 = 0,
+  client_alive: bool = true,
+  monotonic obj_gen: u64 = 0,
+}
+
+effects {
+  mutating alloc_mmap() -> ()
+    apply { in_memory = true; };
+  mutating spill_to_disk() -> ()
+    apply { spill_persisted = true; };
+  mutating free_mmap() -> ()
+    apply { in_memory = false; };
+  mutating reclaim_orphan_pins() -> ()
+    apply { pin_count = 0; };
+}
+
+invariant INV_NO_SIGBUS_EVICT_PINNED "Any object with active zero-copy reader pins must remain resident in mmap memory" {
+  pin_count > 0 => in_memory == true
+}
+
+invariant INV_NO_SILENT_DATA_LOSS "SpilledOnDisk requires payload persisted on disk, memory freed, and zero active pins" {
+  phase == SpilledOnDisk => (spill_persisted == true && in_memory == false && pin_count == 0)
+}
+
+invariant INV_SEALED_RESIDENT "SealedInMem and Spilling objects must remain resident in memory" {
+  (phase == SealedInMem || phase == Spilling) => in_memory == true
+}
+
+invariant INV_EMPTY_CLEAN "Empty slot must have zero pins, no leaked mmap allocation, and no stale spill flag" {
+  phase == Empty => (pin_count == 0 && in_memory == false && spill_persisted == false && client_alive == true)
+}
+
+invariant INV_DEAD_CLIENT_TRACKED "Dead client flag is cleared as soon as orphan pins are reclaimed" {
+  (phase == SpilledOnDisk || phase == Empty) => client_alive == true
+}
+
+eventually LIVE_SPILL_COMPLETES "Spilling always completes to SpilledOnDisk or safely reverts to SealedInMem" {
+  phase == Spilling ~> (phase == SpilledOnDisk || phase == SealedInMem)
+}
+
+eventually LIVE_ORPHAN_PIN_RECLAIMED "Orphan pins from a dead client are eventually reclaimed" {
+  (client_alive == false && pin_count > 0) ~> pin_count == 0
+}
+
+eventually LIVE_RECLAIM_COMPLETES "Ambiguous allocation cleanup eventually returns the slot cleanly to Empty" {
+  phase == Reclaiming ~> phase == Empty
+}
+
+flow create_and_seal() requires phase == Empty && obj_gen < 2 {
+  obj_gen = obj_gen + 1;
+  phase = Creating;
+  client_alive = true;
+
+  @alloc_mem
+  perform alloc_mmap() on {
+    Rejected => {
+      // A prior attempt before Outbox crash/retry (`Cancel(applied=true)`) may have already
+      // allocated mmap! Route to `Reclaiming` if `in_memory` is already set.
+      if in_memory == true {
+        phase = Reclaiming;
+        return Err("oom_after_applied_retry");
+      } else {
+        phase = Empty;
+        return Err("oom");
+      }
+    }
+    Ambiguous => {
+      // Remote/kernel mmap allocation may have succeeded (`Ambiguous(applied=true)`).
+      // Route to `Reclaiming` instead of blindly marking `Empty` to prevent mmap leaks!
+      phase = Reclaiming;
+      return Err("ambiguous_alloc");
+    }
+  };
+
+  phase = SealedInMem;
+  return Ok();
+}
+
+flow reclaim_aborted_alloc() requires phase == Reclaiming && pin_count == 0 {
+  @reclaim_mem
+  perform free_mmap() on {
+    Rejected | Ambiguous => {
+      return Err("retry_reclaim");
+    }
+  };
+  spill_persisted = false;
+  phase = Empty;
+  return Ok();
+}
+
+flow pin_object() requires phase == SealedInMem && client_alive == true && pin_count < 2 {
+  pin_count = pin_count + 1;
+  return Ok();
+}
+
+flow unpin_object() requires pin_count > 0 && client_alive == true {
+  pin_count = pin_count - 1;
+  return Ok();
+}
+
+flow client_crash() requires client_alive == true && pin_count > 0 {
+  client_alive = false;
+  return Ok();
+}
+
+flow reap_dead_client() requires client_alive == false && pin_count > 0 {
+  @reap_pins
+  perform reclaim_orphan_pins() on {
+    Rejected | Ambiguous => {
+      if pin_count == 0 {
+        client_alive = true;
+        return Ok();
+      } else {
+        return Err("retry_reap");
+      }
+    }
+  };
+  client_alive = true;
+  return Ok();
+}
+
+flow spill_and_evict() requires phase == SealedInMem && pin_count == 0 {
+  phase = Spilling;
+
+  @spill_disk
+  perform spill_to_disk() on {
+    Rejected | Ambiguous => {
+      // Spill did not confirm durability; keep object safely in memory.
+      phase = SealedInMem;
+      return Err("spill_failed");
+    }
+  };
+
+  phase = Evicting;
+
+  @evict_mem
+  perform free_mmap() on {
+    Rejected | Ambiguous => {
+      if in_memory == false {
+        phase = SpilledOnDisk;
+        return Ok();
+      } else {
+        phase = SealedInMem;
+        return Err("evict_retry");
+      }
+    }
+  };
+
+  phase = SpilledOnDisk;
+  return Ok();
+}
+
+flow restore_from_spill() requires phase == SpilledOnDisk && spill_persisted == true {
+  phase = Creating;
+  @reload_mem
+  perform alloc_mmap() on {
+    Rejected => {
+      if in_memory == true {
+        phase = SealedInMem;
+        return Ok();
+      } else {
+        phase = SpilledOnDisk;
+        return Err("restore_oom");
+      }
+    }
+    Ambiguous => {
+      if in_memory == true {
+        phase = SealedInMem;
+        return Ok();
+      } else {
+        phase = SpilledOnDisk;
+        return Err("restore_ambiguous");
+      }
+    }
+  };
+  phase = SealedInMem;
+  return Ok();
+}
+
+flow delete_object() requires (phase == SealedInMem || phase == SpilledOnDisk) && pin_count == 0 {
+  phase = Reclaiming;
+  @delete_mem
+  perform free_mmap() on {
+    Rejected | Ambiguous => {
+      return Err("retry_delete");
+    }
+  };
+  spill_persisted = false;
+  phase = Empty;
+  return Ok();
+}

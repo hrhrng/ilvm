@@ -1,4 +1,8 @@
 pub mod extract;
+pub mod go_ast;
+pub mod go_parser;
+pub mod java_ast;
+pub mod java_parser;
 pub mod model;
 pub mod py_ast;
 pub mod repro;
@@ -9,9 +13,10 @@ pub mod workspace;
 
 use crate::model::{AstScanReport, Language, ScanOptions};
 
-/// Scan a collection of `(relative_path, source_text)` Rust, TypeScript/JS, and/or Python files
+/// Scan a collection of `(relative_path, source_text)` Rust, TypeScript/JS, Python, Go, and/or Java files
 /// using real AST + workspace-level multi-file symbol indexing + path-sensitive CFG + pure data-flow
-/// analysis (`syn` for Rust, `oxc_parser` for TS/JS, `rustpython-parser` for Python).
+/// analysis (`syn` for Rust, `oxc_parser` for TS/JS, `rustpython-parser` for Python, and pure-Rust
+/// recursive-descent AST parsers for Go and Java).
 pub fn scan_sources<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> AstScanReport {
     scan_sources_with_options(files, ScanOptions::default())
 }
@@ -24,12 +29,16 @@ pub fn scan_sources_with_options<'a>(
     let mut rust_files: Vec<(&'a str, &'a str)> = Vec::new();
     let mut ts_files: Vec<(&'a str, &'a str)> = Vec::new();
     let mut py_files: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut go_files: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut java_files: Vec<(&'a str, &'a str)> = Vec::new();
 
     for (path, src) in files {
         match detect_language(path) {
             Some(Language::Rust) => rust_files.push((path, src)),
             Some(Language::TypeScript) => ts_files.push((path, src)),
             Some(Language::Python) => py_files.push((path, src)),
+            Some(Language::Go) => go_files.push((path, src)),
+            Some(Language::Java) => java_files.push((path, src)),
             None => {}
         }
     }
@@ -43,6 +52,12 @@ pub fn scan_sources_with_options<'a>(
     }
     if !py_files.is_empty() {
         py_ast::scan_py_workspace(&py_files, options, &mut report);
+    }
+    if !go_files.is_empty() {
+        go_ast::scan_go_workspace(&go_files, options, &mut report);
+    }
+    if !java_files.is_empty() {
+        java_ast::scan_java_workspace(&java_files, options, &mut report);
     }
     report.matrices.sort();
     report.outer_stateful_enums.sort();
@@ -62,6 +77,10 @@ pub fn detect_language(path: &str) -> Option<Language> {
         Some(Language::TypeScript)
     } else if path.ends_with(".py") {
         Some(Language::Python)
+    } else if path.ends_with(".go") {
+        Some(Language::Go)
+    } else if path.ends_with(".java") {
+        Some(Language::Java)
     } else {
         None
     }

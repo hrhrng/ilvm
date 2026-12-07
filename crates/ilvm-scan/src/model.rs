@@ -8,6 +8,8 @@ pub enum Language {
     Rust,
     TypeScript,
     Python,
+    Go,
+    Java,
 }
 
 impl Language {
@@ -16,6 +18,8 @@ impl Language {
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
             Self::Python => "python",
+            Self::Go => "go",
+            Self::Java => "java",
         }
     }
 }
@@ -248,6 +252,8 @@ pub struct AstScanReport {
     pub rust_files: usize,
     pub ts_files: usize,
     pub py_files: usize,
+    pub go_files: usize,
+    pub java_files: usize,
     pub workspace_links: WorkspaceIndexStats,
     pub matrices: Vec<TypeStateMatrix>,
     pub outer_stateful_enums: Vec<OuterEnumSummary>,
@@ -270,6 +276,8 @@ impl AstScanReport {
         out.push_str(&format!("  \"rust_files\": {},\n", self.rust_files));
         out.push_str(&format!("  \"ts_files\": {},\n", self.ts_files));
         out.push_str(&format!("  \"py_files\": {},\n", self.py_files));
+        out.push_str(&format!("  \"go_files\": {},\n", self.go_files));
+        out.push_str(&format!("  \"java_files\": {},\n", self.java_files));
         out.push_str(&format!(
             "  \"workspace_links\": {{\"cross_file_impls\": {}, \"wrapper_inner_links\": {}, \"cross_file_superclasses\": {}, \"cross_file_super_calls\": {}}},\n",
             self.workspace_links.cross_file_impls,

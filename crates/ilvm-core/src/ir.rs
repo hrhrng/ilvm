@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    EffectDecl, Expr, FnDecl, InvariantDecl, LivenessDecl, MigrateDecl, Param, StateField,
-    TypeExpr,
+    ClusterDecl, EffectDecl, Expr, FnDecl, InvariantDecl, LivenessDecl, MigrateDecl, Param,
+    StateField, TypeExpr,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub struct IrModule {
     pub liveness: Vec<LivenessDecl>,
     pub flows: Vec<IrFlow>,
     pub migrations: Vec<MigrateDecl>,
+    pub cluster: Option<ClusterDecl>,
 }
 
 impl IrModule {

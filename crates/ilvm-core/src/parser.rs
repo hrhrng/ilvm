@@ -1,8 +1,10 @@
 use crate::ast::{
-    BinOp, Diagnostic, EffectDecl, EffectKind, Expr, FlowDecl, FnDecl, InterruptDecl,
-    InvariantDecl, LivenessDecl, MigrateDecl, MigrateRule, Module, OutcomeArm, OutcomePattern,
-    Param, QuantifierDomain, QuantifierKind, QuorumArm, QuorumBranch, QuorumOutcomePattern,
-    ReturnValue, Span, StateDecl, StateField, Stmt, StructDecl, TypeDecl, TypeExpr, UnaryOp,
+    BinOp, ClusterDecl, ClusterInvariantDecl, ClusterInvariantKind, ClusterLivenessDecl,
+    ClusterQuantifier, ClusterRouteDecl, Diagnostic, EffectDecl, EffectKind, Expr, FairnessMode,
+    FlowDecl, FnDecl, InterruptDecl, InvariantDecl, LivenessDecl, MigrateDecl, MigrateRule,
+    Module, OutcomeArm, OutcomePattern, Param, QuantifierDomain, QuantifierKind, QuorumArm,
+    QuorumBranch, QuorumOutcomePattern, ReturnValue, RouteDelivery, Span, StateDecl, StateField,
+    Stmt, StructDecl, TypeDecl, TypeExpr, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind, tokenize};
 
@@ -10,6 +12,22 @@ pub fn parse_module(src: &str) -> Result<Module, Diagnostic> {
     let tokens = tokenize(src)?;
     let mut parser = Parser { tokens, pos: 0 };
     parser.parse_module()
+}
+
+/// Parse a standalone ILVM boolean/value expression (used for CLI `--joint-invariant` and composition specs).
+pub fn parse_standalone_expr(src: &str) -> Result<Expr, Diagnostic> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    let expr = parser.parse_expr()?;
+    if !matches!(parser.peek_kind(), TokenKind::Eof) {
+        let tok = parser.peek();
+        return Err(Diagnostic::new(
+            Some(tok.span),
+            "E_PARSE",
+            format!("unexpected trailing token {:?} in expression", tok.kind),
+        ));
+    }
+    Ok(expr)
 }
 
 struct Parser {
@@ -169,6 +187,7 @@ impl Parser {
         let mut flows = Vec::new();
         let mut interrupts = Vec::new();
         let mut migrations = Vec::new();
+        let mut cluster: Option<ClusterDecl> = None;
 
         while !matches!(self.peek_kind(), TokenKind::Eof) {
             match self.peek_kind() {
@@ -177,6 +196,17 @@ impl Parser {
                     ParsedType::Struct(sd) => structs.push(sd),
                 },
                 TokenKind::Ident(s) if s == "fn" => functions.push(self.parse_fn_decl()?),
+                TokenKind::Ident(s) if s == "cluster" => {
+                    let c = self.parse_cluster_decl()?;
+                    if cluster.is_some() {
+                        return Err(Diagnostic::new(
+                            Some(c.span),
+                            "E_PARSE_DUP_CLUSTER",
+                            "only one 'cluster' block is allowed per module",
+                        ));
+                    }
+                    cluster = Some(c);
+                }
                 TokenKind::State => {
                     let s = self.parse_state_decl()?;
                     if state.is_some() {
@@ -200,7 +230,7 @@ impl Parser {
                         Some(tok.span),
                         "E_PARSE",
                         format!(
-                            "unexpected top-level token {:?} (expected type, fn, state, effects, invariant, eventually, flow, on, or migrate)",
+                            "unexpected top-level token {:?} (expected type, fn, state, effects, invariant, eventually, flow, on, migrate, or cluster)",
                             tok.kind
                         ),
                     ));
@@ -229,6 +259,7 @@ impl Parser {
             flows,
             interrupts,
             migrations,
+            cluster,
         })
     }
 
@@ -538,6 +569,14 @@ impl Parser {
 
     fn parse_liveness_decl(&mut self) -> Result<LivenessDecl, Diagnostic> {
         let span = self.expect(&TokenKind::Eventually, "'eventually'")?;
+        let mut fairness = None;
+        if let TokenKind::Ident(ref s) = self.peek_kind().clone()
+            && matches!(s.as_str(), "unfair" | "weak_fair" | "strong_fair")
+            && matches!(self.peek_next_kind(), Some(TokenKind::Ident(_)))
+        {
+            fairness = FairnessMode::parse(s);
+            self.bump();
+        }
         let (id, _) = self.expect_ident("liveness property ID")?;
         let (description, _) = self.expect_str("plain-language business description")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
@@ -553,10 +592,213 @@ impl Parser {
         Ok(LivenessDecl {
             id,
             description,
+            fairness,
             trigger,
             goal,
             span,
         })
+    }
+
+    fn parse_cluster_decl(&mut self) -> Result<ClusterDecl, Diagnostic> {
+        let span = self.bump().span; // contextual 'cluster'
+        let (n, nspan) = self.expect_int("cluster node count (>= 2)")?;
+        if n < 2 {
+            return Err(Diagnostic::new(
+                Some(nspan),
+                "E_CLUSTER_NODES",
+                format!("cluster node count must be >= 2, found {n}"),
+            ));
+        }
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut routes = Vec::new();
+        let mut durable_fields = Vec::new();
+        let mut invariants = Vec::new();
+        let mut liveness = Vec::new();
+
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            match self.peek_kind().clone() {
+                TokenKind::Ident(ref kw) if kw == "route" => {
+                    let rspan = self.bump().span;
+                    let mut delivery = RouteDelivery::Broadcast;
+                    if let TokenKind::Ident(ref mode) = self.peek_kind().clone()
+                        && (mode == "broadcast" || mode == "unicast" || mode == "reply")
+                        && !matches!(self.peek_next_kind(), Some(TokenKind::Arrow))
+                    {
+                        delivery = match mode.as_str() {
+                            "unicast" => RouteDelivery::Unicast,
+                            "reply" => RouteDelivery::Reply,
+                            _ => RouteDelivery::Broadcast,
+                        };
+                        self.bump();
+                    }
+                    let (effect, _) = self.expect_ident("sender effect name")?;
+                    self.expect(&TokenKind::Arrow, "'->'")?;
+                    let (target_flow, _) = self.expect_ident("receiver flow name")?;
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    routes.push(ClusterRouteDecl {
+                        effect,
+                        delivery,
+                        target_flow,
+                        span: rspan,
+                    });
+                }
+                TokenKind::Ident(ref kw) if kw == "durable" => {
+                    self.bump();
+                    while !matches!(self.peek_kind(), TokenKind::Semi | TokenKind::Eof) {
+                        let (fname, _) = self.expect_ident("durable field name")?;
+                        durable_fields.push(fname);
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::Semi, "';'")?;
+                }
+                TokenKind::Ident(ref kw)
+                    if matches!(
+                        kw.as_str(),
+                        "at_most_one" | "agreement" | "quorum_support" | "all_nodes"
+                    ) =>
+                {
+                    let kind_kw = kw.clone();
+                    let ispan = self.bump().span;
+                    let min_nodes = if kind_kw == "quorum_support" {
+                        self.expect(&TokenKind::LParen, "'('")?;
+                        let (k, _) = self.expect_int("quorum support node count")?;
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        k as usize
+                    } else {
+                        0
+                    };
+                    let (id, _) = self.expect_ident("cluster invariant ID")?;
+                    let (description, _) = self.expect_str("cluster invariant description")?;
+                    self.expect(&TokenKind::LBrace, "'{'")?;
+                    let kind = match kind_kw.as_str() {
+                        "at_most_one" => ClusterInvariantKind::AtMostOne {
+                            pred: self.parse_expr()?,
+                        },
+                        "all_nodes" => ClusterInvariantKind::AllNodes {
+                            pred: self.parse_expr()?,
+                        },
+                        "agreement" => {
+                            let full = self.parse_expr()?;
+                            let (guard, value) = match full {
+                                Expr::Binary {
+                                    op: BinOp::Implies,
+                                    left,
+                                    right,
+                                } => (*left, *right),
+                                other => {
+                                    self.expect(&TokenKind::FatArrow, "'=>'")?;
+                                    (other, self.parse_expr()?)
+                                }
+                            };
+                            ClusterInvariantKind::Agreement { guard, value }
+                        }
+                        "quorum_support" => {
+                            let full = self.parse_expr()?;
+                            let (guard, witness) = match full {
+                                Expr::Binary {
+                                    op: BinOp::Implies,
+                                    left,
+                                    right,
+                                } => (*left, *right),
+                                other => {
+                                    self.expect(&TokenKind::FatArrow, "'=>'")?;
+                                    (other, self.parse_expr()?)
+                                }
+                            };
+                            ClusterInvariantKind::QuorumSupport {
+                                guard,
+                                witness,
+                                min_nodes,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    invariants.push(ClusterInvariantDecl {
+                        id,
+                        description,
+                        kind,
+                        span: ispan,
+                    });
+                }
+                TokenKind::Eventually => {
+                    let lspan = self.bump().span;
+                    let mut fairness = None;
+                    if let TokenKind::Ident(ref s) = self.peek_kind().clone()
+                        && matches!(s.as_str(), "unfair" | "weak_fair" | "strong_fair")
+                        && matches!(self.peek_next_kind(), Some(TokenKind::Ident(_)))
+                    {
+                        fairness = FairnessMode::parse(s);
+                        self.bump();
+                    }
+                    let (id, _) = self.expect_ident("cluster liveness ID")?;
+                    let (description, _) = self.expect_str("cluster liveness description")?;
+                    self.expect(&TokenKind::LBrace, "'{'")?;
+                    let first = self.parse_cluster_quantified_pred()?;
+                    let (trigger, (goal_quantifier, goal)) =
+                        if matches!(self.peek_kind(), TokenKind::TildeArrow) {
+                            self.bump();
+                            let goal = self.parse_cluster_quantified_pred()?;
+                            (Some(first), goal)
+                        } else {
+                            (None, first)
+                        };
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    liveness.push(ClusterLivenessDecl {
+                        id,
+                        description,
+                        fairness,
+                        trigger,
+                        goal_quantifier,
+                        goal,
+                        span: lspan,
+                    });
+                }
+                other => {
+                    let tok = self.peek();
+                    return Err(Diagnostic::new(
+                        Some(tok.span),
+                        "E_PARSE",
+                        format!(
+                            "unexpected token {:?} inside cluster block (expected route, durable, at_most_one, agreement, quorum_support, all_nodes, or eventually)",
+                            other
+                        ),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(ClusterDecl {
+            node_count: n as usize,
+            routes,
+            durable_fields,
+            invariants,
+            liveness,
+            span,
+        })
+    }
+
+    fn parse_cluster_quantified_pred(&mut self) -> Result<(ClusterQuantifier, Expr), Diagnostic> {
+        if let TokenKind::Ident(ref q) = self.peek_kind().clone()
+            && (q == "any" || q == "all")
+            && matches!(self.peek_next_kind(), Some(TokenKind::LParen))
+        {
+            let quant = if q == "any" {
+                ClusterQuantifier::AnyNode
+            } else {
+                ClusterQuantifier::AllNodes
+            };
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok((quant, expr));
+        }
+        Ok((ClusterQuantifier::AnyNode, self.parse_expr()?))
     }
 
     fn parse_flow_decl(&mut self) -> Result<FlowDecl, Diagnostic> {

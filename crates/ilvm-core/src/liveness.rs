@@ -1,21 +1,62 @@
-//! Native pure-Rust Tarjan SCC Liveness Verifier (`eventually` / `P ~> Q` Leads-To)
+//! Native pure-Rust Tarjan SCC + Emerson-Lei Fairness Liveness Verifier
+//! (`eventually` / `P ~> Q` Leads-To under `None` / `Weak (WF)` / `Strong (SF)` Fairness)
 //! and multi-state `LIVELOCK_TRAP` SCC detector.
 //!
 //! 100% pure, zero-I/O, zero-dependency, iterative $O(V + E)$ Tarjan SCC (no stack overflow),
 //! deterministic (`BTreeMap` / `BTreeSet` / sorted node indices).
 //!
-//! Soundness under Strong Fairness (`SF`, matching Anvil OSDI 2024 ESR & fault-tolerant protocols):
-//! A finite reachable state graph satisfies `P ~> Q` under SF iff no state reachable from `P`
-//! along `!Q`-paths can enter an inescapable bottom SCC (either a `!Q` deadlock sink or a
-//! multi-state `!Q` livelock cycle with zero exit edges).
+//! Formal Fairness Semantics on a finite reachable state graph $G = (V, E)$:
+//! - **`FairnessMode::None` (Unfair)**: Any `!Q` deadlock sink OR any non-trivial `!Q` cycle
+//!   (SCC with $\ge 1$ internal edge) reachable from `P` violates `P ~> Q`.
+//! - **`FairnessMode::Weak` (`WF`)**: A non-trivial `!Q` SCC $S$ is a WF-fair counterexample
+//!   iff every fair progress action *continuously enabled* at ALL states $u \in S$ (in the full
+//!   graph $G$) is executed on at least one internal edge $(u, a, v)$ with $u, v \in S$.
+//! - **`FairnessMode::Strong` (`SF`, Anvil OSDI 2024 ESR)**: Iterative Emerson-Lei Streett SCC
+//!   refinement: a non-trivial `!Q` SCC $S$ is an SF-fair counterexample iff every fair progress
+//!   action enabled at *some* $u \in S$ (infinitely often) is executed on an internal edge inside
+//!   $S$; otherwise states enabling neglected fair actions are pruned and SCCs recomputed.
+//!   Adversarial faults (`Rejected`, `Ambiguous`, `StaleRead`, `Cancel`, `@clock`, `interrupt`,
+//!   `net drop/dup/partition`, `node crash`) are never treated as fair progress actions.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ast::{Diagnostic, TypeExpr};
+use crate::ast::{Diagnostic, FairnessMode, TypeExpr};
 use crate::checker::{
     LivenessViolation, MachineState, TraceStep, Value, eval_expr, reconstruct_trace,
 };
 use crate::ir::IrModule;
+
+/// Classify whether a transition event represents a fair progress action (vs. an adversarial fault).
+///
+/// Fair progress actions:
+/// - Flow invocations (`call ...`, `concurrent call ...`, `node[i] call ...`)
+/// - Normal checkpoint / quorum completion (`-> Ok(...)`, `=> QuorumMet`, `-> Ok`)
+/// - Distributed recovery / delivery (`net deliver ...`, `net heal`, `node[i] restart`)
+///
+/// Adversarial fault actions (return `None` — never forced to happen by fairness):
+/// - `Rejected`, `Ambiguous`, `StaleRead`, `Cancel`, `QuorumFailed`, `@clock`, `interrupt`,
+///   `net drop`, `net dup`, `net partition`, `node crash`.
+pub(crate) fn fair_action_key(event: &str) -> Option<String> {
+    if event.starts_with("@clock ")
+        || event.starts_with("net drop ")
+        || event.starts_with("net dup ")
+        || event.starts_with("net partition")
+        || event.ends_with("] crash")
+        || event.contains(" interrupt ")
+        || event.contains("-> Rejected")
+        || event.contains("-> Ambiguous")
+        || event.contains("-> StaleRead")
+        || event.contains("-> Cancel")
+        || event.contains("=> QuorumFailed")
+        || event.contains("=> Ambiguous")
+    {
+        return None;
+    }
+    if let Some(rest) = event.strip_prefix("concurrent ") {
+        return Some(rest.to_string());
+    }
+    Some(event.to_string())
+}
 
 /// Iterative Tarjan's Strongly Connected Components algorithm ($O(V + E)$, deterministic).
 /// Returns SCCs in reverse topological order (bottom SCCs appear first).
@@ -80,22 +121,260 @@ pub(crate) fn tarjan_sccs(num_nodes: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize
     sccs
 }
 
-/// Check all declared `eventually` liveness properties on the complete BFS state graph.
-pub(crate) fn check_liveness_properties(
+/// Generic graph-level witness returned by `find_fair_liveness_counterexample`.
+#[derive(Debug, Clone)]
+pub(crate) struct GraphLivenessWitness {
+    pub kind: &'static str,
+    pub entry: usize,
+    pub bad_parent: BTreeMap<usize, (Option<usize>, String)>,
+    pub cycle_edges: Vec<(String, usize)>,
+}
+
+/// Check a single `starts ~> is_goal` liveness property over any labeled state graph `adj`
+/// under the requested `FairnessMode` (`None` / `Weak` / `Strong`).
+///
+/// Reusable across single-node `checker.rs`, multi-node `distributed.rs`, and `compose.rs`.
+pub(crate) fn find_fair_liveness_counterexample(
+    num_nodes: usize,
+    adj: &[Vec<(String, usize)>],
+    starts: &[usize],
+    is_goal: &[bool],
+    fairness: FairnessMode,
+) -> Option<GraphLivenessWitness> {
+    if num_nodes == 0 || starts.is_empty() {
+        return None;
+    }
+
+    // 1. BFS restricted to `!Q` states reachable from `starts`
+    let mut in_bad = vec![false; num_nodes];
+    let mut bad_parent: BTreeMap<usize, (Option<usize>, String)> = BTreeMap::new();
+    let mut q = VecDeque::new();
+    for &s in starts {
+        if s < num_nodes && !is_goal[s] && !in_bad[s] {
+            in_bad[s] = true;
+            bad_parent.insert(s, (None, String::new()));
+            q.push_back(s);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for (ev, v) in &adj[u] {
+            if !is_goal[*v] && !in_bad[*v] {
+                in_bad[*v] = true;
+                bad_parent.insert(*v, (Some(u), ev.clone()));
+                q.push_back(*v);
+            }
+        }
+    }
+
+    let bad_nodes: Vec<usize> = (0..num_nodes).filter(|&i| in_bad[i]).collect();
+    if bad_nodes.is_empty() {
+        return None;
+    }
+
+    // Precompute fair actions enabled at each bad node in the FULL graph `adj`
+    let mut enabled_fair: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for &u in &bad_nodes {
+        let mut acts = BTreeSet::new();
+        for (ev, _) in &adj[u] {
+            if let Some(k) = fair_action_key(ev) {
+                acts.insert(k);
+            }
+        }
+        enabled_fair.insert(u, acts);
+    }
+
+    // 2. Check deadlocks first (deadlock in `!Q` violates liveness under ALL fairness modes)
+    for &u in &bad_nodes {
+        if adj[u].is_empty() {
+            return Some(GraphLivenessWitness {
+                kind: "LIVENESS_DEADLOCK",
+                entry: u,
+                bad_parent,
+                cycle_edges: Vec::new(),
+            });
+        }
+    }
+
+    // 3. Initial Tarjan SCC decomposition of the `!Q` subgraph
+    let mut worklist: VecDeque<Vec<usize>> = compute_subgraph_sccs(&bad_nodes, adj).into();
+
+    while let Some(comp) = worklist.pop_front() {
+        let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
+        let has_internal_edge = comp
+            .iter()
+            .any(|&u| adj[u].iter().any(|(_, v)| comp_set.contains(v)));
+        if !has_internal_edge {
+            continue;
+        }
+
+        let has_escape = comp
+            .iter()
+            .any(|&u| adj[u].iter().any(|(_, v)| !comp_set.contains(v)));
+
+        match fairness {
+            FairnessMode::None => {
+                let entry = comp[0];
+                let cycle_edges = extract_scc_covering_cycle(entry, &comp_set, adj);
+                return Some(GraphLivenessWitness {
+                    kind: if has_escape {
+                        "LIVENESS_UNFAIR_CYCLE"
+                    } else {
+                        "LIVENESS_LIVELOCK"
+                    },
+                    entry,
+                    bad_parent,
+                    cycle_edges,
+                });
+            }
+            FairnessMode::Weak => {
+                // Continuously enabled fair actions = intersection of enabled_fair[u] over all u in comp
+                let mut cont_enabled: Option<BTreeSet<String>> = None;
+                for &u in &comp {
+                    let u_acts = &enabled_fair[&u];
+                    cont_enabled = Some(match cont_enabled {
+                        None => u_acts.clone(),
+                        Some(acc) => acc.intersection(u_acts).cloned().collect(),
+                    });
+                }
+                let cont_enabled = cont_enabled.unwrap_or_default();
+
+                // Fair actions executed along at least one internal edge (u -> v inside comp)
+                let taken_inside = collect_taken_fair_actions(&comp, &comp_set, adj);
+
+                let neglected = cont_enabled.difference(&taken_inside).next().is_some();
+                if !neglected {
+                    let entry = comp[0];
+                    let cycle_edges = extract_scc_covering_cycle(entry, &comp_set, adj);
+                    return Some(GraphLivenessWitness {
+                        kind: if has_escape {
+                            "LIVENESS_WF_VIOLATION"
+                        } else {
+                            "LIVENESS_LIVELOCK"
+                        },
+                        entry,
+                        bad_parent,
+                        cycle_edges,
+                    });
+                }
+            }
+            FairnessMode::Strong => {
+                // Emerson-Lei Streett refinement for Strong Fairness:
+                // Any fair action enabled at SOME u in comp must be taken inside comp;
+                // otherwise no SF-fair infinite path can visit states enabling that neglected action.
+                let mut enabled_somewhere = BTreeSet::new();
+                for &u in &comp {
+                    for a in &enabled_fair[&u] {
+                        enabled_somewhere.insert(a.clone());
+                    }
+                }
+                let taken_inside = collect_taken_fair_actions(&comp, &comp_set, adj);
+                let neglected: BTreeSet<String> =
+                    enabled_somewhere.difference(&taken_inside).cloned().collect();
+
+                if neglected.is_empty() {
+                    let entry = comp[0];
+                    let cycle_edges = extract_scc_covering_cycle(entry, &comp_set, adj);
+                    return Some(GraphLivenessWitness {
+                        kind: if has_escape {
+                            "LIVENESS_SF_VIOLATION"
+                        } else {
+                            "LIVENESS_LIVELOCK"
+                        },
+                        entry,
+                        bad_parent,
+                        cycle_edges,
+                    });
+                }
+
+                // Prune states enabling any neglected fair action and recompute SCCs on remainder
+                let remaining: Vec<usize> = comp
+                    .iter()
+                    .copied()
+                    .filter(|u| enabled_fair[u].is_disjoint(&neglected))
+                    .collect();
+                if !remaining.is_empty() {
+                    for sub_scc in compute_subgraph_sccs(&remaining, adj) {
+                        worklist.push_back(sub_scc);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn compute_subgraph_sccs(nodes: &[usize], adj: &[Vec<(String, usize)>]) -> Vec<Vec<usize>> {
+    let mut to_local: BTreeMap<usize, usize> = BTreeMap::new();
+    for (loc, &orig) in nodes.iter().enumerate() {
+        to_local.insert(orig, loc);
+    }
+    let mut sub_adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (loc, &u) in nodes.iter().enumerate() {
+        let mut nexts = BTreeSet::new();
+        for (_, v) in &adj[u] {
+            if let Some(&v_loc) = to_local.get(v) {
+                nexts.insert(v_loc);
+            }
+        }
+        sub_adj[loc] = nexts.into_iter().collect();
+    }
+    tarjan_sccs(nodes.len(), &sub_adj)
+        .into_iter()
+        .map(|comp_local| {
+            let mut orig: Vec<usize> = comp_local.into_iter().map(|l| nodes[l]).collect();
+            orig.sort_unstable();
+            orig
+        })
+        .collect()
+}
+
+fn collect_taken_fair_actions(
+    comp: &[usize],
+    comp_set: &BTreeSet<usize>,
+    adj: &[Vec<(String, usize)>],
+) -> BTreeSet<String> {
+    let mut taken = BTreeSet::new();
+    for &u in comp {
+        for (ev, v) in &adj[u] {
+            if comp_set.contains(v)
+                && let Some(k) = fair_action_key(ev)
+            {
+                taken.insert(k);
+            }
+        }
+    }
+    taken
+}
+
+/// Summary of an `eventually` liveness property formally proven on the full reachable state graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProvenLivenessSummary {
+    pub property_id: String,
+    pub business_description: String,
+    pub fairness: FairnessMode,
+    pub trigger_witnessed_states: usize,
+}
+
+/// Evaluate ALL declared `eventually` liveness properties on the complete BFS state graph,
+/// returning both failing counterexamples and non-vacuously proven properties.
+pub(crate) fn evaluate_all_liveness_properties(
     ir: &IrModule,
     states: &[MachineState],
     adj: &[Vec<(String, usize)>],
     parents: &BTreeMap<MachineState, (Option<MachineState>, String)>,
-) -> Result<Option<LivenessViolation>, Diagnostic> {
+    default_fairness: FairnessMode,
+) -> Result<(Vec<LivenessViolation>, Vec<ProvenLivenessSummary>), Diagnostic> {
+    let mut violations = Vec::new();
+    let mut proven = Vec::new();
     if states.is_empty() || ir.liveness.is_empty() {
-        return Ok(None);
+        return Ok((violations, proven));
     }
 
     let n = states.len();
     let empty_locals = BTreeMap::new();
 
     for prop in &ir.liveness {
-        // 1. Evaluate goal Q across all reachable states
         let mut is_goal = vec![false; n];
         for (i, st) in states.iter().enumerate() {
             let v = eval_expr(
@@ -108,7 +387,6 @@ pub(crate) fn check_liveness_properties(
             is_goal[i] = v == Value::Bool(true);
         }
 
-        // 2. Collect starting nodes (Init for `<> Q`, or all `P && !Q` states for `P ~> Q`)
         let mut starts = Vec::new();
         if let Some(trig) = &prop.trigger {
             for (i, st) in states.iter().enumerate() {
@@ -134,86 +412,80 @@ pub(crate) fn check_liveness_properties(
             continue;
         }
 
-        // 3. BFS restricted to `!Q` states reachable from `starts`
-        let mut in_bad = vec![false; n];
-        let mut bad_parent: BTreeMap<usize, (Option<usize>, String)> = BTreeMap::new();
-        let mut q = VecDeque::new();
-        for &s in &starts {
-            if !in_bad[s] {
-                in_bad[s] = true;
-                bad_parent.insert(s, (None, String::new()));
-                q.push_back(s);
-            }
-        }
-        while let Some(u) = q.pop_front() {
-            for (ev, v) in &adj[u] {
-                if !is_goal[*v] && !in_bad[*v] {
-                    in_bad[*v] = true;
-                    bad_parent.insert(*v, (Some(u), ev.clone()));
-                    q.push_back(*v);
-                }
-            }
-        }
-
-        // 4. Build induced subgraph over `bad_nodes` and run Tarjan SCC
-        let bad_nodes: Vec<usize> = (0..n).filter(|&i| in_bad[i]).collect();
-        let mut to_local: BTreeMap<usize, usize> = BTreeMap::new();
-        for (loc, &orig) in bad_nodes.iter().enumerate() {
-            to_local.insert(orig, loc);
-        }
-        let mut sub_adj: Vec<Vec<usize>> = vec![Vec::new(); bad_nodes.len()];
-        for (loc, &u) in bad_nodes.iter().enumerate() {
-            let mut nexts = BTreeSet::new();
-            for (_, v) in &adj[u] {
-                if let Some(&v_loc) = to_local.get(v) {
-                    nexts.insert(v_loc);
-                }
-            }
-            sub_adj[loc] = nexts.into_iter().collect();
-        }
-
-        let sccs = tarjan_sccs(bad_nodes.len(), &sub_adj);
-        for comp_local in sccs {
-            let comp_orig: BTreeSet<usize> =
-                comp_local.iter().map(|&l| bad_nodes[l]).collect();
-
-            // Check whether ANY edge in the FULL graph escapes `comp_orig`
-            let mut has_escape = false;
-            for &u in &comp_orig {
-                for (_, v) in &adj[u] {
-                    if !comp_orig.contains(v) {
-                        has_escape = true;
-                        break;
-                    }
-                }
-                if has_escape {
-                    break;
-                }
-            }
-            if has_escape {
-                continue;
-            }
-
-            // Found an inescapable bottom SCC in `!Q` reachable from `P`!
-            let entry = *comp_orig.iter().next().unwrap();
-            let stem = build_trigger_aware_stem(entry, states, parents, &bad_parent);
-            let cycle = extract_cycle_in_scc(entry, &comp_orig, states, adj);
-            let kind = if cycle.is_empty() {
-                "LIVENESS_DEADLOCK".to_string()
-            } else {
-                "LIVENESS_LIVELOCK".to_string()
-            };
-            return Ok(Some(LivenessViolation {
+        let fairness = prop.fairness.unwrap_or(default_fairness);
+        if let Some(witness) =
+            find_fair_liveness_counterexample(n, adj, &starts, &is_goal, fairness)
+        {
+            let stem =
+                build_trigger_aware_stem(witness.entry, states, parents, &witness.bad_parent);
+            let cycle = witness
+                .cycle_edges
+                .into_iter()
+                .map(|(ev, target)| TraceStep {
+                    event: ev,
+                    state_summary: states[target].format_summary(),
+                })
+                .collect();
+            violations.push(LivenessViolation {
                 property_id: prop.id.clone(),
                 business_description: prop.description.clone(),
-                kind,
+                kind: witness.kind.to_string(),
                 stem,
                 cycle,
-            }));
+            });
+        } else {
+            proven.push(ProvenLivenessSummary {
+                property_id: prop.id.clone(),
+                business_description: prop.description.clone(),
+                fairness,
+                trigger_witnessed_states: starts.len(),
+            });
         }
     }
 
-    Ok(None)
+    Ok((violations, proven))
+}
+
+/// Check whether every reachable dirty idle state (`field == true` at `Idle`) provably recovers
+/// back to `field == false` at `Idle` under Strong Fairness (`SF`).
+pub(crate) fn field_has_sf_cancel_recovery(
+    states: &[MachineState],
+    adj: &[Vec<(String, usize)>],
+    field_name: &str,
+) -> bool {
+    let n = states.len();
+    if n == 0 {
+        return true;
+    }
+    let mut is_goal = vec![false; n];
+    let mut starts = Vec::new();
+    for (i, st) in states.iter().enumerate() {
+        if !st.is_idle() {
+            continue;
+        }
+        match st.fields.get(field_name) {
+            Some(Value::Bool(false)) => is_goal[i] = true,
+            Some(Value::Bool(true)) => starts.push(i),
+            _ => {}
+        }
+    }
+    if starts.is_empty() {
+        return true;
+    }
+    find_fair_liveness_counterexample(n, adj, &starts, &is_goal, FairnessMode::Strong).is_none()
+}
+
+/// Check all declared `eventually` liveness properties on the complete BFS state graph.
+pub(crate) fn check_liveness_properties(
+    ir: &IrModule,
+    states: &[MachineState],
+    adj: &[Vec<(String, usize)>],
+    parents: &BTreeMap<MachineState, (Option<MachineState>, String)>,
+    default_fairness: FairnessMode,
+) -> Result<Option<LivenessViolation>, Diagnostic> {
+    let (mut violations, _) =
+        evaluate_all_liveness_properties(ir, states, adj, parents, default_fairness)?;
+    Ok(violations.drain(..).next())
 }
 
 pub(crate) type LivelockTrapScc = (Vec<usize>, Vec<(String, usize)>);
@@ -263,7 +535,6 @@ fn build_trigger_aware_stem(
     parents: &BTreeMap<MachineState, (Option<MachineState>, String)>,
     bad_parent: &BTreeMap<usize, (Option<usize>, String)>,
 ) -> Vec<TraceStep> {
-    // Reconstruct path within `!Q` back to the triggering `start` state, then prepend BFS stem `Init -> start`.
     let mut suffix = Vec::new();
     let mut cur = entry;
     while let Some((Some(prev), ev)) = bad_parent.get(&cur) {
@@ -279,20 +550,77 @@ fn build_trigger_aware_stem(
     stem
 }
 
-fn extract_cycle_in_scc(
+/// Build a closed walk starting and ending at `entry` inside `comp` that covers all nodes of `comp`
+/// (ensuring WF/SF lasso witnesses genuinely traverse every state in the counterexample SCC).
+fn extract_scc_covering_cycle(
     entry: usize,
     comp: &BTreeSet<usize>,
-    states: &[MachineState],
     adj: &[Vec<(String, usize)>],
-) -> Vec<TraceStep> {
-    let edges = extract_cycle_edges(entry, comp, adj);
-    edges
-        .into_iter()
-        .map(|(ev, target)| TraceStep {
-            event: ev,
-            state_summary: states[target].format_summary(),
-        })
-        .collect()
+) -> Vec<(String, usize)> {
+    if comp.len() <= 2 {
+        return extract_cycle_edges(entry, comp, adj);
+    }
+    let mut visited = BTreeSet::new();
+    visited.insert(entry);
+    let mut cur = entry;
+    let mut walk = Vec::new();
+    for &target in comp {
+        if visited.contains(&target) {
+            continue;
+        }
+        if let Some(path) = shortest_path_in_scc(cur, target, comp, adj) {
+            for (ev, next) in path {
+                visited.insert(next);
+                cur = next;
+                walk.push((ev, next));
+            }
+        }
+    }
+    if cur != entry
+        && let Some(back) = shortest_path_in_scc(cur, entry, comp, adj)
+    {
+        walk.extend(back);
+    }
+    if walk.is_empty() {
+        return extract_cycle_edges(entry, comp, adj);
+    }
+    walk
+}
+
+fn shortest_path_in_scc(
+    src: usize,
+    dst: usize,
+    comp: &BTreeSet<usize>,
+    adj: &[Vec<(String, usize)>],
+) -> Option<Vec<(String, usize)>> {
+    let mut prev: BTreeMap<usize, (usize, String)> = BTreeMap::new();
+    let mut q = VecDeque::new();
+    q.push_back(src);
+    let mut seen = BTreeSet::new();
+    seen.insert(src);
+    while let Some(u) = q.pop_front() {
+        for (ev, v) in &adj[u] {
+            if !comp.contains(v) {
+                continue;
+            }
+            if *v == dst {
+                let mut rev = vec![(ev.clone(), dst)];
+                let mut cur = u;
+                while cur != src {
+                    let (p, pev) = prev.get(&cur)?;
+                    rev.push((pev.clone(), cur));
+                    cur = *p;
+                }
+                rev.reverse();
+                return Some(rev);
+            }
+            if seen.insert(*v) {
+                prev.insert(*v, (u, ev.clone()));
+                q.push_back(*v);
+            }
+        }
+    }
+    None
 }
 
 /// Find a shortest non-empty cycle `entry -> ... -> entry` inside `comp`.
@@ -310,49 +638,5 @@ fn extract_cycle_edges(
     if comp.len() < 2 {
         return Vec::new();
     }
-    // BFS from entry's in-SCC neighbors to reach `entry` again
-    let mut prev: BTreeMap<usize, (usize, String)> = BTreeMap::new();
-    let mut q = VecDeque::new();
-    for (ev, v) in &adj[entry] {
-        if comp.contains(v) && !prev.contains_key(v) {
-            prev.insert(*v, (entry, ev.clone()));
-            q.push_back(*v);
-        }
-    }
-    let mut found = false;
-    while let Some(u) = q.pop_front() {
-        for (ev, v) in &adj[u] {
-            if !comp.contains(v) {
-                continue;
-            }
-            if *v == entry {
-                prev.insert(entry, (u, ev.clone()));
-                found = true;
-                break;
-            }
-            if !prev.contains_key(v) {
-                prev.insert(*v, (u, ev.clone()));
-                q.push_back(*v);
-            }
-        }
-        if found {
-            break;
-        }
-    }
-    if !found {
-        return Vec::new();
-    }
-    let mut rev = Vec::new();
-    let mut cur = entry;
-    let mut guard = 0usize;
-    while let Some((p, ev)) = prev.get(&cur) {
-        rev.push((ev.clone(), cur));
-        cur = *p;
-        guard += 1;
-        if cur == entry || guard > comp.len() + 2 {
-            break;
-        }
-    }
-    rev.reverse();
-    rev
+    shortest_path_in_scc(entry, entry, comp, adj).unwrap_or_default()
 }

@@ -1,0 +1,108 @@
+// Authoritative v0.4 Exit-Criterion Benchmark #1:
+// MinIO-style Erasure-Coding Quorum Write (2-of-3 Stage + 2-of-3 Commit) + Partial-Shard Heal.
+//
+// Verified natively with ILVM:
+//   - Exhaustive Multi-shot BFS Safety (including Ambiguous(applied=true) & Cancel partial writes)
+//   - Strong Fairness (SF / Anvil ESR) Liveness convergence (`NeedsHeal ~> Idle`, `Writing ~> Committed|NeedsHeal`)
+//   - 100,000-step Seeded Swarm DST (`ilvm check examples/minio_ec_quorum_heal.ilvm --seed 42 --swarm --dst-trials 1000 --dst-steps 100`)
+//   - Zero-allocation `#![no_std]` Rust bitmask codegen (`ilvm build --emit rust --no-std`)
+//   - Cross-Verifier Differential Oracle & TLA+ / Quint export agreement
+
+module minio_ec_quorum_heal version 1
+
+type Disk = enum { DiskA, DiskB, DiskC }
+type EcPhase = enum { Idle, Writing, Committed, NeedsHeal, Healing }
+
+state MinioEcObject {
+  phase: EcPhase = Idle,
+  staged_disks: set<Disk> = {},
+  written_disks: set<Disk> = {},
+  readable: bool = false,
+  has_committed: bool = false,
+  committed_epoch: u64 = 0,
+  monotonic write_epoch: u64 = 0,
+}
+
+effects {
+  mutating stage_shard(d: Disk) -> ()
+    apply { staged_disks.insert(d); };
+  mutating commit_shard(d: Disk) -> ()
+    apply { written_disks.insert(d); };
+  mutating heal_cleanup() -> ()
+    apply { staged_disks = {}; written_disks = {}; };
+}
+
+invariant INV_EC_QUORUM_DURABLE "Committed objects must be staged and durably persisted on at least 2 of 3 EC disks" {
+  phase == Committed => (staged_disks.len() >= 2 && written_disks.len() >= 2)
+}
+
+invariant INV_EC_NO_READ_UNCOMMITTED "Readable flag requires Committed phase, >=2 durable shards, and current write_epoch" {
+  readable == true => (phase == Committed && written_disks.len() >= 2 && committed_epoch == write_epoch)
+}
+
+invariant INV_EC_IDLE_NO_ORPHANS "Idle objects must never leak partial staged or committed orphan shards" {
+  phase == Idle => (staged_disks.len() == 0 && written_disks.len() == 0)
+}
+
+invariant INV_EC_WRITE_ONCE "Once an object commits, it stays durably Committed and readable" {
+  has_committed == true => (phase == Committed && readable == true)
+}
+
+eventually LIVE_EC_HEAL_CONVERGES "Any object entering NeedsHeal eventually converges back to clean Idle under fair progress" {
+  phase == NeedsHeal ~> phase == Idle
+}
+
+eventually LIVE_EC_WRITE_RESOLVES "Any active EC write eventually resolves to Committed or NeedsHeal" {
+  phase == Writing ~> (phase == Committed || phase == NeedsHeal)
+}
+
+flow put_object() requires phase == Idle && write_epoch < 2 {
+  phase = Writing;
+  write_epoch = write_epoch + 1;
+
+  @ec_stage
+  quorum(2 of 3) {
+    perform stage_shard(DiskA);
+    perform stage_shard(DiskB);
+    perform stage_shard(DiskC);
+  } on {
+    QuorumMet => {
+      @ec_commit
+      quorum(2 of 3) {
+        perform commit_shard(DiskA);
+        perform commit_shard(DiskB);
+        perform commit_shard(DiskC);
+      } on {
+        QuorumMet => {
+          committed_epoch = write_epoch;
+          phase = Committed;
+          readable = true;
+          has_committed = true;
+          return Ok();
+        }
+        QuorumFailed | Ambiguous => {
+          // Partial commit shards may already exist on 1 disk; route to NeedsHeal instead of Idle!
+          phase = NeedsHeal;
+          return Err("commit_quorum_failed");
+        }
+      };
+    }
+    QuorumFailed | Ambiguous => {
+      // Partial staged shards may already exist on 1 disk; route to NeedsHeal!
+      phase = NeedsHeal;
+      return Err("stage_quorum_failed");
+    }
+  };
+}
+
+flow heal_aborted() requires phase == NeedsHeal || phase == Healing {
+  phase = Healing;
+  @ec_heal
+  perform heal_cleanup() on {
+    Rejected | Ambiguous => {
+      return Err("retry_heal");
+    }
+  };
+  phase = Idle;
+  return Ok();
+}

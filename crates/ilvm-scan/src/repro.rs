@@ -125,11 +125,19 @@ pub fn emit_repro_harness(
             file_name: format!("repro_{}.py", fsm.module_name),
             content: emit_py_repro(fsm, violations, opts),
         },
+        Language::Go => EmittedHarness {
+            file_name: format!("repro_{}_test.go", fsm.module_name),
+            content: emit_go_repro(fsm, violations, opts),
+        },
+        Language::Java => EmittedHarness {
+            file_name: format!("Repro{}.java", fsm.type_name),
+            content: emit_java_repro(fsm, violations, opts),
+        },
     }
 }
 
 /// Emit a runnable zero-`Clone` Coverage-Guided Stateless Replay + Seeded DST harness
-/// for `fsm` in its native host language (Rust, TypeScript/JS, or Python).
+/// for `fsm` in its native host language (Rust, TypeScript/JS, Python, Go, or Java).
 pub fn emit_replay_harness(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> EmittedHarness {
     match fsm.language {
         Language::Rust => EmittedHarness {
@@ -143,6 +151,14 @@ pub fn emit_replay_harness(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> Emitt
         Language::Python => EmittedHarness {
             file_name: format!("replay_{}.py", fsm.module_name),
             content: emit_py_replay(fsm, opts),
+        },
+        Language::Go => EmittedHarness {
+            file_name: format!("replay_{}_test.go", fsm.module_name),
+            content: emit_go_replay(fsm, opts),
+        },
+        Language::Java => EmittedHarness {
+            file_name: format!("Replay{}.java", fsm.type_name),
+            content: emit_java_replay(fsm, opts),
         },
     }
 }
@@ -1934,5 +1950,926 @@ fn emit_py_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "if __name__ == '__main__':");
     let _ = writeln!(out, "    test_stateless_replay()");
+    out
+}
+
+
+// ---------------------------------------------------------------------------
+// Go Concrete CEGAR Repro & Zero-Clone Stateless Replay / DST Emitters
+// ---------------------------------------------------------------------------
+
+fn detect_go_package(src: &str) -> String {
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("package ")
+            && let Some(pkg) = rest.split_whitespace().next()
+            && !pkg.is_empty()
+        {
+            return pkg.to_string();
+        }
+    }
+    "main".to_string()
+}
+
+fn go_arg_candidates(param: &ExtractedParam, want_cancel: bool) -> Vec<String> {
+    let ty = param.ty.trim();
+    if ty == "context.Context" || ty.ends_with(".Context") {
+        if want_cancel {
+            return vec!["ilvmCancelledCtx()".to_string()];
+        }
+        return vec!["context.Background()".to_string()];
+    }
+    match ty {
+        "bool" => vec!["false".to_string(), "true".to_string()],
+        "int" | "int32" | "int64" | "uint" | "uint32" | "uint64" => {
+            vec!["0".to_string(), "1".to_string(), "2".to_string()]
+        }
+        "float32" | "float64" => vec!["0.0".to_string(), "1.0".to_string()],
+        "string" => vec!["\"\"".to_string(), "\"ilvm\"".to_string()],
+        "[]byte" => vec!["nil".to_string(), "[]byte(\"ilvm\")".to_string()],
+        _ if ty.starts_with('*') || ty.starts_with("[]") || ty.starts_with("map[") || ty.starts_with("chan ") => {
+            vec!["nil".to_string()]
+        }
+        _ => vec![format!("*new({ty})")],
+    }
+}
+
+fn go_ctor_expr(fsm: &ExtractedFsm) -> String {
+    if let Some(ref cname) = fsm.ctor_name {
+        let args: Vec<String> = fsm
+            .ctor_params
+            .iter()
+            .map(|p| {
+                go_arg_candidates(p, false)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "nil".to_string())
+            })
+            .collect();
+        format!("{cname}({})", args.join(", "))
+    } else {
+        format!("&{}{{}}", fsm.type_name)
+    }
+}
+
+fn go_field_projection_expr(fld: &ExtractedField) -> String {
+    let src = &fld.source_name;
+    match &fld.domain {
+        ExtractedFieldDomain::Bool => {
+            if fld.is_atomic_bool {
+                format!("fmt.Sprintf(\"%v\", sut.{src}.Load())")
+            } else {
+                format!("fmt.Sprintf(\"%v\", sut.{src})")
+            }
+        }
+        ExtractedFieldDomain::Enum { .. } => format!("fmt.Sprintf(\"%v\", sut.{src})"),
+        ExtractedFieldDomain::Presence => format!("fmt.Sprintf(\"%v\", sut.{src} != nil)"),
+        ExtractedFieldDomain::Occupancy => format!("fmt.Sprintf(\"%v\", len(sut.{src}) > 0)"),
+    }
+}
+
+fn go_field_active_res_expr(fld: &ExtractedField) -> Option<String> {
+    if !fld.is_resource {
+        return None;
+    }
+    let src = &fld.source_name;
+    match &fld.domain {
+        ExtractedFieldDomain::Presence => Some(format!("sut.{src} != nil")),
+        ExtractedFieldDomain::Occupancy => Some(format!("len(sut.{src}) > 0")),
+        _ => None,
+    }
+}
+
+fn go_needs_context_import(fsm: &ExtractedFsm) -> bool {
+    fsm.ctor_params
+        .iter()
+        .chain(fsm.flows.iter().flat_map(|f| f.params.iter()))
+        .any(|p| p.ty.trim() == "context.Context" || p.ty.trim().ends_with(".Context"))
+}
+
+fn go_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmitOptions) {
+    let pkg = detect_go_package(&opts.source_text);
+    let needs_ctx = go_needs_context_import(fsm);
+    let _ = writeln!(out, "package {pkg}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "import (");
+    if needs_ctx {
+        let _ = writeln!(out, "\t\"context\"");
+    }
+    let _ = writeln!(out, "\t\"fmt\"");
+    let _ = writeln!(out, "\t\"strings\"");
+    let _ = writeln!(out, "\t\"testing\"");
+    let _ = writeln!(out, ")");
+    let _ = writeln!(out);
+    if needs_ctx {
+        let _ = writeln!(out, "func ilvmCancelledCtx() context.Context {{");
+        let _ = writeln!(out, "\tctx, cancel := context.WithCancel(context.Background())");
+        let _ = writeln!(out, "\tcancel()");
+        let _ = writeln!(out, "\treturn ctx");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "var _ = ilvmCancelledCtx");
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "func ilvmMakeSut_{}() *{} {{", fsm.module_name, fsm.type_name);
+    let _ = writeln!(out, "\treturn {}", go_ctor_expr(fsm));
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "func ilvmProjectState_{}(sut *{}) (string, int) {{",
+        fsm.module_name, fsm.type_name
+    );
+    let _ = writeln!(out, "\tparts := []string{{");
+    for fld in &fsm.fields {
+        let _ = writeln!(
+            out,
+            "\t\t\"{}=\" + {},",
+            fld.ilvm_name,
+            go_field_projection_expr(fld)
+        );
+    }
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\tactiveRes := 0");
+    for fld in &fsm.fields {
+        if let Some(cond) = go_field_active_res_expr(fld) {
+            let _ = writeln!(out, "\tif {cond} {{ activeRes++ }}");
+        }
+    }
+    let _ = writeln!(out, "\treturn strings.Join(parts, \",\"), activeRes");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "func ilvmCheckStepInvariants_{}(prevFp string, prevRes int, currFp string, currRes int, tornDown bool, isTeardown bool, stepFault bool) string {{",
+        fsm.module_name
+    );
+    let _ = writeln!(out, "\t_ = prevFp");
+    let _ = writeln!(out, "\tif isTeardown && currRes > 0 {{");
+    let _ = writeln!(
+        out,
+        "\t\treturn fmt.Sprintf(\"INV_TEARDOWN_CLEAN violated: %d active resource(s) remained after teardown (%s)\", currRes, currFp)"
+    );
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\tif tornDown && currRes > 0 {{");
+    let _ = writeln!(
+        out,
+        "\t\treturn fmt.Sprintf(\"TERMINAL_RESURRECTION violated: resource re-acquired after teardown (%s)\", currFp)"
+    );
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\tif stepFault && currRes > prevRes {{");
+    let _ = writeln!(
+        out,
+        "\t\treturn fmt.Sprintf(\"INV_CANCEL_SAFE violated: failed/cancelled call leaked resources %d -> %d (%s)\", prevRes, currRes, currFp)"
+    );
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\treturn \"\"");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+fn emit_go_repro(
+    fsm: &ExtractedFsm,
+    violations: &[ReproViolationPlan],
+    opts: &ReproEmitOptions,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `ilvm fsm-check --emit-repro` (Tier 2.8 Zero-Intrusion Concrete CEGAR Harness)"
+    );
+    let _ = writeln!(
+        out,
+        "// Target: `{}` ({}:{}) — ZERO production edits. Run: `go test -v -run TestIlvmCegar`",
+        fsm.type_name, fsm.file, fsm.line
+    );
+    go_emit_common_runtime(&mut out, fsm, opts);
+
+    let trace_violations: Vec<&ReproViolationPlan> = violations
+        .iter()
+        .filter(|v| !v.trace.is_empty())
+        .collect();
+
+    let _ = writeln!(out, "func TestIlvmCegar_{}(t *testing.T) {{", fsm.type_name);
+    let _ = writeln!(out, "\t_ = t");
+    if trace_violations.is_empty() {
+        let _ = writeln!(out, "\tsut := ilvmMakeSut_{}()", fsm.module_name);
+        let _ = writeln!(out, "\tfp, _ := ilvmProjectState_{}(sut)", fsm.module_name);
+        let _ = writeln!(
+            out,
+            "\tfmt.Printf(\"ILVM_CEGAR_VERDICT case=smoke verdict=OK_NO_ABSTRACT_VIOLATIONS detail=state=%s\\n\", fp)"
+        );
+    } else {
+        for (idx, v) in trace_violations.iter().enumerate() {
+            let calls = parse_violation_calls(fsm, &v.trace);
+            let _ = writeln!(out, "\t// Case {}: [{}] {}", idx + 1, v.id, v.message);
+            let _ = writeln!(out, "\tfunc() {{");
+            let _ = writeln!(out, "\t\tverdict := \"SPURIOUS_ABSTRACT_PATH\"");
+            let _ = writeln!(
+                out,
+                "\t\tdetail := \"All concrete variants satisfied invariants\""
+            );
+            let _ = writeln!(out, "\t\tfor variant := 0; variant < 4; variant++ {{");
+            let _ = writeln!(out, "\t\t\t_ = variant");
+            let _ = writeln!(out, "\t\t\tsut := ilvmMakeSut_{}()", fsm.module_name);
+            let _ = writeln!(out, "\t\t\tprevFp, prevRes := ilvmProjectState_{}(sut)", fsm.module_name);
+            let _ = writeln!(out, "\t\t\ttornDown := false");
+            let _ = writeln!(out, "\t\t\tconfirmed := false");
+            for (sidx, step) in calls.iter().enumerate() {
+                let args: Vec<String> = step
+                    .flow
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let cands = go_arg_candidates(p, step.wants_cancel());
+                        cands
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "nil".to_string())
+                    })
+                    .collect();
+                let _ = writeln!(out, "\t\t\tif !confirmed {{");
+                let _ = writeln!(out, "\t\t\t\tstepFault := false");
+                let _ = writeln!(out, "\t\t\t\tpanicked := false");
+                let _ = writeln!(out, "\t\t\t\tvar panicVal any");
+                let _ = writeln!(out, "\t\t\t\tfunc() {{");
+                let _ = writeln!(out, "\t\t\t\t\tdefer func() {{");
+                let _ = writeln!(out, "\t\t\t\t\t\tif r := recover(); r != nil {{ panicked = true; panicVal = r }}");
+                let _ = writeln!(out, "\t\t\t\t\t}}()");
+                if step.flow.returns_result {
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\t\tif err := sut.{}({}); err != nil {{ stepFault = true }}",
+                        step.flow.source_name,
+                        args.join(", ")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\t\tsut.{}({})",
+                        step.flow.source_name,
+                        args.join(", ")
+                    );
+                }
+                let _ = writeln!(out, "\t\t\t\t}}()");
+                let _ = writeln!(out, "\t\t\t\tif panicked {{");
+                let _ = writeln!(out, "\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                let _ = writeln!(
+                    out,
+                    "\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}` panicked: %v\", panicVal)",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "\t\t\t\t\tconfirmed = true");
+                let _ = writeln!(out, "\t\t\t\t}} else {{");
+                let _ = writeln!(
+                    out,
+                    "\t\t\t\t\tcurrFp, currRes := ilvmProjectState_{}(sut)",
+                    fsm.module_name
+                );
+                let _ = writeln!(
+                    out,
+                    "\t\t\t\t\tif invErr := ilvmCheckStepInvariants_{}(prevFp, prevRes, currFp, currRes, tornDown, {}, stepFault); invErr != \"\" {{",
+                    fsm.module_name,
+                    if step.flow.is_teardown { "true" } else { "false" }
+                );
+                let _ = writeln!(out, "\t\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                let _ = writeln!(
+                    out,
+                    "\t\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}`: %s\", invErr)",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "\t\t\t\t\t\tconfirmed = true");
+                let _ = writeln!(out, "\t\t\t\t\t}}");
+                if step.flow.is_teardown {
+                    let _ = writeln!(out, "\t\t\t\t\ttornDown = true");
+                }
+                let _ = writeln!(out, "\t\t\t\t\tprevFp, prevRes = currFp, currRes");
+                let _ = writeln!(out, "\t\t\t\t}}");
+                let _ = writeln!(out, "\t\t\t}}");
+            }
+            let _ = writeln!(out, "\t\t\tif confirmed {{ break }}");
+            let _ = writeln!(out, "\t\t}}");
+            let _ = writeln!(
+                out,
+                "\t\tfmt.Printf(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=%s detail=%s\\n\", verdict, detail)",
+                escape_str(&v.id),
+                escape_str(&v.kind),
+                escape_str(&v.confidence)
+            );
+            let _ = writeln!(out, "\t}}()");
+        }
+    }
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn emit_go_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `ilvm fsm-check --emit-replay` (Tier 2.8 Zero-Clone Stateless Replay + Seeded DST)"
+    );
+    let _ = writeln!(
+        out,
+        "// Target: `{}` ({}:{}) — ZERO Clone/Hash/Eq intrusion. Run: `go test -v -run TestIlvmReplay`",
+        fsm.type_name, fsm.file, fsm.line
+    );
+    go_emit_common_runtime(&mut out, fsm, opts);
+
+    let n_actions = fsm.flows.len();
+    let _ = writeln!(out, "type ilvmSplitMix64 struct {{ state uint64 }}");
+    let _ = writeln!(out, "func (r *ilvmSplitMix64) next() uint64 {{");
+    let _ = writeln!(out, "\tr.state += 0x9e3779b97f4a7c15");
+    let _ = writeln!(out, "\tz := r.state");
+    let _ = writeln!(out, "\tz = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9");
+    let _ = writeln!(out, "\tz = (z ^ (z >> 27)) * 0x94d049bb133111eb");
+    let _ = writeln!(out, "\treturn z ^ (z >> 31)");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "func ilvmExecAction_{}(sut *{}, action int) (string, bool, bool, string) {{",
+        fsm.module_name, fsm.type_name
+    );
+    let _ = writeln!(out, "\tstepFault := false");
+    let _ = writeln!(out, "\tpanicMsg := \"\"");
+    let _ = writeln!(out, "\tlabel := \"noop\"");
+    let _ = writeln!(out, "\tisTeardown := false");
+    let _ = writeln!(out, "\tfunc() {{");
+    let _ = writeln!(out, "\t\tdefer func() {{ if r := recover(); r != nil {{ panicMsg = fmt.Sprintf(\"%v\", r) }} }}()");
+    let _ = writeln!(out, "\t\tswitch action {{");
+    for (idx, fl) in fsm.flows.iter().enumerate() {
+        let args: Vec<String> = fl
+            .params
+            .iter()
+            .map(|p| {
+                go_arg_candidates(p, false)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "nil".to_string())
+            })
+            .collect();
+        let _ = writeln!(out, "\t\tcase {idx}:");
+        let _ = writeln!(out, "\t\t\tlabel = {:?}", fl.source_name);
+        let _ = writeln!(out, "\t\t\tisTeardown = {}", fl.is_teardown);
+        if fl.returns_result {
+            let _ = writeln!(
+                out,
+                "\t\t\tif err := sut.{}({}); err != nil {{ stepFault = true }}",
+                fl.source_name,
+                args.join(", ")
+            );
+        } else {
+            let _ = writeln!(out, "\t\t\tsut.{}({})", fl.source_name, args.join(", "));
+        }
+    }
+    let _ = writeln!(out, "\t\t}}");
+    let _ = writeln!(out, "\t}}()");
+    let _ = writeln!(out, "\treturn label, isTeardown, stepFault, panicMsg");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "func TestIlvmReplay_{}(t *testing.T) {{", fsm.type_name);
+    let _ = writeln!(out, "\tconst nActions = {n_actions}");
+    let _ = writeln!(out, "\tif nActions == 0 {{ return }}");
+    let _ = writeln!(out, "\tseen := map[string]bool{{}}");
+    let _ = writeln!(out, "\tqueue := [][]int{{{{}}}}");
+    let _ = writeln!(out, "\treplays := 0");
+    let _ = writeln!(out, "\t// Phase A: Coverage-Guided Stateless Prefix Replay (zero Clone/Hash)");
+    let _ = writeln!(
+        out,
+        "\tfor len(queue) > 0 && replays < {} {{",
+        opts.replay_max_runs
+    );
+    let _ = writeln!(out, "\t\tprefix := queue[0]");
+    let _ = writeln!(out, "\t\tqueue = queue[1:]");
+    let _ = writeln!(out, "\t\treplays++");
+    let _ = writeln!(out, "\t\tsut := ilvmMakeSut_{}()", fsm.module_name);
+    let _ = writeln!(out, "\t\tprevFp, prevRes := ilvmProjectState_{}(sut)", fsm.module_name);
+    let _ = writeln!(out, "\t\ttornDown := false");
+    let _ = writeln!(out, "\t\tfor _, act := range prefix {{");
+    let _ = writeln!(
+        out,
+        "\t\t\tlabel, isTd, fault, pmsg := ilvmExecAction_{}(sut, act)",
+        fsm.module_name
+    );
+    let _ = writeln!(out, "\t\t\tif pmsg != \"\" {{");
+    let _ = writeln!(
+        out,
+        "\t\t\t\tt.Fatalf(\"ILVM_REPLAY_BUG action=%s panic=%s prefix=%v\", label, pmsg, prefix)"
+    );
+    let _ = writeln!(out, "\t\t\t}}");
+    let _ = writeln!(out, "\t\t\tcurrFp, currRes := ilvmProjectState_{}(sut)", fsm.module_name);
+    let _ = writeln!(
+        out,
+        "\t\t\tif err := ilvmCheckStepInvariants_{}(prevFp, prevRes, currFp, currRes, tornDown, isTd, fault); err != \"\" {{",
+        fsm.module_name
+    );
+    let _ = writeln!(
+        out,
+        "\t\t\t\tt.Fatalf(\"ILVM_REPLAY_BUG action=%s err=%s prefix=%v\", label, err, prefix)"
+    );
+    let _ = writeln!(out, "\t\t\t}}");
+    let _ = writeln!(out, "\t\t\tif isTd {{ tornDown = true }}");
+    let _ = writeln!(out, "\t\t\tprevFp, prevRes = currFp, currRes");
+    let _ = writeln!(out, "\t\t}}");
+    let _ = writeln!(
+        out,
+        "\t\tif !seen[prevFp] && len(prefix) < {} {{",
+        opts.replay_max_depth
+    );
+    let _ = writeln!(out, "\t\t\tseen[prevFp] = true");
+    let _ = writeln!(out, "\t\t\tfor a := 0; a < nActions; a++ {{");
+    let _ = writeln!(out, "\t\t\t\tnext := append(append([]int{{}}, prefix...), a)");
+    let _ = writeln!(out, "\t\t\t\tqueue = append(queue, next)");
+    let _ = writeln!(out, "\t\t\t}}");
+    let _ = writeln!(out, "\t\t}}");
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\t// Phase B: Deterministic SplitMix64 Seeded DST");
+    let _ = writeln!(out, "\trng := ilvmSplitMix64{{state: {} }}", opts.replay_seed);
+    let _ = writeln!(out, "\tfor trial := 0; trial < {}; trial++ {{", opts.replay_dst_trials);
+    let _ = writeln!(out, "\t\tsut := ilvmMakeSut_{}()", fsm.module_name);
+    let _ = writeln!(out, "\t\tprevFp, prevRes := ilvmProjectState_{}(sut)", fsm.module_name);
+    let _ = writeln!(out, "\t\ttornDown := false");
+    let _ = writeln!(out, "\t\tfor step := 0; step < {}; step++ {{", opts.replay_dst_steps);
+    let _ = writeln!(out, "\t\t\tact := int(rng.next() % uint64(nActions))");
+    let _ = writeln!(
+        out,
+        "\t\t\tlabel, isTd, fault, pmsg := ilvmExecAction_{}(sut, act)",
+        fsm.module_name
+    );
+    let _ = writeln!(out, "\t\t\tif pmsg != \"\" {{");
+    let _ = writeln!(
+        out,
+        "\t\t\t\tt.Fatalf(\"ILVM_DST_BUG seed={} trial=%d step=%d action=%s panic=%s\", trial, step, label, pmsg)",
+        opts.replay_seed
+    );
+    let _ = writeln!(out, "\t\t\t}}");
+    let _ = writeln!(out, "\t\t\tcurrFp, currRes := ilvmProjectState_{}(sut)", fsm.module_name);
+    let _ = writeln!(
+        out,
+        "\t\t\tif err := ilvmCheckStepInvariants_{}(prevFp, prevRes, currFp, currRes, tornDown, isTd, fault); err != \"\" {{",
+        fsm.module_name
+    );
+    let _ = writeln!(
+        out,
+        "\t\t\t\tt.Fatalf(\"ILVM_DST_BUG seed={} trial=%d step=%d action=%s err=%s\", trial, step, label, err)",
+        opts.replay_seed
+    );
+    let _ = writeln!(out, "\t\t\t}}");
+    let _ = writeln!(out, "\t\t\tif isTd {{ tornDown = true }}");
+    let _ = writeln!(out, "\t\t\tprevFp, prevRes = currFp, currRes");
+    let _ = writeln!(out, "\t\t}}");
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(
+        out,
+        "\tfmt.Printf(\"ILVM_REPLAY_OK target={} states=%d replays=%d dst_trials={}\\n\", len(seen), replays)",
+        fsm.type_name, opts.replay_dst_trials
+    );
+    let _ = writeln!(out, "}}");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Java Concrete CEGAR Repro & Zero-Clone Stateless Replay / DST Emitters
+// ---------------------------------------------------------------------------
+
+fn detect_java_package(src: &str) -> Option<String> {
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("package ") {
+            let pkg = rest.trim_end_matches(';').trim();
+            if !pkg.is_empty() {
+                return Some(pkg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn java_arg_candidates(param: &ExtractedParam) -> Vec<String> {
+    let base = crate::workspace::java_simple_type_name(&param.ty);
+    match base.as_str() {
+        "boolean" | "Boolean" => vec!["false".to_string(), "true".to_string()],
+        "int" | "Integer" | "short" | "byte" => {
+            vec!["0".to_string(), "1".to_string(), "2".to_string()]
+        }
+        "long" | "Long" => vec!["0L".to_string(), "1L".to_string(), "2L".to_string()],
+        "double" | "Double" => vec!["0.0".to_string(), "1.0".to_string()],
+        "float" | "Float" => vec!["0.0f".to_string(), "1.0f".to_string()],
+        "String" => vec!["\"\"".to_string(), "\"ilvm\"".to_string()],
+        "Optional" => vec!["java.util.Optional.empty()".to_string()],
+        "List" | "ArrayList" => vec!["new java.util.ArrayList<>()".to_string()],
+        "Map" | "HashMap" => vec!["new java.util.HashMap<>()".to_string()],
+        "Set" | "HashSet" => vec!["new java.util.HashSet<>()".to_string()],
+        _ => vec!["null".to_string()],
+    }
+}
+
+fn java_ctor_expr(fsm: &ExtractedFsm) -> String {
+    if fsm.is_default_constructible || fsm.ctor_params.is_empty() {
+        format!("new {}()", fsm.type_name)
+    } else {
+        let args: Vec<String> = fsm
+            .ctor_params
+            .iter()
+            .map(|p| {
+                java_arg_candidates(p)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "null".to_string())
+            })
+            .collect();
+        format!("new {}({})", fsm.type_name, args.join(", "))
+    }
+}
+
+fn java_emit_common_runtime(out: &mut String, _fsm: &ExtractedFsm, opts: &ReproEmitOptions) {
+    if let Some(pkg) = detect_java_package(&opts.source_text) {
+        let _ = writeln!(out, "package {pkg};");
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "import java.lang.reflect.Field;");
+    let _ = writeln!(out, "import java.util.*;");
+    let _ = writeln!(out, "import java.util.concurrent.atomic.*;");
+    let _ = writeln!(out);
+}
+
+fn java_emit_projection_methods(out: &mut String, fsm: &ExtractedFsm) {
+    let _ = writeln!(out, "    private static {} makeSut() throws Exception {{", fsm.type_name);
+    let _ = writeln!(out, "        return {};", java_ctor_expr(fsm));
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    private static Object readField(Object obj, String name) {{");
+    let _ = writeln!(out, "        Class<?> cls = obj.getClass();");
+    let _ = writeln!(out, "        while (cls != null) {{");
+    let _ = writeln!(out, "            try {{");
+    let _ = writeln!(out, "                Field f = cls.getDeclaredField(name);");
+    let _ = writeln!(out, "                f.setAccessible(true);");
+    let _ = writeln!(out, "                return f.get(obj);");
+    let _ = writeln!(out, "            }} catch (NoSuchFieldException e) {{");
+    let _ = writeln!(out, "                cls = cls.getSuperclass();");
+    let _ = writeln!(out, "            }} catch (IllegalAccessException e) {{");
+    let _ = writeln!(out, "                return null;");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        return null;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    private static boolean isResourceActive(Object v) {{");
+    let _ = writeln!(out, "        if (v == null) return false;");
+    let _ = writeln!(out, "        if (v instanceof Collection<?>) return !((Collection<?>) v).isEmpty();");
+    let _ = writeln!(out, "        if (v instanceof Map<?, ?>) return !((Map<?, ?>) v).isEmpty();");
+    let _ = writeln!(out, "        if (v instanceof Optional<?>) return ((Optional<?>) v).isPresent();");
+    let _ = writeln!(out, "        if (v instanceof AtomicBoolean) return ((AtomicBoolean) v).get();");
+    let _ = writeln!(out, "        return true;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    private static final class Projected {{");
+    let _ = writeln!(out, "        final String fp;");
+    let _ = writeln!(out, "        final int activeRes;");
+    let _ = writeln!(out, "        Projected(String fp, int activeRes) {{ this.fp = fp; this.activeRes = activeRes; }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    private static Projected projectState(Object sut) {{");
+    let _ = writeln!(out, "        StringBuilder sb = new StringBuilder();");
+    let _ = writeln!(out, "        int activeRes = 0;");
+    for (idx, fld) in fsm.fields.iter().enumerate() {
+        let sep = if idx > 0 { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "        {{ Object v = readField(sut, {:?}); boolean act = isResourceActive(v); sb.append({:?}).append(v instanceof AtomicBoolean ? ((AtomicBoolean) v).get() : v); {} }}",
+            fld.source_name,
+            format!("{sep}{}=", fld.ilvm_name),
+            if fld.is_resource {
+                "if (act) activeRes++;"
+            } else {
+                ""
+            }
+        );
+    }
+    let _ = writeln!(out, "        return new Projected(sb.toString(), activeRes);");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "    private static String checkStepInvariants(Projected prev, Projected curr, boolean tornDown, boolean isTeardown, boolean stepFault) {{"
+    );
+    let _ = writeln!(
+        out,
+        "        if (isTeardown && curr.activeRes > 0) return \"INV_TEARDOWN_CLEAN violated: \" + curr.activeRes + \" active resource(s) remained (\" + curr.fp + \")\";"
+    );
+    let _ = writeln!(
+        out,
+        "        if (tornDown && curr.activeRes > 0) return \"TERMINAL_RESURRECTION violated: resource re-acquired after teardown (\" + curr.fp + \")\";"
+    );
+    let _ = writeln!(
+        out,
+        "        if (stepFault && curr.activeRes > prev.activeRes) return \"INV_CANCEL_SAFE violated: failed/interrupted call leaked resources \" + prev.activeRes + \" -> \" + curr.activeRes + \" (\" + curr.fp + \")\";"
+    );
+    let _ = writeln!(out, "        return null;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+}
+
+fn emit_java_repro(
+    fsm: &ExtractedFsm,
+    violations: &[ReproViolationPlan],
+    opts: &ReproEmitOptions,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `ilvm fsm-check --emit-repro` (Tier 2.8 Zero-Intrusion Concrete CEGAR Harness)"
+    );
+    let _ = writeln!(
+        out,
+        "// Target: `{}` ({}:{}) — ZERO production edits. Run: `javac Repro{}.java && java Repro{}`",
+        fsm.type_name, fsm.file, fsm.line, fsm.type_name, fsm.type_name
+    );
+    java_emit_common_runtime(&mut out, fsm, opts);
+    let _ = writeln!(out, "public final class Repro{} {{", fsm.type_name);
+    java_emit_projection_methods(&mut out, fsm);
+
+    let trace_violations: Vec<&ReproViolationPlan> = violations
+        .iter()
+        .filter(|v| !v.trace.is_empty())
+        .collect();
+
+    let _ = writeln!(out, "    public static void main(String[] args) throws Exception {{");
+    if trace_violations.is_empty() {
+        let _ = writeln!(out, "        {} sut = makeSut();", fsm.type_name);
+        let _ = writeln!(out, "        Projected p = projectState(sut);");
+        let _ = writeln!(
+            out,
+            "        System.out.println(\"ILVM_CEGAR_VERDICT case=smoke verdict=OK_NO_ABSTRACT_VIOLATIONS detail=state=\" + p.fp);"
+        );
+    } else {
+        for (idx, v) in trace_violations.iter().enumerate() {
+            let calls = parse_violation_calls(fsm, &v.trace);
+            let _ = writeln!(out, "        // Case {}: [{}] {}", idx + 1, v.id, v.message);
+            let _ = writeln!(out, "        {{");
+            let _ = writeln!(out, "            String verdict = \"SPURIOUS_ABSTRACT_PATH\";");
+            let _ = writeln!(
+                out,
+                "            String detail = \"All concrete variants satisfied invariants\";"
+            );
+            let _ = writeln!(out, "            for (int variant = 0; variant < 4; variant++) {{");
+            let _ = writeln!(out, "                {} sut = makeSut();", fsm.type_name);
+            let _ = writeln!(out, "                Projected prev = projectState(sut);");
+            let _ = writeln!(out, "                boolean tornDown = false;");
+            let _ = writeln!(out, "                boolean confirmed = false;");
+            for (sidx, step) in calls.iter().enumerate() {
+                let args: Vec<String> = step
+                    .flow
+                    .params
+                    .iter()
+                    .map(|p| {
+                        java_arg_candidates(p)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "null".to_string())
+                    })
+                    .collect();
+                let _ = writeln!(out, "                if (!confirmed) {{");
+                let _ = writeln!(out, "                    boolean stepFault = false;");
+                if step.wants_cancel() {
+                    let _ = writeln!(out, "                    Thread.currentThread().interrupt();");
+                }
+                let _ = writeln!(out, "                    try {{");
+                let _ = writeln!(
+                    out,
+                    "                        sut.{}({});",
+                    step.flow.source_name,
+                    args.join(", ")
+                );
+                let _ = writeln!(out, "                    }} catch (AssertionError ae) {{");
+                let _ = writeln!(out, "                        verdict = \"CONFIRMED_REAL_BUG\";");
+                let _ = writeln!(
+                    out,
+                    "                        detail = \"step {} `{}` assertion failed: \" + ae.getMessage();",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "                        confirmed = true;");
+                let _ = writeln!(out, "                    }} catch (Throwable th) {{");
+                let _ = writeln!(out, "                        stepFault = true;");
+                let _ = writeln!(out, "                    }} finally {{");
+                let _ = writeln!(out, "                        Thread.interrupted();");
+                let _ = writeln!(out, "                    }}");
+                let _ = writeln!(out, "                    if (!confirmed) {{");
+                let _ = writeln!(out, "                        Projected curr = projectState(sut);");
+                let _ = writeln!(
+                    out,
+                    "                        String err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
+                    if step.flow.is_teardown { "true" } else { "false" }
+                );
+                let _ = writeln!(out, "                        if (err != null) {{");
+                let _ = writeln!(out, "                            verdict = \"CONFIRMED_REAL_BUG\";");
+                let _ = writeln!(
+                    out,
+                    "                            detail = \"step {} `{}`: \" + err;",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "                            confirmed = true;");
+                let _ = writeln!(out, "                        }}");
+                if step.flow.is_teardown {
+                    let _ = writeln!(out, "                        tornDown = true;");
+                }
+                let _ = writeln!(out, "                        prev = curr;");
+                let _ = writeln!(out, "                    }}");
+                let _ = writeln!(out, "                }}");
+            }
+            let _ = writeln!(out, "                if (confirmed) break;");
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(
+                out,
+                "            System.out.println(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=\" + verdict + \" detail=\" + detail);",
+                escape_str(&v.id),
+                escape_str(&v.kind),
+                escape_str(&v.confidence)
+            );
+            let _ = writeln!(out, "        }}");
+        }
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn emit_java_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `ilvm fsm-check --emit-replay` (Tier 2.8 Zero-Clone Stateless Replay + Seeded DST)"
+    );
+    let _ = writeln!(
+        out,
+        "// Target: `{}` ({}:{}) — ZERO Clone/Hash/Eq intrusion. Run: `javac Replay{}.java && java Replay{}`",
+        fsm.type_name, fsm.file, fsm.line, fsm.type_name, fsm.type_name
+    );
+    java_emit_common_runtime(&mut out, fsm, opts);
+    let _ = writeln!(out, "public final class Replay{} {{", fsm.type_name);
+    java_emit_projection_methods(&mut out, fsm);
+
+    let n_actions = fsm.flows.len();
+    let _ = writeln!(out, "    private static long splitMixState = {}L;", opts.replay_seed as i64);
+    let _ = writeln!(out, "    private static long nextRand() {{");
+    let _ = writeln!(out, "        splitMixState += 0x9e3779b97f4a7c15L;");
+    let _ = writeln!(out, "        long z = splitMixState;");
+    let _ = writeln!(out, "        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;");
+    let _ = writeln!(out, "        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;");
+    let _ = writeln!(out, "        return z ^ (z >>> 31);");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "    private static final class ActionOutcome {{");
+    let _ = writeln!(out, "        final String label;");
+    let _ = writeln!(out, "        final boolean isTeardown;");
+    let _ = writeln!(out, "        final boolean fault;");
+    let _ = writeln!(out, "        final String assertionErr;");
+    let _ = writeln!(
+        out,
+        "        ActionOutcome(String label, boolean isTeardown, boolean fault, String assertionErr) {{ this.label = label; this.isTeardown = isTeardown; this.fault = fault; this.assertionErr = assertionErr; }}"
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "    private static ActionOutcome execAction({} sut, int action) {{", fsm.type_name);
+    let _ = writeln!(out, "        switch (action) {{");
+    for (idx, fl) in fsm.flows.iter().enumerate() {
+        let args: Vec<String> = fl
+            .params
+            .iter()
+            .map(|p| {
+                java_arg_candidates(p)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "null".to_string())
+            })
+            .collect();
+        let _ = writeln!(out, "            case {idx}: {{");
+        let _ = writeln!(out, "                try {{");
+        let _ = writeln!(out, "                    sut.{}({});", fl.source_name, args.join(", "));
+        let _ = writeln!(
+            out,
+            "                    return new ActionOutcome({:?}, {}, false, null);",
+            fl.source_name, fl.is_teardown
+        );
+        let _ = writeln!(out, "                }} catch (AssertionError ae) {{");
+        let _ = writeln!(
+            out,
+            "                    return new ActionOutcome({:?}, {}, true, String.valueOf(ae));",
+            fl.source_name, fl.is_teardown
+        );
+        let _ = writeln!(out, "                }} catch (Throwable th) {{");
+        let _ = writeln!(
+            out,
+            "                    return new ActionOutcome({:?}, {}, true, null);",
+            fl.source_name, fl.is_teardown
+        );
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(out, "            }}");
+    }
+    let _ = writeln!(
+        out,
+        "            default: return new ActionOutcome(\"noop\", false, false, null);"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "    public static void main(String[] args) throws Exception {{");
+    let _ = writeln!(out, "        final int nActions = {n_actions};");
+    let _ = writeln!(out, "        if (nActions == 0) return;");
+    let _ = writeln!(out, "        Set<String> seen = new HashSet<>();");
+    let _ = writeln!(out, "        Deque<List<Integer>> queue = new ArrayDeque<>();");
+    let _ = writeln!(out, "        queue.add(Collections.emptyList());");
+    let _ = writeln!(out, "        int replays = 0;");
+    let _ = writeln!(
+        out,
+        "        while (!queue.isEmpty() && replays < {}) {{",
+        opts.replay_max_runs
+    );
+    let _ = writeln!(out, "            List<Integer> prefix = queue.pollFirst();");
+    let _ = writeln!(out, "            replays++;");
+    let _ = writeln!(out, "            {} sut = makeSut();", fsm.type_name);
+    let _ = writeln!(out, "            Projected prev = projectState(sut);");
+    let _ = writeln!(out, "            boolean tornDown = false;");
+    let _ = writeln!(out, "            for (int act : prefix) {{");
+    let _ = writeln!(out, "                ActionOutcome ao = execAction(sut, act);");
+    let _ = writeln!(
+        out,
+        "                if (ao.assertionErr != null) throw new AssertionError(\"ILVM_REPLAY_BUG action=\" + ao.label + \" err=\" + ao.assertionErr);"
+    );
+    let _ = writeln!(out, "                Projected curr = projectState(sut);");
+    let _ = writeln!(
+        out,
+        "                String err = checkStepInvariants(prev, curr, tornDown, ao.isTeardown, ao.fault);"
+    );
+    let _ = writeln!(
+        out,
+        "                if (err != null) throw new AssertionError(\"ILVM_REPLAY_BUG action=\" + ao.label + \" err=\" + err);"
+    );
+    let _ = writeln!(out, "                if (ao.isTeardown) tornDown = true;");
+    let _ = writeln!(out, "                prev = curr;");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(
+        out,
+        "            if (seen.add(prev.fp) && prefix.size() < {}) {{",
+        opts.replay_max_depth
+    );
+    let _ = writeln!(out, "                for (int a = 0; a < nActions; a++) {{");
+    let _ = writeln!(out, "                    List<Integer> next = new ArrayList<>(prefix);");
+    let _ = writeln!(out, "                    next.add(a);");
+    let _ = writeln!(out, "                    queue.addLast(next);");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        for (int trial = 0; trial < {}; trial++) {{",
+        opts.replay_dst_trials
+    );
+    let _ = writeln!(out, "            {} sut = makeSut();", fsm.type_name);
+    let _ = writeln!(out, "            Projected prev = projectState(sut);");
+    let _ = writeln!(out, "            boolean tornDown = false;");
+    let _ = writeln!(
+        out,
+        "            for (int step = 0; step < {}; step++) {{",
+        opts.replay_dst_steps
+    );
+    let _ = writeln!(out, "                int act = (int) Long.remainderUnsigned(nextRand(), nActions);");
+    let _ = writeln!(out, "                ActionOutcome ao = execAction(sut, act);");
+    let _ = writeln!(
+        out,
+        "                if (ao.assertionErr != null) throw new AssertionError(\"ILVM_DST_BUG trial=\" + trial + \" action=\" + ao.label + \" err=\" + ao.assertionErr);"
+    );
+    let _ = writeln!(out, "                Projected curr = projectState(sut);");
+    let _ = writeln!(
+        out,
+        "                String err = checkStepInvariants(prev, curr, tornDown, ao.isTeardown, ao.fault);"
+    );
+    let _ = writeln!(
+        out,
+        "                if (err != null) throw new AssertionError(\"ILVM_DST_BUG trial=\" + trial + \" action=\" + ao.label + \" err=\" + err);"
+    );
+    let _ = writeln!(out, "                if (ao.isTeardown) tornDown = true;");
+    let _ = writeln!(out, "                prev = curr;");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        System.out.println(\"ILVM_REPLAY_OK target={} states=\" + seen.size() + \" replays=\" + replays + \" dst_trials={}\");",
+        fsm.type_name, opts.replay_dst_trials
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
     out
 }

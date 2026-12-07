@@ -6,9 +6,13 @@
 
 pub mod ast;
 pub mod checker;
+pub mod compose;
+pub mod distributed;
 pub mod emit;
 pub mod fsm_scan;
 pub mod graph_lint;
+pub mod hyper;
+pub mod invariant_gap;
 pub mod ir;
 pub mod ledger;
 pub mod lexer;
@@ -24,8 +28,11 @@ pub mod validate;
 
 use crate::ast::Diagnostic;
 use crate::checker::{CheckConfig, CheckReport, check_module};
+use crate::compose::{CompositionConfig, CompositionReport, check_composition};
+use crate::distributed::{ClusterCheckConfig, ClusterCheckReport, check_cluster};
 use crate::emit::{Target, emit_target};
 use crate::graph_lint::{GraphLintConfig, StateGraphAnalysis, analyze_state_graph, compare_contract_sync};
+use crate::invariant_gap::{InvariantGapConfig, InvariantGapReport, analyze_invariant_gaps};
 use crate::ir::IrModule;
 use crate::lower::lower_module;
 use crate::mutate::{MutationReport, mutate_module};
@@ -53,6 +60,39 @@ pub fn compile_source(src: &str) -> Result<IrModule, Vec<Diagnostic>> {
 pub fn check_source(src: &str, cfg: &CheckConfig) -> Result<(IrModule, CheckReport), Vec<Diagnostic>> {
     let ir = compile_source(src)?;
     let report = check_module(&ir, cfg).map_err(|d| vec![d])?;
+    Ok((ir, report))
+}
+
+/// Compile and run multi-node distributed cluster model checking with adversarial network faults,
+/// exact $S_N$ symmetry reduction, fairness liveness, and Swarm DST.
+pub fn check_cluster_source(
+    src: &str,
+    cfg: &ClusterCheckConfig,
+) -> Result<(IrModule, ClusterCheckReport), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let report = check_cluster(&ir, cfg).map_err(|d| vec![d])?;
+    Ok((ir, report))
+}
+
+/// Compile and run cross-service Assume-Guarantee compositional verification ($M_A + M_B$).
+pub fn compose_sources(
+    src_a: &str,
+    src_b: &str,
+    cfg: &CompositionConfig,
+) -> Result<(IrModule, IrModule, CompositionReport), Vec<Diagnostic>> {
+    let ir_a = compile_source(src_a)?;
+    let ir_b = compile_source(src_b)?;
+    let report = check_composition(&ir_a, &ir_b, cfg).map_err(|d| vec![d])?;
+    Ok((ir_a, ir_b, report))
+}
+
+/// Compile and run Invariant Gap Radar & Daikon-on-BFS implicit contract mining (`--suggest-invariants`).
+pub fn suggest_invariants_source(
+    src: &str,
+    cfg: &InvariantGapConfig,
+) -> Result<(IrModule, InvariantGapReport), Vec<Diagnostic>> {
+    let ir = compile_source(src)?;
+    let report = analyze_invariant_gaps(&ir, cfg).map_err(|d| vec![d])?;
     Ok((ir, report))
 }
 
@@ -204,7 +244,7 @@ pub fn mutate_source(
 
 /// Compact (< 400-token) `.ilvm` syntax & 6-primitive reference card for AI coding agents (`ilvm grammar`).
 pub fn compact_grammar_card() -> &'static str {
-    r#"# ILVM Compact Grammar Card (v0.3 — 6 Irreducible Core Primitives)
+    r#"# ILVM Compact Grammar Card (v0.4 — 6 Irreducible Core Primitives)
 
 module <name> version <u64>
 type <Enum> = enum { VariantA, VariantB }
@@ -221,8 +261,8 @@ effects {
   mutating <write_op>(arg: Type) -> RetType apply { <state>.insert(arg); };
 }
 
-invariant <INV_ID> "<rule>" { <bool_expr> }                // == != < <= > >= && || ! => .len() .contains(x)
-eventually <LIVE_ID> "<progress>" { <trigger> ~> <goal> }  // or `<goal>` (Tarjan SCC Liveness)
+invariant <INV_ID> "<rule>" { <bool_expr> }                       // == != < <= > >= && || ! => .len() .contains(x)
+eventually [weak_fair|strong_fair|unfair] <ID> "<rule>" { P ~> Q } // Tarjan SCC + Emerson-Lei WF/SF Liveness
 
 flow <name>(param: Type) requires <bool_expr> {
   let v = <expr>;
@@ -238,6 +278,14 @@ flow <name>(param: Type) requires <bool_expr> {
     QuorumFailed => { return Err("qfail"); }
     Ambiguous    => { return Err("qamb"); } // REQUIRED if any mutating
   };
+}
+
+cluster 3 {                             // optional multi-node adversarial network topology
+  route [broadcast|unicast|reply] <send_eff> -> <recv_flow>;
+  durable <field1>, <field2>;
+  at_most_one <ID> "<rule>" { <pred> }
+  agreement   <ID> "<rule>" { <guard> => <value> }
+  eventually  <ID> "<rule>" { any(<pred>) }
 }
 
 migrate v1 -> v2 { @old => @new }

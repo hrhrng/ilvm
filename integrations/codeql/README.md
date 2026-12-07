@@ -2,7 +2,7 @@
 
 > **Pareto-Optimal Pairing**: Keep `ilvm fsm-scan --ast` as your **zero-build, sub-second** workspace AST radar (local dev, pre-commit, PR gate), and drop `ilvm-ql` into **CodeQL CI** whenever you want full compiler-backed type resolution, inter-procedural call graphs, and CFG graph reachability — without reinventing `rustc`, `tsc`, or CodeQL inside `ilvm`.
 
-## Included State-Lifecycle Query Packs (16 Queries, 3 Languages)
+## Included State-Lifecycle Query Packs (26 Queries, 5 Languages)
 
 All queries in `ilvm-ql` target **state-machine lifecycle defects** (never generic security taint or style lints):
 
@@ -11,6 +11,8 @@ All queries in `ilvm-ql` target **state-machine lifecycle defects** (never gener
 | **Rust** (`codeql/rust-all`) | [`rust/qlpack.yml`](rust/qlpack.yml) | `ImplicitMultiFlagFsm`, `AsymmetricTeardownCleanup`, `MissingTeardownCleanup`, `EarlyReturnStateTear`, `AsyncAwaitCancelUnsafe` |
 | **TypeScript / JavaScript** (`codeql/javascript-all`) | [`javascript/qlpack.yml`](javascript/qlpack.yml) | `ImplicitMultiFlagFsm`, `AsymmetricTeardownCleanup`, `MissingTeardownCleanup`, `EarlyThrowStateTear`, `AsyncAwaitCancelUnsafe` |
 | **Python** (`codeql/python-all`) | [`python/qlpack.yml`](python/qlpack.yml) | `ImplicitMultiFlagFsm`, `AsymmetricTeardownCleanup`, `MissingTeardownCleanup`, `EarlyRaiseStateTear`, `AsyncAwaitCancelUnsafe`, `CancelledErrorBypassCleanup` |
+| **Go** (`codeql/go-all`) | [`go/qlpack.yml`](go/qlpack.yml) | `ImplicitMultiFlagFsm`, `AsymmetricTeardownCleanup`, `MissingTeardownCleanup`, `EarlyReturnStateTear`, `ContextCancelUnsafe` |
+| **Java** (`codeql/java-all`) | [`java/qlpack.yml`](java/qlpack.yml) | `ImplicitMultiFlagFsm`, `AsymmetricTeardownCleanup`, `MissingTeardownCleanup`, `EarlyThrowStateTear`, `InterruptCancelUnsafe` |
 
 ## Usage with CodeQL CLI
 
@@ -19,6 +21,8 @@ All queries in `ilvm-ql` target **state-machine lifecycle defects** (never gener
 codeql pack install integrations/codeql/rust
 codeql pack install integrations/codeql/javascript
 codeql pack install integrations/codeql/python
+codeql pack install integrations/codeql/go
+codeql pack install integrations/codeql/java
 
 # 2. Build a CodeQL database for your repository (compiler-backed)
 codeql database create .codeql-db --language=rust --source-root=.
@@ -35,11 +39,13 @@ codeql database analyze .codeql-db \
 ```yaml
 - uses: github/codeql-action/init@v3
   with:
-    languages: rust, javascript-typescript, python
+    languages: rust, javascript-typescript, python, go, java
     queries: >-
       ./integrations/codeql/rust/ilvm-state.qls,
       ./integrations/codeql/javascript/ilvm-state.qls,
-      ./integrations/codeql/python/ilvm-state.qls
+      ./integrations/codeql/python/ilvm-state.qls,
+      ./integrations/codeql/go/ilvm-state.qls,
+      ./integrations/codeql/java/ilvm-state.qls
 ```
 
 ## When to Use `ilvm-scan` vs `ilvm-ql` vs `.ilvm` Core

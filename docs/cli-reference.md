@@ -9,27 +9,30 @@ cargo build --release -p ilvm-cli
 
 ---
 
-## Command Overview (17 Subcommands)
+## Command Overview (20 Subcommands)
 
 | Tier | Subcommand | Purpose | Exit Non-Zero On |
 | :--- | :--- | :--- | :--- |
-| **Tier 1** | [`fsm-scan`](#ilvm-fsm-scan) | Zero-build cross-file AST + CFG radar & pure-core gate (Rust / TS / Python) | Purity violations, `--max-suspects` exceeded, parse/IO error |
+| **Tier 1** | [`fsm-scan`](#ilvm-fsm-scan) | Zero-build cross-file AST + CFG radar & pure-core gate (Rust / TS / Python / Go / Java) | Purity violations, `--max-suspects` exceeded, parse/IO error |
 | **Tier 1** | [`ledger-check`](#ilvm-ledger-check) | Audit Markdown invariant ledgers (`formal/invariants.md`) for IDs, anti-vacuity & file links | Duplicate IDs, missing prefixes/cells, broken file paths |
 | **Tier 1** | [`trace-check`](#ilvm-trace-check) | Replay actual runtime JSONL logs against a `.ilvm` spec | Skipped fences, state drift, monotonic regression, precondition failure |
 | **Tier 1** | [`trace-coverage`](#ilvm-trace-coverage) | Measure checkpoint & fault/cancel branch coverage of JSONL logs vs. BFS universe | Invalid trace or coverage below `--min-checkpoint-pct` / `--min-outcome-pct` |
 | **Tier 1** | [`trace-mine`](#ilvm-trace-mine) | Cluster runtime JSONL logs into Mermaid graph, monotonic hints & starter `.ilvm` | Invalid JSONL / spec error |
-| **Tier 2** | [`fsm-extract`](#ilvm-fsm-extract) | Project pure or impure Rust / TS / Python class directly into valid `.ilvm` | Type not found, unextractable state, validation failure |
-| **Tier 2 & 2.8** | [`fsm-check`](#ilvm-fsm-check) | Native BFS semantic lint, implicit-state discovery, complexity gates, `--audit`, `--invariant`, `--diff-base`, `--sync`, `--concurrency`, `--emit-repro`, `--verify-repro`, `--emit-replay` | Blocking violation (or new regression under `--diff-base`) |
+| **Tier 2** | [`fsm-extract`](#ilvm-fsm-extract) | Project pure or impure Rust / TS / Python / Go / Java struct/class directly into valid `.ilvm` | Type not found, unextractable state, validation failure |
+| **Tier 2 & 2.8** | [`fsm-check`](#ilvm-fsm-check) | Native BFS semantic lint, implicit-state discovery, complexity gates, `--audit`, `--invariant`, `--suggest-invariants`, `--pair TypeA,TypeB`, `--diff-base`, `--sync`, `--concurrency`, `--emit-repro`, `--verify-repro`, `--emit-replay` | Blocking violation (or new regression under `--diff-base`) |
 | **Tier 3** | [`validate`](#ilvm-validate) | Fast `<1ms` static parse, typecheck, Fail-Closed, CALM, `secret<T>` & `requires_cap` gate (no BFS) | Any static syntax, type, capability, or secret-leak diagnostic |
-| **Tier 3** | [`check`](#ilvm-check) | Multi-shot BFS + `--concurrency K` + Tarjan SCC Liveness + `--seed` DST + CEGIS bank | Invariant, monotonic, or liveness counterexample |
+| **Tier 3** | [`check`](#ilvm-check) | Multi-shot BFS + `--concurrency K` + `--por` + Tarjan/Emerson-Lei `WF`/`SF` Liveness (`--fairness`) + `--seed` / `--swarm` DST + `--suggest-invariants` + CEGIS bank | Invariant, monotonic, or liveness counterexample |
+| **Tier 3** | [`cluster-check`](#ilvm-cluster-check) | Multi-node distributed `cluster` verifier over adversarial network (drop/dup/reorder/partition/crash-restart) + exact $S_N$ symmetry reduction + cluster `WF`/`SF` liveness + Swarm DST | Cluster safety, monotonic, or liveness counterexample |
+| **Tier 3** | [`compose`](#ilvm-compose) | Cross-service Assume-Guarantee composition (`--link a:eff=flow`, `--joint-invariant`, `--strict-ag`) | Local safety, `AG_ASSUMPTION_VIOLATED`, or joint invariant violation |
+| **Tier 3** | [`hyper-check`](#ilvm-hyper-check) | Dual-trace hyperproperties: Multi-Tenant Non-Interference, Crash/Sleep Transparency, and Reference-vs-Optimized Core Equivalence | Dual-trace divergence or leak counterexample |
 | **Tier 3** | [`mutate`](#ilvm-mutate) | Anti-vacuity spec mutation testing on `FlowIR` | Mutation score below `--min-score` |
 | **Tier 3** | [`diff`](#ilvm-diff) | Rolling-upgrade & bidirectional canary rollback verifier (`v1 -> v2`, `--bidirectional` `v1 ↔ v2`) | Unmapped reachable checkpoint, dropped non-ghost field, or migrated invariant failure |
 | **Tier 3** | [`inspect`](#ilvm-inspect) | Print lowered `FlowIR` fields, invariants, and CPS checkpoints | Compile error |
 | **Tier 3** | [`graph`](#ilvm-graph) | Emit Mermaid state diagram with counterexample highlighting | Compile error |
 | **Tier 3** | [`traces`](#ilvm-traces) | Emit language-agnostic JSON differential replay trace vectors | Compile error |
-| **Tier 3** | [`test-harness`](#ilvm-test-harness) | Emit & optionally `--run` Differential TCK + Outbox Crash-Point Simulator + Counterexample regression tests (Rust / TypeScript) | Compile error or `--run` test failure |
+| **Tier 3** | [`test-harness`](#ilvm-test-harness) | Emit & optionally `--run` Differential TCK + Outbox Crash-Point Simulator + Counterexample regression tests (Rust / TypeScript / Go / Java) | Compile error or `--run` test failure |
 | **Tier 3** | [`grammar`](#ilvm-grammar) | Print compact (< 400-token) `.ilvm` grammar card for LLM agents | Never |
-| **Tier 3** | [`build`](#ilvm-build) | Fail-closed zero-alloc codegen into Rust (`u64` bitmasks, `step_into`, `observe()`, thin `Port`, `--layout fvdd`, `--no-std`), TypeScript, Quint, Lean 4, Mermaid | Refuses to emit if any invariant/liveness check fails |
+| **Tier 3** | [`build`](#ilvm-build) | Fail-closed zero-alloc codegen into Rust (`u64` bitmasks, `step_into`, `observe()`, thin `Port`, `--layout fvdd`, `--no-std`), TypeScript, Go, Java, Quint, TLA+ (`.tla` + `.cfg`), Lean 4, Mermaid | Refuses to emit if any invariant/liveness check fails |
 
 ---
 
@@ -42,7 +45,7 @@ ilvm fsm-scan <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] \
   [--scaffold <Type>] [--max-suspects N] [--format text|json]
 ```
 
-- `--ast`: Use the 2-pass workspace multi-file AST + path-sensitive CFG radar (`syn`, `oxc_parser`, `rustpython-parser`). Resolves split-file Rust `impl`/`Drop`/`Arc<Mutex<Inner>>` and cross-file TS/Python inheritance & `super.*` cleanups.
+- `--ast`: Use the 2-pass workspace multi-file AST + path-sensitive CFG radar (`syn`, `oxc_parser`, `rustpython-parser`, `tree-sitter-go`, `tree-sitter-java`). Resolves split-file Rust `impl`/`Drop`/`Arc<Mutex<Inner>>`, split-file Go methods/embedded structs/`defer`, and cross-file TS/Python/Java inheritance & `super.*` cleanups.
 - `--core <dir>`: Designates your pure functional-core directory; also audits outer stateful enums outside `--core`.
 - `--purity-check`: Fails CI if forbidden I/O, locks, clocks, RNG, or `HashMap` iteration appear inside the scanned pure core.
 - `--scaffold <Type>`: Emits a starter `.ilvm` skeleton for `<Type>` from its AST state matrix.
@@ -93,7 +96,7 @@ Clusters observed runtime JSONL logs into a Mermaid transition graph, infers can
 ilvm fsm-extract <file_or_dir> --type <Type> [--audit] [--invariant <expr>] [--out <file.ilvm>]
 ```
 
-Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS class, or Python class directly into valid, validated `.ilvm` (zero TLA+, zero JVM). Automatically extracts `@ilvm-invariant` comment annotations and sound relational `assert!`/`debug_assert!`/`assert` invariants into `.ilvm` `invariant` blocks, and accepts repeatable `--invariant <expr>` flags. Verifies internally with `ilvm-core::compile_source` before writing. Pass `--audit` to enable Stage-1 heuristic candidate/field localization (Rust ecosystem collections & async poll drivers, TS reactive `Subject`/`WeakMap`/`this[k*]`, Python single-resource teardowns).
+Projects an existing **pure-core or impure I/O** Rust struct, TypeScript/JS class, Python class, Go struct, or Java class directly into valid, validated `.ilvm` (zero TLA+, zero JVM). Automatically extracts `@ilvm-invariant` / `@ilvm-eventually` comment annotations and sound relational `assert!`/`debug_assert!`/`assert`/`panic` invariants into `.ilvm` `invariant` blocks, and accepts repeatable `--invariant <expr>` flags. Verifies internally with `ilvm-core::compile_source` before writing. Pass `--audit` to enable Stage-1 heuristic candidate/field localization (Rust ecosystem collections & async poll drivers, TS reactive `Subject`/`WeakMap`/`this[k*]`, Python single-resource teardowns).
 
 ### `ilvm fsm-check`
 
@@ -117,8 +120,8 @@ ilvm fsm-check <file_or_dir> \
 Runs `fsm-extract` in-memory and feeds directly into `ilvm-core`'s pure-Rust BFS + Tarjan SCC analyzer:
 
 - **Lightweight Target Invariants (`@ilvm-invariant`, `assert!`/`debug_assert!`, `--invariant <expr>`)**:
-  - **In-code annotations**: Attach `// @ilvm-invariant [ID ["desc"]]: <expr>` (Rust/TS/JS) or `# @ilvm-invariant [ID]: <expr>` (Python) above or inside a type/impl block. Accepts either extracted `.ilvm` names (`has_timer`, `pending_nonempty`) or source field names (`self.timer`, `this.pending`, `not`/`and`/`or`, `Enum::Variant`). Annotated types are auto-discovered even in whole-repo directory scans.
-  - **Sound relational assertion mining**: Automatically mines pure tracked-field relational invariants from `assert!`/`debug_assert!` (Rust), `assert`/`console.assert`/`invariant` (TS), and `assert` (Python) — including `if cond_a { debug_assert!(cond_b); }` (`cond_a => cond_b`) and `*_invariant*` helper methods — while rejecting single-field or precondition assertions that do not hold in `Init`.
+  - **In-code annotations**: Attach `// @ilvm-invariant [ID ["desc"]]: <expr>` (Rust/TS/JS/Go/Java) or `# @ilvm-invariant [ID]: <expr>` (Python) above or inside a type/impl block. Accepts either extracted `.ilvm` names (`has_timer`, `pending_nonempty`) or source field names (`self.timer`, `this.pending`, `not`/`and`/`or`, `Enum::Variant`). Annotated types are auto-discovered even in whole-repo directory scans.
+  - **Sound relational assertion mining**: Automatically mines pure tracked-field relational invariants from `assert!`/`debug_assert!` (Rust), `assert`/`console.assert`/`invariant` (TS), `assert` (Python/Java), and guarded `panic(...)` checks (Go) — including `if cond_a { debug_assert!(cond_b); }` (`cond_a => cond_b`) and `*_invariant*` helper methods — while rejecting single-field or precondition assertions that do not hold in `Init`.
   - **CLI `--invariant <expr>`** *(repeatable, requires `--type <Type>`)*: Inject custom business state-machine invariants directly on the command line without editing source code (fail-closed with available field names on typos).
 - **Incremental Brownfield CI Gate (`--diff-base <git-ref|path>`)**:
   - Compares `base` (either a filesystem file/directory path or a Git ref such as `HEAD` / `origin/main`, overlaid in-memory without temp checkouts) against the current target using canonical renumbering-invariant violation keys.
@@ -141,9 +144,9 @@ Runs `fsm-extract` in-memory and feeds directly into `ilvm-core`'s pure-Rust BFS
   - `--sync <contract.ilvm>`: Compares current code's extracted state/flows/transitions against a checked-in `.ilvm` contract (`CONTRACT_DRIFT` on mismatch).
   - `--update-sync`: Refreshes `<contract.ilvm>` after reviewing intentional changes.
 - **Tier 2.8 Concrete Verification Layer (Zero Production Intrusion)**:
-  - `--emit-repro <dir>`: Emits runnable host-language CEGAR repro tests (`repro_<mod>.{rs,mjs,py}`) requiring zero `Clone + Hash + Eq` or production edits (with automatic Python package-qualified imports for relative imports).
-  - `--verify-repro`: **One-command live CEGAR** — auto-discovers repo `.venv`/`VIRTUAL_ENV`/`PYTHONPATH` (override: `ILVM_CEGAR_PYTHON`), `node_modules`/local `tsx`/`node --experimental-strip-types` (override: `ILVM_CEGAR_NODE`), and `rustc` / `Cargo.toml` context; runs emitted repro harnesses via the self-hosted `cegar_verifier_v1` core to refute infeasible `SYMBOLIC` alarms (`[CEGAR-REFUTED]`), confirm real bugs (`[CEGAR-CONFIRMED ON REAL CODE]`), or fail-closed with explicit `[CEGAR-INCONCLUSIVE: ...]` diagnostics when external repo dependencies are absent.
-  - `--emit-replay <dir>`: Emits a zero-`Clone`, zero-`Hash` **Coverage-Guided Stateless Replay + SplitMix64 Seeded DST** explorer (`replay_<mod>.{rs,mjs,py}`) that catches pure data-plane arithmetic/assertion bugs invisible to boolean abstraction.
+  - `--emit-repro <dir>`: Emits runnable host-language CEGAR repro tests (`repro_<mod>.{rs,mjs,py}`, `repro_<mod>_test.go`, `Repro<Type>.java`) requiring zero `Clone + Hash + Eq` or production edits (with automatic Python package-qualified imports for relative imports).
+  - `--verify-repro`: **One-command live CEGAR** — auto-discovers repo `.venv`/`VIRTUAL_ENV`/`PYTHONPATH` (override: `ILVM_CEGAR_PYTHON`), `node_modules`/local `tsx`/`node --experimental-strip-types` (override: `ILVM_CEGAR_NODE`), `rustc` / `Cargo.toml`, `go` (override: `ILVM_CEGAR_GO`), and `javac`/`java` (override: `ILVM_CEGAR_JAVAC`, `ILVM_CEGAR_JAVA`); runs emitted repro harnesses via the self-hosted `cegar_verifier_v1` core to refute infeasible `SYMBOLIC` alarms (`[CEGAR-REFUTED]`), confirm real bugs (`[CEGAR-CONFIRMED ON REAL CODE]`), or fail-closed with explicit `[CEGAR-INCONCLUSIVE: ...]` diagnostics when external repo dependencies are absent.
+  - `--emit-replay <dir>`: Emits a zero-`Clone`, zero-`Hash` **Coverage-Guided Stateless Replay + SplitMix64 Seeded DST** explorer (`replay_<mod>.{rs,mjs,py}`, `replay_<mod>_test.go`, `Replay<Type>.java`) that catches pure data-plane arithmetic/assertion bugs invisible to boolean abstraction.
 
 ---
 
@@ -160,30 +163,65 @@ Fast `<1ms` static-only validation (no BFS): checks syntax, types (`struct`, `ma
 ### `ilvm test-harness`
 
 ```bash
-ilvm test-harness <file.ilvm> [--lang rust|ts] [--out <dir>] [--run]
+ilvm test-harness <file.ilvm> [--lang rust|ts|go|java] [--out <dir>] [--run]
 ```
 
-Emits a runnable Rust (`rustc` / `#[test]`) or TypeScript (`node` / Vitest) test suite combining:
+Emits a runnable Rust (`rustc` / `#[test]`), TypeScript (`node` / Vitest), Go (`go test`), or Java (`javac` / `java`) test suite combining:
 1. **Differential Oracle TCK** replaying happy, `Rejected`, and `Ambiguous` paths with FailFast RV invariant checks;
 2. **Outbox Crash-Point Simulator** persisting & restoring `CheckpointFrame` across simulated crashes at every `@checkpoint` (verifying CALM monotonicity and invariant preservation);
-3. **Counterexample Regression Exporter** automatically generating a host regression test whenever BFS detects a violation. Pass `--run` to compile/execute immediately via `rustc` or `node`.
+3. **Counterexample Regression Exporter** automatically generating a host regression test whenever BFS detects a violation. Pass `--run` to compile/execute immediately via `rustc`, `node`, `go test`, or `javac`/`java`.
 
 ### `ilvm check`
 
 ```bash
 ilvm check <file.ilvm> \
   [--max-states N] \
-  [--concurrency K] \
-  [--seed N] [--dst-trials M] \
+  [--concurrency K] [--por] \
+  [--fairness none|weak|strong] \
+  [--seed N] [--swarm] [--dst-trials M] [--dst-steps S] \
+  [--suggest-invariants] \
   [--format text|json] \
   [--counterexamples-dir <dir>]
 ```
 
 - `--max-states N` *(default `50000`)*: Bounded BFS exploration cap.
-- `--concurrency K` *(default `1`)*: Concurrent active frames with canonical task-ID symmetry reduction.
-- `--seed N`: Enables deterministic SplitMix64 native DST (`--dst-trials M`, default `128`, 32 steps/trial) for deep exploration when BFS truncates or for stress testing.
+- `--concurrency K` *(default `1`)* + `--por`: Concurrent active frames with canonical task-ID symmetry reduction and optional sound conflict-based Partial-Order Reduction.
+- `--fairness none|weak|strong` *(default `strong`)*: Controls Emerson-Lei / Tarjan SCC liveness checking for `eventually` properties (`none` = unfair scheduling, `weak` = Weak Fairness `WF`, `strong` = Strong Fairness `SF` / Anvil ESR; can also be set per-property via `eventually weak_fair|strong_fair|unfair`).
+- `--seed N` + `--swarm` + `--dst-trials M` + `--dst-steps S`: Deterministic SplitMix64 native DST with optional Groce-style per-trial Swarm Testing fault/flow diversity.
+- `--suggest-invariants`: Runs the Daikon-on-BFS Invariant Gap Radar (identifying `FAULT_BROKEN_CANDIDATE`, mutant-killing `LOCK_CANDIDATE`, and `LOW_MUTATION_KILL_SCORE` gaps; also available on `ilvm fsm-check <path> --suggest-invariants`).
 - `--counterexamples-dir <dir>`: CEGIS regression bank — replays saved `.jsonl` counterexamples in `<1ms` before BFS, and saves any new violation automatically.
-- Automatically runs iterative **Tarjan SCC Liveness** on every declared `eventually` property whenever BFS completes without truncation.
+
+### `ilvm cluster-check`
+
+```bash
+ilvm cluster-check <file.ilvm> \
+  [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] \
+  [--no-symmetry] [--fairness none|weak|strong] [--max-states N] \
+  [--seed N] [--swarm] [--dst-trials M] [--dst-steps S] [--format text|json]
+```
+
+Verifies multi-node distributed `cluster N { ... }` protocols over an adversarial network with `broadcast` / `unicast` / `reply` message routes, durable WAL preservation across crash-restart, exact $S_N$ node-ID & bipartition-polarity symmetry reduction, cluster invariants (`at_most_one`, `agreement`, `quorum_support`, `all_nodes`), cluster `WF`/`SF` liveness, and Swarm DST.
+
+### `ilvm compose`
+
+```bash
+ilvm compose <a.ilvm> <b.ilvm> \
+  [--link a:effect=callee_flow] [--joint-invariant <expr>] [--strict-ag] \
+  [--max-states N] [--format text|json]
+```
+
+Runs Assume-Guarantee compositional verification across two `.ilvm` modules (and zero-intrusion dual-class verification on Rust/TS/Python/Go/Java code via `ilvm fsm-check <path> --pair TypeA,TypeB --joint-invariant <expr>`).
+
+### `ilvm hyper-check`
+
+```bash
+ilvm hyper-check <file.ilvm> \
+  --mode non-interference|crash-transparency|equivalence \
+  --obs <f1,f2> [--high <fl1,fl2>] [--volatile <f1,f2>] [--other <opt.ilvm>] \
+  [--max-states N] [--format text|json]
+```
+
+Self-composition & product-automaton dual-trace hyperproperty verification for Multi-Tenant Non-Interference, Crash/Sleep Transparency, and Reference-vs-Optimized Core Equivalence.
 
 ### `ilvm mutate`
 
@@ -208,7 +246,7 @@ ilvm inspect examples/sandbox_migrate_v1.ilvm
 ilvm graph examples/sandbox_migrate_v1_buggy.ilvm --out out/migrate.mmd
 ilvm traces examples/sandbox_migrate_v1.ilvm --out out/traces.json
 ilvm grammar
-ilvm build examples/sandbox_migrate_v1.ilvm --emit rust,ts,quint,lean,mermaid --out out/
+ilvm build examples/sandbox_migrate_v1.ilvm --emit rust,ts,go,java,quint,tla,lean,mermaid --out out/
 ilvm build examples/sandbox_migrate_v1.ilvm --emit rust --layout fvdd --out out/
 ilvm build examples/sandbox_migrate_v1.ilvm --emit rust --no-std --out out/
 ```

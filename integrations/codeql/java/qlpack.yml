@@ -1,0 +1,9 @@
+name: hrhrng/ilvm-java-queries
+version: 0.4.0
+groups:
+  - java
+  - queries
+suites: ilvm-state.qls
+defaultSuiteFile: ilvm-state.qls
+dependencies:
+  codeql/java-all: "*"

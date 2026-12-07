@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::ast::{
-    BinOp, Diagnostic, EffectKind, Expr, QuantifierDomain, QuantifierKind, Stmt, TypeExpr, UnaryOp,
+    BinOp, Diagnostic, EffectKind, Expr, FairnessMode, QuantifierDomain, QuantifierKind, Stmt,
+    TypeExpr, UnaryOp,
 };
 use crate::ir::{IrAction, IrModule};
 
@@ -193,6 +194,11 @@ pub struct CheckConfig {
     pub dst_trials: usize,
     /// Maximum steps per DST trajectory.
     pub dst_max_steps: usize,
+    /// Enable Groce-style Swarm Testing (per-trial randomized fault-profile & flow-subset diversity)
+    /// during seeded DST exploration.
+    pub dst_swarm: bool,
+    /// Default fairness mode for `eventually` liveness properties without an explicit per-property modifier.
+    pub fairness: FairnessMode,
 }
 
 impl Default for CheckConfig {
@@ -205,6 +211,8 @@ impl Default for CheckConfig {
             dst_seed: None,
             dst_trials: 128,
             dst_max_steps: 32,
+            dst_swarm: false,
+            fairness: FairnessMode::Strong,
         }
     }
 }
@@ -508,6 +516,12 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
     adj.push(Vec::new());
     queue.push_back(init.clone());
 
+    let footprints = if cfg.concurrent_por && cfg.max_concurrent_frames > 1 {
+        Some(ConcurrencyFootprints::compute(ir))
+    } else {
+        None
+    };
+
     while let Some(state) = queue.pop_front() {
         let u_idx = state_index[&state];
         for frame in &state.active_frames {
@@ -519,7 +533,10 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
             break;
         }
 
-        let transitions = next_transitions(ir, &state, cfg)?;
+        let transitions = match &footprints {
+            Some(fp) => next_transitions_with_por(ir, &state, cfg, fp)?,
+            None => next_transitions(ir, &state, cfg)?,
+        };
         for (event, outcome_tag, next_state) in transitions {
             edges_explored += 1;
             if let Some((cp_label, tag)) = outcome_tag {
@@ -599,9 +616,15 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
         }
     }
 
-    // Native Tarjan SCC Liveness check (only on complete, non-truncated state graphs)
+    // Native Tarjan SCC + Emerson-Lei Fairness Liveness check (only on complete, non-truncated state graphs)
     let liveness_violation = if !truncated && !ir.liveness.is_empty() {
-        crate::liveness::check_liveness_properties(ir, &reachable_states, &adj, &parents)?
+        crate::liveness::check_liveness_properties(
+            ir,
+            &reachable_states,
+            &adj,
+            &parents,
+            cfg.fairness,
+        )?
     } else {
         None
     };
@@ -633,12 +656,123 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
     })
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// Per-trial Groce-style Swarm Testing profile (ISSTA 2012):
+/// randomly enables/disables fault classes and focuses on a subset of flows per trial so deep
+/// adversarial fault combinations are reached without drowning in uniform branching noise.
+#[derive(Debug, Clone)]
+struct SwarmProfile {
+    allow_rejected: bool,
+    allow_ambiguous_unapplied: bool,
+    allow_ambiguous_applied: bool,
+    allow_cancel: bool,
+    allow_stale_read: bool,
+    allow_clock: bool,
+    allow_interrupt: bool,
+    allow_concurrent: bool,
+    active_flows: BTreeSet<String>,
+}
+
+impl SwarmProfile {
+    fn sample(rng: &mut u64, ir: &IrModule) -> Self {
+        let bits = splitmix64(rng);
+        let mut active_flows = BTreeSet::new();
+        for (idx, flow) in ir.flows.iter().enumerate() {
+            // Each flow is included with ~75% probability; guarantees diverse subsets while preserving progress
+            let r = splitmix64(rng);
+            if (r & 0b11) != 0 || ir.flows.len() <= 2 || idx == (bits as usize % ir.flows.len()) {
+                active_flows.insert(flow.name.clone());
+            }
+        }
+        Self {
+            allow_rejected: (bits & (1 << 0)) != 0,
+            allow_ambiguous_unapplied: (bits & (1 << 1)) != 0,
+            allow_ambiguous_applied: (bits & (1 << 2)) != 0,
+            allow_cancel: (bits & (1 << 3)) != 0,
+            allow_stale_read: (bits & (1 << 4)) != 0,
+            allow_clock: (bits & (1 << 5)) != 0,
+            allow_interrupt: (bits & (1 << 6)) != 0,
+            allow_concurrent: (bits & (1 << 7)) != 0,
+            active_flows,
+        }
+    }
+
+    fn allows_event(&self, event: &str) -> bool {
+        if event.starts_with("@clock ") {
+            return self.allow_clock;
+        }
+        if event.contains(" interrupt ") {
+            return self.allow_interrupt;
+        }
+        if event.contains("-> Rejected") || event.contains("=> QuorumFailed") {
+            return self.allow_rejected;
+        }
+        if event.contains("-> Ambiguous(applied=false)") {
+            return self.allow_ambiguous_unapplied;
+        }
+        if event.contains("-> Ambiguous(applied=true)") || event.contains("=> Ambiguous") {
+            return self.allow_ambiguous_applied;
+        }
+        if event.contains("-> Cancel(") {
+            return self.allow_cancel;
+        }
+        if event.contains("-> StaleRead(") {
+            return self.allow_stale_read;
+        }
+        if let Some(rest) = event.strip_prefix("concurrent call ") {
+            if !self.allow_concurrent {
+                return false;
+            }
+            if let Some((fname, _)) = rest.split_once('(') {
+                return self.active_flows.contains(fname);
+            }
+        } else if let Some(rest) = event.strip_prefix("call ")
+            && let Some((fname, _)) = rest.split_once('(')
+        {
+            return self.active_flows.contains(fname);
+        }
+        true
+    }
+
+    fn summary(&self) -> String {
+        let mut flags = Vec::new();
+        if self.allow_rejected {
+            flags.push("rej");
+        }
+        if self.allow_ambiguous_unapplied {
+            flags.push("amb0");
+        }
+        if self.allow_ambiguous_applied {
+            flags.push("amb1");
+        }
+        if self.allow_cancel {
+            flags.push("cancel");
+        }
+        if self.allow_stale_read {
+            flags.push("stale");
+        }
+        if self.allow_clock {
+            flags.push("clock");
+        }
+        if self.allow_interrupt {
+            flags.push("intr");
+        }
+        if self.allow_concurrent {
+            flags.push("conc");
+        }
+        format!(
+            "faults=[{}],flows={}",
+            flags.join(","),
+            self.active_flows.len()
+        )
+    }
 }
 
 fn run_seeded_dst(
@@ -653,9 +787,21 @@ fn run_seeded_dst(
     let max_steps = cfg.dst_max_steps.max(1);
 
     for run_idx in 0..trials {
+        let swarm_profile = if cfg.dst_swarm {
+            Some(SwarmProfile::sample(&mut rng, ir))
+        } else {
+            None
+        };
         let mut cur = init.clone();
+        let init_label = match &swarm_profile {
+            Some(prof) => format!(
+                "Init (Swarm DST seed={seed} trial={run_idx} {})",
+                prof.summary()
+            ),
+            None => format!("Init (DST seed={seed} trial={run_idx})"),
+        };
         let mut trace = vec![TraceStep {
-            event: format!("Init (DST seed={seed} trial={run_idx})"),
+            event: init_label,
             state_summary: cur.format_summary(),
         }];
         for _ in 0..max_steps {
@@ -663,8 +809,22 @@ fn run_seeded_dst(
             if transitions.is_empty() {
                 break;
             }
-            let pick = (splitmix64(&mut rng) as usize) % transitions.len();
-            let (event, _, next_state) = transitions.into_iter().nth(pick).unwrap();
+            let chosen_pool: Vec<TransitionStep> = if let Some(prof) = &swarm_profile {
+                let filtered: Vec<TransitionStep> = transitions
+                    .iter()
+                    .filter(|(ev, _, _)| prof.allows_event(ev))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    transitions
+                } else {
+                    filtered
+                }
+            } else {
+                transitions
+            };
+            let pick = (splitmix64(&mut rng) as usize) % chosen_pool.len();
+            let (event, _, next_state) = chosen_pool.into_iter().nth(pick).unwrap();
             total_steps += 1;
             trace.push(TraceStep {
                 event: event.clone(),
@@ -780,7 +940,7 @@ pub(crate) fn reconstruct_trace(
     rev
 }
 
-fn canonical_frames(base: &[ActiveFrame], extra: Option<ActiveFrame>) -> Vec<ActiveFrame> {
+pub(crate) fn canonical_frames(base: &[ActiveFrame], extra: Option<ActiveFrame>) -> Vec<ActiveFrame> {
     let mut v = Vec::with_capacity(base.len() + usize::from(extra.is_some()));
     v.extend_from_slice(base);
     if let Some(f) = extra {
@@ -1696,7 +1856,7 @@ fn step_quorum_frame(
     Ok(())
 }
 
-fn exceeds_u64_bound(fields: &BTreeMap<String, Value>, max_u64: u64) -> bool {
+pub(crate) fn exceeds_u64_bound(fields: &BTreeMap<String, Value>, max_u64: u64) -> bool {
     fields.values().any(|v| value_exceeds_u64(v, max_u64))
 }
 
@@ -1712,7 +1872,7 @@ fn value_exceeds_u64(v: &Value, max_u64: u64) -> bool {
     }
 }
 
-fn run_effect_apply_tracked(
+pub(crate) fn run_effect_apply_tracked(
     ir: &IrModule,
     eff: &crate::ast::EffectDecl,
     args: &[Value],
@@ -1837,11 +1997,11 @@ fn exec_raw_stmts(
 
 enum ExecControl {
     Continue,
-    Returned,
+    Returned(Value),
     Parked(ActiveFrame),
 }
 
-fn exec_actions(
+pub(crate) fn exec_actions(
     ir: &IrModule,
     flow_name: &str,
     actions: &[IrAction],
@@ -1850,8 +2010,66 @@ fn exec_actions(
 ) -> Result<Option<ActiveFrame>, Diagnostic> {
     match exec_actions_inner(ir, flow_name, actions, fields, locals)? {
         ExecControl::Parked(frame) => Ok(Some(frame)),
-        ExecControl::Continue | ExecControl::Returned => Ok(None),
+        ExecControl::Continue | ExecControl::Returned(_) => Ok(None),
     }
+}
+
+/// Invoke a specific flow with concrete evaluated arguments on `state`.
+/// Returns `Ok(None)` if `requires` evaluates to `false` or the resulting state exceeds `max_u64_bound`.
+pub(crate) fn invoke_flow_with_args(
+    ir: &IrModule,
+    state: &MachineState,
+    flow_name: &str,
+    args: &[Value],
+    max_u64_bound: u64,
+) -> Result<Option<MachineState>, Diagnostic> {
+    Ok(invoke_flow_returning(ir, state, flow_name, args, max_u64_bound)?.map(|(s, _)| s))
+}
+
+/// Invoke a specific flow with concrete arguments and capture its synchronous `ReturnOk(expr)` value
+/// when the flow finishes immediately without parking at a checkpoint (used by `compose.rs`).
+pub(crate) fn invoke_flow_returning(
+    ir: &IrModule,
+    state: &MachineState,
+    flow_name: &str,
+    args: &[Value],
+    max_u64_bound: u64,
+) -> Result<Option<(MachineState, Value)>, Diagnostic> {
+    let Some(flow) = ir.flows.iter().find(|f| f.name == flow_name) else {
+        return Err(Diagnostic::new(
+            None,
+            "E_UNKNOWN_FLOW",
+            format!("unknown flow '{flow_name}'"),
+        ));
+    };
+    let mut locals = BTreeMap::new();
+    for (p, v) in flow.params.iter().zip(args.iter()) {
+        locals.insert(p.name.clone(), v.clone());
+    }
+    if let Some(req) = &flow.requires {
+        let ok = eval_expr(req, ir, &state.fields, &locals, Some(&TypeExpr::Bool))?;
+        if ok != Value::Bool(true) {
+            return Ok(None);
+        }
+    }
+    let mut fields = state.fields.clone();
+    let ctrl = exec_actions_inner(ir, &flow.name, &flow.start, &mut fields, &mut locals)?;
+    if exceeds_u64_bound(&fields, max_u64_bound) {
+        return Ok(None);
+    }
+    let (next_frame, ret_val) = match ctrl {
+        ExecControl::Parked(frame) => (Some(frame), Value::Unit),
+        ExecControl::Continue => (None, Value::Unit),
+        ExecControl::Returned(v) => (None, v),
+    };
+    Ok(Some((
+        MachineState {
+            fields,
+            active_frames: canonical_frames(&state.active_frames, next_frame),
+            applied_idempotent_ops: state.applied_idempotent_ops.clone(),
+        },
+        ret_val,
+    )))
 }
 
 fn exec_actions_inner(
@@ -1936,7 +2154,7 @@ fn exec_actions_inner(
                 };
                 match exec_actions_inner(ir, flow_name, branch, fields, locals)? {
                     ExecControl::Continue => {}
-                    ExecControl::Returned => return Ok(ExecControl::Returned),
+                    ExecControl::Returned(v) => return Ok(ExecControl::Returned(v)),
                     ExecControl::Parked(frame) => return Ok(ExecControl::Parked(frame)),
                 }
             }
@@ -2010,8 +2228,12 @@ fn exec_actions_inner(
                     quorum_branches: q_branches,
                 }));
             }
-            IrAction::ReturnOk(_) | IrAction::ReturnErr(_) => {
-                return Ok(ExecControl::Returned);
+            IrAction::ReturnOk(Some(expr)) => {
+                let v = eval_expr(expr, ir, fields, locals, None)?;
+                return Ok(ExecControl::Returned(v));
+            }
+            IrAction::ReturnOk(None) | IrAction::ReturnErr(_) => {
+                return Ok(ExecControl::Returned(Value::Unit));
             }
         }
     }

@@ -99,6 +99,33 @@ pub fn scan_rust_workspace(
         return;
     }
 
+    // Isolate large workspaces on a short-lived worker thread so `proc-macro2`'s thread-local
+    // `SOURCE_MAP` (which uses monotonic `u32` byte offsets and never frees entries until thread
+    // exit) is reclaimed as soon as Stage-1 scanning completes.
+    let total_bytes: usize = files.iter().map(|(_, s)| s.len()).sum();
+    if files.len() >= 32 || total_bytes >= 1_048_576 {
+        let ran = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("ilvm-rust-scan".to_string())
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, || scan_rust_workspace_inner(files, options, report))
+                .ok()
+                .and_then(|h| h.join().ok())
+                .is_some()
+        });
+        if ran {
+            return;
+        }
+    }
+
+    scan_rust_workspace_inner(files, options, report);
+}
+
+fn scan_rust_workspace_inner(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    report: &mut AstScanReport,
+) {
     // Pass 1: Parse each Rust file once and collect all production structs, enums, impls, and free fns
     let mut parsed_files: Vec<Option<syn::File>> = Vec::with_capacity(files.len());
     for &(file, src) in files {

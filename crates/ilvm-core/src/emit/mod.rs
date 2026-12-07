@@ -1,8 +1,11 @@
+pub mod go;
+pub mod java;
 pub mod lean;
 pub mod mermaid;
 pub mod quint;
 pub mod rust;
 pub mod test_harness;
+pub mod tla;
 pub mod typescript;
 
 use crate::ir::IrModule;
@@ -11,7 +14,10 @@ use crate::ir::IrModule;
 pub enum Target {
     Rust,
     TypeScript,
+    Go,
+    Java,
     Quint,
+    Tla,
     Lean,
     Mermaid,
 }
@@ -21,7 +27,10 @@ impl Target {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Self::Rust),
             "ts" | "typescript" => Some(Self::TypeScript),
+            "go" | "golang" => Some(Self::Go),
+            "java" => Some(Self::Java),
             "quint" | "qnt" => Some(Self::Quint),
+            "tla" | "tla+" => Some(Self::Tla),
             "lean" | "lean4" => Some(Self::Lean),
             "mermaid" | "mmd" => Some(Self::Mermaid),
             _ => None,
@@ -32,9 +41,19 @@ impl Target {
         match self {
             Self::Rust => "rs",
             Self::TypeScript => "ts",
+            Self::Go => "go",
+            Self::Java => "java",
             Self::Quint => "qnt",
+            Self::Tla => "tla",
             Self::Lean => "lean",
             Self::Mermaid => "mmd",
+        }
+    }
+
+    pub fn output_file_name(self, ir: &IrModule) -> String {
+        match self {
+            Self::Java => format!("{}.java", java::java_class_name(ir)),
+            _ => format!("{}_v{}.{}", ir.name, ir.version, self.extension()),
         }
     }
 }
@@ -43,7 +62,10 @@ pub fn emit_target(ir: &IrModule, target: Target) -> String {
     match target {
         Target::Rust => rust::emit_rust(ir),
         Target::TypeScript => typescript::emit_typescript(ir),
+        Target::Go => go::emit_go(ir),
+        Target::Java => java::emit_java(ir),
         Target::Quint => quint::emit_quint(ir),
+        Target::Tla => tla::emit_tla(ir),
         Target::Lean => lean::emit_lean(ir),
         Target::Mermaid => mermaid::emit_mermaid(ir, None),
     }

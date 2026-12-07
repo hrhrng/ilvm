@@ -6,20 +6,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use ilvm_core::ast::FairnessMode;
 use ilvm_core::checker::{
     CheckConfig, counterexample_to_jsonl, format_check_report_json,
 };
+use ilvm_core::compose::{
+    CallerSide, CompositionConfig, EffectLink, JointInvariantSpec, auto_discover_pair_links,
+    check_composition, format_composition_report_json,
+};
+use ilvm_core::distributed::{ClusterCheckConfig, format_cluster_report_json};
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
 use ilvm_core::emit::test_harness::HarnessLang;
+use ilvm_core::emit::tla::emit_tla_cfg;
 use ilvm_core::emit::{Target, emit_target};
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
+use ilvm_core::hyper::{
+    HyperConfig, check_crash_transparency, check_non_interference, check_refinement_equivalence,
+    format_hyper_report_json,
+};
+use ilvm_core::invariant_gap::{
+    InvariantGapConfig, SuggestionKind, analyze_invariant_gaps, format_invariant_gap_json,
+};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::mutate::MutantStatus;
 use ilvm_core::{
-    check_source, compact_grammar_card, compile_source, diff_bidirectional_sources, diff_sources,
-    lint_graph_source, mutate_source, sync_contract_sources, test_harness_from_source,
+    check_cluster_source, check_source, compact_grammar_card, compile_source, compose_sources,
+    diff_bidirectional_sources, diff_sources, lint_graph_source, mutate_source,
+    suggest_invariants_source, sync_contract_sources, test_harness_from_source,
     trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
     validate_trace_from_source,
 };
@@ -45,6 +60,9 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "validate" => cmd_validate(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "cluster-check" => cmd_cluster_check(&args[1..]),
+        "compose" => cmd_compose(&args[1..]),
+        "hyper-check" => cmd_hyper_check(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "graph" => cmd_graph(&args[1..]),
@@ -73,26 +91,29 @@ fn print_usage() {
     eprintln!(
         "ILVM — Intent-Level Virtual Machine (v{ver})\n\
          \n\
-         ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS/Python repo today):\n\
+         ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS/Python/Go/Java repo today):\n\
            ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
            ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
            ilvm fsm-extract    <file_or_dir> --type <Type> [--audit] [--invariant <expr>] [--out <file.ilvm>]\n\
-           ilvm fsm-check      <file_or_dir> [--type <Type>] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]\n\
+           ilvm fsm-check      <file_or_dir> [--type <Type>] [--pair TypeA,TypeB] [--joint-invariant <expr>] [--strict-ag] [--suggest-invariants] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]\n\
            ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
            ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
            ilvm trace-mine     <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]\n\
          \n\
-         MODEL CHECKING, ANTI-VACUITY, UPGRADE LENSES & PROGRESSIVE CODEGEN:\n\
+         MODEL CHECKING, DISTRIBUTED CLUSTER, COMPOSITION, HYPERPROPERTIES & CODEGEN:\n\
            ilvm validate       <file.ilvm>\n\
-           ilvm check          <file.ilvm> [--max-states N] [--concurrency K] [--seed N] [--dst-trials N] [--format text|json] [--counterexamples-dir <dir>]\n\
+           ilvm check          <file.ilvm> [--max-states N] [--concurrency K] [--por] [--fairness none|weak|strong] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--suggest-invariants] [--format text|json] [--counterexamples-dir <dir>]\n\
+           ilvm cluster-check  <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]\n\
+           ilvm compose        <a.ilvm> <b.ilvm> [--link a:eff=flow] [--joint-invariant <expr>] [--strict-ag] [--max-states N] [--format text|json]\n\
+           ilvm hyper-check    <file.ilvm> --mode non-interference|crash-transparency|equivalence --obs <f1,f2> [--high <fl1,fl2>] [--volatile <f1,f2>] [--other <opt.ilvm>] [--max-states N] [--format text|json]\n\
            ilvm mutate         <file.ilvm> [--min-score N]\n\
            ilvm diff           <v1.ilvm> <v2.ilvm> [--bidirectional]\n\
            ilvm inspect        <file.ilvm>\n\
            ilvm graph          <file.ilvm> [--out <file.mmd>]\n\
            ilvm traces         <file.ilvm> [--out <file.json>]\n\
-           ilvm test-harness   <file.ilvm> [--lang rust|ts] [--out <dir>] [--run]\n\
+           ilvm test-harness   <file.ilvm> [--lang rust|ts|go|java] [--out <dir>] [--run]\n\
            ilvm grammar\n\
-           ilvm build          <file.ilvm> --emit rust,ts,quint,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
+           ilvm build          <file.ilvm> --emit rust,ts,go,java,quint,tla,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
     );
 }
 
@@ -138,7 +159,7 @@ fn cmd_validate(args: &[String]) -> ExitCode {
 
 fn cmd_test_harness(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: ilvm test-harness <file.ilvm> [--lang rust|ts] [--out <dir>] [--run]");
+        eprintln!("usage: ilvm test-harness <file.ilvm> [--lang rust|ts|go|java] [--out <dir>] [--run]");
         return ExitCode::FAILURE;
     };
     let mut lang = HarnessLang::Rust;
@@ -155,7 +176,7 @@ fn cmd_test_harness(args: &[String]) -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --lang requires 'rust' or 'ts'");
+                eprintln!("error: --lang requires 'rust', 'ts', 'go', or 'java'");
                 return ExitCode::FAILURE;
             }
             "--out" => {
@@ -201,7 +222,10 @@ fn cmd_test_harness(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         println!("emitted {}", dest.display());
-        if fname.contains("_harness.") {
+        if fname.contains("_harness.")
+            || fname.ends_with("_harness_test.go")
+            || fname.ends_with("Harness.java")
+        {
             harness_entry = Some(dest);
         }
     }
@@ -276,6 +300,75 @@ fn cmd_test_harness(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            HarnessLang::Go => {
+                let go_bin = env::var("ILVM_CEGAR_GO").unwrap_or_else(|_| "go".to_string());
+                let run = Command::new(&go_bin)
+                    .args(["test", "-v", "./..."])
+                    .current_dir(&out_dir)
+                    .output();
+                match run {
+                    Ok(out) if out.status.success() => {
+                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                    }
+                    Ok(out) => {
+                        eprintln!(
+                            "FAIL generated Go harness failed:\nstdout:\n{}\nstderr:\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to invoke `{go_bin}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            HarnessLang::Java => {
+                let javac_bin = env::var("ILVM_CEGAR_JAVAC").unwrap_or_else(|_| "javac".to_string());
+                let java_bin = env::var("ILVM_CEGAR_JAVA").unwrap_or_else(|_| "java".to_string());
+                let java_files: Vec<String> = files
+                    .iter()
+                    .filter(|(n, _)| n.ends_with(".java"))
+                    .map(|(n, _)| out_dir.join(n).to_string_lossy().into_owned())
+                    .collect();
+                let comp = Command::new(&javac_bin).args(&java_files).output();
+                let Ok(comp) = comp else {
+                    eprintln!("error: failed to invoke `{javac_bin}`");
+                    return ExitCode::FAILURE;
+                };
+                if !comp.status.success() {
+                    eprintln!(
+                        "error: generated Java harness failed to compile:\n{}",
+                        String::from_utf8_lossy(&comp.stderr)
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let main_cls = entry
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let run = Command::new(&java_bin)
+                    .args(["-cp", out_dir.to_str().unwrap_or("."), main_cls])
+                    .output();
+                match run {
+                    Ok(out) if out.status.success() => {
+                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                    }
+                    Ok(out) => {
+                        eprintln!(
+                            "FAIL generated Java harness failed:\nstdout:\n{}\nstderr:\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to invoke `{java_bin}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
         }
     }
     ExitCode::SUCCESS
@@ -290,6 +383,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     };
     let mut cfg = CheckConfig::default();
     let mut json_output = false;
+    let mut suggest_invariants = false;
     let mut cex_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
@@ -340,6 +434,41 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --dst-trials requires an integer >= 1");
                 return ExitCode::FAILURE;
             }
+            "--dst-steps" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(n) = val.parse::<usize>()
+                    && n >= 1
+                {
+                    cfg.dst_max_steps = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --dst-steps requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--swarm" => {
+                cfg.dst_swarm = true;
+                i += 1;
+            }
+            "--por" => {
+                cfg.concurrent_por = true;
+                i += 1;
+            }
+            "--suggest-invariants" => {
+                suggest_invariants = true;
+                i += 1;
+            }
+            "--fairness" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Some(fm) = FairnessMode::parse(val)
+                {
+                    cfg.fairness = fm;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --fairness requires 'none', 'weak', or 'strong'");
+                return ExitCode::FAILURE;
+            }
             "--format" => {
                 if let Some(fmt) = args.get(i + 1) {
                     match fmt.as_str() {
@@ -375,6 +504,31 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
+
+    if suggest_invariants {
+        let gap_cfg = InvariantGapConfig {
+            max_states: cfg.max_states.min(8_000),
+            max_u64_bound: cfg.max_u64_bound,
+            max_concurrent_frames: cfg.max_concurrent_frames,
+            ..InvariantGapConfig::default()
+        };
+        return match suggest_invariants_source(&src, &gap_cfg) {
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{d}");
+                }
+                ExitCode::FAILURE
+            }
+            Ok((_, gap)) => {
+                if json_output {
+                    print!("{}", format_invariant_gap_json(&gap));
+                } else {
+                    print_invariant_gap_text(&gap, None);
+                }
+                ExitCode::SUCCESS
+            }
+        };
+    }
 
     // CEGIS fast-path: replay any saved historical counterexamples in <1ms before full BFS
     if let Some(dir) = &cex_dir
@@ -716,7 +870,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
 fn cmd_build(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm build <file.ilvm> --emit rust,ts,quint,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
+            "usage: ilvm build <file.ilvm> --emit rust,ts,go,java,quint,tla,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
         );
         return ExitCode::FAILURE;
     };
@@ -733,7 +887,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 match Target::parse(item) {
                     Some(t) => targets.push(t),
                     None => {
-                        eprintln!("error: unknown emit target '{item}' (expected rust, ts, quint, lean, mermaid)");
+                        eprintln!("error: unknown emit target '{item}' (expected rust, ts, go, java, quint, tla, lean, mermaid)");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -829,13 +983,22 @@ fn cmd_build(args: &[String]) -> ExitCode {
         } else {
             emit_target(&ir, target)
         };
-        let file_name = format!("{}_v{}.{}", ir.name, ir.version, target.extension());
+        let file_name = target.output_file_name(&ir);
         let dest = Path::new(&out_dir).join(&file_name);
         if let Err(e) = fs::write(&dest, code) {
             eprintln!("error: failed to write '{}': {e}", dest.display());
             return ExitCode::FAILURE;
         }
         println!("emitted {}", dest.display());
+        if target == Target::Tla {
+            let cfg_name = format!("{}_v{}.cfg", ir.name, ir.version);
+            let cfg_dest = Path::new(&out_dir).join(&cfg_name);
+            if let Err(e) = fs::write(&cfg_dest, emit_tla_cfg(&ir)) {
+                eprintln!("error: failed to write '{}': {e}", cfg_dest.display());
+                return ExitCode::FAILURE;
+            }
+            println!("emitted {}", cfg_dest.display());
+        }
     }
 
     ExitCode::SUCCESS
@@ -1381,17 +1544,32 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         }
 
         println!(
-            "fsm-scan --ast `{}`: {} file(s) scanned (Rust={}, TypeScript={}, Python={})",
+            "fsm-scan --ast `{}`: {} file(s) scanned (Rust={}, TypeScript={}, Python={}, Go={}, Java={})",
             target_path.display(),
             ast_report.files_scanned,
             ast_report.rust_files,
             ast_report.ts_files,
-            ast_report.py_files
+            ast_report.py_files,
+            ast_report.go_files,
+            ast_report.java_files
         );
+        let bug_class_count = ast_report
+            .findings
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f.kind,
+                    ilvm_scan::model::FindingKind::ImplicitFsm
+                        | ilvm_scan::model::FindingKind::OuterStatefulEnum
+                )
+            })
+            .count();
         println!(
-            "  AST+CFG findings: {} total ({} HIGH), {} state matrices",
+            "  AST+CFG findings: {} total ({} HIGH; {} bug-class alerts, {} structural), {} state matrices",
             ast_report.findings.len(),
             ast_report.high_count(),
+            bug_class_count,
+            ast_report.findings.len().saturating_sub(bug_class_count),
             ast_report.matrices.len()
         );
         let wl = &ast_report.workspace_links;
@@ -1405,7 +1583,28 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 wl.cross_file_super_calls,
             );
         }
-        for f in ast_report.findings.iter().take(max_suspects) {
+        let mut prioritized_findings: Vec<&ilvm_scan::model::AstFinding> =
+            ast_report.findings.iter().collect();
+        prioritized_findings.sort_by(|a, b| {
+            let rank = |k: ilvm_scan::model::FindingKind| -> u8 {
+                match k {
+                    ilvm_scan::model::FindingKind::AsyncAwaitCancelUnsafe => 0,
+                    ilvm_scan::model::FindingKind::EarlyReturnStateTear => 1,
+                    ilvm_scan::model::FindingKind::AsymmetricCleanup => 2,
+                    ilvm_scan::model::FindingKind::MissingTeardownCleanup => 3,
+                    ilvm_scan::model::FindingKind::ImplicitFsm => 4,
+                    ilvm_scan::model::FindingKind::OuterStatefulEnum => 5,
+                }
+            };
+            (rank(a.kind), a.severity, &a.file, a.line, &a.type_name).cmp(&(
+                rank(b.kind),
+                b.severity,
+                &b.file,
+                b.line,
+                &b.type_name,
+            ))
+        });
+        for f in prioritized_findings.iter().take(max_suspects) {
             let meth = f
                 .method_name
                 .as_deref()
@@ -1936,6 +2135,10 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
     };
 
     let mut target_type: Option<String> = None;
+    let mut pair_types: Option<(String, String)> = None;
+    let mut joint_invariants: Vec<String> = Vec::new();
+    let mut strict_ag = false;
+    let mut suggest_invariants = false;
     let mut sync_path: Option<String> = None;
     let mut diff_base: Option<String> = None;
     let mut cli_invariants: Vec<String> = Vec::new();
@@ -1959,6 +2162,36 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 }
                 eprintln!("error: --type requires a struct or class name");
                 return ExitCode::FAILURE;
+            }
+            "--pair" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some((a, b)) = v.split_once(',')
+                    && !a.trim().is_empty()
+                    && !b.trim().is_empty()
+                {
+                    pair_types = Some((a.trim().to_string(), b.trim().to_string()));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --pair requires 'TypeA,TypeB'");
+                return ExitCode::FAILURE;
+            }
+            "--joint-invariant" => {
+                if let Some(v) = args.get(i + 1) {
+                    joint_invariants.push(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --joint-invariant requires an expression (e.g. \"b.torn_down => a.torn_down\")");
+                return ExitCode::FAILURE;
+            }
+            "--strict-ag" => {
+                strict_ag = true;
+                i += 1;
+            }
+            "--suggest-invariants" => {
+                suggest_invariants = true;
+                i += 1;
             }
             "--invariant" => {
                 if let Some(v) = args.get(i + 1) {
@@ -2119,6 +2352,30 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
         audit_outer_enums: false,
         heuristic_audit: audit_locate,
     };
+
+    if let Some((ref type_a, ref type_b)) = pair_types {
+        return run_fsm_check_pair_mode(
+            &refs,
+            type_a,
+            type_b,
+            scan_opts,
+            &joint_invariants,
+            strict_ag,
+            cfg.max_states,
+            json_output,
+        );
+    }
+
+    if suggest_invariants {
+        return run_fsm_suggest_invariants_mode(
+            &refs,
+            target_type.as_deref(),
+            scan_opts,
+            &cli_invariants,
+            &cfg,
+            json_output,
+        );
+    }
 
     if !cli_invariants.is_empty() && target_type.is_none() {
         eprintln!("error: --invariant requires --type <Type>");
@@ -2476,6 +2733,20 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 println!(
                     "    ... ({} more reachable states)",
                     analysis.discovered_states.len() - 12
+                );
+            }
+            for p in &analysis.proven_liveness {
+                let tag = if p.is_cancel_recovery {
+                    "PROVEN: CANCEL_RECOVERABLE"
+                } else {
+                    "PROVEN: LIVENESS"
+                };
+                println!(
+                    "  [{tag} ({})] {} (witnessed={} state(s)): {}",
+                    p.fairness.as_str(),
+                    p.id,
+                    p.trigger_witnessed_states,
+                    p.description
                 );
             }
             for v in &analysis.violations {
@@ -3208,6 +3479,10 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
                     | "node_modules"
                     | "dist"
                     | "build"
+                    | "vendor"
+                    | ".gradle"
+                    | "out"
+                    | "bin"
             ) {
                 continue;
             }
@@ -3217,6 +3492,10 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
             && !name.ends_with(".d.ts")
             && !name.starts_with("test_")
             && !name.ends_with("_test.py")
+            && !name.ends_with("_test.go")
+            && !name.ends_with("Test.java")
+            && !name.ends_with("Tests.java")
+            && !name.ends_with("IT.java")
             && !name.contains("test-util")
             && !name.contains("test_util")
             && name != "testing.rs"
@@ -3756,5 +4035,873 @@ fn run_live_cegar_harness(
                 failure_reason: None,
             }
         }
+        ilvm_scan::model::Language::Go => {
+            let go_bin = env::var("ILVM_CEGAR_GO").unwrap_or_else(|_| "go".to_string());
+            let runner_desc = format!("{go_bin} test");
+            let work_dir = source_file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let temp_test = work_dir.join(
+                repro_file
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("ilvm_cegar_repro_test.go")),
+            );
+            let copied = temp_test != repro_file;
+            if copied && let Err(e) = fs::copy(repro_file, &temp_test) {
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc,
+                    failure_reason: Some(format!("failed to stage Go CEGAR test: {e}")),
+                };
+            }
+            let ran = Command::new(&go_bin)
+                .args(["test", "-v", "-run", "TestIlvmCegar"])
+                .current_dir(&work_dir)
+                .output();
+            if copied {
+                let _ = fs::remove_file(&temp_test);
+            }
+            let ran = match ran {
+                Ok(out) => out,
+                Err(e) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!("failed to invoke Go toolchain (`{go_bin}`): {e}")),
+                    };
+                }
+            };
+            if !ran.status.success() {
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&ran.stderr),
+                    &String::from_utf8_lossy(&ran.stdout),
+                );
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc,
+                    failure_reason: Some(err),
+                };
+            }
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            CegarRunResult {
+                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                runner_desc,
+                failure_reason: None,
+            }
+        }
+        ilvm_scan::model::Language::Java => {
+            let javac_bin = env::var("ILVM_CEGAR_JAVAC").unwrap_or_else(|_| "javac".to_string());
+            let java_bin = env::var("ILVM_CEGAR_JAVA").unwrap_or_else(|_| "java".to_string());
+            let runner_desc = format!("{javac_bin} + {java_bin}");
+            let out_dir = repro_file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("ilvm_java_classes");
+            let _ = fs::create_dir_all(&out_dir);
+            let compiled = match Command::new(&javac_bin)
+                .args([
+                    "-d",
+                    out_dir.to_str().unwrap_or("."),
+                    source_file.to_str().unwrap_or_default(),
+                    repro_file.to_str().unwrap_or_default(),
+                ])
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&out_dir);
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!("failed to invoke `{javac_bin}`: {e}")),
+                    };
+                }
+            };
+            if !compiled.status.success() {
+                let _ = fs::remove_dir_all(&out_dir);
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&compiled.stderr),
+                    &String::from_utf8_lossy(&compiled.stdout),
+                );
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc,
+                    failure_reason: Some(err),
+                };
+            }
+            let main_cls = repro_file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let ran = Command::new(&java_bin)
+                .args(["-ea", "-cp", out_dir.to_str().unwrap_or("."), main_cls])
+                .output();
+            let _ = fs::remove_dir_all(&out_dir);
+            let ran = match ran {
+                Ok(out) => out,
+                Err(e) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!("failed to invoke `{java_bin}`: {e}")),
+                    };
+                }
+            };
+            if !ran.status.success() {
+                let err = extract_concise_error(
+                    &String::from_utf8_lossy(&ran.stderr),
+                    &String::from_utf8_lossy(&ran.stdout),
+                );
+                return CegarRunResult {
+                    verdicts: None,
+                    runner_desc,
+                    failure_reason: Some(err),
+                };
+            }
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            CegarRunResult {
+                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                runner_desc,
+                failure_reason: None,
+            }
+        }
     }
+}
+
+fn cmd_cluster_check(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!(
+            "usage: ilvm cluster-check <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut cfg = ClusterCheckConfig::default();
+    let mut json_output = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nodes" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                    && n >= 2
+                {
+                    cfg.node_count_override = Some(n);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --nodes requires an integer >= 2");
+                return ExitCode::FAILURE;
+            }
+            "--no-drop" => {
+                cfg.faults.drop = false;
+                i += 1;
+            }
+            "--no-dup" => {
+                cfg.faults.duplicate = false;
+                i += 1;
+            }
+            "--no-reorder" => {
+                cfg.faults.reorder = false;
+                i += 1;
+            }
+            "--no-partition" => {
+                cfg.faults.partition = false;
+                i += 1;
+            }
+            "--no-crash" => {
+                cfg.faults.crash_restart = false;
+                i += 1;
+            }
+            "--no-symmetry" => {
+                cfg.symmetry_reduction = false;
+                i += 1;
+            }
+            "--fairness" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some(fm) = FairnessMode::parse(v)
+                {
+                    cfg.fairness = fm;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --fairness requires 'none', 'weak', or 'strong'");
+                return ExitCode::FAILURE;
+            }
+            "--max-states" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.max_states = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--seed" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(s) = v.parse::<u64>()
+                {
+                    cfg.dst_seed = Some(s);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --seed requires an unsigned 64-bit integer");
+                return ExitCode::FAILURE;
+            }
+            "--swarm" => {
+                cfg.dst_swarm = true;
+                i += 1;
+            }
+            "--dst-trials" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                    && n >= 1
+                {
+                    cfg.dst_trials = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --dst-trials requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--dst-steps" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                    && n >= 1
+                {
+                    cfg.dst_max_steps = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --dst-steps requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--format" => {
+                if let Some(v) = args.get(i + 1) {
+                    match v.as_str() {
+                        "json" => json_output = true,
+                        "text" => json_output = false,
+                        other => {
+                            eprintln!("error: unknown --format '{other}'");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires 'text' or 'json'");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown cluster-check option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    let (ir, report) = match check_cluster_source(&src, &cfg) {
+        Ok(res) => res,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        print!("{}", format_cluster_report_json(&ir, &report));
+        return if report.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    if let Some(cex) = report.violation {
+        eprintln!(
+            "FAIL CLUSTER [{}] — {}",
+            cex.invariant_id, cex.business_description
+        );
+        eprintln!(
+            "Cluster `{}` ({} nodes, symmetry={}): {} states, {} edges ({} trace steps):",
+            ir.name,
+            report.node_count,
+            report.symmetry_reduction,
+            report.states_explored,
+            report.edges_explored,
+            cex.trace.len()
+        );
+        for (idx, step) in cex.trace.iter().enumerate() {
+            eprintln!("  {idx}. {}  ==>  {}", step.event, step.state_summary);
+        }
+        return ExitCode::FAILURE;
+    }
+    if let Some(lv) = report.liveness_violation {
+        eprintln!(
+            "FAIL CLUSTER LIVENESS [{} | {}] — {}",
+            lv.property_id, lv.kind, lv.business_description
+        );
+        for (idx, step) in lv.stem.iter().enumerate() {
+            eprintln!("  {idx}. {}  ==>  {}", step.event, step.state_summary);
+        }
+        for (idx, step) in lv.cycle.iter().enumerate() {
+            eprintln!("  [C{idx}] {}  ==>  {}", step.event, step.state_summary);
+        }
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "OK cluster `{}` ({} nodes, symmetry={}): {} states, {} edges verified{}",
+        ir.name,
+        report.node_count,
+        report.symmetry_reduction,
+        report.states_explored,
+        report.edges_explored,
+        if report.dst_runs > 0 {
+            format!(", +DST {} runs ({} steps)", report.dst_runs, report.dst_steps)
+        } else {
+            String::new()
+        }
+    );
+    if report.truncated {
+        println!(
+            "   warning: cluster state space truncated at max_states={}",
+            cfg.max_states
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_compose(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!(
+            "usage: ilvm compose <a.ilvm> <b.ilvm> [--link a:effect=flow] [--joint-invariant <expr>] [--strict-ag] [--max-states N] [--format text|json]"
+        );
+        return ExitCode::FAILURE;
+    }
+    let path_a = &args[0];
+    let path_b = &args[1];
+    let mut cfg = CompositionConfig::default();
+    let mut json_output = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--link" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some(link) = parse_cli_effect_link(v)
+                {
+                    cfg.links.push(link);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --link requires 'a:<effect>=<callee_flow>' or 'b:<effect>=<callee_flow>'");
+                return ExitCode::FAILURE;
+            }
+            "--joint-invariant" => {
+                if let Some(v) = args.get(i + 1) {
+                    let idx = cfg.joint_invariants.len() + 1;
+                    cfg.joint_invariants.push(JointInvariantSpec {
+                        id: format!("INV_JOINT_{idx}"),
+                        description: format!("joint invariant: {v}"),
+                        expr_src: v.clone(),
+                    });
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --joint-invariant requires an expression");
+                return ExitCode::FAILURE;
+            }
+            "--strict-ag" => {
+                cfg.strict_assume_guarantee = true;
+                i += 1;
+            }
+            "--max-states" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.max_states = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--format" => {
+                if let Some(v) = args.get(i + 1) {
+                    match v.as_str() {
+                        "json" => json_output = true,
+                        "text" => json_output = false,
+                        other => {
+                            eprintln!("error: unknown --format '{other}'");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires 'text' or 'json'");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown compose option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Ok(src_a) = read_src(path_a) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(src_b) = read_src(path_b) else {
+        return ExitCode::FAILURE;
+    };
+    let (_, _, report) = match compose_sources(&src_a, &src_b, &cfg) {
+        Ok(r) => r,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    print_composition_result(&report, json_output)
+}
+
+fn parse_cli_effect_link(raw: &str) -> Option<EffectLink> {
+    let (side_s, rest) = raw.split_once(':')?;
+    let (eff, flow) = rest.split_once('=')?;
+    let caller = match side_s.trim().to_ascii_lowercase().as_str() {
+        "a" => CallerSide::A,
+        "b" => CallerSide::B,
+        _ => return None,
+    };
+    if eff.trim().is_empty() || flow.trim().is_empty() {
+        return None;
+    }
+    Some(EffectLink {
+        caller,
+        effect: eff.trim().to_string(),
+        callee_flow: flow.trim().to_string(),
+    })
+}
+
+fn print_composition_result(
+    report: &ilvm_core::compose::CompositionReport,
+    json_output: bool,
+) -> ExitCode {
+    if json_output {
+        print!("{}", format_composition_report_json(report));
+        return if report.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if let Some(cex) = &report.violation {
+        eprintln!(
+            "FAIL COMPOSE `{} + {}` [{}] — {}",
+            report.module_a, report.module_b, cex.invariant_id, cex.business_description
+        );
+        eprintln!(
+            "Explored {} product states, {} edges ({} links):",
+            report.states_explored,
+            report.edges_explored,
+            report.links_active.len()
+        );
+        for (idx, step) in cex.trace.iter().enumerate() {
+            eprintln!("  {idx}. {}  ==>  {}", step.event, step.state_summary);
+        }
+        return ExitCode::FAILURE;
+    }
+    if !report.local_a_ok || !report.local_b_ok {
+        eprintln!(
+            "FAIL COMPOSE `{} + {}`: local safety check failed (local_a_ok={}, local_b_ok={})",
+            report.module_a, report.module_b, report.local_a_ok, report.local_b_ok
+        );
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "OK compose `{} + {}`: {} product states, {} edges, {} contract link(s) verified.",
+        report.module_a,
+        report.module_b,
+        report.states_explored,
+        report.edges_explored,
+        report.links_active.len()
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_hyper_check(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!(
+            "usage: ilvm hyper-check <file.ilvm> --mode non-interference|crash-transparency|equivalence --obs <f1,f2> [--high <fl1,fl2>] [--volatile <f1,f2>] [--other <opt.ilvm>] [--max-states N] [--format text|json]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut mode: Option<String> = None;
+    let mut obs: Vec<String> = Vec::new();
+    let mut high: Vec<String> = Vec::new();
+    let mut volatile: Vec<String> = Vec::new();
+    let mut other_path: Option<String> = None;
+    let mut cfg = HyperConfig::default();
+    let mut json_output = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                if let Some(v) = args.get(i + 1) {
+                    mode = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --mode requires non-interference|crash-transparency|equivalence");
+                return ExitCode::FAILURE;
+            }
+            "--obs" => {
+                if let Some(v) = args.get(i + 1) {
+                    obs.extend(
+                        v.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                    );
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --obs requires comma-separated observable field names");
+                return ExitCode::FAILURE;
+            }
+            "--high" => {
+                if let Some(v) = args.get(i + 1) {
+                    high.extend(
+                        v.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                    );
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --high requires comma-separated high/secret flow names");
+                return ExitCode::FAILURE;
+            }
+            "--volatile" => {
+                if let Some(v) = args.get(i + 1) {
+                    volatile.extend(
+                        v.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                    );
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --volatile requires comma-separated volatile field names");
+                return ExitCode::FAILURE;
+            }
+            "--other" => {
+                if let Some(v) = args.get(i + 1) {
+                    other_path = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --other requires a second `.ilvm` file path");
+                return ExitCode::FAILURE;
+            }
+            "--max-states" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.max_states = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--format" => {
+                if let Some(v) = args.get(i + 1) {
+                    match v.as_str() {
+                        "json" => json_output = true,
+                        "text" => json_output = false,
+                        other => {
+                            eprintln!("error: unknown --format '{other}'");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires 'text' or 'json'");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                eprintln!("error: unknown hyper-check option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(mode_str) = mode else {
+        eprintln!("error: --mode is required (non-interference | crash-transparency | equivalence)");
+        return ExitCode::FAILURE;
+    };
+    let Ok(src) = read_src(path) else {
+        return ExitCode::FAILURE;
+    };
+    let ir = match compile_source(&src) {
+        Ok(m) => m,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report_res = match mode_str.as_str() {
+        "non-interference" => check_non_interference(&ir, &obs, &high, &cfg),
+        "crash-transparency" => check_crash_transparency(&ir, &obs, &volatile, &cfg),
+        "equivalence" => {
+            let Some(ref op) = other_path else {
+                eprintln!("error: --mode equivalence requires --other <opt.ilvm>");
+                return ExitCode::FAILURE;
+            };
+            let Ok(other_src) = read_src(op) else {
+                return ExitCode::FAILURE;
+            };
+            let opt_ir = match compile_source(&other_src) {
+                Ok(m) => m,
+                Err(diags) => {
+                    for d in diags {
+                        eprintln!("{d}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            check_refinement_equivalence(&ir, &opt_ir, &obs, &cfg)
+        }
+        other => {
+            eprintln!("error: unknown hyper-check mode '{other}'");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = match report_res {
+        Ok(r) => r,
+        Err(d) => {
+            eprintln!("{d}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        print!("{}", format_hyper_report_json(&report));
+        return if report.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    if let Some(cex) = report.violation {
+        eprintln!("FAIL HYPER [{}] — {}", cex.kind, cex.description);
+        eprintln!("  Left trace ({} steps):", cex.left_trace.len());
+        for (idx, step) in cex.left_trace.iter().enumerate() {
+            eprintln!("    L{idx}. {}  ==>  {}", step.event, step.state_summary);
+        }
+        eprintln!("  Right trace ({} steps):", cex.right_trace.len());
+        for (idx, step) in cex.right_trace.iter().enumerate() {
+            eprintln!("    R{idx}. {}  ==>  {}", step.event, step.state_summary);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "OK hyper-check ({}): {} state-pairs, {} edges verified on `{}`.",
+        report.mode, report.pairs_explored, report.edges_explored, ir.name
+    );
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fsm_check_pair_mode(
+    refs: &[(&str, &str)],
+    type_a: &str,
+    type_b: &str,
+    scan_opts: ScanOptions,
+    joint_invariants: &[String],
+    strict_ag: bool,
+    max_states: usize,
+    json_output: bool,
+) -> ExitCode {
+    let fsm_a = match extract_fsm_from_sources_with_options(refs.to_vec(), type_a, scan_opts) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error extracting '{type_a}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let fsm_b = match extract_fsm_from_sources_with_options(refs.to_vec(), type_b, scan_opts) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error extracting '{type_b}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ir_a = match compile_source(&fsm_a.ilvm_source) {
+        Ok(m) => m,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let ir_b = match compile_source(&fsm_b.ilvm_source) {
+        Ok(m) => m,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let links = auto_discover_pair_links(&ir_a, &ir_b);
+    let mut cfg = CompositionConfig {
+        max_states,
+        links,
+        strict_assume_guarantee: strict_ag,
+        ..CompositionConfig::default()
+    };
+    for (idx, expr_src) in joint_invariants.iter().enumerate() {
+        cfg.joint_invariants.push(JointInvariantSpec {
+            id: format!("INV_PAIR_{}", idx + 1),
+            description: format!("pair invariant: {expr_src}"),
+            expr_src: expr_src.clone(),
+        });
+    }
+    match check_composition(&ir_a, &ir_b, &cfg) {
+        Ok(rep) => print_composition_result(&rep, json_output),
+        Err(d) => {
+            eprintln!("{d}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_fsm_suggest_invariants_mode(
+    refs: &[(&str, &str)],
+    target_type: Option<&str>,
+    scan_opts: ScanOptions,
+    cli_invariants: &[String],
+    lint_cfg: &GraphLintConfig,
+    json_output: bool,
+) -> ExitCode {
+    let mut fsms = if let Some(tname) = target_type {
+        match extract_fsm_from_sources_with_options(refs.to_vec(), tname, scan_opts) {
+            Ok(f) => vec![f],
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        extract_all_stateful_fsms_with_options(refs.to_vec(), scan_opts)
+    };
+    for fsm in &mut fsms {
+        let _ = inject_cli_invariants(fsm, cli_invariants);
+    }
+
+    let gap_cfg = InvariantGapConfig {
+        max_states: lint_cfg.max_states.min(8_000),
+        max_concurrent_frames: lint_cfg.max_concurrent_frames,
+        ..InvariantGapConfig::default()
+    };
+
+    let mut results = Vec::new();
+    for fsm in &fsms {
+        if let Ok(ir) = compile_source(&fsm.ilvm_source)
+            && let Ok(mut gap) = analyze_invariant_gaps(&ir, &gap_cfg)
+        {
+            let comment_prefix = if fsm.file.ends_with(".py") { "#" } else { "//" };
+            for c in &mut gap.candidates {
+                c.annotation_comment = format!("{comment_prefix} @ilvm-invariant: {}", c.expr);
+            }
+            results.push((fsm.file.clone(), fsm.type_name.clone(), gap));
+        }
+    }
+
+    if json_output {
+        println!("[");
+        for (idx, (file, tname, gap)) in results.iter().enumerate() {
+            println!("  {{");
+            println!("    \"file\": \"{}\",", json_escape_cli(file));
+            println!("    \"type\": \"{}\",", json_escape_cli(tname));
+            println!("    \"report\": {}", format_invariant_gap_json(gap).trim());
+            println!("  }}{}", if idx + 1 < results.len() { "," } else { "" });
+        }
+        println!("]");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut any_gap = false;
+    for (file, tname, gap) in &results {
+        if gap.has_gap {
+            any_gap = true;
+            print_invariant_gap_text(gap, Some((file.as_str(), tname.as_str())));
+        }
+    }
+    if !any_gap {
+        println!(
+            "OK: no invariant gaps detected across {} extracted stateful class(es).",
+            results.len()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_invariant_gap_text(
+    gap: &ilvm_core::invariant_gap::InvariantGapReport,
+    source_loc: Option<(&str, &str)>,
+) {
+    let header = match source_loc {
+        Some((file, tname)) => format!("{tname} ({file})"),
+        None => gap.module.clone(),
+    };
+    if !gap.has_gap {
+        println!(
+            "OK `{header}`: {} invariant(s) declared (happy={} / all={} states, mutation={:?}%).",
+            gap.declared_invariants, gap.happy_states, gap.all_states, gap.mutation_score_pct
+        );
+        return;
+    }
+    println!(
+        "INVARIANT_GAP `{header}` [{}] (declared={}, happy={} / all={} states):",
+        gap.gap_reasons.join(", "),
+        gap.declared_invariants,
+        gap.happy_states,
+        gap.all_states
+    );
+    let fields: Vec<String> = gap
+        .available_fields
+        .iter()
+        .map(|(n, t)| format!("{n}: {t}"))
+        .collect();
+    println!("  fields: {}", fields.join(", "));
+    for c in &gap.candidates {
+        let tag = match c.kind {
+            SuggestionKind::FaultBrokenCandidate => "FAULT_BROKEN (potential bug!)",
+            SuggestionKind::LockCandidate => "LOCK_CANDIDATE",
+        };
+        println!("  - [{tag}] {}", c.annotation_comment);
+        println!("      why: {}", c.rationale);
+    }
+    println!("  -> {}", gap.agent_prompt_hint);
 }

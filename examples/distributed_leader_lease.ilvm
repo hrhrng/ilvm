@@ -1,0 +1,73 @@
+// Native Distributed 3-Node Raft-Style Quorum Leader Election (Section 5.2 Durable Vote Safety).
+//
+// Demonstrates ILVM v0.4 `cluster 3 { ... }` verification over an adversarial network
+// (drop, duplicate, reorder, partition, crash-restart) with exact S_3 Node Symmetry Reduction:
+//   - Safe when `voted_in_term` is declared `durable` (at most one Leader per term!)
+//   - Violates `INV_ONE_LEADER_T1` immediately if `voted_in_term` is made volatile (crash-restart double-vote split-brain!)
+
+module distributed_leader_lease version 1
+
+type Role = enum { Follower, Candidate, Leader }
+
+state RaftNode {
+  role: Role = Follower,
+  monotonic term: u64 = 0,
+  voted_in_term: u64 = 0,
+}
+
+effects {
+  mutating broadcast_vote_req(req_term: u64) -> ();
+  mutating send_vote_grant(grant_term: u64) -> ();
+}
+
+invariant INV_LEADER_HAS_TERM "A Leader must always belong to a positive election term" {
+  role == Leader => (term >= 1 && voted_in_term == term)
+}
+
+flow start_election() requires role == Follower && term < 1 {
+  term = term + 1;
+  voted_in_term = term;
+  role = Candidate;
+
+  @bcast_vote_req
+  perform broadcast_vote_req(term) on {
+    Rejected | Ambiguous => {
+      return Err("vote_req_retry");
+    }
+  };
+  return Ok();
+}
+
+flow recv_vote_req(req_term: u64) requires req_term > voted_in_term && req_term <= 1 {
+  term = req_term;
+  voted_in_term = req_term;
+  role = Follower;
+
+  @reply_vote_grant
+  perform send_vote_grant(req_term) on {
+    Rejected | Ambiguous => {
+      return Err("grant_lost");
+    }
+  };
+  return Ok();
+}
+
+flow recv_vote_grant(grant_term: u64) requires role == Candidate && term == grant_term {
+  // In a 3-node cluster, majority is 2 (self + 1 distinct peer grant).
+  // Setting `role = Leader` is idempotent even under adversarial message duplication!
+  role = Leader;
+  return Ok();
+}
+
+cluster 3 {
+  route broadcast broadcast_vote_req -> recv_vote_req;
+  route reply send_vote_grant -> recv_vote_grant;
+  durable term, voted_in_term;
+
+  at_most_one INV_ONE_LEADER_T1 "At most one Leader may be elected in term 1 across partitions, drops, duplicates, and crashes" {
+    role == Leader && term == 1
+  }
+  agreement INV_LEADER_TERM_AGREE "All Leaders in the cluster agree on the active election term" {
+    role == Leader => term
+  }
+}

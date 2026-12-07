@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ast::{Diagnostic, TypeExpr};
+use crate::ast::{Diagnostic, FairnessMode, TypeExpr};
 use crate::checker::{
     CheckConfig, ConcurrencyFootprints, MachineState, TraceStep, Value, build_initial_state,
     check_all_invariants, check_monotonicity, json_esc, next_transitions,
@@ -116,6 +116,15 @@ pub struct GraphLintViolation {
     pub trace: Vec<TraceStep>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenLivenessProperty {
+    pub id: String,
+    pub description: String,
+    pub fairness: FairnessMode,
+    pub trigger_witnessed_states: usize,
+    pub is_cancel_recovery: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateGraphAnalysis {
     pub module_name: String,
@@ -136,6 +145,7 @@ pub struct StateGraphAnalysis {
     pub implied_invariants: Vec<(String, String)>,
     pub unreachable_flows: Vec<String>,
     pub unreachable_checkpoints: Vec<String>,
+    pub proven_liveness: Vec<ProvenLivenessProperty>,
     pub violations: Vec<GraphLintViolation>,
 }
 
@@ -656,6 +666,7 @@ pub fn analyze_state_graph(
     }
 
     // 3b. Native Tarjan SCC multi-state `LIVELOCK_TRAP` + declared `eventually` Liveness check
+    let mut proven_liveness: Vec<ProvenLivenessProperty> = Vec::new();
     if !truncated && !indexed_states.is_empty() {
         let terminal_projs: BTreeSet<BTreeMap<String, Value>> = distinct_non_ghost
             .keys()
@@ -739,28 +750,77 @@ pub fn analyze_state_graph(
             }
         }
 
-        if !ir.liveness.is_empty()
-            && let Some(lv) =
-                crate::liveness::check_liveness_properties(ir, &indexed_states, &adj, &parents)?
-            && seen_violations.insert(lv.property_id.clone())
-        {
-            let mut trace = lv.stem;
-            for step in lv.cycle {
-                trace.push(TraceStep {
-                    event: format!("[CYCLE] {}", step.event),
-                    state_summary: step.state_summary,
+        if !ir.liveness.is_empty() {
+            let (liveness_violations, liveness_proven) =
+                crate::liveness::evaluate_all_liveness_properties(
+                    ir,
+                    &indexed_states,
+                    &adj,
+                    &parents,
+                    FairnessMode::Strong,
+                )?;
+            for lv in liveness_violations {
+                if seen_violations.insert(lv.property_id.clone()) {
+                    let mut trace = lv.stem;
+                    for step in lv.cycle {
+                        trace.push(TraceStep {
+                            event: format!("[CYCLE] {}", step.event),
+                            state_summary: step.state_summary,
+                        });
+                    }
+                    let conf = classify_trace_confidence(ir, &trace);
+                    violations.push(GraphLintViolation {
+                        kind: GraphLintKind::LivenessViolation,
+                        id: lv.property_id,
+                        confidence: conf,
+                        message: format!("[{}] {}", lv.kind, lv.business_description),
+                        fix_hint: "Ensure every reachable state after the trigger has a fair path reaching the declared `eventually` goal."
+                            .to_string(),
+                        trace,
+                    });
+                }
+            }
+            for p in liveness_proven {
+                let is_cancel_recovery = p.property_id.starts_with("LIVE_CANCEL_RECOVERY_");
+                proven_liveness.push(ProvenLivenessProperty {
+                    id: p.property_id,
+                    description: p.business_description,
+                    fairness: p.fairness,
+                    trigger_witnessed_states: p.trigger_witnessed_states,
+                    is_cancel_recovery,
                 });
             }
-            let conf = classify_trace_confidence(ir, &trace);
-            violations.push(GraphLintViolation {
-                kind: GraphLintKind::LivenessViolation,
-                id: lv.property_id,
-                confidence: conf,
-                message: format!("[{}] {}", lv.kind, lv.business_description),
-                fix_hint: "Ensure every reachable state after the trigger has a fair path reaching the declared `eventually` goal."
-                    .to_string(),
-                trace,
-            });
+        }
+
+        // Enrich any `INV_CANCEL_SAFE_*` violation with exact Streett SF recovery classification:
+        // distinguishes PERMANENT BRICK (no fair recovery path clears the field) from transient stale flags.
+        for v in &mut violations {
+            let suffix = v
+                .id
+                .strip_prefix("CONCURRENT_INV_CANCEL_SAFE_")
+                .or_else(|| v.id.strip_prefix("INV_CANCEL_SAFE_"));
+            if let Some(field_upper) = suffix
+                && let Some(sf) = ir
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(field_upper))
+            {
+                let recovers = crate::liveness::field_has_sf_cancel_recovery(
+                    &indexed_states,
+                    &adj,
+                    &sf.name,
+                );
+                if !recovers {
+                    v.message.push_str(&format!(
+                        " [PERMANENT BRICK: SF cancel-recovery liveness also fails — no fair path clears `{}` after cancel]",
+                        sf.name
+                    ));
+                } else {
+                    v.message.push_str(
+                        " [transient stale flag at idle; fair retry path exists]",
+                    );
+                }
+            }
         }
     }
 
@@ -877,6 +937,7 @@ pub fn analyze_state_graph(
         implied_invariants,
         unreachable_flows,
         unreachable_checkpoints,
+        proven_liveness,
         violations,
     })
 }
@@ -1061,6 +1122,22 @@ pub fn format_graph_analysis_json(a: &StateGraphAnalysis) -> String {
         ));
     }
     out.push_str("  ],\n");
+
+    out.push_str("  \"proven_liveness\": [");
+    for (i, p) in a.proven_liveness.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!(
+            "{{\"id\": \"{}\", \"fairness\": \"{}\", \"cancel_recovery\": {}, \"witnessed_states\": {}, \"description\": \"{}\"}}",
+            json_esc(&p.id),
+            p.fairness.as_str(),
+            p.is_cancel_recovery,
+            p.trigger_witnessed_states,
+            json_esc(&p.description)
+        ));
+    }
+    out.push_str("],\n");
 
     out.push_str("  \"violations\": [\n");
     for (i, v) in a.violations.iter().enumerate() {

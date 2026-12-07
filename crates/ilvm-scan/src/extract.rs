@@ -27,14 +27,19 @@ use rustpython_parser::{Mode, parse as py_parse};
 use syn::spanned::Spanned;
 use syn::{Block, Expr, ImplItem, Item, Pat, Stmt, UnOp};
 
+use crate::go_ast::classify_go_field_type;
+use crate::go_parser::{GoExpr, GoFile, GoFuncDecl, GoStmt, parse_go_file};
+use crate::java_ast::classify_java_field_type;
+use crate::java_parser::{JavaClassDecl, JavaExpr, JavaFile, JavaStmt, parse_java_file};
 use crate::model::{AstStateField, Language, ScanOptions, TypeStateMatrix};
 use crate::scan_sources_with_options;
 use crate::workspace::{
-    normalize_rel_path, peel_rust_wrapper_inner_type, py_file_stem, resolve_py_import_file,
-    resolve_ts_relative_import, rust_same_module_family, ts_file_stem,
+    go_base_type_name, go_package_key, java_simple_type_name, normalize_rel_path,
+    peel_rust_wrapper_inner_type, py_file_stem, resolve_py_import_file, resolve_ts_relative_import,
+    rust_same_module_family, ts_file_stem,
 };
 
-const MAX_EXT_PARAMS_PER_FLOW: usize = 3;
+const MAX_EXT_PARAMS_PER_FLOW: usize = 4;
 const MAX_CHECKPOINTS_PER_FLOW: usize = 4;
 const MAX_FLOWS_PER_TYPE: usize = 16;
 
@@ -92,6 +97,19 @@ pub struct ExtractedInvariant {
     pub line: Option<usize>,
 }
 
+/// User-declared temporal liveness property (`// @ilvm-eventually` / `# @ilvm-eventually`),
+/// formally checked by `ilvm-core`'s exact Tarjan SCC + Emerson-Lei WF/SF Streett engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedLiveness {
+    pub id: String,
+    pub description: String,
+    /// `"strong_fair"` (default), `"weak_fair"`, or `"unfair"`.
+    pub fairness: String,
+    pub trigger: Option<String>,
+    pub goal: String,
+    pub line: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbsStmt {
     Assign {
@@ -130,6 +148,9 @@ pub struct ExtractedFlow {
     pub is_drop: bool,
     pub is_mut_self: bool,
     pub consumes_self: bool,
+    /// True for Rust direct methods taking `self` / `mut self` by value WITHOUT returning `Self`
+    /// (so Rust's affine ownership checker forbids calling any subsequent method after this call).
+    pub consumes_self_terminally: bool,
     pub returns_result: bool,
     pub params: Vec<ExtractedParam>,
     pub ext_params: Vec<(String, String)>,
@@ -151,6 +172,11 @@ pub struct ExtractedFsm {
     pub is_default_constructible: bool,
     pub flows: Vec<ExtractedFlow>,
     pub user_invariants: Vec<ExtractedInvariant>,
+    pub user_liveness: Vec<ExtractedLiveness>,
+    /// Presence fields populated via idempotent adoption (`get_or_insert` / `get_or_insert_with`).
+    pub adopted_fields: BTreeSet<String>,
+    /// Presence fields blindly overwritten (`= Some(...)` / `.replace` / `.insert` / `.set`).
+    pub overwritten_presence_fields: BTreeSet<String>,
     pub ilvm_source: String,
 }
 
@@ -239,7 +265,12 @@ pub fn extract_fsm_from_sources_with_options<'a>(
             )
         })?;
 
-    extract_for_matrix(&all_files, &matrix)
+    let rust_pre_index = if matrix.language == Language::Rust {
+        Some(build_rust_workspace_pre_index(&all_files))
+    } else {
+        None
+    };
+    extract_for_matrix(&all_files, &matrix, rust_pre_index.as_ref())
 }
 
 /// Extract abstract `.ilvm` models for ALL active stateful types discovered in the workspace.
@@ -259,8 +290,15 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
     let all_files: Vec<(&'a str, &'a str)> = files.into_iter().collect();
     let report = scan_sources_with_options(all_files.iter().copied(), options);
 
+    let has_rust_files = all_files.iter().any(|(p, _)| p.ends_with(".rs"));
+    let rust_pre_index = if has_rust_files {
+        Some(build_rust_workspace_pre_index(&all_files))
+    } else {
+        None
+    };
+
     let mut seen_types = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut candidate_matrices: Vec<TypeStateMatrix> = Vec::new();
     for m in &report.matrices {
         let active_count = m
             .state_fields
@@ -274,37 +312,177 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
         if !seen_types.insert(key) {
             continue;
         }
-        if let Ok(fsm) = extract_for_matrix(&all_files, m)
-            && !fsm.fields.is_empty()
-            && !fsm.flows.is_empty()
-        {
-            out.push(fsm);
-        }
+        candidate_matrices.push(m.clone());
     }
 
-    // Also auto-discover any type carrying an explicit `@ilvm-invariant` annotation even if it has
-    // only 1–2 boolean fields (so `ilvm fsm-check <dir>` and `--diff-base` always check annotated types).
-    for &(path, src) in &all_files {
-        if !src.contains("@ilvm-invariant") && !src.contains("@ILVM-INVARIANT") {
-            continue;
-        }
-        for tname in collect_declared_type_names_in_file(path, src) {
-            let key = (path.to_string(), tname.clone());
-            if seen_types.contains(&key) {
-                continue;
+    // Extract candidate matrices in bounded Rust batches on short-lived worker threads so
+    // `proc-macro2`'s thread-local `u32` `SOURCE_MAP` never overflows even on 10k+ file monorepos,
+    // while keeping 100% deterministic output order and full cross-crate enum resolution.
+    let mut out = Vec::new();
+    const RUST_EXTRACT_BATCH_MATRICES: usize = 64;
+    let mut idx = 0usize;
+    while idx < candidate_matrices.len() {
+        let m = &candidate_matrices[idx];
+        if m.language == Language::Rust {
+            let start = idx;
+            while idx < candidate_matrices.len()
+                && candidate_matrices[idx].language == Language::Rust
+                && idx - start < RUST_EXTRACT_BATCH_MATRICES
+            {
+                idx += 1;
             }
-            if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname)
-                && let Ok(fsm) = extract_for_matrix(&all_files, &m)
-                && !fsm.user_invariants.is_empty()
+            let batch = &candidate_matrices[start..idx];
+            let batch_out = run_on_isolated_rust_thread(batch.len() >= 8, || {
+                let mut local = Vec::new();
+                for bm in batch {
+                    if let Ok(fsm) = extract_for_matrix(&all_files, bm, rust_pre_index.as_ref())
+                        && !fsm.fields.is_empty()
+                        && !fsm.flows.is_empty()
+                    {
+                        local.push(fsm);
+                    }
+                }
+                local
+            });
+            out.extend(batch_out);
+        } else {
+            if let Ok(fsm) = extract_for_matrix(&all_files, m, rust_pre_index.as_ref())
                 && !fsm.fields.is_empty()
                 && !fsm.flows.is_empty()
             {
-                seen_types.insert(key);
+                out.push(fsm);
+            }
+            idx += 1;
+        }
+    }
+
+    // Also auto-discover any type carrying an explicit `@ilvm-invariant` or `@ilvm-eventually`
+    // annotation even if it has only 1–2 boolean fields (so `ilvm fsm-check <dir>` and
+    // `--diff-base` always check annotated types).
+    let annotated_files: Vec<(&str, &str)> = all_files
+        .iter()
+        .copied()
+        .filter(|(_, src)| {
+            src.contains("@ilvm-invariant")
+                || src.contains("@ILVM-INVARIANT")
+                || src.contains("@ilvm-eventually")
+                || src.contains("@ILVM-EVENTUALLY")
+        })
+        .collect();
+    if !annotated_files.is_empty() {
+        let extra = run_on_isolated_rust_thread(annotated_files.len() >= 8, || {
+            let mut local = Vec::new();
+            for &(path, src) in &annotated_files {
+                for tname in collect_declared_type_names_in_file(path, src) {
+                    let key = (path.to_string(), tname.clone());
+                    if seen_types.contains(&key) {
+                        continue;
+                    }
+                    if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname)
+                        && let Ok(fsm) =
+                            extract_for_matrix(&all_files, &m, rust_pre_index.as_ref())
+                        && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
+                        && !fsm.fields.is_empty()
+                        && !fsm.flows.is_empty()
+                    {
+                        local.push((key, fsm));
+                    }
+                }
+            }
+            local
+        });
+        for (key, fsm) in extra {
+            if seen_types.insert(key) {
                 out.push(fsm);
             }
         }
     }
     out
+}
+
+/// Run a Rust `syn`-parsing closure on a fresh 16 MiB-stack scoped worker thread when `isolate`
+/// is true, ensuring `proc-macro2`'s thread-local `u32` `SOURCE_MAP` is reclaimed on exit.
+fn run_on_isolated_rust_thread<R: Send>(isolate: bool, f: impl FnOnce() -> R + Send) -> R {
+    if !isolate {
+        return f();
+    }
+    let mut f_opt = Some(f);
+    let scoped = std::thread::scope(|s| {
+        let work = f_opt.take().expect("work closure");
+        match std::thread::Builder::new()
+            .name("ilvm-rust-extract".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(s, work)
+        {
+            Ok(handle) => handle.join().ok(),
+            Err(_) => None,
+        }
+    });
+    if let Some(res) = scoped {
+        return res;
+    }
+    unreachable!("isolated rust extraction thread failed")
+}
+
+/// Workspace-wide pre-built Rust index (100% owned data, zero `proc_macro2::Span` retained).
+/// Built in a single byte-budgeted pass over all `.rs` files so `extract_rust_fsm` preserves
+/// full cross-crate enum resolution in $O(1)$ per type without re-parsing the entire workspace.
+struct RustWorkspacePreIndex {
+    workspace_enums: BTreeMap<String, Vec<String>>,
+    rust_files: Vec<(usize, String)>,
+}
+
+fn build_rust_workspace_pre_index(all_files: &[(&str, &str)]) -> RustWorkspacePreIndex {
+    let mut rust_files: Vec<(usize, String)> = Vec::new();
+    let mut enum_candidate_indices: Vec<usize> = Vec::new();
+    for (idx, &(path, src)) in all_files.iter().enumerate() {
+        if !path.ends_with(".rs") {
+            continue;
+        }
+        rust_files.push((idx, normalize_rel_path(path)));
+        // Sound lexical pre-filter: a Rust file cannot declare `Item::Enum` without the token `enum`.
+        if src.contains("enum") {
+            enum_candidate_indices.push(idx);
+        }
+    }
+
+    let mut workspace_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Parse in <= 128 MiB batches on fresh worker threads so `proc-macro2`'s thread-local
+    // `u32` `SOURCE_MAP` can never overflow even on multi-gigabyte monorepos.
+    const BATCH_MAX_BYTES: usize = 128 * 1024 * 1024;
+    let mut pos = 0usize;
+    while pos < enum_candidate_indices.len() {
+        let start = pos;
+        let mut batch_bytes = 0usize;
+        while pos < enum_candidate_indices.len() {
+            let flen = all_files[enum_candidate_indices[pos]].1.len();
+            if pos > start && batch_bytes + flen > BATCH_MAX_BYTES {
+                break;
+            }
+            batch_bytes += flen;
+            pos += 1;
+        }
+        let batch = &enum_candidate_indices[start..pos];
+        let isolate = batch.len() >= 16 || batch_bytes >= 512 * 1024;
+        let batch_enums = run_on_isolated_rust_thread(isolate, || {
+            let mut local_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for &fi in batch {
+                let (_, src) = all_files[fi];
+                if let Ok(f) = syn::parse_file(src) {
+                    collect_rust_enums(&f.items, &mut local_enums);
+                }
+            }
+            local_enums
+        });
+        for (ename, vars) in batch_enums {
+            workspace_enums.entry(ename).or_insert(vars);
+        }
+    }
+
+    RustWorkspacePreIndex {
+        workspace_enums,
+        rust_files,
+    }
 }
 
 fn collect_declared_type_names_in_file(path: &str, src: &str) -> Vec<String> {
@@ -363,6 +541,20 @@ fn collect_declared_type_names_in_file(path: &str, src: &str) -> Vec<String> {
                 _ => {}
             }
         }
+    } else if path.ends_with(".go")
+        && let Ok(gf) = parse_go_file(src)
+    {
+        for st in &gf.structs {
+            names.push(st.name.clone());
+        }
+    } else if path.ends_with(".java")
+        && let Ok(jf) = parse_java_file(src)
+    {
+        for cls in &jf.classes {
+            if !cls.is_record {
+                names.push(cls.name.clone());
+            }
+        }
     }
     names
 }
@@ -370,11 +562,14 @@ fn collect_declared_type_names_in_file(path: &str, src: &str) -> Vec<String> {
 fn extract_for_matrix(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
+    rust_pre_index: Option<&RustWorkspacePreIndex>,
 ) -> Result<ExtractedFsm, String> {
     let mut fsm = match matrix.language {
-        Language::Rust => extract_rust_fsm(all_files, matrix)?,
+        Language::Rust => extract_rust_fsm(all_files, matrix, rust_pre_index)?,
         Language::TypeScript => extract_ts_fsm(all_files, matrix)?,
         Language::Python => extract_py_fsm(all_files, matrix)?,
+        Language::Go => extract_go_fsm(all_files, matrix)?,
+        Language::Java => extract_java_fsm(all_files, matrix)?,
     };
     demote_reusable_reset_flows(&mut fsm);
     demote_raii_rust_drop_flows(&mut fsm);
@@ -900,6 +1095,9 @@ fn find_fallback_type_matrix(
     target_type: &str,
 ) -> Option<TypeStateMatrix> {
     for &(path, src) in all_files {
+        if !src.contains(target_type) {
+            continue;
+        }
         if path.ends_with(".rs") {
             let Ok(file) = syn::parse_file(src) else {
                 continue;
@@ -1044,6 +1242,89 @@ fn find_fallback_type_matrix(
                     });
                 }
             }
+        } else if path.ends_with(".go") {
+            let Ok(gf) = parse_go_file(src) else {
+                continue;
+            };
+            for st in &gf.structs {
+                if st.name == target_type {
+                    let mut state_fields = Vec::new();
+                    for f in &st.fields {
+                        if let Some(ref fname) = f.name
+                            && let Some(kind) = classify_go_field_type(&f.ty, &gf.enums)
+                        {
+                            let mut sf = AstStateField {
+                                name: fname.clone(),
+                                ty: f.ty.clone(),
+                                kind: kind.to_string(),
+                                populated_in: BTreeSet::new(),
+                                cleared_in: BTreeSet::new(),
+                                read_in: BTreeSet::new(),
+                                guarded_in: BTreeSet::new(),
+                            };
+                            sf.populated_in.insert("<ast>".to_string());
+                            sf.guarded_in.insert("<ast>".to_string());
+                            state_fields.push(sf);
+                        }
+                    }
+                    return Some(TypeStateMatrix {
+                        file: path.to_string(),
+                        line: st.line,
+                        language: Language::Go,
+                        type_name: target_type.to_string(),
+                        suppressed_clippy_bools: false,
+                        has_teardown_method: false,
+                        state_fields,
+                        methods: Vec::new(),
+                        combo_states: 1,
+                    });
+                }
+            }
+        } else if path.ends_with(".java") {
+            let Ok(jf) = parse_java_file(src) else {
+                continue;
+            };
+            for cls in &jf.classes {
+                if cls.name == target_type {
+                    let mut state_fields = Vec::new();
+                    for f in &cls.fields {
+                        if f.is_static {
+                            continue;
+                        }
+                        if let Some(kind) = classify_java_field_type(
+                            &f.ty,
+                            f.init.as_ref(),
+                            &jf.enums,
+                            &cls.nested_enums,
+                            &jf.enums,
+                        ) {
+                            let mut sf = AstStateField {
+                                name: f.name.clone(),
+                                ty: f.ty.clone(),
+                                kind: kind.to_string(),
+                                populated_in: BTreeSet::new(),
+                                cleared_in: BTreeSet::new(),
+                                read_in: BTreeSet::new(),
+                                guarded_in: BTreeSet::new(),
+                            };
+                            sf.populated_in.insert("<ast>".to_string());
+                            sf.guarded_in.insert("<ast>".to_string());
+                            state_fields.push(sf);
+                        }
+                    }
+                    return Some(TypeStateMatrix {
+                        file: path.to_string(),
+                        line: cls.line,
+                        language: Language::Java,
+                        type_name: target_type.to_string(),
+                        suppressed_clippy_bools: false,
+                        has_teardown_method: false,
+                        state_fields,
+                        methods: Vec::new(),
+                        combo_states: 1,
+                    });
+                }
+            }
         }
     }
     None
@@ -1127,18 +1408,30 @@ fn infer_py_expr_field_kind(expr: &PyExpr) -> &'static str {
 fn extract_rust_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
+    rust_pre_index: Option<&RustWorkspacePreIndex>,
 ) -> Result<ExtractedFsm, String> {
-    // 1. Parse all Rust files in the workspace and collect enum definitions
+    // 1. Reuse workspace-wide enum index (zero cross-crate recall loss) and parse ONLY the
+    //    target file + its Rust module family instead of re-parsing the entire workspace per type.
+    let owned_index;
+    let pre_index = match rust_pre_index {
+        Some(idx) => idx,
+        None => {
+            owned_index = build_rust_workspace_pre_index(all_files);
+            &owned_index
+        }
+    };
+    let workspace_enums = &pre_index.workspace_enums;
+    let target_file_norm = normalize_rel_path(&matrix.file);
+
     let mut parsed_files: Vec<(&str, syn::File)> = Vec::new();
-    let mut workspace_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for &(path, src) in all_files {
-        if !path.ends_with(".rs") {
+    for &(file_idx, ref p_norm) in &pre_index.rust_files {
+        if *p_norm != target_file_norm && !rust_same_module_family(p_norm, &target_file_norm) {
             continue;
         }
+        let (path, src) = all_files[file_idx];
         let Ok(f) = syn::parse_file(src) else {
             continue;
         };
-        collect_rust_enums(&f.items, &mut workspace_enums);
         parsed_files.push((path, f));
     }
 
@@ -1150,7 +1443,6 @@ fn extract_rust_fsm(
     let mut wrapper_field_names: BTreeSet<String> = BTreeSet::new();
     let mut used_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut derives_default = false;
-    let target_file_norm = normalize_rel_path(&matrix.file);
 
     let mut struct_line_ranges: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
     let mut target_struct_ranges: Vec<(usize, usize)> = Vec::new();
@@ -1240,13 +1532,23 @@ fn extract_rust_fsm(
         .map(|f| (f.source_name.clone(), f.clone()))
         .collect();
 
-    // 3. Collect all matching `impl` / `impl Drop` blocks across same module family
+    // 3. Collect outer wrapper structs in the same module family that wrap `matrix.type_name`
+    //    inside `Mutex<T>` / `Arc<Mutex<T>>` / `RwLock<T>` / `RefCell<T>` (e.g., `JwtBearerGrant`
+    //    holding `cache: Mutex<Cache>`) so wrapper methods mutating `Cache` are faithfully modeled.
+    let mut outer_wrappers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, f) in &parsed_files {
+        collect_rust_outer_wrappers(&f.items, &matrix.type_name, &mut outer_wrappers);
+    }
+
+    // 4. Collect all matching `impl` / `impl Drop` blocks (and outer wrapper `impl`s) across same module family
     let mut flows: Vec<ExtractedFlow> = Vec::new();
     let mut has_teardown = false;
     let mut init_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut used_flow_names: BTreeSet<String> = BTreeSet::new();
     let mut ctor_candidates: Vec<(String, Vec<ExtractedParam>)> = Vec::new();
     let mut impls_default = derives_default;
+    let mut adopted_fields: BTreeSet<String> = BTreeSet::new();
+    let mut overwritten_presence_fields: BTreeSet<String> = BTreeSet::new();
 
     // Method lookup from matrix to know which methods are structurally teardown/constructor
     let matrix_methods: BTreeMap<&str, &crate::model::MethodFieldSummary> = matrix
@@ -1265,6 +1567,7 @@ fn extract_rust_fsm(
             &matrix.type_name,
             &field_map,
             &wrapper_field_names,
+            &outer_wrappers,
             &matrix_methods,
             &mut init_overrides,
             &mut flows,
@@ -1272,6 +1575,8 @@ fn extract_rust_fsm(
             &mut used_flow_names,
             &mut ctor_candidates,
             &mut impls_default,
+            &mut adopted_fields,
+            &mut overwritten_presence_fields,
         );
     }
 
@@ -1299,13 +1604,17 @@ fn extract_rust_fsm(
         }
     }
 
-    // Collect `@ilvm-invariant` comment annotations and sound relational `assert!` / `debug_assert!`
-    // invariants across the target struct and all matching `impl` blocks (including read-only methods).
+    // Collect `@ilvm-invariant` / `@ilvm-eventually` comment annotations and sound relational
+    // `assert!` / `debug_assert!` invariants across the target struct and all matching `impl` blocks.
     let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+    let mut user_liveness: Vec<ExtractedLiveness> = Vec::new();
     let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
     let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
     let mut inv_seq = 1usize;
-    let has_rust_drop = flows.iter().any(|f| f.is_drop);
+    let mut live_seq = 1usize;
+    let has_rust_lifetime_end = flows
+        .iter()
+        .any(|f| f.is_drop || f.consumes_self_terminally);
     let mut raw_assert_conds: Vec<(AbsCond, usize, bool)> = Vec::new();
 
     for (path, f) in &parsed_files {
@@ -1338,11 +1647,13 @@ fn extract_rust_fsm(
                 &fields,
                 &used_enums,
                 has_teardown,
-                has_rust_drop,
+                has_rust_lifetime_end,
                 &mut inv_seq,
+                &mut live_seq,
                 &mut used_inv_ids,
                 &mut seen_inv_exprs,
                 &mut user_invariants,
+                &mut user_liveness,
             )?;
         }
     }
@@ -1367,6 +1678,12 @@ fn extract_rust_fsm(
     for inv in &user_invariants {
         collect_ident_tokens(&inv.expr, &mut referenced_fields);
     }
+    for lv in &user_liveness {
+        if let Some(trig) = &lv.trigger {
+            collect_ident_tokens(trig, &mut referenced_fields);
+        }
+        collect_ident_tokens(&lv.goal, &mut referenced_fields);
+    }
     if !referenced_fields.is_empty() {
         fields.retain(|f| referenced_fields.contains(&f.ilvm_name));
     }
@@ -1387,8 +1704,41 @@ fn extract_rust_fsm(
         is_default_constructible,
         flows,
         user_invariants,
+        user_liveness,
+        adopted_fields,
+        overwritten_presence_fields,
         ilvm_source: String::new(),
     })
+}
+
+fn collect_rust_outer_wrappers(
+    items: &[Item],
+    target_type: &str,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for item in items {
+        match item {
+            Item::Struct(st) if st.ident != target_type => {
+                if let syn::Fields::Named(named) = &st.fields {
+                    for fld in &named.named {
+                        let Some(ident) = &fld.ident else { continue };
+                        let ty_str = compact_rust_type(&fld.ty);
+                        if peel_rust_wrapper_inner_type(&ty_str).as_deref() == Some(target_type) {
+                            out.entry(st.ident.to_string())
+                                .or_default()
+                                .insert(ident.to_string());
+                        }
+                    }
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, sub)) = &m.content {
+                    collect_rust_outer_wrappers(sub, target_type, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_rust_enums(items: &[Item], out: &mut BTreeMap<String, Vec<String>>) {
@@ -1437,6 +1787,35 @@ fn rust_sig_returns_self(output: &syn::ReturnType, target_type: &str) -> bool {
     s == "Self" || s == target_type
 }
 
+/// True if a method returns `Self` / `target_type` directly OR wrapped in `Result<Self, _>` /
+/// `Option<Self>` (fluent/fallible builder that hands ownership back to the caller).
+fn rust_sig_returns_self_or_wrapped(output: &syn::ReturnType, target_type: &str) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let s = compact_rust_type(ty);
+    if s == "Self" || s == target_type {
+        return true;
+    }
+    if let Some((_, inner)) = s.split_once('<')
+        && let Some(inner) = inner.strip_suffix('>')
+    {
+        let first_arg = inner.split(',').next().unwrap_or("").trim();
+        let first_base = first_arg
+            .split('<')
+            .next()
+            .unwrap_or(first_arg)
+            .rsplit("::")
+            .next()
+            .unwrap_or(first_arg)
+            .trim();
+        if first_base == "Self" || first_base == target_type {
+            return true;
+        }
+    }
+    false
+}
+
 fn rust_sig_returns_result(output: &syn::ReturnType) -> bool {
     let syn::ReturnType::Type(_, ty) = output else {
         return false;
@@ -1472,12 +1851,21 @@ fn extract_rust_fn_params(sig: &syn::Signature) -> (bool, bool, Vec<ExtractedPar
     (is_mut_self, consumes_self, params)
 }
 
+struct RustLowerState<'a> {
+    guard_aliases: BTreeSet<String>,
+    binder: ExtCondBinder,
+    cp_count: usize,
+    adopted_fields: &'a mut BTreeSet<String>,
+    overwritten_presence_fields: &'a mut BTreeSet<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_rust_impls(
     items: &[Item],
     target_type: &str,
     field_map: &BTreeMap<String, ExtractedField>,
     wrapper_fields: &BTreeSet<String>,
+    outer_wrappers: &BTreeMap<String, BTreeSet<String>>,
     matrix_methods: &BTreeMap<&str, &crate::model::MethodFieldSummary>,
     init_overrides: &mut BTreeMap<String, String>,
     flows: &mut Vec<ExtractedFlow>,
@@ -1485,6 +1873,8 @@ fn collect_rust_impls(
     used_flow_names: &mut BTreeSet<String>,
     ctor_candidates: &mut Vec<(String, Vec<ExtractedParam>)>,
     impls_default: &mut bool,
+    adopted_fields: &mut BTreeSet<String>,
+    overwritten_presence_fields: &mut BTreeSet<String>,
 ) {
     for item in items {
         match item {
@@ -1498,15 +1888,22 @@ fn collect_rust_impls(
                     .next()
                     .unwrap_or(&self_ty)
                     .trim();
-                if base_self != target_type {
-                    continue;
-                }
-                let is_drop_impl = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
-                    path.segments.last().is_some_and(|s| s.ident == "Drop")
-                });
-                let is_default_impl = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
-                    path.segments.last().is_some_and(|s| s.ident == "Default")
-                });
+                let (is_outer_wrapper, active_wrapper_fields): (bool, &BTreeSet<String>) =
+                    if base_self == target_type {
+                        (false, wrapper_fields)
+                    } else if let Some(outer_wfs) = outer_wrappers.get(base_self) {
+                        (true, outer_wfs)
+                    } else {
+                        continue;
+                    };
+                let is_drop_impl = !is_outer_wrapper
+                    && imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+                        path.segments.last().is_some_and(|s| s.ident == "Drop")
+                    });
+                let is_default_impl = !is_outer_wrapper
+                    && imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+                        path.segments.last().is_some_and(|s| s.ident == "Default")
+                    });
                 if is_default_impl {
                     *impls_default = true;
                 }
@@ -1523,42 +1920,63 @@ fn collect_rust_impls(
                         .is_some_and(|a| matches!(a, syn::FnArg::Receiver(_)));
 
                     if !has_self {
-                        // Constructor: inspect struct literal initializers for `Self { ... }`
-                        extract_rust_ctor_inits(&method.block, field_map, init_overrides);
-                        if imp.trait_.is_none()
-                            && rust_sig_returns_self(&method.sig.output, target_type)
-                        {
-                            let (_, _, cparams) = extract_rust_fn_params(&method.sig);
-                            ctor_candidates.push((mname, cparams));
+                        if !is_outer_wrapper {
+                            // Constructor: inspect struct literal initializers for `Self { ... }`
+                            extract_rust_ctor_inits(&method.block, field_map, init_overrides);
+                            if imp.trait_.is_none()
+                                && rust_sig_returns_self(&method.sig.output, target_type)
+                            {
+                                let (_, _, cparams) = extract_rust_fn_params(&method.sig);
+                                ctor_candidates.push((mname, cparams));
+                            }
                         }
                         continue;
                     }
 
-                    let meta = matrix_methods.get(mname.as_str()).copied();
+                    let qual_name = format!("{base_self}::{mname}");
+                    let meta = if is_outer_wrapper {
+                        matrix_methods
+                            .get(qual_name.as_str())
+                            .or_else(|| matrix_methods.get(mname.as_str()))
+                            .copied()
+                    } else {
+                        matrix_methods.get(mname.as_str()).copied()
+                    };
                     if meta.is_some_and(|m| m.is_constructor || m.is_fluent_builder_step) {
                         continue;
                     }
 
                     let is_teardown = is_drop_impl || meta.is_some_and(|m| m.is_teardown);
-                    let mut binder = ExtCondBinder::new();
-                    let mut guard_aliases = BTreeSet::new();
+                    let mut state = RustLowerState {
+                        guard_aliases: BTreeSet::new(),
+                        binder: ExtCondBinder::new(),
+                        cp_count: 0,
+                        adopted_fields,
+                        overwritten_presence_fields,
+                    };
                     let mut body = Vec::new();
-                    let mut cp_count = 0usize;
                     lower_rust_block(
                         &method.block,
                         field_map,
-                        wrapper_fields,
-                        &mut guard_aliases,
-                        &mut binder,
-                        &mut cp_count,
+                        active_wrapper_fields,
+                        &mut state,
                         &mut body,
                     );
                     let body = prune_noop_stmts(body);
-                    if !has_effect_or_assign(&body) && !is_drop_impl {
+                    // Outer wrapper methods are only pulled into the inner struct's FSM if they
+                    // actually mutate at least one tracked field of the inner struct.
+                    if is_outer_wrapper {
+                        if !has_field_assign(&body) {
+                            continue;
+                        }
+                    } else if !has_effect_or_assign(&body) && !is_drop_impl {
                         continue;
                     }
-                    let ext_params = retain_used_ext_params(&body, binder.params);
+                    let ext_params = retain_used_ext_params(&body, state.binder.params);
                     let (is_mut_self, consumes_self, params) = extract_rust_fn_params(&method.sig);
+                    let consumes_self_terminally = !is_outer_wrapper
+                        && consumes_self
+                        && !rust_sig_returns_self_or_wrapped(&method.sig.output, target_type);
                     let returns_result = rust_sig_returns_result(&method.sig.output);
 
                     if is_teardown {
@@ -1579,7 +1997,7 @@ fn collect_rust_impls(
                     }
 
                     flows.push(ExtractedFlow {
-                        source_name: mname,
+                        source_name: if is_outer_wrapper { qual_name } else { mname },
                         ilvm_name,
                         line: method.sig.ident.span().start().line,
                         is_async: method.sig.asyncness.is_some(),
@@ -1587,6 +2005,7 @@ fn collect_rust_impls(
                         is_drop: is_drop_impl,
                         is_mut_self,
                         consumes_self,
+                        consumes_self_terminally,
                         returns_result,
                         params,
                         ext_params,
@@ -1601,6 +2020,7 @@ fn collect_rust_impls(
                         target_type,
                         field_map,
                         wrapper_fields,
+                        outer_wrappers,
                         matrix_methods,
                         init_overrides,
                         flows,
@@ -1608,6 +2028,8 @@ fn collect_rust_impls(
                         used_flow_names,
                         ctor_candidates,
                         impls_default,
+                        adopted_fields,
+                        overwritten_presence_fields,
                     );
                 }
             }
@@ -1669,41 +2091,44 @@ fn lower_rust_block(
     block: &Block,
     field_map: &BTreeMap<String, ExtractedField>,
     wrapper_fields: &BTreeSet<String>,
-    guard_aliases: &mut BTreeSet<String>,
-    binder: &mut ExtCondBinder,
-    cp_count: &mut usize,
+    state: &mut RustLowerState<'_>,
     out: &mut Vec<AbsStmt>,
 ) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Local(local) => {
                 if let Some(init) = &local.init {
+                    let locks_wrapper = rust_expr_locks_wrapper(&init.expr, wrapper_fields);
                     if let Pat::Ident(pi) = &local.pat
-                        && rust_expr_locks_wrapper(&init.expr, wrapper_fields)
+                        && locks_wrapper
                     {
-                        guard_aliases.insert(pi.ident.to_string());
+                        state.guard_aliases.insert(pi.ident.to_string());
                     }
-                    lower_rust_expr(
-                        &init.expr,
-                        field_map,
-                        wrapper_fields,
-                        guard_aliases,
-                        binder,
-                        cp_count,
-                        out,
-                    );
+                    // Acquiring the lock at method entry before any state mutation cannot leave
+                    // torn state on cancel; skip emitting a redundant pre-mutation checkpoint so
+                    // real post-mutation `.await` checkpoints stay within budget.
+                    if !(locks_wrapper && out.is_empty()) {
+                        lower_rust_expr(&init.expr, field_map, wrapper_fields, state, out);
+                    }
+                    if let Some((_, diverge)) = &init.diverge {
+                        let mut div_body = Vec::new();
+                        lower_rust_expr(diverge, field_map, wrapper_fields, state, &mut div_body);
+                        if !div_body.is_empty()
+                            && let Some(c) = state
+                                .binder
+                                .bind(format!("let_else_L{}", diverge.span().start().line))
+                        {
+                            out.push(AbsStmt::If {
+                                cond: c,
+                                then_body: div_body,
+                                else_body: Vec::new(),
+                            });
+                        }
+                    }
                 }
             }
             Stmt::Expr(expr, _) => {
-                lower_rust_expr(
-                    expr,
-                    field_map,
-                    wrapper_fields,
-                    guard_aliases,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_rust_expr(expr, field_map, wrapper_fields, state, out);
             }
             _ => {}
         }
@@ -1714,27 +2139,23 @@ fn lower_rust_expr(
     expr: &Expr,
     field_map: &BTreeMap<String, ExtractedField>,
     wrapper_fields: &BTreeSet<String>,
-    guard_aliases: &mut BTreeSet<String>,
-    binder: &mut ExtCondBinder,
-    cp_count: &mut usize,
+    state: &mut RustLowerState<'_>,
     out: &mut Vec<AbsStmt>,
 ) {
     match expr {
         Expr::Assign(assign) => {
             // Evaluate RHS side effects (e.g., `self.x = io().await?`) first
-            lower_rust_expr(
-                &assign.right,
-                field_map,
-                wrapper_fields,
-                guard_aliases,
-                binder,
-                cp_count,
-                out,
-            );
-            if let Some(fname) = rust_field_access(&assign.left, wrapper_fields, guard_aliases)
+            lower_rust_expr(&assign.right, field_map, wrapper_fields, state, out);
+            if let Some(fname) =
+                rust_field_access(&assign.left, wrapper_fields, &state.guard_aliases)
                 && let Some(fld) = field_map.get(&fname)
                 && let Some(val) = rust_rhs_for_field(&assign.right, fld)
             {
+                if matches!(fld.domain, ExtractedFieldDomain::Presence) && val == "true" {
+                    state
+                        .overwritten_presence_fields
+                        .insert(fld.ilvm_name.clone());
+                }
                 out.push(AbsStmt::Assign {
                     ilvm_field: fld.ilvm_name.clone(),
                     expr: val,
@@ -1743,28 +2164,13 @@ fn lower_rust_expr(
         }
         Expr::MethodCall(mc) => {
             // Check receiver & args first for nested `.await` / `?`
-            lower_rust_expr(
-                &mc.receiver,
-                field_map,
-                wrapper_fields,
-                guard_aliases,
-                binder,
-                cp_count,
-                out,
-            );
+            lower_rust_expr(&mc.receiver, field_map, wrapper_fields, state, out);
             for arg in &mc.args {
-                lower_rust_expr(
-                    arg,
-                    field_map,
-                    wrapper_fields,
-                    guard_aliases,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_rust_expr(arg, field_map, wrapper_fields, state, out);
             }
             let mname = mc.method.to_string();
-            if let Some(fname) = rust_field_access(&mc.receiver, wrapper_fields, guard_aliases)
+            if let Some(fname) =
+                rust_field_access(&mc.receiver, wrapper_fields, &state.guard_aliases)
                 && let Some(fld) = field_map.get(&fname)
             {
                 match (&fld.domain, mname.as_str()) {
@@ -1774,10 +2180,17 @@ fn lower_rust_expr(
                             expr: "false".to_string(),
                         });
                     }
-                    (
-                        ExtractedFieldDomain::Presence,
-                        "replace" | "insert" | "get_or_insert" | "get_or_insert_with" | "set",
-                    ) => {
+                    (ExtractedFieldDomain::Presence, "get_or_insert" | "get_or_insert_with") => {
+                        state.adopted_fields.insert(fld.ilvm_name.clone());
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: "true".to_string(),
+                        });
+                    }
+                    (ExtractedFieldDomain::Presence, "replace" | "insert" | "set") => {
+                        state
+                            .overwritten_presence_fields
+                            .insert(fld.ilvm_name.clone());
                         out.push(AbsStmt::Assign {
                             ilvm_field: fld.ilvm_name.clone(),
                             expr: "true".to_string(),
@@ -1813,40 +2226,22 @@ fn lower_rust_expr(
             }
         }
         Expr::If(eif) => {
-            let cond = extract_rust_cond(&eif.cond, field_map, wrapper_fields, guard_aliases, binder);
-            let mut cond_effects = Vec::new();
-            if let Expr::Let(el) = &*eif.cond {
-                lower_rust_expr(
-                    &el.expr,
-                    field_map,
-                    wrapper_fields,
-                    guard_aliases,
-                    binder,
-                    cp_count,
-                    &mut cond_effects,
-                );
-            }
-            let mut then_body = Vec::new();
-            lower_rust_block(
-                &eif.then_branch,
+            let cond = extract_rust_cond(
+                &eif.cond,
                 field_map,
                 wrapper_fields,
-                guard_aliases,
-                binder,
-                cp_count,
-                &mut then_body,
+                &state.guard_aliases,
+                &mut state.binder,
             );
+            let mut cond_effects = Vec::new();
+            if let Expr::Let(el) = &*eif.cond {
+                lower_rust_expr(&el.expr, field_map, wrapper_fields, state, &mut cond_effects);
+            }
+            let mut then_body = Vec::new();
+            lower_rust_block(&eif.then_branch, field_map, wrapper_fields, state, &mut then_body);
             let mut else_body = Vec::new();
             if let Some((_, else_expr)) = &eif.else_branch {
-                lower_rust_expr(
-                    else_expr,
-                    field_map,
-                    wrapper_fields,
-                    guard_aliases,
-                    binder,
-                    cp_count,
-                    &mut else_body,
-                );
+                lower_rust_expr(else_expr, field_map, wrapper_fields, state, &mut else_body);
             }
             if !cond_effects.is_empty() {
                 if then_body.is_empty() && else_body.is_empty() {
@@ -1891,21 +2286,13 @@ fn lower_rust_expr(
             }
         }
         Expr::Match(em) => {
-            if let Some(fname) = rust_field_access(&em.expr, wrapper_fields, guard_aliases)
+            if let Some(fname) = rust_field_access(&em.expr, wrapper_fields, &state.guard_aliases)
                 && let Some(fld) = field_map.get(&fname)
             {
                 let mut chain: Option<AbsStmt> = None;
                 for arm in em.arms.iter().rev() {
                     let mut arm_body = Vec::new();
-                    lower_rust_expr(
-                        &arm.body,
-                        field_map,
-                        wrapper_fields,
-                        guard_aliases,
-                        binder,
-                        cp_count,
-                        &mut arm_body,
-                    );
+                    lower_rust_expr(&arm.body, field_map, wrapper_fields, state, &mut arm_body);
                     if let Some(cond) = rust_pat_cond(&arm.pat, fld) {
                         let else_body = chain.into_iter().collect();
                         chain = Some(AbsStmt::If {
@@ -1917,7 +2304,7 @@ fn lower_rust_expr(
                         // Wildcard fallback arm
                         if !arm_body.is_empty() {
                             // Wrap if outer arms exist; otherwise append directly
-                            if let Some(c) = binder.bind(format!("match_default_{fname}")) {
+                            if let Some(c) = state.binder.bind(format!("match_default_{fname}")) {
                                 chain = Some(AbsStmt::If {
                                     cond: c,
                                     then_body: arm_body,
@@ -1935,15 +2322,7 @@ fn lower_rust_expr(
                 let mut stateful_arms = Vec::new();
                 for arm in &em.arms {
                     let mut arm_body = Vec::new();
-                    lower_rust_expr(
-                        &arm.body,
-                        field_map,
-                        wrapper_fields,
-                        guard_aliases,
-                        binder,
-                        cp_count,
-                        &mut arm_body,
-                    );
+                    lower_rust_expr(&arm.body, field_map, wrapper_fields, state, &mut arm_body);
                     if has_effect_or_assign(&arm_body) {
                         stateful_arms.push(arm_body);
                     }
@@ -1951,7 +2330,9 @@ fn lower_rust_expr(
                 if stateful_arms.len() == 1 {
                     out.extend(stateful_arms.remove(0));
                 } else if stateful_arms.len() >= 2
-                    && let Some(c) = binder.bind(format!("match_{}", em.expr.span().start().line))
+                    && let Some(c) = state
+                        .binder
+                        .bind(format!("match_{}", em.expr.span().start().line))
                 {
                     let else_body = stateful_arms.remove(1);
                     let then_body = stateful_arms.remove(0);
@@ -1964,28 +2345,41 @@ fn lower_rust_expr(
             }
         }
         Expr::Block(eb) => {
-            lower_rust_block(
-                &eb.block,
+            lower_rust_block(&eb.block, field_map, wrapper_fields, state, out);
+        }
+        Expr::Loop(el) => {
+            lower_rust_block(&el.body, field_map, wrapper_fields, state, out);
+        }
+        Expr::While(ew) => {
+            let cond = extract_rust_cond(
+                &ew.cond,
                 field_map,
                 wrapper_fields,
-                guard_aliases,
-                binder,
-                cp_count,
-                out,
+                &state.guard_aliases,
+                &mut state.binder,
             );
+            let mut body = Vec::new();
+            lower_rust_block(&ew.body, field_map, wrapper_fields, state, &mut body);
+            if let Some(c) = cond {
+                if branch_is_meaningful(&c, &body, &[]) {
+                    out.push(AbsStmt::If {
+                        cond: c,
+                        then_body: body,
+                        else_body: Vec::new(),
+                    });
+                }
+            } else {
+                out.extend(body);
+            }
+        }
+        Expr::ForLoop(ef) => {
+            lower_rust_expr(&ef.expr, field_map, wrapper_fields, state, out);
+            lower_rust_block(&ef.body, field_map, wrapper_fields, state, out);
         }
         Expr::Await(ea) => {
-            lower_rust_expr(
-                &ea.base,
-                field_map,
-                wrapper_fields,
-                guard_aliases,
-                binder,
-                cp_count,
-                out,
-            );
-            if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
-                *cp_count += 1;
+            lower_rust_expr(&ea.base, field_map, wrapper_fields, state, out);
+            if state.cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                state.cp_count += 1;
                 out.push(AbsStmt::IoCheckpoint {
                     line: ea.await_token.span.start().line,
                     reason: "await".to_string(),
@@ -1997,17 +2391,9 @@ fn lower_rust_expr(
         Expr::Try(et) => {
             let is_guarded = rust_try_has_err_cleanup(&et.expr);
             let inner_is_await = matches!(&*et.expr, Expr::Await(_));
-            lower_rust_expr(
-                &et.expr,
-                field_map,
-                wrapper_fields,
-                guard_aliases,
-                binder,
-                cp_count,
-                out,
-            );
-            if !is_guarded && !inner_is_await && *cp_count < MAX_CHECKPOINTS_PER_FLOW {
-                *cp_count += 1;
+            lower_rust_expr(&et.expr, field_map, wrapper_fields, state, out);
+            if !is_guarded && !inner_is_await && state.cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                state.cp_count += 1;
                 out.push(AbsStmt::IoCheckpoint {
                     line: et.question_token.span.start().line,
                     reason: "try_?".to_string(),
@@ -2018,15 +2404,7 @@ fn lower_rust_expr(
         }
         Expr::Return(er) => {
             if let Some(inner) = &er.expr {
-                lower_rust_expr(
-                    inner,
-                    field_map,
-                    wrapper_fields,
-                    guard_aliases,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_rust_expr(inner, field_map, wrapper_fields, state, out);
                 let is_err = matches!(
                     inner.as_ref(),
                     Expr::Call(c)
@@ -2046,26 +2424,10 @@ fn lower_rust_expr(
         }
         Expr::Call(ec) => {
             for arg in &ec.args {
-                lower_rust_expr(
-                    arg,
-                    field_map,
-                    wrapper_fields,
-                    guard_aliases,
-                    binder,
-                    cp_count,
-                    out,
-                );
+                lower_rust_expr(arg, field_map, wrapper_fields, state, out);
             }
         }
-        Expr::Paren(ep) => lower_rust_expr(
-            &ep.expr,
-            field_map,
-            wrapper_fields,
-            guard_aliases,
-            binder,
-            cp_count,
-            out,
-        ),
+        Expr::Paren(ep) => lower_rust_expr(&ep.expr, field_map, wrapper_fields, state, out),
         _ => {}
     }
 }
@@ -2325,8 +2687,15 @@ fn extract_rust_cond(
             extract_rust_cond(&ep.expr, field_map, wrapper_fields, guard_aliases, binder)
         }
         Expr::Unary(eu) if matches!(eu.op, UnOp::Not(_)) => {
+            let at_cap = binder.params.len() >= MAX_EXT_PARAMS_PER_FLOW;
             let inner =
                 extract_rust_cond(&eu.expr, field_map, wrapper_fields, guard_aliases, binder)?;
+            // If `binder` already hit `MAX_EXT_PARAMS_PER_FLOW` and reused the last parameter
+            // for an unrelated external expression, avoid negating it so two independent
+            // overflow guards cannot synthetically become `cond_k` and `!cond_k` (dead code).
+            if at_cap && matches!(inner, AbsCond::ExternalParam { .. }) {
+                return Some(inner);
+            }
             Some(AbsCond::Not(Box::new(inner)))
         }
         Expr::Binary(eb) => match eb.op {
@@ -2822,6 +3191,7 @@ fn extract_ts_fsm(
                     is_drop: false,
                     is_mut_self: true,
                     consumes_self: false,
+                    consumes_self_terminally: false,
                     returns_result: false,
                     params,
                     ext_params,
@@ -2836,9 +3206,11 @@ fn extract_ts_fsm(
             }
         }
         let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+        let mut user_liveness: Vec<ExtractedLiveness> = Vec::new();
         let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
         let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
         let mut inv_seq = 1usize;
+        let mut live_seq = 1usize;
         let cls_start = byte_offset_to_line(src, cls.span.start as usize);
         let cls_end = byte_offset_to_line(src, cls.span.end as usize).max(cls_start);
         collect_annotation_invariants(
@@ -2849,9 +3221,11 @@ fn extract_ts_fsm(
             has_teardown,
             false,
             &mut inv_seq,
+            &mut live_seq,
             &mut used_inv_ids,
             &mut seen_inv_exprs,
             &mut user_invariants,
+            &mut user_liveness,
         )?;
         let mut assert_seq = 1usize;
         let mut ts_asserts: Vec<(AbsCond, usize, bool)> = Vec::new();
@@ -2875,6 +3249,12 @@ fn extract_ts_fsm(
         for inv in &user_invariants {
             collect_ident_tokens(&inv.expr, &mut ts_ref_fields);
         }
+        for lv in &user_liveness {
+            if let Some(trig) = &lv.trigger {
+                collect_ident_tokens(trig, &mut ts_ref_fields);
+            }
+            collect_ident_tokens(&lv.goal, &mut ts_ref_fields);
+        }
         if !synthetic_ts_fields.is_empty() {
             fields.retain(|f| {
                 !synthetic_ts_fields.contains(&f.ilvm_name) || ts_ref_fields.contains(&f.ilvm_name)
@@ -2896,6 +3276,9 @@ fn extract_ts_fsm(
             is_default_constructible: ts_default_ok,
             flows,
             user_invariants,
+            user_liveness,
+            adopted_fields: BTreeSet::new(),
+            overwritten_presence_fields: BTreeSet::new(),
             ilvm_source: String::new(),
         });
     }
@@ -2921,6 +3304,9 @@ fn extract_ts_fsm(
         is_default_constructible: true,
         flows,
         user_invariants: Vec::new(),
+        user_liveness: Vec::new(),
+        adopted_fields: BTreeSet::new(),
+        overwritten_presence_fields: BTreeSet::new(),
         ilvm_source: String::new(),
     })
 }
@@ -3930,6 +4316,7 @@ fn extract_py_fsm(
                 is_drop: false,
                 is_mut_self: true,
                 consumes_self: false,
+                consumes_self_terminally: false,
                 returns_result: false,
                 params,
                 ext_params,
@@ -3943,9 +4330,11 @@ fn extract_py_fsm(
             }
         }
         let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+        let mut user_liveness: Vec<ExtractedLiveness> = Vec::new();
         let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
         let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
         let mut inv_seq = 1usize;
+        let mut live_seq = 1usize;
         let cls_start = byte_offset_to_line(src, cls.range.start().to_usize());
         let cls_end = byte_offset_to_line(src, cls.range.end().to_usize()).max(cls_start);
         collect_annotation_invariants(
@@ -3956,9 +4345,11 @@ fn extract_py_fsm(
             has_teardown,
             false,
             &mut inv_seq,
+            &mut live_seq,
             &mut used_inv_ids,
             &mut seen_inv_exprs,
             &mut user_invariants,
+            &mut user_liveness,
         )?;
         let mut assert_seq = 1usize;
         let mut py_asserts: Vec<(AbsCond, usize, bool)> = Vec::new();
@@ -3982,6 +4373,12 @@ fn extract_py_fsm(
         for inv in &user_invariants {
             collect_ident_tokens(&inv.expr, &mut py_ref_fields);
         }
+        for lv in &user_liveness {
+            if let Some(trig) = &lv.trigger {
+                collect_ident_tokens(trig, &mut py_ref_fields);
+            }
+            collect_ident_tokens(&lv.goal, &mut py_ref_fields);
+        }
         if !synthetic_py_fields.is_empty() {
             fields.retain(|f| {
                 !synthetic_py_fields.contains(&f.ilvm_name) || py_ref_fields.contains(&f.ilvm_name)
@@ -4003,6 +4400,9 @@ fn extract_py_fsm(
             is_default_constructible: py_default_ok,
             flows,
             user_invariants,
+            user_liveness,
+            adopted_fields: BTreeSet::new(),
+            overwritten_presence_fields: BTreeSet::new(),
             ilvm_source: String::new(),
         });
     }
@@ -4028,6 +4428,9 @@ fn extract_py_fsm(
         is_default_constructible: true,
         flows,
         user_invariants: Vec::new(),
+        user_liveness: Vec::new(),
+        adopted_fields: BTreeSet::new(),
+        overwritten_presence_fields: BTreeSet::new(),
         ilvm_source: String::new(),
     })
 }
@@ -5013,6 +5416,23 @@ fn has_effect_or_assign(stmts: &[AbsStmt]) -> bool {
     })
 }
 
+fn has_field_assign(stmts: &[AbsStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        AbsStmt::Assign { .. } => true,
+        AbsStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_field_assign(then_body) || has_field_assign(else_body),
+        AbsStmt::IoCheckpoint {
+            on_error,
+            on_cancel,
+            ..
+        } => has_field_assign(on_error) || has_field_assign(on_cancel),
+        AbsStmt::ReturnOk | AbsStmt::ReturnErr(_) => false,
+    })
+}
+
 fn contains_checkpoint(stmts: &[AbsStmt]) -> bool {
     stmts.iter().any(|s| match s {
         AbsStmt::IoCheckpoint { .. } => true,
@@ -5264,12 +5684,15 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             fld.ilvm_name, ty, fld.init_expr, fld.source_name
         );
     }
-    let has_rust_drop =
-        fsm.language == Language::Rust && fsm.flows.iter().any(|f| f.is_drop);
+    let has_rust_lifetime_end = fsm.language == Language::Rust
+        && fsm
+            .flows
+            .iter()
+            .any(|f| f.is_drop || f.consumes_self_terminally);
     if fsm.has_teardown {
         let _ = writeln!(out, "  ghost torn_down: bool = false,");
     }
-    if has_rust_drop {
+    if has_rust_lifetime_end {
         let _ = writeln!(out, "  ghost dropped: bool = false,");
     }
     let _ = writeln!(out, "}}\n");
@@ -5282,7 +5705,7 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     }
     let _ = writeln!(out, "}}\n");
 
-    // 4. Auto-synthesized Safety Invariants
+    // 4. Auto-synthesized Safety Invariants & Formal Cancel-Recovery Liveness
     if fsm.has_teardown {
         let res_fields: Vec<&ExtractedField> = fsm.fields.iter().filter(|f| f.is_resource).collect();
         if !res_fields.is_empty() {
@@ -5300,16 +5723,35 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     }
 
     for paired_field in find_paired_transient_fields(fsm) {
-        let inv_id = format!(
-            "INV_CANCEL_SAFE_{}",
-            paired_field.to_ascii_uppercase()
-        );
-        let _ = writeln!(
-            out,
-            "invariant {inv_id} \"In-flight transient state `{paired_field}` must not remain torn after error/cancel\" {{"
-        );
-        let _ = writeln!(out, "  !{paired_field}");
-        let _ = writeln!(out, "}}\n");
+        let is_adopted_single_flight = fsm.adopted_fields.contains(&paired_field)
+            && !fsm.overwritten_presence_fields.contains(&paired_field);
+        if is_adopted_single_flight {
+            // Single-flight handle adopted via `get_or_insert` / `get_or_insert_with` across
+            // `.await`: NEVER skip verification — prove exact Streett Strong-Fairness recovery
+            // (`has_x ~> !has_x`), which fails immediately if any guard or early exit breaks
+            // adoption/drain!
+            let live_id = format!(
+                "LIVE_CANCEL_RECOVERY_{}",
+                paired_field.to_ascii_uppercase()
+            );
+            let _ = writeln!(
+                out,
+                "eventually strong_fair {live_id} \"Adopted single-flight handle `{paired_field}` must drain back to None under strong fairness after cancel\" {{"
+            );
+            let _ = writeln!(out, "  {paired_field} ~> !{paired_field}");
+            let _ = writeln!(out, "}}\n");
+        } else {
+            let inv_id = format!(
+                "INV_CANCEL_SAFE_{}",
+                paired_field.to_ascii_uppercase()
+            );
+            let _ = writeln!(
+                out,
+                "invariant {inv_id} \"In-flight transient state `{paired_field}` must not remain torn after error/cancel\" {{"
+            );
+            let _ = writeln!(out, "  !{paired_field}");
+            let _ = writeln!(out, "}}\n");
+        }
     }
 
     // 4b. User-declared (`@ilvm-invariant` / `--invariant`) and sound mined (`assert!` / `debug_assert!`) invariants
@@ -5317,6 +5759,18 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
         let desc = escape_ilvm_str(&inv.description);
         let _ = writeln!(out, "invariant {} \"{desc}\" {{", inv.id);
         let _ = writeln!(out, "  {}", inv.expr);
+        let _ = writeln!(out, "}}\n");
+    }
+
+    // 4c. User-declared (`@ilvm-eventually`) temporal liveness properties (never skipped; checked via WF/SF Streett)
+    for lv in &fsm.user_liveness {
+        let desc = escape_ilvm_str(&lv.description);
+        let _ = writeln!(out, "eventually {} {} \"{desc}\" {{", lv.fairness, lv.id);
+        if let Some(trig) = &lv.trigger {
+            let _ = writeln!(out, "  {trig} ~> {}", lv.goal);
+        } else {
+            let _ = writeln!(out, "  {}", lv.goal);
+        }
         let _ = writeln!(out, "}}\n");
     }
 
@@ -5335,11 +5789,13 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             flow.line,
             if flow.is_async { " [async]" } else { "" }
         );
-        let req_clause = if has_rust_drop {
+        let req_clause = if has_rust_lifetime_end {
             " requires !dropped"
         } else {
             ""
         };
+        let ends_rust_lifetime =
+            has_rust_lifetime_end && (flow.is_drop || flow.consumes_self_terminally);
         let _ = writeln!(
             out,
             "flow {}({}){req_clause} {{",
@@ -5352,7 +5808,7 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
         // with empty `else`): mark `torn_down = true;` on the active teardown branch rather than
         // unconditionally on the skipped no-op branch.
         let guarded_idempotent_teardown = flow.is_teardown
-            && !(has_rust_drop && flow.is_drop)
+            && !ends_rust_lifetime
             && matches!(
                 normalized.as_slice(),
                 [AbsStmt::If { else_body, .. }] if else_body.is_empty()
@@ -5380,7 +5836,7 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
                 &normalized,
                 2,
                 flow.is_teardown,
-                has_rust_drop && flow.is_drop,
+                ends_rust_lifetime,
                 &mut mutated_so_far,
                 &mut cp_counter,
                 &mut out,
@@ -5388,7 +5844,7 @@ fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             if flow.is_teardown && !ends_with_abs_return(&normalized) {
                 let _ = writeln!(out, "  torn_down = true;");
             }
-            if has_rust_drop && flow.is_drop && !ends_with_abs_return(&normalized) {
+            if ends_rust_lifetime && !ends_with_abs_return(&normalized) {
                 let _ = writeln!(out, "  dropped = true;");
             }
         }
@@ -5402,7 +5858,7 @@ fn render_stmts(
     stmts: &[AbsStmt],
     indent: usize,
     is_teardown: bool,
-    is_rust_drop: bool,
+    ends_rust_lifetime: bool,
     mutated_so_far: &mut bool,
     cp_counter: &mut usize,
     out: &mut String,
@@ -5425,7 +5881,7 @@ fn render_stmts(
                     then_body,
                     indent + 2,
                     is_teardown,
-                    is_rust_drop,
+                    ends_rust_lifetime,
                     &mut m_then,
                     cp_counter,
                     out,
@@ -5440,7 +5896,7 @@ fn render_stmts(
                         else_body,
                         indent + 2,
                         is_teardown,
-                        is_rust_drop,
+                        ends_rust_lifetime,
                         &mut m_else,
                         cp_counter,
                         out,
@@ -5461,10 +5917,10 @@ fn render_stmts(
                 let _ = writeln!(out, "{pad}@{lbl}");
                 let _ = writeln!(out, "{pad}perform io_step() on {{");
                 let _ = write!(out, "{pad}  Rejected  => {{ ");
-                render_inline_arm(on_error, "io_err", out);
+                render_inline_arm(on_error, "io_err", ends_rust_lifetime, out);
                 let _ = writeln!(out, " }}");
                 let _ = write!(out, "{pad}  Ambiguous => {{ ");
-                render_inline_arm(on_cancel, "io_cancel", out);
+                render_inline_arm(on_cancel, "io_cancel", ends_rust_lifetime, out);
                 let _ = writeln!(out, " }}");
                 let _ = writeln!(out, "{pad}}};");
             }
@@ -5472,7 +5928,7 @@ fn render_stmts(
                 if is_teardown && *mutated_so_far {
                     let _ = writeln!(out, "{pad}torn_down = true;");
                 }
-                if is_rust_drop {
+                if ends_rust_lifetime {
                     let _ = writeln!(out, "{pad}dropped = true;");
                 }
                 let _ = writeln!(out, "{pad}return Ok(());");
@@ -5481,7 +5937,7 @@ fn render_stmts(
                 if is_teardown && *mutated_so_far {
                     let _ = writeln!(out, "{pad}torn_down = true;");
                 }
-                if is_rust_drop {
+                if ends_rust_lifetime {
                     let _ = writeln!(out, "{pad}dropped = true;");
                 }
                 let _ = writeln!(out, "{pad}return Err(\"{msg}\");");
@@ -5490,7 +5946,12 @@ fn render_stmts(
     }
 }
 
-fn render_inline_arm(stmts: &[AbsStmt], fallback_err: &str, out: &mut String) {
+fn render_inline_arm(
+    stmts: &[AbsStmt],
+    fallback_err: &str,
+    ends_rust_lifetime: bool,
+    out: &mut String,
+) {
     let mut has_ret = false;
     for s in stmts {
         match s {
@@ -5498,11 +5959,17 @@ fn render_inline_arm(stmts: &[AbsStmt], fallback_err: &str, out: &mut String) {
                 let _ = write!(out, "{ilvm_field} = {expr}; ");
             }
             AbsStmt::ReturnOk => {
+                if ends_rust_lifetime {
+                    let _ = write!(out, "dropped = true; ");
+                }
                 let _ = write!(out, "return Ok(()); ");
                 has_ret = true;
                 break;
             }
             AbsStmt::ReturnErr(msg) => {
+                if ends_rust_lifetime {
+                    let _ = write!(out, "dropped = true; ");
+                }
                 let _ = write!(out, "return Err(\"{msg}\"); ");
                 has_ret = true;
                 break;
@@ -5511,6 +5978,9 @@ fn render_inline_arm(stmts: &[AbsStmt], fallback_err: &str, out: &mut String) {
         }
     }
     if !has_ret {
+        if ends_rust_lifetime {
+            let _ = write!(out, "dropped = true; ");
+        }
         let _ = write!(out, "return Err(\"{fallback_err}\");");
     }
 }
@@ -5969,8 +6439,8 @@ fn format_available_fields(
     names.join(", ")
 }
 
-/// Extract `@ilvm-invariant` comment directives attached to a type definition's leading
-/// comment/decorator block or inside the type/impl spans.
+/// Extract `@ilvm-invariant` and `@ilvm-eventually` comment directives attached to a type
+/// definition's leading comment/decorator block or inside the type/impl spans.
 #[allow(clippy::too_many_arguments)]
 fn collect_annotation_invariants(
     src: &str,
@@ -5980,9 +6450,11 @@ fn collect_annotation_invariants(
     has_teardown: bool,
     has_rust_drop: bool,
     seq: &mut usize,
+    live_seq: &mut usize,
     used_ids: &mut BTreeSet<String>,
     seen_exprs: &mut BTreeSet<String>,
     out: &mut Vec<ExtractedInvariant>,
+    out_liveness: &mut Vec<ExtractedLiveness>,
 ) -> Result<(), String> {
     let lines: Vec<&str> = src.lines().collect();
     if lines.is_empty() || line_ranges.is_empty() {
@@ -6017,27 +6489,187 @@ fn collect_annotation_invariants(
 
     for ln in scan_lines {
         let line_text = lines[ln - 1];
-        let Some(directive_body) = extract_comment_directive(line_text, "@ilvm-invariant") else {
+        if let Some(directive_body) = extract_comment_directive(line_text, "@ilvm-invariant") {
+            let inv = parse_and_resolve_user_invariant(
+                directive_body,
+                "INV_USER",
+                seq,
+                InvariantOrigin::Annotation,
+                Some(ln),
+                fields,
+                enums,
+                has_teardown,
+                has_rust_drop,
+                used_ids,
+            )
+            .map_err(|e| format!("invalid @ilvm-invariant at line {ln}: {e}"))?;
+            if seen_exprs.insert(inv.expr.clone()) {
+                out.push(inv);
+            }
             continue;
-        };
-        let inv = parse_and_resolve_user_invariant(
-            directive_body,
-            "INV_USER",
-            seq,
-            InvariantOrigin::Annotation,
-            Some(ln),
+        }
+        if let Some(directive_body) = extract_comment_directive(line_text, "@ilvm-eventually") {
+            let lv = parse_and_resolve_user_liveness(
+                directive_body,
+                live_seq,
+                Some(ln),
+                fields,
+                enums,
+                has_teardown,
+                has_rust_drop,
+                used_ids,
+            )
+            .map_err(|e| format!("invalid @ilvm-eventually at line {ln}: {e}"))?;
+            out_liveness.push(lv);
+        }
+    }
+    Ok(())
+}
+
+/// Parse an `@ilvm-eventually` temporal liveness directive:
+/// - `[[strong_fair|weak_fair|unfair]] [LIVE_ID ["desc"]]: <trigger> ~> <goal>`
+/// - `[[strong_fair|weak_fair|unfair]] [LIVE_ID ["desc"]]: <trigger> => <goal>`
+/// - `[[strong_fair|weak_fair|unfair]] [LIVE_ID ["desc"]]: <goal>`
+#[allow(clippy::too_many_arguments)]
+fn parse_and_resolve_user_liveness(
+    raw: &str,
+    seq: &mut usize,
+    line: Option<usize>,
+    fields: &[ExtractedField],
+    enums: &BTreeMap<String, Vec<String>>,
+    has_teardown: bool,
+    has_rust_drop: bool,
+    existing_ids: &mut BTreeSet<String>,
+) -> Result<ExtractedLiveness, String> {
+    let mut rest = raw.trim().trim_end_matches(';').trim();
+    if rest.is_empty() {
+        return Err("empty liveness expression".to_string());
+    }
+
+    let mut fairness = "strong_fair".to_string();
+    if let Some(after_lb) = rest.strip_prefix('[')
+        && let Some(rb) = after_lb.find(']')
+    {
+        let mode = after_lb[..rb].trim();
+        if matches!(mode, "strong_fair" | "weak_fair" | "unfair") {
+            fairness = mode.to_string();
+            rest = after_lb[rb + 1..].trim();
+        }
+    } else {
+        for kw in ["strong_fair", "weak_fair", "unfair"] {
+            if let Some(after_kw) = rest.strip_prefix(kw)
+                && after_kw
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == ':')
+            {
+                fairness = kw.to_string();
+                rest = after_kw.trim();
+                break;
+            }
+        }
+    }
+
+    let mut custom_id: Option<String> = None;
+    let mut custom_desc: Option<String> = None;
+    let mut expr_part = rest;
+
+    if let Some(r) = expr_part.strip_prefix(':') {
+        expr_part = r.trim();
+    } else if let Some(colon_pos) = find_header_colon(expr_part) {
+        let header = expr_part[..colon_pos].trim();
+        let after = expr_part[colon_pos + 1..].trim();
+        if !after.is_empty() {
+            if let Some(q1) = header.find('"') {
+                let id_part = header[..q1].trim();
+                let desc_part = header[q1 + 1..].trim();
+                if let Some(desc) = desc_part.strip_suffix('"') {
+                    if is_valid_inv_id(id_part) {
+                        custom_id = Some(id_part.to_string());
+                    }
+                    custom_desc = Some(desc.to_string());
+                    expr_part = after;
+                }
+            } else if is_valid_inv_id(header) {
+                custom_id = Some(header.to_string());
+                expr_part = after;
+            }
+        }
+    }
+
+    let (trigger, goal) = if let Some((lhs, rhs)) = split_top_level_leads_to(expr_part) {
+        let trig_norm = normalize_and_validate_invariant_expr(
+            lhs,
             fields,
             enums,
             has_teardown,
             has_rust_drop,
-            used_ids,
-        )
-        .map_err(|e| format!("invalid @ilvm-invariant at line {ln}: {e}"))?;
-        if seen_exprs.insert(inv.expr.clone()) {
-            out.push(inv);
-        }
+        )?;
+        let goal_norm = normalize_and_validate_invariant_expr(
+            rhs,
+            fields,
+            enums,
+            has_teardown,
+            has_rust_drop,
+        )?;
+        (Some(trig_norm), goal_norm)
+    } else {
+        let goal_norm = normalize_and_validate_invariant_expr(
+            expr_part,
+            fields,
+            enums,
+            has_teardown,
+            has_rust_drop,
+        )?;
+        (None, goal_norm)
+    };
+
+    let mut id = custom_id.unwrap_or_else(|| {
+        let id = format!("LIVE_USER_{}", *seq);
+        *seq += 1;
+        id
+    });
+    let base_id = id.clone();
+    let mut suffix = 2usize;
+    while !existing_ids.insert(id.clone()) {
+        id = format!("{base_id}_{suffix}");
+        suffix += 1;
     }
-    Ok(())
+
+    let description = custom_desc.unwrap_or_else(|| match line {
+        Some(ln) => format!("User @ilvm-eventually (line {ln}): {expr_part}"),
+        None => format!("User @ilvm-eventually: {expr_part}"),
+    });
+
+    Ok(ExtractedLiveness {
+        id,
+        description,
+        fairness,
+        trigger,
+        goal,
+        line,
+    })
+}
+
+fn split_top_level_leads_to(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'~' if depth == 0 && bytes[i + 1] == b'>' => {
+                return Some((s[..i].trim(), s[i + 2..].trim()));
+            }
+            b'=' if depth == 0 && bytes[i + 1] == b'>' => {
+                return Some((s[..i].trim(), s[i + 2..].trim()));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Return the payload after `tag` if and only if `tag` appears inside a comment on `line`.
@@ -6742,6 +7374,2514 @@ fn collect_py_asserts_stmts(
                     collect_py_asserts_stmts(&pif.body, src, field_map, in_inv_method, out);
                     collect_py_asserts_stmts(&pif.orelse, src, field_map, in_inv_method, out);
                 }
+            }
+            _ => {}
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Go AST -> Abstract FSM Extractor (`tree-sitter-go`)
+// ---------------------------------------------------------------------------
+
+fn extract_go_fsm(
+    all_files: &[(&str, &str)],
+    matrix: &TypeStateMatrix,
+) -> Result<ExtractedFsm, String> {
+    let target_norm = normalize_rel_path(&matrix.file);
+    let (_, target_src) = all_files
+        .iter()
+        .copied()
+        .find(|(p, _)| normalize_rel_path(p) == target_norm)
+        .ok_or_else(|| format!("source file `{}` not found", matrix.file))?;
+    let target_gf = parse_go_file(target_src)
+        .map_err(|e| format!("failed to parse Go `{}`: {e}", matrix.file))?;
+    let target_pkg = go_package_key(&target_norm, &target_gf.package);
+
+    // Parse all Go files in the same package (supports split-file receiver methods & enums)
+    let mut pkg_files: Vec<(String, &str, GoFile)> = Vec::new();
+    let mut raw_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(p, s) in all_files {
+        if !p.ends_with(".go") {
+            continue;
+        }
+        let Ok(gf) = parse_go_file(s) else {
+            continue;
+        };
+        if go_package_key(p, &gf.package) == target_pkg {
+            for (en, vars) in &gf.enums {
+                let entry = raw_enums.entry(en.clone()).or_default();
+                for v in vars {
+                    if !entry.contains(v) {
+                        entry.push(v.clone());
+                    }
+                }
+            }
+            pkg_files.push((normalize_rel_path(p), s, gf));
+        }
+    }
+
+    // Sanitize Go enum types & variants into valid PascalCase ILVM identifiers
+    let mut ilvm_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut go_enum_variant_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut go_enum_name_map: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_ename, raw_vars) in &raw_enums {
+        if raw_vars.is_empty() {
+            continue;
+        }
+        let ename = sanitize_pascal_ident(raw_ename, "E");
+        let mut clean_vars = Vec::new();
+        let mut used_v = BTreeSet::new();
+        for rv in raw_vars {
+            let mut cv = sanitize_pascal_ident(rv, "V");
+            let base = cv.clone();
+            let mut k = 2usize;
+            while !used_v.insert(cv.clone()) {
+                cv = format!("{base}{k}");
+                k += 1;
+            }
+            go_enum_variant_map.insert(rv.clone(), (ename.clone(), cv.clone()));
+            clean_vars.push(cv);
+        }
+        go_enum_name_map.insert(raw_ename.clone(), ename.clone());
+        ilvm_enums.insert(ename, clean_vars);
+    }
+
+    // Find target struct declaration + embedded/wrapper structs
+    let mut struct_span: Option<(usize, usize)> = None;
+    let mut extra_enum_fields: Vec<(String, String)> = Vec::new();
+    let mut embedded_types: Vec<String> = Vec::new();
+    let mut wrapper_fields: BTreeSet<String> = BTreeSet::new();
+    let mut pkg_struct_names: BTreeSet<String> = BTreeSet::new();
+    for (_, _, gf) in &pkg_files {
+        for st in &gf.structs {
+            pkg_struct_names.insert(st.name.clone());
+        }
+    }
+    for (p, _, gf) in &pkg_files {
+        if *p != target_norm {
+            continue;
+        }
+        for st in &gf.structs {
+            if st.name != matrix.type_name {
+                continue;
+            }
+            struct_span = Some((st.line, st.end_line));
+            for f in &st.fields {
+                if let Some(ref fname) = f.name {
+                    let base = go_base_type_name(&f.ty);
+                    if let Some(ename) = go_enum_name_map.get(&base) {
+                        extra_enum_fields.push((fname.clone(), ename.clone()));
+                    } else if pkg_struct_names.contains(&base) && base != st.name {
+                        wrapper_fields.insert(fname.clone());
+                    }
+                } else {
+                    let base = go_base_type_name(&f.ty);
+                    if !base.is_empty() {
+                        embedded_types.push(base);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fields = build_extracted_fields(&matrix.state_fields, &ilvm_enums, &extra_enum_fields);
+    if fields.is_empty() {
+        return Err(format!(
+            "Go struct `{}` has no extractable finite state fields",
+            matrix.type_name
+        ));
+    }
+    let field_map: BTreeMap<String, ExtractedField> = fields
+        .iter()
+        .map(|f| (f.source_name.clone(), f.clone()))
+        .collect();
+
+    let matrix_methods: BTreeMap<&str, &crate::model::MethodFieldSummary> = matrix
+        .methods
+        .iter()
+        .map(|m| (m.method_name.as_str(), m))
+        .collect();
+
+    // Find constructor `New<Type>(...)` in package & extract initial field overrides
+    let mut ctor_name: Option<String> = None;
+    let mut ctor_params: Vec<ExtractedParam> = Vec::new();
+    let mut init_overrides: BTreeMap<String, String> = BTreeMap::new();
+    let expected_ctor = format!("New{}", matrix.type_name);
+    for (_, _, gf) in &pkg_files {
+        for func in &gf.funcs {
+            if func.receiver.is_some() {
+                continue;
+            }
+            let returns_target = func
+                .return_types
+                .first()
+                .is_some_and(|r| go_base_type_name(r) == matrix.type_name);
+            if func.name == expected_ctor || (ctor_name.is_none() && returns_target && func.name.starts_with("New")) {
+                ctor_name = Some(func.name.clone());
+                ctor_params = func
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| ExtractedParam {
+                        name: if p.name.is_empty() {
+                            format!("arg{idx}")
+                        } else {
+                            p.name.clone()
+                        },
+                        ty: p.ty.clone(),
+                        has_default: false,
+                    })
+                    .collect();
+                extract_go_ctor_inits(
+                    &func.body,
+                    &matrix.type_name,
+                    &field_map,
+                    &go_enum_variant_map,
+                    &mut init_overrides,
+                );
+            }
+        }
+    }
+
+    // Collect embedded ancestor teardown helpers
+    let mut embedded_clears: BTreeMap<String, Vec<AbsStmt>> = BTreeMap::new();
+    for emb in &embedded_types {
+        for (_, _, gf) in &pkg_files {
+            for func in &gf.funcs {
+                let Some(ref recv) = func.receiver else {
+                    continue;
+                };
+                if recv.type_name != *emb {
+                    continue;
+                }
+                let rvar = recv.var_name.as_deref().unwrap_or("");
+                if rvar.is_empty() {
+                    continue;
+                }
+                let mut binder = ExtCondBinder::new();
+                let mut cp_count = 0usize;
+                let mut abs = Vec::new();
+                let env = GoLowerEnv {
+                    recv: rvar,
+                    field_map: &field_map,
+                    wrapper_fields: &wrapper_fields,
+                    enum_variants: &go_enum_variant_map,
+                    helpers: &BTreeMap::new(),
+                    embedded_clears: &BTreeMap::new(),
+                    returns_error: func.return_types.last().is_some_and(|t| t.trim() == "error"),
+                };
+                lower_go_stmts(&func.body, &env, Some(&func.name), &mut Vec::new(), &mut binder, &mut cp_count, &mut abs);
+                let abs = prune_noop_stmts(abs);
+                if has_effect_or_assign(&abs) {
+                    embedded_clears.insert(func.name.clone(), abs);
+                }
+            }
+        }
+    }
+
+    // Gather all receiver methods for `matrix.type_name` across package files
+    let mut target_methods: Vec<(&str, &GoFuncDecl)> = Vec::new();
+    for (_, src, gf) in &pkg_files {
+        for func in &gf.funcs {
+            if func
+                .receiver
+                .as_ref()
+                .is_some_and(|r| r.type_name == matrix.type_name)
+            {
+                target_methods.push((src, func));
+            }
+        }
+    }
+
+    // Pre-lower unexported helper receiver methods (2 passes) for inlining into callers
+    let mut go_helpers: BTreeMap<String, Vec<AbsStmt>> = BTreeMap::new();
+    for _pass in 0..2 {
+        let snapshot = go_helpers.clone();
+        for &(_, func) in &target_methods {
+            let is_unexported = func
+                .name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase());
+            let is_td = matrix_methods
+                .get(func.name.as_str())
+                .is_some_and(|m| m.is_teardown);
+            if !is_unexported && !is_td {
+                continue;
+            }
+            let rvar = func
+                .receiver
+                .as_ref()
+                .and_then(|r| r.var_name.as_deref())
+                .unwrap_or("");
+            if rvar.is_empty() {
+                continue;
+            }
+            let env = GoLowerEnv {
+                recv: rvar,
+                field_map: &field_map,
+                wrapper_fields: &wrapper_fields,
+                enum_variants: &go_enum_variant_map,
+                helpers: &snapshot,
+                embedded_clears: &embedded_clears,
+                returns_error: func.return_types.last().is_some_and(|t| t.trim() == "error"),
+            };
+            let mut binder = ExtCondBinder::new();
+            let mut cp_count = 0usize;
+            let mut abs = Vec::new();
+            let mut defers = Vec::new();
+            lower_go_stmts(&func.body, &env, Some(&func.name), &mut defers, &mut binder, &mut cp_count, &mut abs);
+            append_go_defers_lifo(&defers, &mut abs);
+            let abs = prune_noop_stmts(abs);
+            if has_effect_or_assign(&abs) {
+                go_helpers.insert(func.name.clone(), abs);
+            }
+        }
+    }
+
+    let mut flows = Vec::new();
+    let mut has_teardown = false;
+    let mut used_flow_names = BTreeSet::new();
+
+    for &(_, func) in &target_methods {
+        let rvar = func
+            .receiver
+            .as_ref()
+            .and_then(|r| r.var_name.as_deref())
+            .unwrap_or("");
+        if rvar.is_empty() {
+            continue;
+        }
+        let returns_error = func.return_types.last().is_some_and(|t| t.trim() == "error");
+        let env = GoLowerEnv {
+            recv: rvar,
+            field_map: &field_map,
+            wrapper_fields: &wrapper_fields,
+            enum_variants: &go_enum_variant_map,
+            helpers: &go_helpers,
+            embedded_clears: &embedded_clears,
+            returns_error,
+        };
+        let mut binder = ExtCondBinder::new();
+        let mut cp_count = 0usize;
+        let mut abs = Vec::new();
+        let mut defers = Vec::new();
+        lower_go_stmts(
+            &func.body,
+            &env,
+            Some(&func.name),
+            &mut defers,
+            &mut binder,
+            &mut cp_count,
+            &mut abs,
+        );
+        if !ends_with_abs_return(&abs) {
+            append_go_defers_lifo(&defers, &mut abs);
+        }
+        let abs = linearize_branch_checkpoints(&prune_noop_stmts(abs));
+        if !has_effect_or_assign(&abs) {
+            continue;
+        }
+
+        let is_teardown = matrix_methods
+            .get(func.name.as_str())
+            .is_some_and(|m| m.is_teardown)
+            || is_structural_teardown_body(&abs, &fields);
+        if is_teardown {
+            has_teardown = true;
+        }
+
+        let mut ilvm_name = sanitize_lower_ident(&func.name, "op");
+        let base_n = ilvm_name.clone();
+        let mut suffix = 2usize;
+        while !used_flow_names.insert(ilvm_name.clone()) {
+            ilvm_name = format!("{base_n}_{suffix}");
+            suffix += 1;
+        }
+        let ext_params = retain_used_ext_params(&abs, binder.params);
+        let is_async = contains_checkpoint(&abs);
+        let params: Vec<ExtractedParam> = func
+            .params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| ExtractedParam {
+                name: if p.name.is_empty() {
+                    format!("arg{idx}")
+                } else {
+                    p.name.clone()
+                },
+                ty: p.ty.clone(),
+                has_default: false,
+            })
+            .collect();
+
+        flows.push(ExtractedFlow {
+            source_name: func.name.clone(),
+            ilvm_name,
+            line: func.line,
+            is_async,
+            is_teardown,
+            is_drop: false,
+            is_mut_self: func.receiver.as_ref().is_some_and(|r| r.is_ptr),
+            consumes_self: false,
+            consumes_self_terminally: false,
+            returns_result: returns_error,
+            params,
+            ext_params,
+            body: abs,
+        });
+    }
+
+    for fld in &mut fields {
+        if let Some(v) = init_overrides.get(&fld.source_name) {
+            fld.init_expr = v.clone();
+        }
+    }
+
+    // Collect `@ilvm-invariant` & `@ilvm-eventually` annotations across struct + receiver method spans
+    let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+    let mut user_liveness: Vec<ExtractedLiveness> = Vec::new();
+    let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
+    let mut inv_seq = 1usize;
+    let mut live_seq = 1usize;
+
+    for (p, src, gf) in &pkg_files {
+        let mut spans = Vec::new();
+        if *p == target_norm
+            && let Some(sp) = struct_span
+        {
+            spans.push(sp);
+        }
+        for func in &gf.funcs {
+            if func
+                .receiver
+                .as_ref()
+                .is_some_and(|r| r.type_name == matrix.type_name)
+            {
+                spans.push((func.line, func.end_line));
+            }
+        }
+        if !spans.is_empty() {
+            collect_annotation_invariants(
+                src,
+                &spans,
+                &fields,
+                &ilvm_enums,
+                has_teardown,
+                false,
+                &mut inv_seq,
+                &mut live_seq,
+                &mut used_inv_ids,
+                &mut seen_inv_exprs,
+                &mut user_invariants,
+                &mut user_liveness,
+            )?;
+        }
+    }
+
+    // Mine sound relational panic-guards (`if cond { panic(...) }` -> `!cond`)
+    let mut assert_seq = 1usize;
+    for &(_, func) in &target_methods {
+        let rvar = func
+            .receiver
+            .as_ref()
+            .and_then(|r| r.var_name.as_deref())
+            .unwrap_or("");
+        if rvar.is_empty() {
+            continue;
+        }
+        let in_inv_method = func.name.to_ascii_lowercase().contains("invariant");
+        let mut mined = Vec::new();
+        collect_go_asserts_stmts(
+            &func.body,
+            rvar,
+            &field_map,
+            &wrapper_fields,
+            &go_enum_variant_map,
+            in_inv_method,
+            &mut mined,
+        );
+        for (cond, line, in_inv) in mined {
+            push_mined_assertion_cond(
+                &cond,
+                line,
+                in_inv,
+                &fields,
+                &mut assert_seq,
+                &mut used_inv_ids,
+                &mut seen_inv_exprs,
+                &mut user_invariants,
+            );
+        }
+    }
+
+    flows.truncate(MAX_FLOWS_PER_TYPE);
+    Ok(ExtractedFsm {
+        file: matrix.file.clone(),
+        line: matrix.line,
+        language: Language::Go,
+        type_name: matrix.type_name.clone(),
+        module_name: to_snake_module(&matrix.type_name),
+        enums: ilvm_enums,
+        fields,
+        has_teardown,
+        ctor_name,
+        ctor_params: ctor_params.clone(),
+        is_default_constructible: ctor_params.is_empty(),
+        flows,
+        user_invariants,
+        user_liveness,
+        adopted_fields: BTreeSet::new(),
+        overwritten_presence_fields: BTreeSet::new(),
+        ilvm_source: String::new(),
+    })
+}
+
+struct GoLowerEnv<'a> {
+    recv: &'a str,
+    field_map: &'a BTreeMap<String, ExtractedField>,
+    wrapper_fields: &'a BTreeSet<String>,
+    enum_variants: &'a BTreeMap<String, (String, String)>,
+    helpers: &'a BTreeMap<String, Vec<AbsStmt>>,
+    embedded_clears: &'a BTreeMap<String, Vec<AbsStmt>>,
+    returns_error: bool,
+}
+
+fn go_expr_recv_field(
+    expr: &GoExpr,
+    recv: &str,
+    wrapper_fields: &BTreeSet<String>,
+) -> Option<String> {
+    match expr {
+        GoExpr::Selector { base, field, .. } => match base.as_ref() {
+            GoExpr::Ident { name, .. } if name == recv => Some(field.clone()),
+            GoExpr::Selector {
+                base: inner,
+                field: mid,
+                ..
+            } if matches!(inner.as_ref(), GoExpr::Ident { name, .. } if name == recv)
+                && wrapper_fields.contains(mid) =>
+            {
+                Some(field.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn go_rhs_for_field(
+    expr: &GoExpr,
+    fld: &ExtractedField,
+    enum_variants: &BTreeMap<String, (String, String)>,
+) -> Option<String> {
+    match &fld.domain {
+        ExtractedFieldDomain::Bool => match expr {
+            GoExpr::Bool { value, .. } => Some(value.to_string()),
+            _ => None,
+        },
+        ExtractedFieldDomain::Enum { enum_name, .. } => {
+            let ident = match expr {
+                GoExpr::Ident { name, .. } => Some(name.as_str()),
+                GoExpr::Selector { field, .. } => Some(field.as_str()),
+                _ => None,
+            }?;
+            enum_variants
+                .get(ident)
+                .filter(|(en, _)| en == enum_name)
+                .map(|(_, v)| v.clone())
+        }
+        ExtractedFieldDomain::Presence => match expr {
+            GoExpr::Nil { .. } => Some("false".to_string()),
+            GoExpr::Bool { value, .. } => Some(value.to_string()),
+            _ => Some("true".to_string()),
+        },
+        ExtractedFieldDomain::Occupancy => match expr {
+            GoExpr::Nil { .. } => Some("false".to_string()),
+            GoExpr::CompositeLit { fields, .. } => {
+                Some(if fields.is_empty() { "false" } else { "true" }.to_string())
+            }
+            GoExpr::Call { callee, .. }
+                if matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "make") =>
+            {
+                Some("false".to_string())
+            }
+            GoExpr::Call { callee, .. }
+                if matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "append") =>
+            {
+                Some("true".to_string())
+            }
+            GoExpr::Slice {
+                low: None,
+                high: Some(h),
+                ..
+            } if matches!(h.as_ref(), GoExpr::Int { raw, .. } if raw == "0") => {
+                Some("false".to_string())
+            }
+            _ => None,
+        },
+    }
+}
+
+fn extract_go_ctor_inits(
+    stmts: &[GoStmt],
+    type_name: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    enum_variants: &BTreeMap<String, (String, String)>,
+    out: &mut BTreeMap<String, String>,
+) {
+    for st in stmts {
+        match st {
+            GoStmt::Return { values, .. } => {
+                for v in values {
+                    let inner = match v {
+                        GoExpr::Unary { op, expr, .. } if op == "&" => expr.as_ref(),
+                        other => other,
+                    };
+                    if let GoExpr::CompositeLit { ty, fields, .. } = inner
+                        && go_base_type_name(ty) == type_name
+                    {
+                        for (k, val) in fields {
+                            if let Some(fname) = k
+                                && let Some(fld) = field_map.get(fname)
+                                && let Some(vstr) = go_rhs_for_field(val, fld, enum_variants)
+                            {
+                                out.insert(fname.clone(), vstr);
+                            }
+                        }
+                    }
+                }
+            }
+            GoStmt::Block { stmts, .. } => {
+                extract_go_ctor_inits(stmts, type_name, field_map, enum_variants, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn append_go_defers_lifo(defers: &[Vec<AbsStmt>], out: &mut Vec<AbsStmt>) {
+    for d in defers.iter().rev() {
+        out.extend(d.iter().cloned());
+    }
+}
+
+fn extract_go_cond(
+    expr: &GoExpr,
+    recv: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    enum_variants: &BTreeMap<String, (String, String)>,
+    binder: &mut ExtCondBinder,
+) -> Option<AbsCond> {
+    match expr {
+        GoExpr::Unary { op, expr: inner, .. } if op == "!" => {
+            let sub = extract_go_cond(inner, recv, field_map, wrapper_fields, enum_variants, binder)?;
+            Some(AbsCond::Not(Box::new(sub)))
+        }
+        GoExpr::Binary {
+            op, left, right, ..
+        } if op == "&&" || op == "||" => {
+            let l = extract_go_cond(left, recv, field_map, wrapper_fields, enum_variants, binder)?;
+            let r = extract_go_cond(right, recv, field_map, wrapper_fields, enum_variants, binder)?;
+            if op == "&&" {
+                Some(AbsCond::And(Box::new(l), Box::new(r)))
+            } else {
+                Some(AbsCond::Or(Box::new(l), Box::new(r)))
+            }
+        }
+        GoExpr::Binary {
+            op, left, right, ..
+        } if op == "==" || op == "!=" => {
+            let is_eq = op == "==";
+            // `len(s.pending) == 0` / `len(s.pending) != 0`
+            if let GoExpr::Call { callee, args, .. } = left.as_ref()
+                && matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "len")
+                && let Some(arg0) = args.first()
+                && let Some(fname) = go_expr_recv_field(arg0, recv, wrapper_fields)
+                && let Some(fld) = field_map.get(&fname)
+                && matches!(right.as_ref(), GoExpr::Int { raw, .. } if raw == "0")
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: !is_eq,
+                });
+            }
+            if let Some(fname) = go_expr_recv_field(left, recv, wrapper_fields)
+                && let Some(fld) = field_map.get(&fname)
+            {
+                if let ExtractedFieldDomain::Enum { .. } = &fld.domain
+                    && let Some(v) = go_rhs_for_field(right, fld, enum_variants)
+                {
+                    return Some(if is_eq {
+                        AbsCond::FieldEnumEq {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            variant: v,
+                        }
+                    } else {
+                        AbsCond::FieldEnumNe {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            variant: v,
+                        }
+                    });
+                }
+                if let Some(v) = go_rhs_for_field(right, fld, enum_variants) {
+                    let expected = v == "true";
+                    return Some(AbsCond::FieldBool {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expected: if is_eq { expected } else { !expected },
+                    });
+                }
+            }
+            binder.bind(expr.compact_text())
+        }
+        GoExpr::Binary {
+            op, left, right, ..
+        } if op == ">" || op == ">=" => {
+            // `len(s.pending) > 0`
+            if let GoExpr::Call { callee, args, .. } = left.as_ref()
+                && matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "len")
+                && let Some(arg0) = args.first()
+                && let Some(fname) = go_expr_recv_field(arg0, recv, wrapper_fields)
+                && let Some(fld) = field_map.get(&fname)
+                && matches!(right.as_ref(), GoExpr::Int { raw, .. } if raw == "0" || raw == "1")
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: true,
+                });
+            }
+            binder.bind(expr.compact_text())
+        }
+        GoExpr::Call { callee, .. } => {
+            // `s.closed.Load()`
+            if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                && field == "Load"
+                && let Some(fname) = go_expr_recv_field(base, recv, wrapper_fields)
+                && let Some(fld) = field_map.get(&fname)
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: true,
+                });
+            }
+            binder.bind(expr.compact_text())
+        }
+        _ => {
+            if let Some(fname) = go_expr_recv_field(expr, recv, wrapper_fields)
+                && let Some(fld) = field_map.get(&fname)
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: true,
+                });
+            }
+            binder.bind(expr.compact_text())
+        }
+    }
+}
+
+fn go_cond_is_err_not_nil(cond: &GoExpr, err_var: Option<&str>) -> bool {
+    if let GoExpr::Binary {
+        op, left, right, ..
+    } = cond
+        && op == "!="
+        && matches!(right.as_ref(), GoExpr::Nil { .. })
+        && let GoExpr::Ident { name, .. } = left.as_ref()
+    {
+        if let Some(ev) = err_var {
+            return name == ev;
+        }
+        return name == "err" || name.ends_with("Err");
+    }
+    false
+}
+
+fn lower_go_stmts(
+    stmts: &[GoStmt],
+    env: &GoLowerEnv<'_>,
+    current_method: Option<&str>,
+    defers: &mut Vec<Vec<AbsStmt>>,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    let mut last_call_err_var: Option<(String, usize)> = None;
+    for stmt in stmts {
+        match stmt {
+            GoStmt::Block { stmts, .. } => {
+                lower_go_stmts(stmts, env, current_method, defers, binder, cp_count, out);
+            }
+            GoStmt::Defer { call, .. } => {
+                let mut d_stmts = Vec::new();
+                if let GoExpr::Call { callee, args, .. } = call {
+                    if let GoExpr::FuncLit { body, .. } = callee.as_ref() {
+                        let mut dummy_defers = Vec::new();
+                        lower_go_stmts(
+                            body,
+                            env,
+                            current_method,
+                            &mut dummy_defers,
+                            binder,
+                            cp_count,
+                            &mut d_stmts,
+                        );
+                    } else {
+                        lower_go_call(callee, args, env, current_method, binder, &mut d_stmts);
+                    }
+                }
+                if !d_stmts.is_empty() {
+                    defers.push(d_stmts);
+                }
+            }
+            GoStmt::ShortVarDecl { line, lhs, rhs } => {
+                for r in rhs {
+                    lower_go_expr_side_effects(r, env, current_method, binder, out);
+                }
+                if rhs.iter().any(|r| matches!(r, GoExpr::Call { .. }))
+                    && let Some(last_name) = lhs.last()
+                    && last_name != "_"
+                {
+                    last_call_err_var = Some((last_name.clone(), *line));
+                }
+            }
+            GoStmt::Assign { line, lhs, rhs, .. } => {
+                for r in rhs {
+                    lower_go_expr_side_effects(r, env, current_method, binder, out);
+                }
+                for (idx, target) in lhs.iter().enumerate() {
+                    let r_opt = rhs.get(idx);
+                    if let GoExpr::Index { base, .. } = target
+                        && let Some(fname) = go_expr_recv_field(base, env.recv, env.wrapper_fields)
+                        && let Some(fld) = env.field_map.get(&fname)
+                    {
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: "true".to_string(),
+                        });
+                        continue;
+                    }
+                    if let Some(fname) = go_expr_recv_field(target, env.recv, env.wrapper_fields)
+                        && let Some(fld) = env.field_map.get(&fname)
+                        && let Some(rhs_expr) = r_opt
+                        && let Some(val) = go_rhs_for_field(rhs_expr, fld, env.enum_variants)
+                    {
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: val,
+                        });
+                    }
+                }
+                if rhs.iter().any(|r| matches!(r, GoExpr::Call { .. }))
+                    && let Some(GoExpr::Ident { name, .. }) = lhs.last()
+                    && name != "_"
+                {
+                    last_call_err_var = Some((name.clone(), *line));
+                }
+            }
+            GoStmt::Expr { expr, .. } => {
+                lower_go_expr_side_effects(expr, env, current_method, binder, out);
+            }
+            GoStmt::If {
+                line,
+                init,
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut init_err_var: Option<String> = None;
+                if let Some(ist) = init {
+                    match ist.as_ref() {
+                        GoStmt::ShortVarDecl { lhs, rhs, .. } => {
+                            for r in rhs {
+                                lower_go_expr_side_effects(r, env, current_method, binder, out);
+                            }
+                            if rhs.iter().any(|r| matches!(r, GoExpr::Call { .. })) {
+                                init_err_var = lhs.last().cloned();
+                            }
+                        }
+                        other => {
+                            lower_go_stmts(
+                                std::slice::from_ref(other),
+                                env,
+                                current_method,
+                                defers,
+                                binder,
+                                cp_count,
+                                out,
+                            );
+                        }
+                    }
+                }
+
+                // Impure Go error-check idiom: `if err := doIO(); err != nil { ... }` or preceding `err := doIO(); if err != nil { ... }`
+                let err_candidate = init_err_var
+                    .as_deref()
+                    .or_else(|| last_call_err_var.as_ref().map(|(n, _)| n.as_str()));
+                if go_cond_is_err_not_nil(cond, err_candidate) && *cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                    *cp_count += 1;
+                    let mut on_error = Vec::new();
+                    let mut err_defers = defers.clone();
+                    lower_go_stmts(
+                        then_body,
+                        env,
+                        current_method,
+                        &mut err_defers,
+                        binder,
+                        cp_count,
+                        &mut on_error,
+                    );
+                    if !ends_with_abs_return(&on_error) {
+                        append_go_defers_lifo(&err_defers, &mut on_error);
+                        on_error.push(AbsStmt::ReturnErr("go_err".to_string()));
+                    }
+                    let mut on_cancel = Vec::new();
+                    append_go_defers_lifo(defers, &mut on_cancel);
+                    on_cancel.push(AbsStmt::ReturnErr("go_cancel".to_string()));
+                    out.push(AbsStmt::IoCheckpoint {
+                        line: *line,
+                        reason: "go_io_err".to_string(),
+                        on_error,
+                        on_cancel,
+                    });
+                    if !else_body.is_empty() {
+                        lower_go_stmts(else_body, env, current_method, defers, binder, cp_count, out);
+                    }
+                    last_call_err_var = None;
+                    continue;
+                }
+
+                if let Some(c) = extract_go_cond(
+                    cond,
+                    env.recv,
+                    env.field_map,
+                    env.wrapper_fields,
+                    env.enum_variants,
+                    binder,
+                ) {
+                    let mut t_out = Vec::new();
+                    let mut t_defers = defers.clone();
+                    lower_go_stmts(
+                        then_body,
+                        env,
+                        current_method,
+                        &mut t_defers,
+                        binder,
+                        cp_count,
+                        &mut t_out,
+                    );
+                    let mut e_out = Vec::new();
+                    let mut e_defers = defers.clone();
+                    lower_go_stmts(
+                        else_body,
+                        env,
+                        current_method,
+                        &mut e_defers,
+                        binder,
+                        cp_count,
+                        &mut e_out,
+                    );
+                    if branch_is_meaningful(&c, &t_out, &e_out) {
+                        out.push(AbsStmt::If {
+                            cond: c,
+                            then_body: t_out,
+                            else_body: e_out,
+                        });
+                    }
+                }
+            }
+            GoStmt::Switch {
+                init, tag, cases, ..
+            } => {
+                if let Some(ist) = init {
+                    lower_go_stmts(
+                        std::slice::from_ref(ist.as_ref()),
+                        env,
+                        current_method,
+                        defers,
+                        binder,
+                        cp_count,
+                        out,
+                    );
+                }
+                if let Some(tag_expr) = tag
+                    && let Some(fname) = go_expr_recv_field(tag_expr, env.recv, env.wrapper_fields)
+                    && let Some(fld) = env.field_map.get(&fname)
+                {
+                    let mut chain: Vec<AbsStmt> = Vec::new();
+                    for clause in cases.iter().rev() {
+                        let mut c_out = Vec::new();
+                        let mut c_defers = defers.clone();
+                        lower_go_stmts(
+                            &clause.body,
+                            env,
+                            current_method,
+                            &mut c_defers,
+                            binder,
+                            cp_count,
+                            &mut c_out,
+                        );
+                        if clause.is_default {
+                            chain = c_out;
+                        } else {
+                            let mut combined_cond: Option<AbsCond> = None;
+                            for ce in &clause.exprs {
+                                let part = match &fld.domain {
+                                    ExtractedFieldDomain::Enum { .. } => {
+                                        go_rhs_for_field(ce, fld, env.enum_variants).map(|v| {
+                                            AbsCond::FieldEnumEq {
+                                                ilvm_field: fld.ilvm_name.clone(),
+                                                variant: v,
+                                            }
+                                        })
+                                    }
+                                    _ => go_rhs_for_field(ce, fld, env.enum_variants).map(|v| {
+                                        AbsCond::FieldBool {
+                                            ilvm_field: fld.ilvm_name.clone(),
+                                            expected: v == "true",
+                                        }
+                                    }),
+                                };
+                                if let Some(p) = part {
+                                    combined_cond = Some(match combined_cond {
+                                        Some(prev) => AbsCond::Or(Box::new(prev), Box::new(p)),
+                                        None => p,
+                                    });
+                                }
+                            }
+                            if let Some(cc) = combined_cond {
+                                chain = vec![AbsStmt::If {
+                                    cond: cc,
+                                    then_body: c_out,
+                                    else_body: chain,
+                                }];
+                            }
+                        }
+                    }
+                    out.extend(chain);
+                }
+            }
+            GoStmt::Select { line, cases } => {
+                if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                    *cp_count += 1;
+                    let mut on_cancel = Vec::new();
+                    let mut ok_body = Vec::new();
+                    for c in cases {
+                        let is_cancel_case = c.comm.as_deref().is_some_and(|st| match st {
+                            GoStmt::Expr { expr, .. } => expr.compact_text().contains(".Done()"),
+                            GoStmt::ShortVarDecl { rhs, .. } | GoStmt::Assign { rhs, .. } => {
+                                rhs.iter().any(|r| r.compact_text().contains(".Done()"))
+                            }
+                            _ => false,
+                        });
+                        if is_cancel_case {
+                            let mut cd = defers.clone();
+                            lower_go_stmts(
+                                &c.body,
+                                env,
+                                current_method,
+                                &mut cd,
+                                binder,
+                                cp_count,
+                                &mut on_cancel,
+                            );
+                            if !ends_with_abs_return(&on_cancel) {
+                                append_go_defers_lifo(&cd, &mut on_cancel);
+                                on_cancel.push(AbsStmt::ReturnErr("ctx_cancelled".to_string()));
+                            }
+                        } else if ok_body.is_empty() {
+                            let mut od = defers.clone();
+                            lower_go_stmts(
+                                &c.body,
+                                env,
+                                current_method,
+                                &mut od,
+                                binder,
+                                cp_count,
+                                &mut ok_body,
+                            );
+                        }
+                    }
+                    if on_cancel.is_empty() {
+                        append_go_defers_lifo(defers, &mut on_cancel);
+                        on_cancel.push(AbsStmt::ReturnErr("select_cancelled".to_string()));
+                    }
+                    let on_error = on_cancel.clone();
+                    out.push(AbsStmt::IoCheckpoint {
+                        line: *line,
+                        reason: "go_select".to_string(),
+                        on_error,
+                        on_cancel,
+                    });
+                    out.extend(ok_body);
+                }
+            }
+            GoStmt::Return { values, .. } => {
+                append_go_defers_lifo(defers, out);
+                let is_err = env.returns_error
+                    && values
+                        .last()
+                        .is_some_and(|v| !matches!(v, GoExpr::Nil { .. }));
+                if is_err {
+                    out.push(AbsStmt::ReturnErr("go_err".to_string()));
+                } else {
+                    out.push(AbsStmt::ReturnOk);
+                }
+            }
+            GoStmt::For { body, .. } => {
+                lower_go_stmts(body, env, current_method, defers, binder, cp_count, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lower_go_expr_side_effects(
+    expr: &GoExpr,
+    env: &GoLowerEnv<'_>,
+    current_method: Option<&str>,
+    binder: &mut ExtCondBinder,
+    out: &mut Vec<AbsStmt>,
+) {
+    if let GoExpr::Call { callee, args, .. } = expr {
+        lower_go_call(callee, args, env, current_method, binder, out);
+    }
+}
+
+fn lower_go_call(
+    callee: &GoExpr,
+    args: &[GoExpr],
+    env: &GoLowerEnv<'_>,
+    current_method: Option<&str>,
+    binder: &mut ExtCondBinder,
+    out: &mut Vec<AbsStmt>,
+) {
+    if let GoExpr::Ident { name, .. } = callee {
+        if matches!(name.as_str(), "clear" | "close")
+            && let Some(arg0) = args.first()
+            && let Some(fname) = go_expr_recv_field(arg0, env.recv, env.wrapper_fields)
+            && let Some(fld) = env.field_map.get(&fname)
+        {
+            out.push(AbsStmt::Assign {
+                ilvm_field: fld.ilvm_name.clone(),
+                expr: "false".to_string(),
+            });
+            return;
+        }
+        return;
+    }
+    if let GoExpr::Selector { base, field, .. } = callee {
+        // Direct call on receiver: `s.helper()` or `s.cancel()` (CancelFunc field)
+        if matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == env.recv) {
+            if let Some(fld) = env.field_map.get(field) {
+                out.push(AbsStmt::Assign {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expr: "false".to_string(),
+                });
+                return;
+            }
+            if current_method != Some(field.as_str()) {
+                if let Some(hstmts) = env.helpers.get(field.as_str()) {
+                    inline_helper_stmts(hstmts, binder, out);
+                    return;
+                }
+                if let Some(estmts) = env.embedded_clears.get(field.as_str()) {
+                    out.extend(estmts.iter().cloned());
+                    return;
+                }
+            }
+        }
+        // Embedded struct method call: `s.Base.Close()`
+        if let GoExpr::Selector {
+            base: inner,
+            field: mid,
+            ..
+        } = base.as_ref()
+            && matches!(inner.as_ref(), GoExpr::Ident { name, .. } if name == env.recv)
+            && !env.field_map.contains_key(mid)
+            && let Some(estmts) = env.embedded_clears.get(field.as_str())
+        {
+            out.extend(estmts.iter().cloned());
+            return;
+        }
+        // Tracked field method calls (`s.flag.Store(true)`, `s.timer.Stop()`, `s.conn.Close()`)
+        if let Some(fname) = go_expr_recv_field(base, env.recv, env.wrapper_fields)
+            && let Some(fld) = env.field_map.get(&fname)
+        {
+            match field.as_str() {
+                "Store" | "Swap" => {
+                    if let Some(a0) = args.first()
+                        && let Some(v) = go_rhs_for_field(a0, fld, env.enum_variants)
+                    {
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: v,
+                        });
+                    }
+                }
+                "CompareAndSwap" => {
+                    if let Some(a1) = args.get(1)
+                        && let Some(v) = go_rhs_for_field(a1, fld, env.enum_variants)
+                    {
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: v,
+                        });
+                    }
+                }
+                "Close" | "Stop" | "Cancel" | "Shutdown" | "Destroy" | "Release" | "Dispose"
+                | "Abort" => {
+                    out.push(AbsStmt::Assign {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expr: "false".to_string(),
+                    });
+                }
+                "Reset" => {
+                    out.push(AbsStmt::Assign {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expr: "true".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_go_asserts_stmts(
+    stmts: &[GoStmt],
+    recv: &str,
+    field_map: &BTreeMap<String, ExtractedField>,
+    wrapper_fields: &BTreeSet<String>,
+    enum_variants: &BTreeMap<String, (String, String)>,
+    in_inv_method: bool,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for st in stmts {
+        match st {
+            GoStmt::Block { stmts, .. } => {
+                collect_go_asserts_stmts(
+                    stmts,
+                    recv,
+                    field_map,
+                    wrapper_fields,
+                    enum_variants,
+                    in_inv_method,
+                    out,
+                );
+            }
+            GoStmt::If {
+                line,
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                // Pattern: `if <bad_cond> { panic("...") }` -> invariant `!(<bad_cond>)`
+                let is_pure_panic = then_body.len() == 1
+                    && else_body.is_empty()
+                    && matches!(
+                        &then_body[0],
+                        GoStmt::Expr {
+                            expr: GoExpr::Call { callee, .. },
+                            ..
+                        } if matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "panic")
+                    );
+                if is_pure_panic {
+                    let mut binder = ExtCondBinder::new();
+                    if let Some(c) = extract_go_cond(
+                        cond,
+                        recv,
+                        field_map,
+                        wrapper_fields,
+                        enum_variants,
+                        &mut binder,
+                    ) && !cond_has_external_param(&c)
+                    {
+                        out.push((AbsCond::Not(Box::new(c)), *line, in_inv_method));
+                    }
+                } else {
+                    collect_go_asserts_stmts(
+                        then_body,
+                        recv,
+                        field_map,
+                        wrapper_fields,
+                        enum_variants,
+                        in_inv_method,
+                        out,
+                    );
+                    collect_go_asserts_stmts(
+                        else_body,
+                        recv,
+                        field_map,
+                        wrapper_fields,
+                        enum_variants,
+                        in_inv_method,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Java AST -> Abstract FSM Extractor (`tree-sitter-java`)
+// ---------------------------------------------------------------------------
+
+fn extract_java_fsm(
+    all_files: &[(&str, &str)],
+    matrix: &TypeStateMatrix,
+) -> Result<ExtractedFsm, String> {
+    let target_norm = normalize_rel_path(&matrix.file);
+    let (_, target_src) = all_files
+        .iter()
+        .copied()
+        .find(|(p, _)| normalize_rel_path(p) == target_norm)
+        .ok_or_else(|| format!("source file `{}` not found", matrix.file))?;
+    let target_jf = parse_java_file(target_src)
+        .map_err(|e| format!("failed to parse Java `{}`: {e}", matrix.file))?;
+
+    // Collect workspace Java files & enums for cross-file superclass resolution
+    let mut parsed_java: Vec<(String, &str, JavaFile)> = Vec::new();
+    let mut raw_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(p, s) in all_files {
+        if !p.ends_with(".java") {
+            continue;
+        }
+        let Ok(jf) = parse_java_file(s) else {
+            continue;
+        };
+        for (en, vars) in &jf.enums {
+            raw_enums.entry(en.clone()).or_insert_with(|| vars.clone());
+        }
+        parsed_java.push((normalize_rel_path(p), s, jf));
+    }
+
+    let target_cls = target_jf
+        .classes
+        .iter()
+        .find(|c| c.name == matrix.type_name)
+        .ok_or_else(|| {
+            format!(
+                "Java class `{}` not found in `{}`",
+                matrix.type_name, matrix.file
+            )
+        })?;
+
+    for (en, vars) in &target_cls.nested_enums {
+        raw_enums.insert(en.clone(), vars.clone());
+    }
+
+    // Sanitize Java enums into valid PascalCase ILVM enums
+    let mut ilvm_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut java_enum_variant_map: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut java_enum_name_map: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_ename, raw_vars) in &raw_enums {
+        if raw_vars.is_empty() {
+            continue;
+        }
+        let ename = sanitize_pascal_ident(raw_ename, "E");
+        let mut clean_vars = Vec::new();
+        let mut used_v = BTreeSet::new();
+        for rv in raw_vars {
+            let mut cv = sanitize_pascal_ident(rv, "V");
+            let base = cv.clone();
+            let mut k = 2usize;
+            while !used_v.insert(cv.clone()) {
+                cv = format!("{base}{k}");
+                k += 1;
+            }
+            java_enum_variant_map.insert((raw_ename.clone(), rv.clone()), cv.clone());
+            clean_vars.push(cv);
+        }
+        java_enum_name_map.insert(raw_ename.clone(), ename.clone());
+        ilvm_enums.insert(ename, clean_vars);
+    }
+
+    let mut extra_enum_fields: Vec<(String, String)> = Vec::new();
+    let mut field_types: BTreeMap<String, String> = BTreeMap::new();
+    for f in &target_cls.fields {
+        if f.is_static {
+            continue;
+        }
+        let base = java_simple_type_name(&f.ty);
+        field_types.insert(f.name.clone(), base.clone());
+        if let Some(ename) = java_enum_name_map.get(&base) {
+            extra_enum_fields.push((f.name.clone(), ename.clone()));
+        }
+    }
+
+    let mut fields = build_extracted_fields(&matrix.state_fields, &ilvm_enums, &extra_enum_fields);
+    if fields.is_empty() {
+        return Err(format!(
+            "Java class `{}` has no extractable finite state fields",
+            matrix.type_name
+        ));
+    }
+    let field_map: BTreeMap<String, ExtractedField> = fields
+        .iter()
+        .map(|f| (f.source_name.clone(), f.clone()))
+        .collect();
+
+    let matrix_methods: BTreeMap<&str, &crate::model::MethodFieldSummary> = matrix
+        .methods
+        .iter()
+        .map(|m| (m.method_name.as_str(), m))
+        .collect();
+
+    // Collect superclass `super.<method>()` cleanup actions (cross-file aware)
+    let super_clears = collect_java_super_clears(
+        target_cls,
+        &target_jf,
+        &parsed_java,
+        &field_map,
+        &field_types,
+        &java_enum_variant_map,
+    );
+
+    // Initial field overrides from field initializers & constructors
+    let mut init_overrides: BTreeMap<String, String> = BTreeMap::new();
+    for f in &target_cls.fields {
+        if let Some(ref init_e) = f.init
+            && let Some(fld) = field_map.get(&f.name)
+            && let Some(v) = java_rhs_for_field(init_e, fld, &java_enum_variant_map)
+        {
+            init_overrides.insert(f.name.clone(), v);
+        }
+    }
+    let mut ctor_params: Vec<ExtractedParam> = Vec::new();
+    let mut has_explicit_ctor = false;
+    let mut has_zero_arg_ctor = false;
+    for m in &target_cls.methods {
+        if m.is_constructor {
+            has_explicit_ctor = true;
+            if m.params.is_empty() {
+                has_zero_arg_ctor = true;
+            }
+            if ctor_params.is_empty() || m.params.len() < ctor_params.len() {
+                ctor_params = m
+                    .params
+                    .iter()
+                    .map(|p| ExtractedParam {
+                        name: p.name.clone(),
+                        ty: p.ty.clone(),
+                        has_default: false,
+                    })
+                    .collect();
+            }
+            let shadowed: BTreeSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+            for st in &m.body {
+                if let JavaStmt::Expr {
+                    expr: JavaExpr::Assign { left, right, .. },
+                    ..
+                } = st
+                    && let Some(fname) = java_expr_field(left, &field_map, &shadowed)
+                    && let Some(fld) = field_map.get(&fname)
+                    && let Some(v) = java_rhs_for_field(right, fld, &java_enum_variant_map)
+                {
+                    init_overrides.insert(fname, v);
+                }
+            }
+        }
+    }
+    let is_default_constructible = !has_explicit_ctor || has_zero_arg_ctor;
+
+    // Pre-lower private helper methods (2 passes) for inlining
+    let mut java_helpers: BTreeMap<String, Vec<AbsStmt>> = BTreeMap::new();
+    for _pass in 0..2 {
+        let snapshot = java_helpers.clone();
+        for m in &target_cls.methods {
+            if m.is_constructor || m.is_static {
+                continue;
+            }
+            let is_td = matrix_methods
+                .get(m.name.as_str())
+                .is_some_and(|mm| mm.is_teardown);
+            if !m.is_private && !is_td {
+                continue;
+            }
+            let mut shadowed: BTreeSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+            let mut local_types: BTreeMap<String, String> = m
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), java_simple_type_name(&p.ty)))
+                .collect();
+            let env = JavaLowerEnv {
+                field_map: &field_map,
+                field_types: &field_types,
+                enum_variants: &java_enum_variant_map,
+                helpers: &snapshot,
+                super_clears: &super_clears,
+            };
+            let mut binder = ExtCondBinder::new();
+            let mut cp_count = 0usize;
+            let mut abs = Vec::new();
+            let mut ctx = JavaTryCtx::default();
+            lower_java_stmts(
+                &m.body,
+                &env,
+                Some(&m.name),
+                &mut shadowed,
+                &mut local_types,
+                &mut ctx,
+                &mut binder,
+                &mut cp_count,
+                &mut abs,
+            );
+            let abs = prune_noop_stmts(abs);
+            if has_effect_or_assign(&abs) {
+                java_helpers.insert(m.name.clone(), abs);
+            }
+        }
+    }
+
+    let env = JavaLowerEnv {
+        field_map: &field_map,
+        field_types: &field_types,
+        enum_variants: &java_enum_variant_map,
+        helpers: &java_helpers,
+        super_clears: &super_clears,
+    };
+
+    let mut flows = Vec::new();
+    let mut has_teardown = false;
+    let mut used_flow_names = BTreeSet::new();
+
+    for m in &target_cls.methods {
+        if m.is_constructor || m.is_static {
+            continue;
+        }
+        let mut shadowed: BTreeSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+        let mut local_types: BTreeMap<String, String> = m
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), java_simple_type_name(&p.ty)))
+            .collect();
+        let mut binder = ExtCondBinder::new();
+        let mut cp_count = 0usize;
+        let mut abs = Vec::new();
+        let mut ctx = JavaTryCtx::default();
+        lower_java_stmts(
+            &m.body,
+            &env,
+            Some(&m.name),
+            &mut shadowed,
+            &mut local_types,
+            &mut ctx,
+            &mut binder,
+            &mut cp_count,
+            &mut abs,
+        );
+        let abs = linearize_branch_checkpoints(&prune_noop_stmts(abs));
+        if !has_effect_or_assign(&abs) {
+            continue;
+        }
+
+        let is_teardown = matrix_methods
+            .get(m.name.as_str())
+            .is_some_and(|mm| mm.is_teardown)
+            || is_structural_teardown_body(&abs, &fields);
+        if is_teardown {
+            has_teardown = true;
+        }
+
+        let mut ilvm_name = sanitize_lower_ident(&m.name, "op");
+        let base_n = ilvm_name.clone();
+        let mut suffix = 2usize;
+        while !used_flow_names.insert(ilvm_name.clone()) {
+            ilvm_name = format!("{base_n}_{suffix}");
+            suffix += 1;
+        }
+        let ext_params = retain_used_ext_params(&abs, binder.params);
+        let is_async = contains_checkpoint(&abs);
+        let params: Vec<ExtractedParam> = m
+            .params
+            .iter()
+            .map(|p| ExtractedParam {
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+                has_default: false,
+            })
+            .collect();
+
+        flows.push(ExtractedFlow {
+            source_name: m.name.clone(),
+            ilvm_name,
+            line: m.line,
+            is_async,
+            is_teardown,
+            is_drop: false,
+            is_mut_self: true,
+            consumes_self: false,
+            consumes_self_terminally: false,
+            returns_result: !m.throws.is_empty(),
+            params,
+            ext_params,
+            body: abs,
+        });
+    }
+
+    for fld in &mut fields {
+        if let Some(v) = init_overrides.get(&fld.source_name) {
+            fld.init_expr = v.clone();
+        }
+    }
+
+    // Collect `@ilvm-invariant` & `@ilvm-eventually` comment annotations
+    let mut user_invariants: Vec<ExtractedInvariant> = Vec::new();
+    let mut user_liveness: Vec<ExtractedLiveness> = Vec::new();
+    let mut used_inv_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_inv_exprs: BTreeSet<String> = BTreeSet::new();
+    let mut inv_seq = 1usize;
+    let mut live_seq = 1usize;
+    collect_annotation_invariants(
+        target_src,
+        &[(target_cls.line, target_cls.end_line)],
+        &fields,
+        &ilvm_enums,
+        has_teardown,
+        false,
+        &mut inv_seq,
+        &mut live_seq,
+        &mut used_inv_ids,
+        &mut seen_inv_exprs,
+        &mut user_invariants,
+        &mut user_liveness,
+    )?;
+
+    // Mine sound relational Java `assert` statements
+    let mut assert_seq = 1usize;
+    let mut mined_asserts = Vec::new();
+    for m in &target_cls.methods {
+        if m.is_static {
+            continue;
+        }
+        let in_inv_method = m.name.to_ascii_lowercase().contains("invariant");
+        let shadowed: BTreeSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+        collect_java_asserts_stmts(
+            &m.body,
+            &field_map,
+            &shadowed,
+            &java_enum_variant_map,
+            in_inv_method,
+            &mut mined_asserts,
+        );
+    }
+    for (cond, line, in_inv) in mined_asserts {
+        push_mined_assertion_cond(
+            &cond,
+            line,
+            in_inv,
+            &fields,
+            &mut assert_seq,
+            &mut used_inv_ids,
+            &mut seen_inv_exprs,
+            &mut user_invariants,
+        );
+    }
+
+    flows.truncate(MAX_FLOWS_PER_TYPE);
+    Ok(ExtractedFsm {
+        file: matrix.file.clone(),
+        line: matrix.line,
+        language: Language::Java,
+        type_name: matrix.type_name.clone(),
+        module_name: to_snake_module(&matrix.type_name),
+        enums: ilvm_enums,
+        fields,
+        has_teardown,
+        ctor_name: Some(matrix.type_name.clone()),
+        ctor_params,
+        is_default_constructible,
+        flows,
+        user_invariants,
+        user_liveness,
+        adopted_fields: BTreeSet::new(),
+        overwritten_presence_fields: BTreeSet::new(),
+        ilvm_source: String::new(),
+    })
+}
+
+struct JavaLowerEnv<'a> {
+    field_map: &'a BTreeMap<String, ExtractedField>,
+    field_types: &'a BTreeMap<String, String>,
+    enum_variants: &'a BTreeMap<(String, String), String>,
+    helpers: &'a BTreeMap<String, Vec<AbsStmt>>,
+    super_clears: &'a BTreeMap<String, Vec<AbsStmt>>,
+}
+
+#[derive(Default, Clone)]
+struct JavaTryCtx {
+    finally_stmts: Vec<AbsStmt>,
+    catch_err_stmts: Vec<AbsStmt>,
+    catch_interrupt_stmts: Vec<AbsStmt>,
+}
+
+fn collect_java_super_clears(
+    target_cls: &JavaClassDecl,
+    target_jf: &JavaFile,
+    parsed_java: &[(String, &str, JavaFile)],
+    field_map: &BTreeMap<String, ExtractedField>,
+    field_types: &BTreeMap<String, String>,
+    enum_variants: &BTreeMap<(String, String), String>,
+) -> BTreeMap<String, Vec<AbsStmt>> {
+    let mut out = BTreeMap::new();
+    let Some(ref sup_name) = target_cls.superclass else {
+        return out;
+    };
+    let parent_cls = target_jf
+        .classes
+        .iter()
+        .find(|c| c.name == *sup_name)
+        .or_else(|| {
+            parsed_java.iter().find_map(|(_, _, jf)| {
+                if jf.package == target_jf.package
+                    || target_jf
+                        .imports
+                        .iter()
+                        .any(|i| i.path.ends_with(&format!(".{sup_name}")) || i.is_wildcard)
+                {
+                    jf.classes.iter().find(|c| c.name == *sup_name)
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| {
+            parsed_java
+                .iter()
+                .find_map(|(_, _, jf)| jf.classes.iter().find(|c| c.name == *sup_name))
+        });
+
+    let Some(pcls) = parent_cls else {
+        return out;
+    };
+    let empty_map = BTreeMap::new();
+    let env = JavaLowerEnv {
+        field_map,
+        field_types,
+        enum_variants,
+        helpers: &empty_map,
+        super_clears: &empty_map,
+    };
+    for m in &pcls.methods {
+        if m.is_constructor || m.is_static {
+            continue;
+        }
+        let mut shadowed: BTreeSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+        let mut local_types = BTreeMap::new();
+        let mut binder = ExtCondBinder::new();
+        let mut cp_count = 0usize;
+        let mut abs = Vec::new();
+        let mut ctx = JavaTryCtx::default();
+        lower_java_stmts(
+            &m.body,
+            &env,
+            Some(&m.name),
+            &mut shadowed,
+            &mut local_types,
+            &mut ctx,
+            &mut binder,
+            &mut cp_count,
+            &mut abs,
+        );
+        let abs = prune_noop_stmts(abs);
+        if has_effect_or_assign(&abs) {
+            out.insert(m.name.clone(), abs);
+        }
+    }
+    out
+}
+
+fn java_expr_field(
+    expr: &JavaExpr,
+    field_map: &BTreeMap<String, ExtractedField>,
+    shadowed: &BTreeSet<String>,
+) -> Option<String> {
+    match expr {
+        JavaExpr::FieldAccess { object, field, .. }
+            if matches!(object.as_ref(), JavaExpr::This { .. }) =>
+        {
+            field_map.contains_key(field).then(|| field.clone())
+        }
+        JavaExpr::Ident { name, .. }
+            if !shadowed.contains(name) && field_map.contains_key(name) =>
+        {
+            Some(name.clone())
+        }
+        _ => None,
+    }
+}
+
+fn java_rhs_for_field(
+    expr: &JavaExpr,
+    fld: &ExtractedField,
+    enum_variants: &BTreeMap<(String, String), String>,
+) -> Option<String> {
+    match &fld.domain {
+        ExtractedFieldDomain::Bool => match expr {
+            JavaExpr::Bool { value, .. } => Some(value.to_string()),
+            _ => None,
+        },
+        ExtractedFieldDomain::Enum { enum_name, .. } => {
+            let (raw_enum, raw_var) = match expr {
+                JavaExpr::FieldAccess { object, field, .. } => {
+                    (Some(java_simple_type_name(&object.compact_text())), field.as_str())
+                }
+                JavaExpr::Ident { name, .. } => (None, name.as_str()),
+                _ => return None,
+            };
+            if let Some(re) = raw_enum
+                && let Some(cv) = enum_variants.get(&(re, raw_var.to_string()))
+            {
+                return Some(cv.clone());
+            }
+            // Match by unique enum_name
+            enum_variants
+                .iter()
+                .find(|((en, rv), _)| {
+                    sanitize_pascal_ident(en, "E") == *enum_name && rv == raw_var
+                })
+                .map(|(_, cv)| cv.clone())
+        }
+        ExtractedFieldDomain::Presence => match expr {
+            JavaExpr::Null { .. } => Some("false".to_string()),
+            JavaExpr::Bool { value, .. } => Some(value.to_string()),
+            JavaExpr::Call {
+                receiver: Some(r),
+                method,
+                ..
+            } if matches!(r.as_ref(), JavaExpr::Ident { name, .. } if name == "Optional")
+                && method == "empty" =>
+            {
+                Some("false".to_string())
+            }
+            _ => Some("true".to_string()),
+        },
+        ExtractedFieldDomain::Occupancy => match expr {
+            JavaExpr::Null { .. } => Some("false".to_string()),
+            JavaExpr::New { args, .. } if args.is_empty() => Some("false".to_string()),
+            _ => None,
+        },
+    }
+}
+
+fn extract_java_cond(
+    expr: &JavaExpr,
+    field_map: &BTreeMap<String, ExtractedField>,
+    shadowed: &BTreeSet<String>,
+    enum_variants: &BTreeMap<(String, String), String>,
+    binder: &mut ExtCondBinder,
+) -> Option<AbsCond> {
+    match expr {
+        JavaExpr::Unary { op, expr: inner, .. } if op == "!" => {
+            let sub = extract_java_cond(inner, field_map, shadowed, enum_variants, binder)?;
+            Some(AbsCond::Not(Box::new(sub)))
+        }
+        JavaExpr::Binary {
+            op, left, right, ..
+        } if op == "&&" || op == "||" => {
+            let l = extract_java_cond(left, field_map, shadowed, enum_variants, binder)?;
+            let r = extract_java_cond(right, field_map, shadowed, enum_variants, binder)?;
+            if op == "&&" {
+                Some(AbsCond::And(Box::new(l), Box::new(r)))
+            } else {
+                Some(AbsCond::Or(Box::new(l), Box::new(r)))
+            }
+        }
+        JavaExpr::Binary {
+            op, left, right, ..
+        } if op == "==" || op == "!=" => {
+            let is_eq = op == "==";
+            if let Some(fname) = java_expr_field(left, field_map, shadowed)
+                && let Some(fld) = field_map.get(&fname)
+            {
+                if let ExtractedFieldDomain::Enum { .. } = &fld.domain
+                    && let Some(v) = java_rhs_for_field(right, fld, enum_variants)
+                {
+                    return Some(if is_eq {
+                        AbsCond::FieldEnumEq {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            variant: v,
+                        }
+                    } else {
+                        AbsCond::FieldEnumNe {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            variant: v,
+                        }
+                    });
+                }
+                if let Some(v) = java_rhs_for_field(right, fld, enum_variants) {
+                    let expected = v == "true";
+                    return Some(AbsCond::FieldBool {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expected: if is_eq { expected } else { !expected },
+                    });
+                }
+            }
+            // `col.size() == 0` / `col.size() != 0`
+            if let JavaExpr::Call {
+                receiver: Some(r),
+                method,
+                ..
+            } = left.as_ref()
+                && method == "size"
+                && let Some(fname) = java_expr_field(r, field_map, shadowed)
+                && let Some(fld) = field_map.get(&fname)
+                && matches!(right.as_ref(), JavaExpr::Int { raw, .. } if raw == "0")
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: !is_eq,
+                });
+            }
+            binder.bind(expr.compact_text())
+        }
+        JavaExpr::Binary {
+            op, left, right, ..
+        } if op == ">" || op == ">=" => {
+            if let JavaExpr::Call {
+                receiver: Some(r),
+                method,
+                ..
+            } = left.as_ref()
+                && method == "size"
+                && let Some(fname) = java_expr_field(r, field_map, shadowed)
+                && let Some(fld) = field_map.get(&fname)
+                && matches!(right.as_ref(), JavaExpr::Int { raw, .. } if raw == "0" || raw == "1")
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: true,
+                });
+            }
+            binder.bind(expr.compact_text())
+        }
+        JavaExpr::Call {
+            receiver: Some(r),
+            method,
+            ..
+        } => {
+            if let Some(fname) = java_expr_field(r, field_map, shadowed)
+                && let Some(fld) = field_map.get(&fname)
+            {
+                match method.as_str() {
+                    "get" | "isPresent" => {
+                        return Some(AbsCond::FieldBool {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expected: true,
+                        });
+                    }
+                    "isEmpty" => {
+                        return Some(AbsCond::FieldBool {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expected: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            binder.bind(expr.compact_text())
+        }
+        _ => {
+            if let Some(fname) = java_expr_field(expr, field_map, shadowed)
+                && let Some(fld) = field_map.get(&fname)
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: true,
+                });
+            }
+            binder.bind(expr.compact_text())
+        }
+    }
+}
+
+fn java_call_is_blocking(
+    receiver: Option<&JavaExpr>,
+    method: &str,
+    args: &[JavaExpr],
+    env: &JavaLowerEnv<'_>,
+    shadowed: &BTreeSet<String>,
+    local_types: &BTreeMap<String, String>,
+) -> bool {
+    match method {
+        "sleep" | "await" | "awaitTermination" | "take" | "lockInterruptibly" | "join" | "wait" => {
+            true
+        }
+        "get" if matches!(args.len(), 0 | 2) => {
+            let Some(r) = receiver else {
+                return false;
+            };
+            if let Some(fname) = java_expr_field(r, env.field_map, shadowed)
+                && let Some(fty) = env.field_types.get(&fname)
+            {
+                return matches!(
+                    fty.as_str(),
+                    "Future" | "CompletableFuture" | "ScheduledFuture" | "FutureTask"
+                );
+            }
+            if let JavaExpr::Ident { name, .. } = r
+                && let Some(lty) = local_types.get(name)
+            {
+                return matches!(
+                    lty.as_str(),
+                    "Future" | "CompletableFuture" | "ScheduledFuture" | "FutureTask"
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_java_stmts(
+    stmts: &[JavaStmt],
+    env: &JavaLowerEnv<'_>,
+    current_method: Option<&str>,
+    shadowed: &mut BTreeSet<String>,
+    local_types: &mut BTreeMap<String, String>,
+    ctx: &mut JavaTryCtx,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    for stmt in stmts {
+        match stmt {
+            JavaStmt::Block { stmts, .. } | JavaStmt::Synchronized { body: stmts, .. } => {
+                let saved_s = shadowed.clone();
+                let saved_t = local_types.clone();
+                lower_java_stmts(
+                    stmts,
+                    env,
+                    current_method,
+                    shadowed,
+                    local_types,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+                *shadowed = saved_s;
+                *local_types = saved_t;
+            }
+            JavaStmt::LocalVar { ty, decls, .. } => {
+                let sty = java_simple_type_name(ty);
+                for (name, init) in decls {
+                    if let Some(e) = init {
+                        lower_java_expr(
+                            e,
+                            env,
+                            current_method,
+                            shadowed,
+                            local_types,
+                            ctx,
+                            binder,
+                            cp_count,
+                            out,
+                        );
+                    }
+                    shadowed.insert(name.clone());
+                    if !sty.is_empty() {
+                        local_types.insert(name.clone(), sty.clone());
+                    }
+                }
+            }
+            JavaStmt::Expr { expr, .. } => {
+                lower_java_expr(
+                    expr,
+                    env,
+                    current_method,
+                    shadowed,
+                    local_types,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+            }
+            JavaStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(c) =
+                    extract_java_cond(cond, env.field_map, shadowed, env.enum_variants, binder)
+                {
+                    let mut t_out = Vec::new();
+                    let mut ts = shadowed.clone();
+                    let mut tt = local_types.clone();
+                    lower_java_stmts(
+                        then_body,
+                        env,
+                        current_method,
+                        &mut ts,
+                        &mut tt,
+                        ctx,
+                        binder,
+                        cp_count,
+                        &mut t_out,
+                    );
+                    let mut e_out = Vec::new();
+                    let mut es = shadowed.clone();
+                    let mut et = local_types.clone();
+                    lower_java_stmts(
+                        else_body,
+                        env,
+                        current_method,
+                        &mut es,
+                        &mut et,
+                        ctx,
+                        binder,
+                        cp_count,
+                        &mut e_out,
+                    );
+                    if branch_is_meaningful(&c, &t_out, &e_out) {
+                        out.push(AbsStmt::If {
+                            cond: c,
+                            then_body: t_out,
+                            else_body: e_out,
+                        });
+                    }
+                }
+            }
+            JavaStmt::Switch {
+                selector, cases, ..
+            } => {
+                if let Some(fname) = java_expr_field(selector, env.field_map, shadowed)
+                    && let Some(fld) = env.field_map.get(&fname)
+                {
+                    let mut chain: Vec<AbsStmt> = Vec::new();
+                    for clause in cases.iter().rev() {
+                        let mut c_out = Vec::new();
+                        let mut cs = shadowed.clone();
+                        let mut ct = local_types.clone();
+                        lower_java_stmts(
+                            &clause.body,
+                            env,
+                            current_method,
+                            &mut cs,
+                            &mut ct,
+                            ctx,
+                            binder,
+                            cp_count,
+                            &mut c_out,
+                        );
+                        if clause.is_default {
+                            chain = c_out;
+                        } else {
+                            let mut combined: Option<AbsCond> = None;
+                            for lab in &clause.labels {
+                                let part = match &fld.domain {
+                                    ExtractedFieldDomain::Enum { .. } => {
+                                        java_rhs_for_field(lab, fld, env.enum_variants).map(|v| {
+                                            AbsCond::FieldEnumEq {
+                                                ilvm_field: fld.ilvm_name.clone(),
+                                                variant: v,
+                                            }
+                                        })
+                                    }
+                                    _ => java_rhs_for_field(lab, fld, env.enum_variants).map(|v| {
+                                        AbsCond::FieldBool {
+                                            ilvm_field: fld.ilvm_name.clone(),
+                                            expected: v == "true",
+                                        }
+                                    }),
+                                };
+                                if let Some(p) = part {
+                                    combined = Some(match combined {
+                                        Some(prev) => AbsCond::Or(Box::new(prev), Box::new(p)),
+                                        None => p,
+                                    });
+                                }
+                            }
+                            if let Some(cc) = combined {
+                                chain = vec![AbsStmt::If {
+                                    cond: cc,
+                                    then_body: c_out,
+                                    else_body: chain,
+                                }];
+                            }
+                        }
+                    }
+                    out.extend(chain);
+                }
+            }
+            JavaStmt::Try {
+                resources,
+                body,
+                catches,
+                finally_body,
+                ..
+            } => {
+                let mut fin_stmts = Vec::new();
+                if !finally_body.is_empty() {
+                    let mut fs = shadowed.clone();
+                    let mut ft = local_types.clone();
+                    lower_java_stmts(
+                        finally_body,
+                        env,
+                        current_method,
+                        &mut fs,
+                        &mut ft,
+                        ctx,
+                        binder,
+                        cp_count,
+                        &mut fin_stmts,
+                    );
+                }
+                let mut catch_err = Vec::new();
+                let mut catch_intr = Vec::new();
+                for cc in catches {
+                    let mut cs = shadowed.clone();
+                    let mut ct = local_types.clone();
+                    let mut c_out = Vec::new();
+                    lower_java_stmts(
+                        &cc.body,
+                        env,
+                        current_method,
+                        &mut cs,
+                        &mut ct,
+                        ctx,
+                        binder,
+                        cp_count,
+                        &mut c_out,
+                    );
+                    if catch_err.is_empty() {
+                        catch_err = c_out.clone();
+                    }
+                    if cc.types.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "InterruptedException" | "Throwable" | "Exception"
+                        )
+                    }) && catch_intr.is_empty()
+                    {
+                        catch_intr = c_out;
+                    }
+                }
+                let mut inner_ctx = JavaTryCtx {
+                    finally_stmts: {
+                        let mut v = fin_stmts.clone();
+                        v.extend(ctx.finally_stmts.iter().cloned());
+                        v
+                    },
+                    catch_err_stmts: catch_err,
+                    catch_interrupt_stmts: catch_intr,
+                };
+                let saved_s = shadowed.clone();
+                let saved_t = local_types.clone();
+                lower_java_stmts(
+                    resources,
+                    env,
+                    current_method,
+                    shadowed,
+                    local_types,
+                    &mut inner_ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+                lower_java_stmts(
+                    body,
+                    env,
+                    current_method,
+                    shadowed,
+                    local_types,
+                    &mut inner_ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+                *shadowed = saved_s;
+                *local_types = saved_t;
+                if !ends_with_abs_return(out) {
+                    out.extend(fin_stmts);
+                }
+            }
+            JavaStmt::Throw { .. } => {
+                out.extend(ctx.finally_stmts.iter().cloned());
+                out.push(AbsStmt::ReturnErr("java_throw".to_string()));
+            }
+            JavaStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    lower_java_expr(
+                        v,
+                        env,
+                        current_method,
+                        shadowed,
+                        local_types,
+                        ctx,
+                        binder,
+                        cp_count,
+                        out,
+                    );
+                }
+                out.extend(ctx.finally_stmts.iter().cloned());
+                out.push(AbsStmt::ReturnOk);
+            }
+            JavaStmt::Assert { cond, .. } => {
+                let mut b2 = ExtCondBinder::new();
+                if let Some(c) =
+                    extract_java_cond(cond, env.field_map, shadowed, env.enum_variants, &mut b2)
+                    && !cond_has_external_param(&c)
+                {
+                    out.push(AbsStmt::If {
+                        cond: AbsCond::Not(Box::new(c)),
+                        then_body: vec![AbsStmt::ReturnErr("assert_failed".to_string())],
+                        else_body: Vec::new(),
+                    });
+                }
+            }
+            JavaStmt::Loop { body, .. } => {
+                lower_java_stmts(
+                    body,
+                    env,
+                    current_method,
+                    shadowed,
+                    local_types,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+            }
+            JavaStmt::Branch { .. } => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_java_expr(
+    expr: &JavaExpr,
+    env: &JavaLowerEnv<'_>,
+    current_method: Option<&str>,
+    shadowed: &BTreeSet<String>,
+    local_types: &BTreeMap<String, String>,
+    ctx: &JavaTryCtx,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    match expr {
+        JavaExpr::Assign { left, right, .. } => {
+            lower_java_expr(
+                right,
+                env,
+                current_method,
+                shadowed,
+                local_types,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            if let Some(fname) = java_expr_field(left, env.field_map, shadowed)
+                && let Some(fld) = env.field_map.get(&fname)
+                && let Some(v) = java_rhs_for_field(right, fld, env.enum_variants)
+            {
+                out.push(AbsStmt::Assign {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expr: v,
+                });
+            }
+        }
+        JavaExpr::Call {
+            line,
+            receiver,
+            method,
+            args,
+        } => {
+            if java_call_is_blocking(
+                receiver.as_deref(),
+                method,
+                args,
+                env,
+                shadowed,
+                local_types,
+            ) && *cp_count < MAX_CHECKPOINTS_PER_FLOW
+            {
+                *cp_count += 1;
+                let mut on_error = ctx.catch_err_stmts.clone();
+                on_error.extend(ctx.finally_stmts.iter().cloned());
+                if !ends_with_abs_return(&on_error) {
+                    on_error.push(AbsStmt::ReturnErr("java_io_err".to_string()));
+                }
+                let mut on_cancel = ctx.catch_interrupt_stmts.clone();
+                on_cancel.extend(ctx.finally_stmts.iter().cloned());
+                if !ends_with_abs_return(&on_cancel) {
+                    on_cancel.push(AbsStmt::ReturnErr("interrupted".to_string()));
+                }
+                out.push(AbsStmt::IoCheckpoint {
+                    line: *line,
+                    reason: format!("java_{method}"),
+                    on_error,
+                    on_cancel,
+                });
+            }
+
+            match receiver.as_deref() {
+                None | Some(JavaExpr::This { .. }) => {
+                    if current_method != Some(method.as_str())
+                        && let Some(hstmts) = env.helpers.get(method.as_str())
+                    {
+                        inline_helper_stmts(hstmts, binder, out);
+                    }
+                }
+                Some(JavaExpr::Super { .. }) => {
+                    if let Some(sstmts) = env.super_clears.get(method.as_str()) {
+                        out.extend(sstmts.iter().cloned());
+                    }
+                }
+                Some(r) => {
+                    if let Some(fname) = java_expr_field(r, env.field_map, shadowed)
+                        && let Some(fld) = env.field_map.get(&fname)
+                    {
+                        match method.as_str() {
+                            "set" | "lazySet" | "getAndSet" => {
+                                if let Some(a0) = args.first()
+                                    && let Some(v) = java_rhs_for_field(a0, fld, env.enum_variants)
+                                {
+                                    out.push(AbsStmt::Assign {
+                                        ilvm_field: fld.ilvm_name.clone(),
+                                        expr: v,
+                                    });
+                                }
+                            }
+                            "compareAndSet" | "weakCompareAndSet" => {
+                                if let Some(a1) = args.get(1)
+                                    && let Some(v) = java_rhs_for_field(a1, fld, env.enum_variants)
+                                {
+                                    out.push(AbsStmt::Assign {
+                                        ilvm_field: fld.ilvm_name.clone(),
+                                        expr: v,
+                                    });
+                                }
+                            }
+                            "put" | "putIfAbsent" | "add" | "addAll" | "offer" | "push"
+                            | "schedule" | "submit" | "execute" | "lock" | "acquire" => {
+                                out.push(AbsStmt::Assign {
+                                    ilvm_field: fld.ilvm_name.clone(),
+                                    expr: "true".to_string(),
+                                });
+                            }
+                            "clear" | "close" | "cancel" | "shutdown" | "shutdownNow"
+                            | "dispose" | "destroy" | "abort" | "stop" | "release"
+                            | "unlock" | "disconnect" => {
+                                out.push(AbsStmt::Assign {
+                                    ilvm_field: fld.ilvm_name.clone(),
+                                    expr: "false".to_string(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for a in args {
+                lower_java_expr(
+                    a,
+                    env,
+                    current_method,
+                    shadowed,
+                    local_types,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_java_asserts_stmts(
+    stmts: &[JavaStmt],
+    field_map: &BTreeMap<String, ExtractedField>,
+    shadowed: &BTreeSet<String>,
+    enum_variants: &BTreeMap<(String, String), String>,
+    in_inv_method: bool,
+    out: &mut Vec<(AbsCond, usize, bool)>,
+) {
+    for st in stmts {
+        match st {
+            JavaStmt::Block { stmts, .. } | JavaStmt::Synchronized { body: stmts, .. } => {
+                collect_java_asserts_stmts(
+                    stmts,
+                    field_map,
+                    shadowed,
+                    enum_variants,
+                    in_inv_method,
+                    out,
+                );
+            }
+            JavaStmt::Assert { line, cond } => {
+                let mut binder = ExtCondBinder::new();
+                if let Some(c) =
+                    extract_java_cond(cond, field_map, shadowed, enum_variants, &mut binder)
+                    && !cond_has_external_param(&c)
+                {
+                    out.push((c, *line, in_inv_method));
+                }
+            }
+            JavaStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let pure_assert_then = !then_body.is_empty()
+                    && else_body.is_empty()
+                    && then_body.iter().all(|s| matches!(s, JavaStmt::Assert { .. }));
+                if pure_assert_then {
+                    let mut binder = ExtCondBinder::new();
+                    if let Some(guard_cond) =
+                        extract_java_cond(cond, field_map, shadowed, enum_variants, &mut binder)
+                        && !cond_has_external_param(&guard_cond)
+                    {
+                        let mut inner = Vec::new();
+                        collect_java_asserts_stmts(
+                            then_body,
+                            field_map,
+                            shadowed,
+                            enum_variants,
+                            true,
+                            &mut inner,
+                        );
+                        for (b_cond, line, _) in inner {
+                            let imp = AbsCond::Or(
+                                Box::new(AbsCond::Not(Box::new(guard_cond.clone()))),
+                                Box::new(b_cond),
+                            );
+                            out.push((imp, line, in_inv_method));
+                        }
+                        continue;
+                    }
+                }
+                collect_java_asserts_stmts(
+                    then_body,
+                    field_map,
+                    shadowed,
+                    enum_variants,
+                    in_inv_method,
+                    out,
+                );
+                collect_java_asserts_stmts(
+                    else_body,
+                    field_map,
+                    shadowed,
+                    enum_variants,
+                    in_inv_method,
+                    out,
+                );
             }
             _ => {}
         }

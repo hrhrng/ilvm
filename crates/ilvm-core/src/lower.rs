@@ -60,6 +60,7 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         liveness: module.liveness.clone(),
         flows,
         migrations: module.migrations.clone(),
+        cluster: module.cluster.clone(),
     })
 }
 

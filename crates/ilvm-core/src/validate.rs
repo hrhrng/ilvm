@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    BinOp, Diagnostic, EffectDecl, EffectKind, Expr, FnDecl, Module, Param, QuantifierDomain, Span,
-    StateField, Stmt, TypeExpr, UnaryOp,
+    BinOp, ClusterInvariantKind, Diagnostic, EffectDecl, EffectKind, Expr, FnDecl, Module, Param,
+    QuantifierDomain, Span, StateField, Stmt, TypeExpr, UnaryOp,
 };
 
 #[derive(Debug, Clone)]
@@ -443,6 +443,186 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
             false,
             &mut errors,
         );
+    }
+
+    // Validate optional `cluster N { ... }` topology, routes, durable fields, and global properties
+    if let Some(cluster) = &module.cluster {
+        let flow_map: BTreeMap<&str, &crate::ast::FlowDecl> = module
+            .flows
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+        for route in &cluster.routes {
+            let Some(eff) = env.effects.get(&route.effect) else {
+                errors.push(Diagnostic::new(
+                    Some(route.span),
+                    "E_CLUSTER_UNKNOWN_EFFECT",
+                    format!("cluster route references unknown effect '{}'", route.effect),
+                ));
+                continue;
+            };
+            let Some(tf) = flow_map.get(route.target_flow.as_str()) else {
+                errors.push(Diagnostic::new(
+                    Some(route.span),
+                    "E_CLUSTER_UNKNOWN_FLOW",
+                    format!(
+                        "cluster route references unknown target flow '{}'",
+                        route.target_flow
+                    ),
+                ));
+                continue;
+            };
+            if eff.params.len() != tf.params.len() {
+                errors.push(Diagnostic::new(
+                    Some(route.span),
+                    "E_CLUSTER_ROUTE_ARITY",
+                    format!(
+                        "cluster route '{}' -> '{}' arity mismatch: effect takes {} arg(s), flow takes {}",
+                        route.effect,
+                        route.target_flow,
+                        eff.params.len(),
+                        tf.params.len()
+                    ),
+                ));
+            } else {
+                for (ep, fp) in eff.params.iter().zip(tf.params.iter()) {
+                    if ep.ty != fp.ty {
+                        errors.push(Diagnostic::new(
+                            Some(route.span),
+                            "E_CLUSTER_ROUTE_TYPE",
+                            format!(
+                                "cluster route '{}' -> '{}' parameter type mismatch: '{}' vs '{}'",
+                                route.effect, route.target_flow, ep.ty, fp.ty
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for df in &cluster.durable_fields {
+            if !env.fields.contains_key(df) {
+                errors.push(Diagnostic::new(
+                    Some(cluster.span),
+                    "E_CLUSTER_UNKNOWN_FIELD",
+                    format!("cluster durable field '{df}' does not exist in state"),
+                ));
+            }
+        }
+        let mut cluster_ids = BTreeSet::new();
+        for cinv in &cluster.invariants {
+            if !cluster_ids.insert(cinv.id.clone()) {
+                errors.push(Diagnostic::new(
+                    Some(cinv.span),
+                    "E_DUP_CLUSTER_INV",
+                    format!("duplicate cluster invariant '{}'", cinv.id),
+                ));
+            }
+            match &cinv.kind {
+                ClusterInvariantKind::AtMostOne { pred }
+                | ClusterInvariantKind::AllNodes { pred } => {
+                    match infer_expr(pred, &env, &empty_locals, Some(&TypeExpr::Bool), cinv.span) {
+                        Ok(TypeExpr::Bool) => {}
+                        Ok(ty) => errors.push(Diagnostic::new(
+                            Some(cinv.span),
+                            "E_CLUSTER_INV_TYPE",
+                            format!(
+                                "cluster invariant '{}' predicate must be bool, found '{}'",
+                                cinv.id, ty
+                            ),
+                        )),
+                        Err(d) => errors.push(d),
+                    }
+                }
+                ClusterInvariantKind::Agreement { guard, value } => {
+                    match infer_expr(guard, &env, &empty_locals, Some(&TypeExpr::Bool), cinv.span) {
+                        Ok(TypeExpr::Bool) => {}
+                        Ok(ty) => errors.push(Diagnostic::new(
+                            Some(cinv.span),
+                            "E_CLUSTER_INV_TYPE",
+                            format!(
+                                "cluster agreement '{}' guard must be bool, found '{}'",
+                                cinv.id, ty
+                            ),
+                        )),
+                        Err(d) => errors.push(d),
+                    }
+                    if let Err(d) = infer_expr(value, &env, &empty_locals, None, cinv.span) {
+                        errors.push(d);
+                    }
+                }
+                ClusterInvariantKind::QuorumSupport {
+                    guard,
+                    witness,
+                    min_nodes,
+                } => {
+                    if *min_nodes == 0 || *min_nodes > cluster.node_count {
+                        errors.push(Diagnostic::new(
+                            Some(cinv.span),
+                            "E_CLUSTER_QUORUM_BOUND",
+                            format!(
+                                "cluster quorum_support({}) must be in 1..={}",
+                                min_nodes, cluster.node_count
+                            ),
+                        ));
+                    }
+                    for (role, e) in [("guard", guard), ("witness", witness)] {
+                        match infer_expr(e, &env, &empty_locals, Some(&TypeExpr::Bool), cinv.span) {
+                            Ok(TypeExpr::Bool) => {}
+                            Ok(ty) => errors.push(Diagnostic::new(
+                                Some(cinv.span),
+                                "E_CLUSTER_INV_TYPE",
+                                format!(
+                                    "cluster quorum_support '{}' {role} must be bool, found '{}'",
+                                    cinv.id, ty
+                                ),
+                            )),
+                            Err(d) => errors.push(d),
+                        }
+                    }
+                }
+            }
+        }
+        for clive in &cluster.liveness {
+            if !cluster_ids.insert(clive.id.clone()) {
+                errors.push(Diagnostic::new(
+                    Some(clive.span),
+                    "E_DUP_CLUSTER_LIVENESS",
+                    format!("duplicate cluster property '{}'", clive.id),
+                ));
+            }
+            if let Some((_, trig)) = &clive.trigger {
+                match infer_expr(trig, &env, &empty_locals, Some(&TypeExpr::Bool), clive.span) {
+                    Ok(TypeExpr::Bool) => {}
+                    Ok(ty) => errors.push(Diagnostic::new(
+                        Some(clive.span),
+                        "E_CLUSTER_LIVENESS_TYPE",
+                        format!(
+                            "cluster liveness '{}' trigger must be bool, found '{}'",
+                            clive.id, ty
+                        ),
+                    )),
+                    Err(d) => errors.push(d),
+                }
+            }
+            match infer_expr(
+                &clive.goal,
+                &env,
+                &empty_locals,
+                Some(&TypeExpr::Bool),
+                clive.span,
+            ) {
+                Ok(TypeExpr::Bool) => {}
+                Ok(ty) => errors.push(Diagnostic::new(
+                    Some(clive.span),
+                    "E_CLUSTER_LIVENESS_TYPE",
+                    format!(
+                        "cluster liveness '{}' goal must be bool, found '{}'",
+                        clive.id, ty
+                    ),
+                )),
+                Err(d) => errors.push(d),
+            }
+        }
     }
 
     if errors.is_empty() {

@@ -8,6 +8,15 @@
 > Findings that failed any gate during self-audit (contrived failure injection, design-intent conflict, use-after-close, or uncompiled heavy deps) are explicitly downgraded or dropped in **Sections B & C**.
 >
 > **Disclosure Posture**: None of these have been auto-filed upstream yet; each verified bug includes exact file/line references, E2E PoC transcript, upstream design-intent citations, and minimal fix.
+>
+> ### Live Upstream Triage Ledger (Checked against live `main` + open PRs)
+>
+> | Bug | Upstream Repo & Location | Live `main` Status | Duplicate / Independent Upstream PR Check | Action Status |
+> |---|---|---|---|---|
+> | **Bug #1** | `modelcontextprotocol/python-sdk` `src/mcp/client/session_group.py:368-372` | **Unfixed** (`except Exception:`) | **0 duplicate PRs** | **Ready to submit** (4-line `except BaseException:` + `CancelScope(shield=True)` + pytest) |
+> | **Bug #3** | `socketio/socket.io` `packages/socket.io-adapter/lib/cluster-adapter.ts:791-799` | **Unfixed** (leaks `customRequests` ref'd timers & `nodesMap`) | **0 duplicate PRs** | **Ready to submit** (6-line `clearTimeout` + `.clear()` + adapter test) |
+> | **Bug #2** | `socketio/socket.io` `packages/socket.io-adapter/lib/in-memory-adapter.ts:409-438` | Unfixed on `main` | Independently opened by upstream contributor: **`socketio/socket.io#5653`** | Skip (duplicate — validates `ilvm` finding) |
+> | **Bug #4** | `modelcontextprotocol/typescript-sdk` `packages/server/src/server/streamableHttp.ts:1121-1136` | Unfixed on `main` | Independently opened by upstream contributor: **`modelcontextprotocol/typescript-sdk#2600`** | Skip (duplicate — validates `ilvm` finding) |
 
 ---
 

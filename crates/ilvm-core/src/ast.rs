@@ -52,6 +52,7 @@ pub struct Module {
     pub flows: Vec<FlowDecl>,
     pub interrupts: Vec<InterruptDecl>,
     pub migrations: Vec<MigrateDecl>,
+    pub cluster: Option<ClusterDecl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,14 +175,126 @@ pub struct InvariantDecl {
     pub span: Span,
 }
 
+/// Fairness assumption for temporal liveness checking (`eventually`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum FairnessMode {
+    /// No fairness assumptions: adversarial scheduling may starve any enabled action forever.
+    None,
+    /// Weak Fairness (WF): every fair progress action continuously enabled across a cycle must run.
+    Weak,
+    /// Strong Fairness (SF, Anvil OSDI 2024 ESR default): every fair progress action enabled
+    /// infinitely often across a cycle must eventually run.
+    #[default]
+    Strong,
+}
+
+impl FairnessMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" | "unfair" => Some(Self::None),
+            "weak" | "wf" | "weak_fair" => Some(Self::Weak),
+            "strong" | "sf" | "strong_fair" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Weak => "weak",
+            Self::Strong => "strong",
+        }
+    }
+}
+
+impl fmt::Display for FairnessMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessDecl {
     pub id: String,
     pub description: String,
+    /// Optional per-property fairness override (`unfair` / `weak_fair` / `strong_fair`).
+    /// When `None`, inherits `CheckConfig::fairness` (default `Strong`).
+    pub fairness: Option<FairnessMode>,
     /// Optional trigger predicate `P` in `P ~> Q`; `None` means unconditional `<> Q`.
     pub trigger: Option<Expr>,
     /// Goal predicate `Q` that must eventually hold.
     pub goal: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RouteDelivery {
+    /// Deliver message to every peer node `j != sender`.
+    Broadcast,
+    /// Deliver message to a single peer node `j != sender`.
+    Unicast,
+    /// Deliver reply back to the peer node that sent the message currently being handled.
+    Reply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterRouteDecl {
+    pub effect: String,
+    pub delivery: RouteDelivery,
+    pub target_flow: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterInvariantKind {
+    /// At most one node in the cluster satisfies `pred` at any global state.
+    AtMostOne { pred: Expr },
+    /// Any two nodes satisfying `guard` must agree on `value`.
+    Agreement { guard: Expr, value: Expr },
+    /// If any node satisfies `guard`, at least `min_nodes` nodes satisfy `witness`.
+    QuorumSupport {
+        guard: Expr,
+        witness: Expr,
+        min_nodes: usize,
+    },
+    /// Every node in the cluster satisfies `pred`.
+    AllNodes { pred: Expr },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterInvariantDecl {
+    pub id: String,
+    pub description: String,
+    pub kind: ClusterInvariantKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClusterQuantifier {
+    /// Holds when EVERY node in the cluster satisfies `pred`.
+    AllNodes,
+    /// Holds when AT LEAST ONE node in the cluster satisfies `pred`.
+    AnyNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterLivenessDecl {
+    pub id: String,
+    pub description: String,
+    pub fairness: Option<FairnessMode>,
+    pub trigger: Option<(ClusterQuantifier, Expr)>,
+    pub goal_quantifier: ClusterQuantifier,
+    pub goal: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterDecl {
+    pub node_count: usize,
+    pub routes: Vec<ClusterRouteDecl>,
+    pub durable_fields: Vec<String>,
+    pub invariants: Vec<ClusterInvariantDecl>,
+    pub liveness: Vec<ClusterLivenessDecl>,
     pub span: Span,
 }
 

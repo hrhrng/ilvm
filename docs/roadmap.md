@@ -1,6 +1,6 @@
 # ILVM Roadmap — From Zero-Intrusion FVDD Small Tools to a Verifiable Intent Language
 
-> **Core Strategy**: Build a **single zero-dependency, zero-TLA+/JVM binary** spanning a zero-friction 4-tier ladder — (1) **Structural AST/CFG Lint** (`ilvm fsm-scan --ast`, millisecond zero-build radar across Rust/TS/Python), (2) **Code-First Abstract `.ilvm` Extraction & Semantic Model-Checking Lint** (`ilvm fsm-extract` / `ilvm fsm-check`, projecting **both pure-core and impure I/O** existing code directly into `.ilvm` to discover hidden implicit states and catch deadlocks, terminal resurrection, cancel/error tears, and **state-space explosion itself**), (2.8) **Zero-Production-Intrusion Concrete Verification Layer** (`--emit-repro` / `--emit-replay`, concretizing BFS counterexamples into runnable Rust/TS/Python real-code tests to eliminate `SYMBOLIC` abstraction loss + emitting coverage-guided **Stateless Replay / DST** drivers that run real business logic with **zero `Clone + Hash + Eq` or `Model` trait intrusion**), and (3) **Spec-First `.ilvm` Core & Zero-Alloc Codegen** (`ilvm build`) for P0 systems cores. Keep the language core razor-thin (**6 irreducible primitives**), and verify ILVM's own soundness at every stage.
+> **Core Strategy**: Build a **single zero-dependency, zero-TLA+/JVM binary** spanning a zero-friction 4-tier ladder — (1) **Structural AST/CFG Lint** (`ilvm fsm-scan --ast`, millisecond zero-build radar across Rust/TS/Python/Go/Java), (2) **Code-First Abstract `.ilvm` Extraction & Semantic Model-Checking Lint** (`ilvm fsm-extract` / `ilvm fsm-check`, projecting **both pure-core and impure I/O** existing code directly into `.ilvm` to discover hidden implicit states and catch deadlocks, terminal resurrection, cancel/error tears, and **state-space explosion itself**), (2.8) **Zero-Production-Intrusion Concrete Verification Layer** (`--emit-repro` / `--emit-replay`, concretizing BFS counterexamples into runnable Rust/TS/Python/Go/Java real-code tests to eliminate `SYMBOLIC` abstraction loss + emitting coverage-guided **Stateless Replay / DST** drivers that run real business logic with **zero `Clone + Hash + Eq` or `Model` trait intrusion**), and (3) **Spec-First `.ilvm` Core & Zero-Alloc Codegen** (`ilvm build` for Rust/TS/Go/Java/Quint/TLA+/Lean 4) for P0 systems cores. Keep the language core razor-thin (**6 irreducible primitives**), and verify ILVM's own soundness at every stage.
 
 ---
 
@@ -29,12 +29,12 @@
    - **Per-Step CAS + Outbox**: Single-transaction SQL/KV atomic state + outbox commit for low-frequency control planes (sandbox lifecycle, billing, approvals).
 5. **Control-Plane FSM × Native Data-Plane**  
    In low-level systems (`mabox`, Ray Plasma, MinIO, vLLM, Linux kernel control paths), ILVM locks down **protocol & resource-lifecycle correctness at nanosecond cost**; native Rust/C++/CUDA handles zero-copy `mmap`, weak memory barriers (`Acquire/Release`), SIMD, and GPU kernels.
-6. **LLVM-Style Language Extensibility (Rust + TypeScript + Python First)**  
-   `FlowIR`, the verifier, upgrade lenses, and JSONL trace tools are **100% language-neutral**. Pure-Rust parsers (`syn`, `oxc_parser`, `rustpython-parser`) compile into the single `ilvm` binary with zero external runtimes, while future Go/C/Java adapters stay thin plug-ins.
+6. **LLVM-Style Language Extensibility (Rust + TypeScript + Python + Go + Java)**  
+   `FlowIR`, the verifier, upgrade lenses, and JSONL trace tools are **100% language-neutral**. Embedded parsers (`syn`, `oxc_parser`, `rustpython-parser`, `tree-sitter-go`, `tree-sitter-java`) compile directly into the single `ilvm` binary with zero external runtimes, while future C/C++ adapters stay thin plug-ins.
 7. **Two-Ended Convergence & Zero-TLA+ User Experience**
    - [`hrhrng/fvdd-skill`](https://github.com/hrhrng/fvdd-skill): Soft architectural discipline for humans & AI agents.
    - [`hrhrng/ilvm`](https://github.com/hrhrng/ilvm): Hard executable single-binary CI linter, extractor, native model checker, and intent compiler — **users never install TLA+, TLC, or Java**.
-   - **Reuse Mature Engines Strategically**: Use `syn` / `oxc_parser` / `rustpython-parser` inside `ilvm`; keep `integrations/codeql/` (`ilvm-ql`) as a zero-maintenance optional pack for OSS/GHAS users; keep `Quint/TLC` strictly as an **internal developer cross-audit oracle** for verifying `ilvm-core` itself (not a user dependency); use `Z3`/`cvc5` and `Lean 4` only at L6 unbounded proofs.
+   - **Reuse Mature Engines Strategically**: Use `syn` / `oxc_parser` / `rustpython-parser` / `tree-sitter-go` / `tree-sitter-java` inside `ilvm`; keep `integrations/codeql/` (`ilvm-ql`, 26 queries across 5 languages) as a zero-maintenance optional pack for OSS/GHAS users; keep `Quint/TLC` strictly as an **internal developer cross-audit oracle** for verifying `ilvm-core` itself (not a user dependency); use `Z3`/`cvc5` and `Lean 4` only at L6 unbounded proofs.
 
 ---
 
@@ -230,23 +230,29 @@ A buggy verifier is worse than no verifier. ILVM validates its own soundness pro
 
 ---
 
-### Phase 4 — v0.4: Native Pure-Rust Concurrency, Distributed & Liveness Verifier (Zero-TLA+ Complete), DST & Contracts
+### Phase 4 — v0.4.0: Native Pure-Rust Distributed Verifier, WF/SF Fairness, Swarm DST, Composition, Hyperproperties & Invariant Gap Radar *(Shipped ✅)*
 
-**P0 Must-Haves**:
-1. **Native Pure-Rust Multi-Frame / Distributed Model Checker** *(completes 100% TLA+/TLC elimination for users)*:
-   - **Multi-Frame Concurrent Interleaving** on a single object (2+ concurrent tasks interleaving across `.await` checkpoints — unlocks re-entrancy & concurrent `close()` race detection directly on `v0.2.5`-extracted impure classes!);
-   - `actor` / `cluster` topology over an adversarial network (reorder, duplicate, drop, partition, crash-restart);
-   - Parallel BFS + canonical fingerprinting + **Symmetry Reduction** + **Partial-Order Reduction (POR)**;
-   - **Native Liveness (`eventually`)**: Tarjan SCC + Weak (`WF`) / Strong (`SF`) Fairness, including **Anvil (OSDI 2024) ESR** controller convergence;
-   - **Seed-Reproducible DST + Swarm Testing Fallback (`--seed N`)** when BFS truncates;
-   - **Internal Cross-Verifier Differential Suite against TLC/Quint** (developer CI oracle only — never required by end users).
-2. **Cross-Service Assume-Guarantee Verification**: compositional `contract` imports ($S_A + S_B$) + bounded joint checking for critical pairs.
-3. **Dual-Trace Hyperproperties**: multi-tenant non-interference, crash/sleep transparency, and reference-vs-optimized core equivalence.
+**Delivered**:
+1. **Native Pure-Rust Distributed Cluster Checker, Exact Fairness & Swarm DST (`INV-ILVM-27..28`)**:
+   - **Exact Emerson-Lei Weak (`WF`) / Strong (`SF`, Anvil OSDI 2024 ESR) / Unfair (`None`) Liveness** (`--fairness none|weak|strong` + inline `eventually weak_fair|strong_fair|unfair`) distinguishing continuous enablement (`WF`), intermittent fault-recovery convergence (`SF`), and rejecting adversarial-only escapes (`LIVENESS_SF_VIOLATION`);
+   - **Native `cluster N { ... }` Distributed Verifier (`ilvm cluster-check`)** over an adversarial network (drop, duplicate, reorder, bipartition + fair heal, node crash-restart with `durable` WAL preservation), `route [broadcast|unicast|reply]`, cluster safety (`at_most_one`, `agreement`, `quorum_support`, `all_nodes`), cluster `SF`/`WF` liveness, and **exact $S_N$ Node Symmetry Reduction** (`5.5×` state reduction on 3-node Raft §5.2 election [`examples/distributed_leader_lease.ilvm`](../examples/distributed_leader_lease.ilvm));
+   - **Groce-style Seeded Swarm Testing DST (`--swarm --seed N --dst-trials M --dst-steps K`)** + `--por` conflict-based Partial-Order Reduction directly on `ilvm check` & `ilvm cluster-check`;
+   - **TLA+ (`.tla` + `.cfg`) Emitter (`--emit tla`) & Independent Brute-Force Cross-Verifier Oracle** (`INV-ILVM-32`).
+2. **Cross-Service Assume-Guarantee Verification & Zero-Intrusion Pair Check (`INV-ILVM-29`)**:
+   - `ilvm compose <a.ilvm> <b.ilvm> --link a:eff=flow --joint-invariant <expr> [--strict-ag]` verifying modular local safety, RPC fault coupling (`Ok`/`Rejected`/`Ambiguous(applied=false|true)`), strict callee precondition adherence (`AG_ASSUMPTION_VIOLATED`), and joint invariants;
+   - Zero-intrusion **`ilvm fsm-check <path> --pair TypeA,TypeB --joint-invariant <expr>`** composing two extracted Rust/TS/Python/Go/Java classes directly from unmodified source code.
+3. **Dual-Trace Hyperproperties (`INV-ILVM-30`)**:
+   - `ilvm hyper-check` self-composition & product-automaton BFS verifying **Multi-Tenant Non-Interference**, **Crash/Sleep Transparency**, and **Reference vs. Optimized Core Equivalence**.
+4. **Daikon-on-BFS Invariant Gap Radar (`--suggest-invariants`, `INV-ILVM-31`)**:
+   - Identifies naked stateful FSMs (`NO_INVARIANTS_ON_STATEFUL_FSM`), weak specs (`LOW_MUTATION_KILL_SCORE`), and Happy-Path vs. Adversarial **`FAULT_BROKEN_CANDIDATE`s** + anti-vacuity mutant-killing **`LOCK_CANDIDATE`s**, emitting ready-to-paste `@ilvm-invariant` annotations & JSON Agent loops with 0 noise on pure DTOs.
+5. **First-Class Go & Java Full-Stack Support (`INV-ILVM-33`)**:
+   - **Tier 1 (`ilvm-scan` + `ilvm-ql`)**: Official `tree-sitter-go` & `tree-sitter-java` CST→AST workspace CFG scanners (`go_ast.rs`, `java_ast.rs`, zero wordlists, alpha-invariant) resolving split-file Go receiver methods/embedded structs/`defer`/`select`/`ctx.Done()` and cross-file Java `extends`/`super.*`/`try-catch-finally`/`InterruptedException`/blocking `Future.get()`, plus 10 companion Go & Java CodeQL queries (`integrations/codeql/{go,java}`);
+   - **Tier 2 & 2.8 (`extract.rs`, `repro.rs`)**: Impure Go & Java `.ilvm` extraction (`iota`/Java enums, `@ilvm-invariant`/`@ilvm-eventually`, assertion/panic mining), `--pair`, `--diff-base`, and Go (`*_test.go`) / Java (`Repro*.java`/`Replay*.java`) CEGAR + Zero-`Clone` Stateless Replay/DST harnesses (`--verify-repro`);
+   - **Tier 3 (`ilvm-core` zero-dep codegen)**: Deterministic Go 1.21+ (`--emit go`) and Java 11+/17+/21+ (`--emit java`) codegen (`Secret<T>` redaction, `quorum(k of n)`, `forall`/`exists`, `Observe`, `Port`/`InMemoryPort`) and Differential TCK + Outbox Crash-Point Simulator harnesses (`ilvm test-harness --lang go|java`), syntax-verified with 0 tree-sitter errors across all 5 authoritative `.ilvm` benchmarks.
 
-*Stretch / Deferred*: L4 Semgrep YAML dominator/taint rule exporter; pragmatic self-hosting of ILVM's own multi-backend verification orchestrator.
-
-**v0.4 Exit Criteria**:
-- Verify (Safety + Liveness + 100k-step DST + TLC cross-agreement) **one MinIO-style EC Quorum write + heal flow** and **one Ray Plasma-style `#![no_std]` object Pin/Evict/Spill lifecycle** purely with native `ilvm`.
+**v0.4 Exit Criteria *(Verified ✅)***:
+- **MinIO-style EC Quorum Write + Heal** ([`examples/minio_ec_quorum_heal.ilvm`](../examples/minio_ec_quorum_heal.ilvm)): 1,411 states, 4 Safety invariants, 2 `SF` Liveness properties, **100% mutation score (8/8)**, **100k+ step Swarm DST**, `#![no_std]` `rustc` zero-alloc compile, TLA+ `.tla`/`.cfg` + independent oracle agreement;
+- **Ray Plasma-style `#![no_std]` Object Pin/Evict/Spill Lifecycle** ([`examples/ray_plasma_lifecycle.ilvm`](../examples/ray_plasma_lifecycle.ilvm)): 77 states, 5 Safety invariants (zero SIGBUS / data loss / mmap leaks), 3 `SF` Liveness properties, **86% mutation score (20/23)**, **100k+ step Swarm DST**, `#![no_std]` `rustc` zero-alloc compile, TLA+ `.tla`/`.cfg` + independent oracle agreement.
 
 ---
 
@@ -259,7 +265,7 @@ A buggy verifier is worse than no verifier. ILVM validates its own soundness pro
    - Retain `--emit quint/tla` as an **independent third-party cross-auditor** + Csmith-style random `.ilvm` compiler fuzzer.
 2. **Real-Time IDE / AI Loop (`ilvm-lsp`)**: live counterexamples and Mermaid graphs on save.
 
-*Experimental / Post-v1.0 Plug-Ins*: Thin `emit/{go,python,c}.rs` codegen backends (verified via `ilvm traces` DRT) and `tree-sitter-{go,c}` extractors/scanners in `crates/ilvm-scan` (Rust, TypeScript, and Python Code-First extractors are already promoted to v0.2.5).
+*Experimental / Post-v1.0 Plug-Ins*: Thin `emit/{python,c}.rs` codegen backends (verified via `ilvm traces` DRT) and `tree-sitter-{c,cpp}` extractors/scanners in `crates/ilvm-scan` (Rust, TypeScript, Python, Go, and Java Code-First extractors & scanners are already shipped).
 
 ---
 

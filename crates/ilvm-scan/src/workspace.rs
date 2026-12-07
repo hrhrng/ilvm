@@ -297,3 +297,38 @@ pub(crate) fn resolve_py_import_file(
         None
     }
 }
+
+/// Normalize Go package key (`(parent_dir, package_name)`) for zero-build multi-file
+/// receiver & embedded struct resolution across `.go` files in the same package.
+pub(crate) fn go_package_key(file: &str, package_name: &str) -> (String, String) {
+    (parent_dir(file), package_name.to_string())
+}
+
+/// Strip pointer/package qualifiers from a Go type expression (`*pkg.Conn` -> `Conn`).
+pub(crate) fn go_base_type_name(ty: &str) -> String {
+    let mut cur = ty.trim();
+    while let Some(rest) = cur.strip_prefix('*') {
+        cur = rest.trim();
+    }
+    if let Some(idx) = cur.find('[') {
+        cur = &cur[..idx];
+    }
+    cur.rsplit('.').next().unwrap_or(cur).trim().to_string()
+}
+
+/// Normalize a Java simple class name by removing generic parameters and package prefix
+/// (`com.example.BaseConn<T>` -> `BaseConn`).
+pub(crate) fn java_simple_type_name(ty: &str) -> String {
+    let trimmed = ty.trim();
+    let without_gen = match trimmed.find('<') {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    let without_arr = without_gen.trim_end_matches("[]").trim();
+    without_arr
+        .rsplit('.')
+        .next()
+        .unwrap_or(without_arr)
+        .trim()
+        .to_string()
+}
