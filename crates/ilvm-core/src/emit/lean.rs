@@ -165,16 +165,16 @@ impl LeanEnv {
     }
 }
 
-struct LeanCtorRecord {
-    name: String,
-    src_frame: String,
-    dst_frame: String,
-    binders: Vec<(String, String)>,
-    premises: Vec<String>,
-    next_state_expr: String,
-    next_frame_expr: String,
-    src_state_var: String,
-    src_frame_args: Vec<String>,
+pub(crate) struct LeanCtorRecord {
+    pub(crate) name: String,
+    pub(crate) src_frame: String,
+    pub(crate) dst_frame: String,
+    pub(crate) binders: Vec<(String, String)>,
+    pub(crate) premises: Vec<String>,
+    pub(crate) next_state_expr: String,
+    pub(crate) next_frame_expr: String,
+    pub(crate) src_state_var: String,
+    pub(crate) src_frame_args: Vec<String>,
 }
 
 /// Emit standalone Lean 4 specification + unbounded `Step` + zero-`sorry` inductive proof.
@@ -1644,7 +1644,7 @@ fn is_field_unconditionally_monotonic_in_ctors(
 // Unbounded Step Constructor Generation
 // ---------------------------------------------------------------------------
 
-fn build_unbounded_step_ctors(
+pub(crate) fn build_unbounded_step_ctors(
     ir: &IrModule,
     cp_arg_types: &BTreeMap<String, Vec<TypeExpr>>,
 ) -> Vec<LeanCtorRecord> {
@@ -2862,7 +2862,7 @@ fn scan_expr_u64_rel_pairs(
     }
 }
 
-fn synthesize_ind_shapes_by_frame(
+pub(crate) fn synthesize_ind_shapes_by_frame(
     ir: &IrModule,
     reachable: &[MachineState],
     u64_thresh: &BTreeMap<String, u64>,

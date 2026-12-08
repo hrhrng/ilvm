@@ -1506,3 +1506,348 @@ fn lean4_unbounded_multiframe_and_cluster_raft_proofs_and_anti_vacuity() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn lean4_theoretical_ceilings_param_liveness_refinement_and_anti_vacuity() {
+    use ilvm_core::ast::FairnessMode;
+    use ilvm_core::emit::lean_cluster_param::{
+        ParamClusterOptions, emit_lean_cluster_parameterized,
+        emit_lean_cluster_parameterized_with_options, emit_lean_param_raft_quorum,
+        is_raft_majority_quorum_eligible,
+    };
+    use ilvm_core::emit::lean_liveness::{
+        LeanLivenessOptions, emit_lean_liveness, emit_lean_liveness_with_options,
+    };
+    use ilvm_core::emit::lean_refinement::{
+        RefinementFaultInjection, emit_lean_refinement, emit_lean_refinement_with_fault,
+    };
+
+    let has_code_sorry = |s: &str| {
+        s.lines().any(|ln| {
+            let t = ln.trim();
+            !t.starts_with("--") && !t.starts_with("/-") && t.contains("sorry")
+        })
+    };
+
+    // -------------------------------------------------------------------------
+    // Pillar A: Parameterized ∀ N : Nat Distributed Cluster & Majority-Quorum Raft
+    // -------------------------------------------------------------------------
+    let raft_src = include_str!("../../../examples/distributed_leader_lease.ilvm");
+    let raft_volatile_src = raft_src.replace("durable term, voted_in_term;", "durable term;");
+    let ir_raft = compile_source(raft_src).expect("compile raft");
+    let ir_raft_vol = compile_source(&raft_volatile_src).expect("compile raft volatile");
+    assert!(is_raft_majority_quorum_eligible(&ir_raft));
+
+    let ccfg = ClusterCheckConfig::default();
+    let lean_param_le3 = emit_lean_cluster_parameterized(&ir_raft, &ccfg);
+    let lean_param_unbounded_neg = emit_lean_cluster_parameterized_with_options(
+        &ir_raft,
+        &ccfg,
+        ParamClusterOptions {
+            force_unbounded_n: true,
+            strict_majority: true,
+        },
+    );
+    let lean_param_raft_ok = emit_lean_param_raft_quorum(&ir_raft, &ccfg, true);
+    let lean_param_raft_vol_neg = emit_lean_param_raft_quorum(&ir_raft_vol, &ccfg, true);
+    let lean_param_raft_weak_quorum_neg = emit_lean_param_raft_quorum(&ir_raft, &ccfg, false);
+
+    // Unrestricted ∀ (N : Nat) general cluster spec (zero N ≤ k upper bound!)
+    let param_bcast_src = r#"
+module param_quorum_bcast version 1
+type Mode = enum { Init, Prepared, Acked }
+state Peer {
+  mode: Mode = Init,
+  monotonic epoch: u64 = 0,
+}
+effects {
+  mutating send_prep(ep: u64) -> ();
+}
+invariant INV_ACK_EPOCH "Acked implies positive epoch" {
+  mode == Acked => epoch >= 1
+}
+flow propose() requires mode == Init && epoch == 0 {
+  epoch = epoch + 1;
+  mode = Prepared;
+  @bcast
+  perform send_prep(epoch) on {
+    Rejected | Ambiguous => { return Err("retry"); }
+  };
+  return Ok();
+}
+flow on_prep(ep: u64) requires ep >= 1 && ep <= 1 && mode == Init {
+  epoch = ep;
+  mode = Acked;
+  return Ok();
+}
+cluster 3 {
+  route broadcast send_prep -> on_prep;
+  durable epoch;
+  all_nodes INV_ALL_BOUNDED "Every node keeps valid mode" {
+    mode == Acked => epoch >= 1
+  }
+  quorum_support(2) INV_ACK_HAS_PROPOSER "Any Acked node is backed by >= 2 nodes with epoch >= 1" {
+    mode == Acked => epoch >= 1
+  }
+}
+"#;
+    let ir_param_bcast = compile_source(param_bcast_src).expect("compile param_quorum_bcast");
+    let lean_param_bcast = emit_lean_cluster_parameterized(&ir_param_bcast, &ccfg);
+    assert!(
+        lean_param_bcast.contains("∀ (N : Nat) (c : ClusterState N), Reachable c → SafetyInv c"),
+        "param_quorum_bcast must prove unrestricted ∀ (N : Nat) with zero N ≤ k cap"
+    );
+    assert!(!has_code_sorry(&lean_param_bcast));
+    assert!(!has_code_sorry(&lean_param_raft_ok));
+    assert!(lean_param_raft_ok.contains("theorem quorum_intersection"));
+    assert!(lean_param_raft_ok.contains("theorem unbounded_param_raft_election_safety"));
+    assert!(lean_param_raft_ok.contains("theorem unbounded_param_raft_quorum_support"));
+    assert!(lean_param_raft_ok.contains("theorem unbounded_param_calm_monotonic_term"));
+
+    // -------------------------------------------------------------------------
+    // Pillar B: Unbounded Fair Liveness (WF1 / SF1 + Unbounded Nat Countdown)
+    // -------------------------------------------------------------------------
+    let retry_src = include_str!("../../../examples/liveness_retry_ok.ilvm");
+    let ir_retry = compile_source(retry_src).expect("compile liveness_retry_ok");
+    let cfg_sf = CheckConfig::default();
+    let lean_live_sf = emit_lean_liveness(&ir_retry, &cfg_sf);
+    let lean_live_wf_neg = emit_lean_liveness_with_options(
+        &ir_retry,
+        &cfg_sf,
+        LeanLivenessOptions {
+            fairness_override: Some(FairnessMode::Weak),
+        },
+    );
+
+    // Retry loop with UNBOUNDED `retries: u64` growing without bound on every fault!
+    let unbounded_retry_src = r#"
+module unbounded_retry_counter version 1
+type Phase = enum { Idle, Working, Done }
+state Job {
+  phase: Phase = Idle,
+  monotonic retries: u64 = 0,
+}
+effects {
+  mutating step_io() -> ();
+}
+eventually LIVE_FINISH "Even with unbounded retries:u64 growing on every fault, Working ~> Done under SF" {
+  phase == Working ~> phase == Done
+}
+flow run() requires phase == Idle || phase == Working {
+  phase = Working;
+  @do_io
+  perform step_io() on {
+    Rejected  => { retries = retries + 1; return Err("retry"); }
+    Ambiguous => { retries = retries + 1; return Err("amb_retry"); }
+  };
+  phase = Done;
+}
+"#;
+    let ir_unb_retry = compile_source(unbounded_retry_src).expect("compile unbounded_retry_counter");
+    let lean_live_unb_retry = emit_lean_liveness(&ir_unb_retry, &cfg_sf);
+
+    // Unbounded Nat countdown (`start(n: u64)` for ANY unbounded `n : Nat`!)
+    let countdown_src = r#"
+module unbounded_nat_countdown version 1
+type Phase = enum { Idle, Running, Done }
+state Counter {
+  phase: Phase = Idle,
+  remaining: u64 = 0,
+}
+effects { readonly noop() -> (); }
+eventually LIVE_DONE "For ANY unbounded starting remaining:Nat, Running ~> Done under WF" {
+  phase == Running ~> phase == Done
+}
+flow start(n: u64) requires phase == Idle {
+  remaining = n;
+  phase = Running;
+}
+flow tick() requires phase == Running && remaining > 0 {
+  remaining = remaining - 1;
+}
+flow finish() requires phase == Running && remaining == 0 {
+  phase = Done;
+}
+"#;
+    let ir_countdown = compile_source(countdown_src).expect("compile countdown");
+    let lean_live_countdown = emit_lean_liveness_with_options(
+        &ir_countdown,
+        &cfg_sf,
+        LeanLivenessOptions {
+            fairness_override: Some(FairnessMode::Weak),
+        },
+    );
+
+    let livelock_src = include_str!("../../../examples/liveness_livelock_buggy.ilvm");
+    let ir_livelock = compile_source(livelock_src).expect("compile livelock");
+    let lean_live_livelock_neg = emit_lean_liveness(&ir_livelock, &cfg_sf);
+
+    assert!(!has_code_sorry(&lean_live_sf));
+    assert!(!has_code_sorry(&lean_live_unb_retry));
+    assert!(!has_code_sorry(&lean_live_countdown));
+    assert!(lean_live_countdown.contains("rank_leads_to"));
+
+    // -------------------------------------------------------------------------
+    // Pillar C: CompCert-Style Codegen Refinement & Strong Bisimulation
+    // -------------------------------------------------------------------------
+    let sb_src = include_str!("../../../examples/sandbox_migrate_v1.ilvm");
+    let ir_sb = compile_source(sb_src).expect("compile sandbox_migrate_v1");
+    let lean_ref_sb = emit_lean_refinement(&ir_sb, &cfg_sf);
+    let lean_ref_sb_bad_bm =
+        emit_lean_refinement_with_fault(&ir_sb, &cfg_sf, RefinementFaultInjection::WrongBitmaskRemove);
+    let lean_ref_sb_bad_guard =
+        emit_lean_refinement_with_fault(&ir_sb, &cfg_sf, RefinementFaultInjection::DropGuardOnFirstInput);
+    let lean_ref_sb_bad_arm =
+        emit_lean_refinement_with_fault(&ir_sb, &cfg_sf, RefinementFaultInjection::DropLastTransitionArm);
+
+    let qec_src = include_str!("../../../examples/quorum_ec_write.ilvm");
+    let ir_qec = compile_source(qec_src).expect("compile quorum_ec_write");
+    let lean_ref_qec = emit_lean_refinement(&ir_qec, &cfg_sf);
+
+    assert!(!has_code_sorry(&lean_ref_sb));
+    assert!(lean_ref_sb.contains("structure BitmaskSet_NodeId"));
+    assert!(lean_ref_sb.contains("theorem init_refines"));
+    assert!(lean_ref_sb.contains("theorem execStep_sound"));
+    assert!(lean_ref_sb.contains("theorem execStep_complete"));
+    assert!(lean_ref_sb.contains("theorem compiled_exec_safety"));
+
+    // Real-runtime verification via official Lean 4 kernel when installed
+    let lean_bin = std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::PathBuf::from(h).join(".elan/bin/lean"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            Command::new("which")
+                .arg("lean")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        });
+    if let Some(lean) = lean_bin {
+        let tmp = std::env::temp_dir().join("ilvm_test_lean4_theoretical_ceilings");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let verify_ok = |name: &str, src: &str, ns: &str, thms: &[&str]| {
+            let mut full = src.to_string();
+            full.push('\n');
+            for t in thms {
+                full.push_str(&format!("#print axioms {ns}.{t}\n"));
+            }
+            let fp = tmp.join(format!("{name}.lean"));
+            std::fs::write(&fp, &full).expect("write lean file");
+            let out = Command::new(&lean).arg(&fp).output().expect("run lean");
+            let txt = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success() && !txt.contains("sorryAx"),
+                "Lean 4 MUST prove `{name}` with zero sorryAx:\n{txt}"
+            );
+            for t in thms {
+                assert!(
+                    txt.contains(&format!("{t}' depends on axioms:"))
+                        || txt.contains(&format!("{t}' does not depend on any axioms")),
+                    "Lean 4 axiom attestation missing for `{ns}.{t}` in `{name}`:\n{txt}"
+                );
+            }
+        };
+
+        let verify_reject = |name: &str, src: &str| {
+            let fp = tmp.join(format!("{name}.lean"));
+            std::fs::write(&fp, src).expect("write lean neg file");
+            let out = Command::new(&lean).arg(&fp).output().expect("run lean neg");
+            assert!(
+                !out.status.success(),
+                "Lean 4 kernel MUST REJECT anti-vacuity negative `{name}`!"
+            );
+        };
+
+        // Pillar A: Positives (3) + Negatives (3)
+        verify_ok(
+            "a1_param_le3",
+            &lean_param_le3,
+            "DistributedLeaderLeaseClusterParamV1",
+            &[
+                "unbounded_param_cluster_safety",
+                "unbounded_param_calm_monotonic_term",
+            ],
+        );
+        verify_ok(
+            "a2_param_raft_quorum",
+            &lean_param_raft_ok,
+            "DistributedLeaderLeaseParamRaftQuorumV1",
+            &[
+                "quorum_intersection",
+                "unbounded_param_raft_election_safety",
+                "unbounded_param_raft_quorum_support",
+                "unbounded_param_calm_monotonic_term",
+            ],
+        );
+        verify_ok(
+            "a3_param_bcast_unrestricted",
+            &lean_param_bcast,
+            "ParamQuorumBcastClusterParamV1",
+            &[
+                "unbounded_param_cluster_safety",
+                "unbounded_param_calm_monotonic_epoch",
+            ],
+        );
+        verify_reject("a_neg1_raft_volatile_vote", &lean_param_raft_vol_neg);
+        verify_reject("a_neg2_raft_weak_quorum", &lean_param_raft_weak_quorum_neg);
+        verify_reject("a_neg3_1vote_unbounded_n", &lean_param_unbounded_neg);
+
+        // Pillar B: Positives (3) + Negatives (2)
+        verify_ok(
+            "b1_liveness_retry_sf",
+            &lean_live_sf,
+            "LivenessRetryOkV1",
+            &["unbounded_safety", "unbounded_liveness_LIVE_FINISH"],
+        );
+        verify_ok(
+            "b2_liveness_unbounded_retry_counter",
+            &lean_live_unb_retry,
+            "UnboundedRetryCounterV1",
+            &["unbounded_safety", "unbounded_liveness_LIVE_FINISH"],
+        );
+        verify_ok(
+            "b3_liveness_unbounded_countdown_wf",
+            &lean_live_countdown,
+            "UnboundedNatCountdownV1",
+            &["unbounded_liveness_LIVE_DONE"],
+        );
+        verify_reject("b_neg1_livelock", &lean_live_livelock_neg);
+        verify_reject("b_neg2_retry_wf_insufficient", &lean_live_wf_neg);
+
+        // Pillar C: Positives (2) + Negatives (3)
+        verify_ok(
+            "c1_refinement_sandbox_bitmask",
+            &lean_ref_sb,
+            "SandboxMigrateV1",
+            &[
+                "init_refines",
+                "execStep_sound",
+                "execStep_complete",
+                "compiled_exec_safety",
+            ],
+        );
+        verify_ok(
+            "c2_refinement_quorum_ec_bitmask",
+            &lean_ref_qec,
+            "QuorumEcWriteV1",
+            &[
+                "init_refines",
+                "execStep_sound",
+                "execStep_complete",
+                "compiled_exec_safety",
+            ],
+        );
+        verify_reject("c_neg1_wrong_bitmask_remove", &lean_ref_sb_bad_bm);
+        verify_reject("c_neg2_drop_guard_d6", &lean_ref_sb_bad_guard);
+        verify_reject("c_neg3_drop_transition_arm", &lean_ref_sb_bad_arm);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

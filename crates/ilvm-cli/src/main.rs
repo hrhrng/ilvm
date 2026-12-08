@@ -23,6 +23,11 @@ use ilvm_core::contract_diff::{
 use ilvm_core::distributed::{ClusterCheckConfig, format_cluster_report_json};
 use ilvm_core::emit::lean::{emit_lean_concurrent_with_hints, emit_lean_with_config, emit_lean_with_hints};
 use ilvm_core::emit::lean_cluster::emit_lean_cluster;
+use ilvm_core::emit::lean_cluster_param::{
+    emit_lean_cluster_parameterized, emit_lean_param_raft_quorum, is_raft_majority_quorum_eligible,
+};
+use ilvm_core::emit::lean_liveness::emit_lean_liveness;
+use ilvm_core::emit::lean_refinement::emit_lean_refinement;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
 use ilvm_core::emit::test_harness::HarnessLang;
@@ -398,6 +403,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut cex_dir: Option<PathBuf> = None;
     let mut emit_tla_dir: Option<PathBuf> = None;
     let mut emit_lean_dir: Option<PathBuf> = None;
+    let mut emit_lean_liveness_dir: Option<PathBuf> = None;
+    let mut emit_lean_refinement_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -536,6 +543,24 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --emit-lean requires an output directory path");
                 return ExitCode::FAILURE;
             }
+            "--emit-lean-liveness" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_lean_liveness_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-lean-liveness requires an output directory path");
+                return ExitCode::FAILURE;
+            }
+            "--emit-lean-refinement" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_lean_refinement_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-lean-refinement requires an output directory path");
+                return ExitCode::FAILURE;
+            }
             other => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -639,6 +664,32 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 } else {
                     emit_lean_with_config(&ir, &cfg)
                 };
+                if let Err(e) = fs::write(&lean_path, lean_src) {
+                    eprintln!("error: cannot write `{}`: {e}", lean_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(dir) = &emit_lean_liveness_dir {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create Lean liveness output dir `{}`: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let stem = format!("{}_v{}_liveness", ir.name, ir.version);
+                let lean_path = dir.join(format!("{stem}.lean"));
+                let lean_src = emit_lean_liveness(&ir, &cfg);
+                if let Err(e) = fs::write(&lean_path, lean_src) {
+                    eprintln!("error: cannot write `{}`: {e}", lean_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(dir) = &emit_lean_refinement_dir {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create Lean refinement output dir `{}`: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let stem = format!("{}_v{}_refinement", ir.name, ir.version);
+                let lean_path = dir.join(format!("{stem}.lean"));
+                let lean_src = emit_lean_refinement(&ir, &cfg);
                 if let Err(e) = fs::write(&lean_path, lean_src) {
                     eprintln!("error: cannot write `{}`: {e}", lean_path.display());
                     return ExitCode::FAILURE;
@@ -4752,7 +4803,7 @@ fn run_live_cegar_harness(
 fn cmd_cluster_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm cluster-check <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--max-u64 N] [--max-in-flight N] [--max-dup N] [--emit-tla <dir>] [--emit-lean <dir>] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]"
+            "usage: ilvm cluster-check <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--max-u64 N] [--max-in-flight N] [--max-dup N] [--emit-tla <dir>] [--emit-lean <dir>] [--emit-lean-param <dir>] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
@@ -4760,6 +4811,7 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
     let mut json_output = false;
     let mut emit_tla_dir: Option<PathBuf> = None;
     let mut emit_lean_dir: Option<PathBuf> = None;
+    let mut emit_lean_param_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -4873,6 +4925,15 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --emit-lean requires an output directory path");
                 return ExitCode::FAILURE;
             }
+            "--emit-lean-param" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_lean_param_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-lean-param requires an output directory path");
+                return ExitCode::FAILURE;
+            }
             "--seed" => {
                 if let Some(v) = args.get(i + 1)
                     && let Ok(s) = v.parse::<u64>()
@@ -4977,6 +5038,27 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
         if let Err(e) = fs::write(&lean_path, lean_src) {
             eprintln!("error: cannot write `{}`: {e}", lean_path.display());
             return ExitCode::FAILURE;
+        }
+    }
+    if let Some(dir) = &emit_lean_param_dir {
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("error: cannot create Lean param output dir `{}`: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let stem = format!("{}_cluster_v{}_param", ir.name, ir.version);
+        let lean_src = emit_lean_cluster_parameterized(&ir, &cfg);
+        let lean_path = dir.join(format!("{stem}.lean"));
+        if let Err(e) = fs::write(&lean_path, lean_src) {
+            eprintln!("error: cannot write `{}`: {e}", lean_path.display());
+            return ExitCode::FAILURE;
+        }
+        if is_raft_majority_quorum_eligible(&ir) {
+            let q_src = emit_lean_param_raft_quorum(&ir, &cfg, true);
+            let q_path = dir.join(format!("{stem}_quorum.lean"));
+            if let Err(e) = fs::write(&q_path, q_src) {
+                eprintln!("error: cannot write `{}`: {e}", q_path.display());
+                return ExitCode::FAILURE;
+            }
         }
     }
 
