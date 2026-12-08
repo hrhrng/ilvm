@@ -18,11 +18,12 @@
 //!      - `lowering_forward_sim`   : every raw surface-AST `AstStep` is simulated by a lowered `Step`
 //!      - `lowering_backward_sim`  : every lowered `Step` corresponds to a valid raw surface-AST `AstStep`
 //!      - `ast_unbounded_safety`   : transfers `unbounded_safety` from the lowered IR directly back to
-//!                                   EVERY reachable configuration of the raw un-lowered `.ilvm` AST!
+//!        EVERY reachable configuration of the raw un-lowered `.ilvm` AST!
 //!   4. **Anti-Vacuity Lowering-Bug Injection (`LoweringFaultInjection`)**:
 //!      - `DropTailAfterFirstCheckpoint` : `lower.rs` forgets to splice `combined_tail` after a `@cp`
 //!      - `SwapRejectedAndAmbiguous`     : `lower.rs` swaps `on_rejected` and `on_ambiguous` handlers
 //!      - `DropFirstFlowGuard`           : `lower.rs` drops a flow's `requires` guard
+//!
 //!      Every injected lowering bug is immediately REJECTED by Official Lean 4!
 
 use std::collections::{BTreeMap, BTreeSet};

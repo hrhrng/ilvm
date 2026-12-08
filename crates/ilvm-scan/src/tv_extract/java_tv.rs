@@ -250,10 +250,10 @@ fn java_switch_group_stmts<'a>(grp: Node<'a>) -> Vec<Node<'a>> {
 fn java_switch_label_text<'a>(grp: Node<'a>, bytes: &'a [u8]) -> Option<&'a str> {
     let mut c = grp.walk();
     for ch in grp.named_children(&mut c) {
-        if ch.kind() == "switch_label" {
-            if let Some(expr) = ch.named_child(0) {
-                return Some(txt(expr, bytes).trim());
-            }
+        if ch.kind() == "switch_label"
+            && let Some(expr) = ch.named_child(0)
+        {
+            return Some(txt(expr, bytes).trim());
         }
     }
     None
@@ -1498,8 +1498,7 @@ fn lift_java_expr_mapped(
                 if (mname == "allMatch" || mname == "anyMatch")
                     && args.len() == 1
                     && args[0].kind() == "lambda_expression"
-                {
-                    if let Some(q) = extract_java_quantifier(
+                    && let Some(q) = extract_java_quantifier(
                         mname == "allMatch",
                         obj_n,
                         args[0],
@@ -1507,9 +1506,9 @@ fn lift_java_expr_mapped(
                         schema,
                         locals,
                         aliases,
-                    ) {
-                        return q;
-                    }
+                    )
+                {
+                    return q;
                 }
             }
             if mname == "ilvmSetOf" {
@@ -1583,26 +1582,23 @@ fn extract_java_quantifier(
             .map(|x| txt(x, bytes).trim())
             .unwrap_or("");
         if sm == "stream" {
-            if let Some(so) = stream_obj.child_by_field_name("object") {
-                if txt(so, bytes).trim() == "Arrays" {
-                    let a0 = stream_obj.child_by_field_name("arguments")?.named_child(0)?;
-                    let ename = a0
-                        .child_by_field_name("object")
-                        .map(|x| txt(x, bytes).trim().to_string())?;
-                    TvExpr::EnumAll(ename)
-                } else if so.kind() == "method_invocation"
-                    && so
-                        .child_by_field_name("name")
-                        .map(|x| txt(x, bytes).trim())
-                        == Some("keySet")
-                {
-                    let inner = so.child_by_field_name("object")?;
-                    lift_java_expr_mapped(inner, bytes, schema, locals, aliases, None)
-                } else {
-                    lift_java_expr_mapped(so, bytes, schema, locals, aliases, None)
-                }
+            let so = stream_obj.child_by_field_name("object")?;
+            if txt(so, bytes).trim() == "Arrays" {
+                let a0 = stream_obj.child_by_field_name("arguments")?.named_child(0)?;
+                let ename = a0
+                    .child_by_field_name("object")
+                    .map(|x| txt(x, bytes).trim().to_string())?;
+                TvExpr::EnumAll(ename)
+            } else if so.kind() == "method_invocation"
+                && so
+                    .child_by_field_name("name")
+                    .map(|x| txt(x, bytes).trim())
+                    == Some("keySet")
+            {
+                let inner = so.child_by_field_name("object")?;
+                lift_java_expr_mapped(inner, bytes, schema, locals, aliases, None)
             } else {
-                return None;
+                lift_java_expr_mapped(so, bytes, schema, locals, aliases, None)
             }
         } else {
             return None;

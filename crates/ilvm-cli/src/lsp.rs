@@ -1,4 +1,4 @@
-//! Zero-Dependency Stdio Language Server Protocol (`ilvm lsp`, `INV-ILVM-43`).
+//! Zero-Dependency Stdio Language Server Protocol (`ilvm lsp`, `INV-ILVM-42`).
 //!
 //! Provides a real-time IDE / AI Agent feedback loop over standard LSP JSON-RPC 2.0
 //! (`Content-Length` framing on stdin/stdout) with zero external crates:

@@ -1335,21 +1335,10 @@ pub(crate) fn next_transitions(
     cfg: &CheckConfig,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
     let mut clipped = false;
-    next_transitions_tracking_clip(ir, state, cfg, &mut clipped)
-}
-
-pub(crate) fn next_transitions_tracking_clip(
-    ir: &IrModule,
-    state: &MachineState,
-    cfg: &CheckConfig,
-    u64_bound_clipped: &mut bool,
-) -> Result<Vec<TransitionStep>, Diagnostic> {
-    Ok(
-        next_transitions_inner(ir, state, cfg, None, true, true, u64_bound_clipped)?
-            .into_iter()
-            .map(|(ev, tag, _, st)| (ev, tag, st))
-            .collect(),
-    )
+    Ok(next_transitions_inner(ir, state, cfg, None, true, true, &mut clipped)?
+        .into_iter()
+        .map(|(ev, tag, _, st)| (ev, tag, st))
+        .collect())
 }
 
 pub(crate) fn next_transitions_classified(

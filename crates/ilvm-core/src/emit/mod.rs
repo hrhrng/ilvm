@@ -10,7 +10,6 @@ pub mod lean_tv;
 pub mod mermaid;
 pub mod quint;
 pub mod rust;
-pub mod smt;
 pub mod test_harness;
 pub mod tla;
 pub mod tla_cluster;
@@ -27,7 +26,6 @@ pub enum Target {
     Quint,
     Tla,
     Lean,
-    Smt,
     Mermaid,
 }
 
@@ -41,7 +39,6 @@ impl Target {
             "quint" | "qnt" => Some(Self::Quint),
             "tla" | "tla+" => Some(Self::Tla),
             "lean" | "lean4" => Some(Self::Lean),
-            "smt" | "smt2" | "smtlib" => Some(Self::Smt),
             "mermaid" | "mmd" => Some(Self::Mermaid),
             _ => None,
         }
@@ -56,7 +53,6 @@ impl Target {
             Self::Quint => "qnt",
             Self::Tla => "tla",
             Self::Lean => "lean",
-            Self::Smt => "smt2",
             Self::Mermaid => "mmd",
         }
     }
@@ -78,7 +74,6 @@ pub fn emit_target(ir: &IrModule, target: Target) -> String {
         Target::Quint => quint::emit_quint(ir),
         Target::Tla => tla::emit_tla(ir),
         Target::Lean => lean::emit_lean(ir),
-        Target::Smt => smt::emit_smt(ir),
         Target::Mermaid => mermaid::emit_mermaid(ir, None),
     }
 }

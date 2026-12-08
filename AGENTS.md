@@ -28,3 +28,18 @@ Before labeling any finding in an external or internal codebase as a **confirmed
 - `crates/ilvm-scan`: `#![forbid(unsafe_code)]`, zero identifier wordlists (100% alpha-invariant on user identifiers; only standard language/Web/framework APIs are permitted).
 - Preserve `INV-ILVM-24` byte-for-byte zero drift on `crates/ilvm-cli/src/cegar_verifier_v1/` and pass `ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM` + `ilvm fsm-scan crates/ilvm-core/src --purity-check`.
 - Generated TypeScript core modules must have zero external imports and remain runnable directly under `node` (`--experimental-strip-types`).
+- Enforce `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
+
+## 3. Per-Issue Ablation & Benchmark Metric Gate (Mandatory Before Closing Any Roadmap Issue)
+
+Unit tests passing is NEVER sufficient proof that a scanner, extractor, CEGAR, replay, solver, or performance change improved real-world effectiveness. Before closing any roadmap Issue (`#3`–`#20` and future work), you MUST satisfy ALL applicable gates:
+
+1. **Single-Variable `Before → After` JSON Snapshot**:
+   - Capture reproducible baseline vs. post-change metrics on the frozen benchmark suite (e.g., `benchmarks/oss_eval/agent_loop_eval.py`, `benchmarks/oss_eval/fetch_and_eval.py`, or the track-specific benchmark) and persist raw results under `benchmarks/oss_eval/results/ablation/issue-<N>.json` (starting from `v0.5.0-baseline.json`).
+   - Post a concise `Before → After` delta table (`Δ Recall`, `Δ Precision`, `Δ Specificity`, `Δ Inconclusive`, `Δ Latency`, etc.) in the closing Issue comment or PR description.
+2. **Pure-Refactor Zero-Drift Rule**:
+   - Structural refactors (such as splitting `extract.rs` or `main.rs`) MUST demonstrate `Δ Recall = 0`, `Δ FP = 0`, `Δ Specificity = 0`, and `Δ Latency ≤ +5%` against the pre-refactor snapshot.
+3. **Explicit `OFF vs ON` Ablation Switch for Algorithm Upgrades**:
+   - For scanner/extractor semantics, CEGAR predicate refinement, and guided replay upgrades, keep an explicit toggleable ablation flag (`OFF` vs `ON`) so controlled single-commit ablation tables can be regenerated cleanly without cross-version confounding.
+4. **Strict Blind Hold-Out Anti-Contamination**:
+   - Permanently blind hold-out splits (`benchmarks/oss_eval/holdout2_manifest.json` and future Go/Java blind hold-outs) MUST ONLY be evaluated black-box for aggregate integer counts (`TP`, `FP`, `ParseErr`, `files/s`). NEVER inspect, read, or tune heuristics against source files inside blind hold-out repositories.

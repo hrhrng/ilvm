@@ -1160,12 +1160,11 @@ fn lift_ts_expr(
         Expression::CallExpression(ce) => {
             if let Expression::Identifier(id) = unwrap_ts(&ce.callee) {
                 let fn_name = id.name.as_str();
-                if fn_name == "secret" && ce.arguments.len() == 1 {
-                    if let Some(a0) = ce.arguments[0].as_expression() {
-                        return TvExpr::SecretWrap(Box::new(lift_ts_expr(
-                            a0, schema, locals, None,
-                        )));
-                    }
+                if fn_name == "secret"
+                    && ce.arguments.len() == 1
+                    && let Some(a0) = ce.arguments[0].as_expression()
+                {
+                    return TvExpr::SecretWrap(Box::new(lift_ts_expr(a0, schema, locals, None)));
                 }
                 if let Some(canon) = schema.fn_aliases.get(fn_name) {
                     let args = ce
@@ -1182,17 +1181,18 @@ fn lift_ts_expr(
             }
             if let Expression::StaticMemberExpression(sm) = unwrap_ts(&ce.callee) {
                 let m = sm.property.name.as_str();
-                if m == "includes" && ce.arguments.len() == 1 {
-                    if let Some(a0) = ce.arguments[0].as_expression() {
-                        let elem_hint = match infer_ts_operand_type(&sm.object, schema) {
-                            Some(TypeExpr::Set(inner)) => Some(*inner),
-                            _ => None,
-                        };
-                        return TvExpr::SetContains {
-                            target: Box::new(lift_ts_expr(&sm.object, schema, locals, None)),
-                            elem: Box::new(lift_ts_expr(a0, schema, locals, elem_hint.as_ref())),
-                        };
-                    }
+                if m == "includes"
+                    && ce.arguments.len() == 1
+                    && let Some(a0) = ce.arguments[0].as_expression()
+                {
+                    let elem_hint = match infer_ts_operand_type(&sm.object, schema) {
+                        Some(TypeExpr::Set(inner)) => Some(*inner),
+                        _ => None,
+                    };
+                    return TvExpr::SetContains {
+                        target: Box::new(lift_ts_expr(&sm.object, schema, locals, None)),
+                        elem: Box::new(lift_ts_expr(a0, schema, locals, elem_hint.as_ref())),
+                    };
                 }
                 if m == "max"
                     && matches!(unwrap_ts(&sm.object), Expression::Identifier(id) if id.name == "Math")
@@ -1208,16 +1208,15 @@ fn lift_ts_expr(
                     || (m == "call"
                         && matches!(unwrap_ts(&sm.object), Expression::StaticMemberExpression(hsm) if hsm.property.name == "hasOwnProperty")))
                     && ce.arguments.len() == 2
-                {
-                    if let (Some(a0), Some(a1)) = (
+                    && let (Some(a0), Some(a1)) = (
                         ce.arguments[0].as_expression(),
                         ce.arguments[1].as_expression(),
-                    ) {
-                        return TvExpr::MapContainsKey {
-                            target: Box::new(lift_ts_expr(a0, schema, locals, None)),
-                            key: Box::new(lift_ts_expr(a1, schema, locals, None)),
-                        };
-                    }
+                    )
+                {
+                    return TvExpr::MapContainsKey {
+                        target: Box::new(lift_ts_expr(a0, schema, locals, None)),
+                        key: Box::new(lift_ts_expr(a1, schema, locals, None)),
+                    };
                 }
                 if (m == "every" || m == "some")
                     && ce.arguments.len() == 1

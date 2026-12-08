@@ -5,12 +5,10 @@
 //!   -> `check_module` (Multi-shot BFS) / `verify_upgrade` (v1->v2 lens) / `emit_target`
 
 pub mod ast;
-pub mod cert;
 pub mod checker;
 pub mod compose;
 pub mod consistency;
 pub mod contract_diff;
-pub mod cutoff;
 pub mod distributed;
 pub mod emit;
 pub mod fsm_scan;

@@ -10,10 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ilvm_core::cert::{
-    format_bisim_certificate_json, format_cert_verification_json, generate_bisim_certificate,
-    parse_bisim_certificate_json, verify_bisim_certificate,
-};
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::consistency::{
     ConsistencyModel, check_consistency, format_consistency_report_json, format_cycle,
@@ -599,8 +595,6 @@ pub(crate) fn cmd_parity_diff(args: &[String]) -> ExitCode {
     let mut lens = EquivLens::default();
     let mut hcfg = HyperConfig::default();
     let mut emit_replay_dir: Option<PathBuf> = None;
-    let mut emit_cert_path: Option<PathBuf> = None;
-    let mut verify_cert_path: Option<PathBuf> = None;
     let mut replay_seed: u64 = 0x517c_c1b7_2722_0a95;
     let mut json_output = false;
 
@@ -708,22 +702,6 @@ pub(crate) fn cmd_parity_diff(args: &[String]) -> ExitCode {
                 emit_replay_dir = Some(PathBuf::from(v));
                 i += 2;
             }
-            "--emit-cert" => {
-                let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --emit-cert requires an output .json path");
-                    return ExitCode::FAILURE;
-                };
-                emit_cert_path = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--verify-cert" => {
-                let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --verify-cert requires a certificate .json path");
-                    return ExitCode::FAILURE;
-                };
-                verify_cert_path = Some(PathBuf::from(v));
-                i += 2;
-            }
             "--replay-seed" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
                     replay_seed = v;
@@ -794,79 +772,6 @@ pub(crate) fn cmd_parity_diff(args: &[String]) -> ExitCode {
                 "error: --emit-parity-replay requires two concrete source code targets (not .ilvm)"
             );
             return ExitCode::FAILURE;
-        }
-    }
-
-    if let Some(cert_path) = &verify_cert_path {
-        let cert_json = match fs::read_to_string(cert_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "error: cannot read bisimulation certificate '{}': {e}",
-                    cert_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        let cert = match parse_bisim_certificate_json(&cert_json) {
-            Ok(c) => c,
-            Err(d) => {
-                eprintln!("{d}");
-                return ExitCode::FAILURE;
-            }
-        };
-        return match verify_bisim_certificate(&left_ir, &right_ir, &cert) {
-            Err(d) => {
-                eprintln!("{d}");
-                ExitCode::FAILURE
-            }
-            Ok(rep) => {
-                if json_output {
-                    print!("{}", format_cert_verification_json(&rep));
-                } else if rep.is_ok() {
-                    println!(
-                        "CERTIFIED OK (De Bruijn Bisim Kernel): `{}` <-> `{}` — {} pairs, {} transitions verified (digest={}).",
-                        left_ir.name,
-                        right_ir.name,
-                        rep.states_checked,
-                        rep.transitions_checked,
-                        cert.digest
-                    );
-                } else {
-                    eprintln!(
-                        "CERTIFIED FAIL (De Bruijn Bisim Kernel rejected `{}` <-> `{}`):",
-                        left_ir.name, right_ir.name
-                    );
-                    for err in &rep.errors {
-                        eprintln!("  - {err}");
-                    }
-                }
-                if rep.is_ok() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-        };
-    }
-
-    if let Some(cert_path) = &emit_cert_path {
-        match generate_bisim_certificate(&left_ir, &right_ir, &lens, &hcfg) {
-            Ok(cert) => {
-                if let Some(parent) = cert_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Err(e) = fs::write(cert_path, format_bisim_certificate_json(&cert)) {
-                    eprintln!("error: failed to write '{}': {e}", cert_path.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-            Err(d) => {
-                eprintln!("FAIL cannot emit bisimulation certificate: {d}");
-                return ExitCode::FAILURE;
-            }
         }
     }
 

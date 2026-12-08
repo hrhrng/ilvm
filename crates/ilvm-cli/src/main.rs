@@ -11,10 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ilvm_core::ast::FairnessMode;
-use ilvm_core::cert::{
-    format_cert_verification_json, format_model_certificate_json, generate_model_check_certificate,
-    parse_model_certificate_json, verify_model_check_certificate,
-};
 use ilvm_core::checker::{
     CheckConfig, counterexample_to_jsonl, format_check_report_json,
 };
@@ -26,7 +22,6 @@ use ilvm_core::contract_diff::{
     ContractDiffConfig, ContractDiffReport, analyze_contract_diff, canonical_fingerprint,
     format_contract_diff_json, format_seam_review_card,
 };
-use ilvm_core::cutoff::{analyze_cluster_cutoff, format_cutoff_json};
 use ilvm_core::distributed::{ClusterCheckConfig, format_cluster_report_json};
 use ilvm_core::emit::lean::{emit_lean_concurrent_with_hints, emit_lean_with_config, emit_lean_with_hints};
 use ilvm_core::emit::lean_cluster::emit_lean_cluster;
@@ -39,7 +34,6 @@ use ilvm_core::emit::lean_refinement::emit_lean_refinement;
 use ilvm_core::parser::parse_module;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
-use ilvm_core::emit::smt::{SmtEmitOptions, SmtQueryMode, emit_smt_with_options};
 use ilvm_core::emit::test_harness::HarnessLang;
 use ilvm_core::emit::tla::{emit_tla_cfg, emit_tla_cfg_with_config, emit_tla_with_config};
 use ilvm_core::emit::tla_cluster::emit_tla_cluster;
@@ -419,11 +413,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut emit_lean_liveness_dir: Option<PathBuf> = None;
     let mut emit_lean_refinement_dir: Option<PathBuf> = None;
     let mut emit_lean_lowering_dir: Option<PathBuf> = None;
-    let mut emit_smt_path: Option<PathBuf> = None;
-    let mut smt_mode = SmtQueryMode::default();
-    let mut smt_k: usize = 2;
-    let mut emit_cert_path: Option<PathBuf> = None;
-    let mut verify_cert_path: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -589,69 +578,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --emit-lean-lowering requires an output directory path");
                 return ExitCode::FAILURE;
             }
-            "--emit-smt" => {
-                if let Some(p) = args.get(i + 1) {
-                    emit_smt_path = Some(PathBuf::from(p));
-                    i += 2;
-                    continue;
-                }
-                eprintln!("error: --emit-smt requires an output .smt2 file path");
-                return ExitCode::FAILURE;
-            }
-            "--smt-mode" => {
-                if let Some(m) = args.get(i + 1) {
-                    match m.as_str() {
-                        "bmc" => smt_mode = SmtQueryMode::Bmc { depth: smt_k },
-                        "k-induction" | "kind" => smt_mode = SmtQueryMode::KInduction { k: smt_k },
-                        "calm" => smt_mode = SmtQueryMode::CalmInductive,
-                        other => {
-                            eprintln!(
-                                "error: unknown --smt-mode '{other}' (expected bmc | k-induction | calm)"
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-                eprintln!("error: --smt-mode requires bmc | k-induction | calm");
-                return ExitCode::FAILURE;
-            }
-            "--smt-k" => {
-                if let Some(v) = args.get(i + 1)
-                    && let Ok(k) = v.parse::<usize>()
-                    && k >= 1
-                {
-                    smt_k = k;
-                    smt_mode = match smt_mode {
-                        SmtQueryMode::Bmc { .. } => SmtQueryMode::Bmc { depth: k },
-                        SmtQueryMode::KInduction { .. } => SmtQueryMode::KInduction { k },
-                        SmtQueryMode::CalmInductive => SmtQueryMode::CalmInductive,
-                    };
-                    i += 2;
-                    continue;
-                }
-                eprintln!("error: --smt-k requires an integer >= 1");
-                return ExitCode::FAILURE;
-            }
-            "--emit-cert" => {
-                if let Some(p) = args.get(i + 1) {
-                    emit_cert_path = Some(PathBuf::from(p));
-                    i += 2;
-                    continue;
-                }
-                eprintln!("error: --emit-cert requires an output certificate .json path");
-                return ExitCode::FAILURE;
-            }
-            "--verify-cert" => {
-                if let Some(p) = args.get(i + 1) {
-                    verify_cert_path = Some(PathBuf::from(p));
-                    i += 2;
-                    continue;
-                }
-                eprintln!("error: --verify-cert requires a certificate .json path");
-                return ExitCode::FAILURE;
-            }
             other => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -662,72 +588,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-
-    // Standalone De Bruijn Trusted Kernel verification mode (`--verify-cert <cert.json>`):
-    // Does NOT run untrusted BFS — directly checks the certificate against the compiled IR!
-    if let Some(ref cert_path) = verify_cert_path {
-        let cert_json = match fs::read_to_string(cert_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "error: cannot read certificate '{}': {e}",
-                    cert_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        let ir = match compile_source(&src) {
-            Ok(m) => m,
-            Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
-                return ExitCode::FAILURE;
-            }
-        };
-        let cert = match parse_model_certificate_json(&cert_json) {
-            Ok(c) => c,
-            Err(d) => {
-                eprintln!("{d}");
-                return ExitCode::FAILURE;
-            }
-        };
-        return match verify_model_check_certificate(&ir, &cert) {
-            Err(d) => {
-                eprintln!("{d}");
-                ExitCode::FAILURE
-            }
-            Ok(rep) => {
-                if json_output {
-                    print!("{}", format_cert_verification_json(&rep));
-                } else if rep.is_ok() {
-                    println!(
-                        "CERTIFIED OK (De Bruijn Kernel): `{}` v{} — {} states, {} transitions, {} invariant checks, {} liveness witnesses verified (digest={}).",
-                        ir.name,
-                        ir.version,
-                        rep.states_checked,
-                        rep.transitions_checked,
-                        rep.invariants_checked,
-                        rep.liveness_checked,
-                        cert.digest
-                    );
-                } else {
-                    eprintln!(
-                        "CERTIFIED FAIL (De Bruijn Kernel rejected certificate for `{}` v{}):",
-                        ir.name, ir.version
-                    );
-                    for err in &rep.errors {
-                        eprintln!("  - {err}");
-                    }
-                }
-                if rep.is_ok() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-        };
-    }
 
     if suggest_invariants {
         let gap_cfg = InvariantGapConfig {
@@ -826,38 +686,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            if let Some(smt_path) = &emit_smt_path {
-                if let Some(parent) = smt_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let smt_src = emit_smt_with_options(&ir, &SmtEmitOptions { query: smt_mode });
-                if let Err(e) = fs::write(smt_path, smt_src) {
-                    eprintln!("error: cannot write `{}`: {e}", smt_path.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-            if let Some(cert_path) = &emit_cert_path {
-                match generate_model_check_certificate(&ir, &cfg) {
-                    Ok(cert) => {
-                        if let Some(parent) = cert_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let cert_json = format_model_certificate_json(&cert);
-                        if let Err(e) = fs::write(cert_path, cert_json) {
-                            eprintln!("error: cannot write `{}`: {e}", cert_path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                    Err(d) => {
-                        eprintln!("FAIL cannot emit proof certificate: {d}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
             if let Some(dir) = &emit_lean_liveness_dir {
                 if let Err(e) = fs::create_dir_all(dir) {
                     eprintln!("error: cannot create Lean liveness output dir `{}`: {e}", dir.display());
@@ -869,38 +697,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 if let Err(e) = fs::write(&lean_path, lean_src) {
                     eprintln!("error: cannot write `{}`: {e}", lean_path.display());
                     return ExitCode::FAILURE;
-                }
-            }
-            if let Some(smt_path) = &emit_smt_path {
-                if let Some(parent) = smt_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let smt_src = emit_smt_with_options(&ir, &SmtEmitOptions { query: smt_mode });
-                if let Err(e) = fs::write(smt_path, smt_src) {
-                    eprintln!("error: cannot write `{}`: {e}", smt_path.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-            if let Some(cert_path) = &emit_cert_path {
-                match generate_model_check_certificate(&ir, &cfg) {
-                    Ok(cert) => {
-                        if let Some(parent) = cert_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let cert_json = format_model_certificate_json(&cert);
-                        if let Err(e) = fs::write(cert_path, cert_json) {
-                            eprintln!("error: cannot write `{}`: {e}", cert_path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                    Err(d) => {
-                        eprintln!("FAIL cannot emit proof certificate: {d}");
-                        return ExitCode::FAILURE;
-                    }
                 }
             }
             if let Some(dir) = &emit_lean_refinement_dir {
@@ -934,38 +730,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 if let Err(e) = fs::write(&lean_path, lean_src) {
                     eprintln!("error: cannot write `{}`: {e}", lean_path.display());
                     return ExitCode::FAILURE;
-                }
-            }
-            if let Some(smt_path) = &emit_smt_path {
-                if let Some(parent) = smt_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let smt_src = emit_smt_with_options(&ir, &SmtEmitOptions { query: smt_mode });
-                if let Err(e) = fs::write(smt_path, smt_src) {
-                    eprintln!("error: cannot write `{}`: {e}", smt_path.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-            if let Some(cert_path) = &emit_cert_path {
-                match generate_model_check_certificate(&ir, &cfg) {
-                    Ok(cert) => {
-                        if let Some(parent) = cert_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let cert_json = format_model_certificate_json(&cert);
-                        if let Err(e) = fs::write(cert_path, cert_json) {
-                            eprintln!("error: cannot write `{}`: {e}", cert_path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                    Err(d) => {
-                        eprintln!("FAIL cannot emit proof certificate: {d}");
-                        return ExitCode::FAILURE;
-                    }
                 }
             }
             if let Some(cex) = &report.violation
@@ -5445,23 +5209,8 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
         }
     }
 
-    let cutoff_cert = analyze_cluster_cutoff(&ir);
-
     if json_output {
-        let mut base = format_cluster_report_json(&ir, &report);
-        if let Some(ref cc) = cutoff_cert
-            && let Some(pos) = base.rfind('}')
-        {
-            let cc_json = format_cutoff_json(cc);
-            let indented = cc_json
-                .lines()
-                .map(|l| format!("  {l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let prefix = base[..pos].trim_end();
-            base = format!("{prefix},\n  \"cutoff_certificate\":\n{indented}\n}}\n");
-        }
-        print!("{base}");
+        print!("{}", format_cluster_report_json(&ir, &report));
         return if report.is_ok() {
             ExitCode::SUCCESS
         } else {
@@ -5518,15 +5267,6 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
         println!(
             "   warning: cluster state space truncated at max_states={}",
             cfg.max_states
-        );
-    }
-    if let Some(ref cc) = cutoff_cert {
-        println!(
-            "   cutoff_certificate: {} (certified_for_all_n={}, cutoff={:?}) — {}",
-            cc.class.as_str(),
-            cc.certified_for_all_n,
-            cc.certified_cutoff_n,
-            cc.recommendation
         );
     }
     ExitCode::SUCCESS

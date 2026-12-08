@@ -1,12 +1,10 @@
-//! Phase 5 — v1.0 CLI & Live Runtime End-to-End Test Suite (`INV-ILVM-39` .. `INV-ILVM-43`):
-//! 1. Certifying Model Checking CLI (`--emit-cert` / `--verify-cert` + tamper rejection)
-//! 2. True Iterative CEGAR Predicate Refinement Loop (`--verify-repro --cegar-max-iters 4`)
+//! CLI & Live Runtime End-to-End Test Suite (Iterative CEGAR, Consistency/Middleware & Stdio LSP):
+//! 1. Iterative CEGAR Trace-Abstraction Refinement Loop (`--verify-repro --cegar-max-iters 4`)
 //!    LIVE on compiled Rust code: refutes shorter depth-2 spurious SYMBOLIC path at iter 1,
-//!    lifts blocking predicate into `M × A_{¬Π}`, and UNMASKS & CONFIRMS deeper depth-3 real bug!
-//! 3. Consistency History CLI (`ilvm trace consistency`), Middleware Presets (`--middleware`),
-//!    Middleware Port Emission (`--emit middleware-port`), SMT-LIB 2.6 (`--emit-smt`), and
-//!    Cluster Cutoff JSON (`cutoff_certificate`).
-//! 4. Live Zero-Dependency Stdio LSP Server (`ilvm lsp`) over real `Content-Length` JSON-RPC pipes:
+//!    subtracts refuted trace prefix via `M × A_{¬Π}`, and UNMASKS & CONFIRMS deeper depth-3 real bug!
+//! 2. Consistency History CLI (`ilvm trace consistency`), Middleware Presets (`--middleware`),
+//!    and Middleware Port Emission (`--emit middleware-port`).
+//! 3. Live Zero-Dependency Stdio LSP Server (`ilvm lsp`) over real `Content-Length` JSON-RPC pipes:
 //!    `initialize`, `didOpen`, `codeAction`, `didChange`, `hover`, `workspace/executeCommand`
 //!    (`ilvm.mermaidGraph`), Rust source diagnostics, `shutdown`, and `exit`.
 
@@ -20,7 +18,7 @@ fn ilvm_bin() -> &'static str {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ilvm_v10_e2e_{}_{}", tag, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ilvm_cli_e2e_{}_{}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -54,137 +52,10 @@ fn recv_lsp(reader: &mut impl BufRead) -> String {
 }
 
 #[test]
-fn test_v10_cli_cert_emit_verify_and_tamper_e2e() {
-    let dir = temp_dir("cert");
-    let cert_path = dir.join("retry_cert.json");
-    let spec = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/liveness_retry_ok.ilvm"
-    );
-
-    // 1. Emit certificate for `liveness_retry_ok.ilvm` (Safety + SF Streett Liveness)
-    let emit_out = Command::new(ilvm_bin())
-        .args(["check", spec, "--emit-cert", cert_path.to_str().unwrap()])
-        .output()
-        .expect("emit-cert");
-    assert!(
-        emit_out.status.success(),
-        "emit-cert failed:\n{}",
-        String::from_utf8_lossy(&emit_out.stderr)
-    );
-    assert!(cert_path.is_file());
-
-    // 2. Independently verify via De Bruijn kernel (`--verify-cert`)
-    let ver_out = Command::new(ilvm_bin())
-        .args(["check", spec, "--verify-cert", cert_path.to_str().unwrap()])
-        .output()
-        .expect("verify-cert");
-    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
-    assert!(
-        ver_out.status.success() && ver_stdout.contains("CERTIFIED OK"),
-        "verify-cert failed:\nstdout: {ver_stdout}\nstderr: {}",
-        String::from_utf8_lossy(&ver_out.stderr)
-    );
-
-    // 3. Tamper certificate JSON -> De Bruijn kernel MUST reject!
-    let raw = fs::read_to_string(&cert_path).unwrap();
-    let tampered = raw.replacen("\"fnv1a64:", "\"fnv1a64:deadbeef", 1);
-    let bad_path = dir.join("tampered_cert.json");
-    fs::write(&bad_path, tampered).unwrap();
-    let bad_out = Command::new(ilvm_bin())
-        .args(["check", spec, "--verify-cert", bad_path.to_str().unwrap()])
-        .output()
-        .expect("verify tampered");
-    assert!(
-        !bad_out.status.success(),
-        "tampered certificate must be rejected by De Bruijn kernel"
-    );
-
-    // 4. Bisimulation certificate via `ilvm diff --mode bisim --emit-cert / --verify-cert`
-    let left_spec = dir.join("left.ilvm");
-    let right_spec = dir.join("right.ilvm");
-    let bisim_cert = dir.join("bisim_cert.json");
-    fs::write(
-        &left_spec,
-        r#"
-module l_mod version 1
-state S { active: bool = false }
-effects {}
-flow on() requires !active { active = true; return Ok(); }
-flow off() requires active { active = false; return Ok(); }
-"#,
-    )
-    .unwrap();
-    fs::write(
-        &right_spec,
-        r#"
-module r_mod version 1
-type Mode = enum { Off, On }
-state S { mode: Mode = Off }
-effects {}
-flow on() requires mode == Off { mode = On; return Ok(); }
-flow off() requires mode == On { mode = Off; return Ok(); }
-"#,
-    )
-    .unwrap();
-
-    let b_emit = Command::new(ilvm_bin())
-        .args([
-            "diff",
-            left_spec.to_str().unwrap(),
-            right_spec.to_str().unwrap(),
-            "--mode",
-            "bisim",
-            "--proj",
-            "active=mode == On",
-            "--emit-cert",
-            bisim_cert.to_str().unwrap(),
-        ])
-        .output()
-        .expect("emit bisim cert");
-    assert!(
-        b_emit.status.success(),
-        "bisim emit-cert failed:\n{}",
-        String::from_utf8_lossy(&b_emit.stderr)
-    );
-
-    let b_ver = Command::new(ilvm_bin())
-        .args([
-            "diff",
-            left_spec.to_str().unwrap(),
-            right_spec.to_str().unwrap(),
-            "--mode",
-            "bisim",
-            "--proj",
-            "active=mode == On",
-            "--verify-cert",
-            bisim_cert.to_str().unwrap(),
-        ])
-        .output()
-        .expect("verify bisim cert");
-    let b_stdout = String::from_utf8_lossy(&b_ver.stdout);
-    assert!(
-        b_ver.status.success() && b_stdout.contains("CERTIFIED OK"),
-        "bisim verify-cert failed:\nstdout: {b_stdout}\nstderr: {}",
-        String::from_utf8_lossy(&b_ver.stderr)
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_v10_cli_true_iterative_cegar_unmasks_real_deeper_rust_bug() {
+fn test_cli_iterative_cegar_unmasks_real_deeper_rust_bug() {
     let dir = temp_dir("cegar_loop");
     let rs_file = dir.join("dual_path_session.rs");
 
-    // Non-Clone, untouched production Rust struct with:
-    // - Shorter depth-2 SPURIOUS SYMBOLIC `INV_TEARDOWN_CLEAN`: `open() -> close()` via impossible
-    //   data-plane guard `self.quota > 10 && self.quota < 5` (ALWAYS false at runtime!)
-    // - Deeper depth-3 REAL `INV_TEARDOWN_CLEAN` BUG: `open() -> arm() -> close()` returns early
-    //   when `self.armed == true` without clearing `self.handle`!
-    // Old 1-shot filtering would falsely delete `INV_TEARDOWN_CLEAN`; True Iterative CEGAR MUST:
-    //   Iter 1: refute `open -> close(true)` via live `rustc`, lift blocking predicate into `M × A_{¬Π}`
-    //   Next iter: re-BFS, unmask `open -> arm -> close(false)`, and CONFIRM live on compiled Rust!
     fs::write(
         &rs_file,
         r#"
@@ -257,7 +128,7 @@ impl DualPathSession {
 
     assert!(
         !out.status.success(),
-        "True CEGAR must unmask & fail on the real deeper depth-3 bug!\n{combined}"
+        "Iterative CEGAR must unmask & fail on the real deeper depth-3 bug!\n{combined}"
     );
     assert!(
         combined.contains("refuted at CEGAR iter 1"),
@@ -273,8 +144,8 @@ impl DualPathSession {
 }
 
 #[test]
-fn test_v10_cli_consistency_middleware_smt_and_cutoff_e2e() {
-    let dir = temp_dir("mw_smt_cutoff");
+fn test_cli_consistency_and_middleware_e2e() {
+    let dir = temp_dir("mw_consistency");
 
     // 1. `ilvm trace consistency` (SI allows Write Skew, SER rejects with G2-item!)
     let hist_file = dir.join("write_skew.jsonl");
@@ -335,51 +206,11 @@ fn test_v10_cli_consistency_middleware_smt_and_cutoff_e2e() {
     assert!(port_out.status.success());
     assert!(port_dir.join("ilvm_middleware_ports.rs").is_file());
 
-    // 3. `ilvm check --emit-smt` + `ilvm build --emit smt`
-    let sb_spec = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/sandbox_migrate_v1.ilvm"
-    );
-    let smt_file = dir.join("sandbox.smt2");
-    let smt_out = Command::new(ilvm_bin())
-        .args([
-            "check",
-            sb_spec,
-            "--emit-smt",
-            smt_file.to_str().unwrap(),
-            "--smt-mode",
-            "k-induction",
-            "--smt-k",
-            "2",
-        ])
-        .output()
-        .expect("emit-smt");
-    assert!(smt_out.status.success());
-    let smt_text = fs::read_to_string(&smt_file).unwrap();
-    assert!(smt_text.contains("(set-logic ALL)") && smt_text.contains("step_machine"));
-
-    // 4. `ilvm cluster-check` outputs Emerson-Kahlon `cutoff_certificate` JSON
-    let raft_spec = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/distributed_leader_lease.ilvm"
-    );
-    let cl_out = Command::new(ilvm_bin())
-        .args(["cluster-check", raft_spec, "--format", "json"])
-        .output()
-        .expect("cluster-check cutoff");
-    assert!(cl_out.status.success());
-    let cl_json = String::from_utf8_lossy(&cl_out.stdout);
-    assert!(
-        cl_json.contains("\"cutoff_certificate\"")
-            && cl_json.contains("QUORUM_PARAMETRIC_NO_CONSTANT_CUTOFF"),
-        "cluster-check JSON must include cutoff_certificate:\n{cl_json}"
-    );
-
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn test_v10_cli_stdio_lsp_server_live_diagnostics_hover_codeaction_mermaid() {
+fn test_cli_stdio_lsp_server_live_diagnostics_hover_codeaction_mermaid() {
     let mut child = Command::new(ilvm_bin())
         .arg("lsp")
         .stdin(Stdio::piped())

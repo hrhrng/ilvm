@@ -1125,15 +1125,13 @@ fn render_tv_prop_expr(e: &TvExpr, env: &TvRenderEnv<'_>) -> Option<String> {
     }
 }
 
+type TvEmittedEffect = (String, Vec<(String, TvExpr)>);
+type TvCpEmittedEffectsMap = BTreeMap<String, Vec<TvEmittedEffect>>;
+
 /// Collect emitted `(effect_name, args)` before `SetFrame` directly from `extracted` AST!
-fn collect_cp_emitted_effects_from_tv(
-    extracted: &TvExtractedModel,
-) -> BTreeMap<String, Vec<(String, Vec<(String, TvExpr)>)>> {
-    fn scan_stmts(
-        stmts: &[TvStmt],
-        out: &mut BTreeMap<String, Vec<(String, Vec<(String, TvExpr)>)>>,
-    ) {
-        let mut pending: Vec<(String, Vec<(String, TvExpr)>)> = Vec::new();
+fn collect_cp_emitted_effects_from_tv(extracted: &TvExtractedModel) -> TvCpEmittedEffectsMap {
+    fn scan_stmts(stmts: &[TvStmt], out: &mut TvCpEmittedEffectsMap) {
+        let mut pending: Vec<TvEmittedEffect> = Vec::new();
         for s in stmts {
             match s {
                 TvStmt::EmitEffect { effect_name, args } => {
@@ -1583,7 +1581,7 @@ fn emit_tv_exec_runtime(
     ctors: &[LeanCtorRecord],
     tv_inputs: &[TvInputSpec],
     extracted: &TvExtractedModel,
-    cp_emitted_effects: &BTreeMap<String, Vec<(String, Vec<(String, TvExpr)>)>>,
+    cp_emitted_effects: &TvCpEmittedEffectsMap,
     effect_apply_map: &BTreeMap<String, &TvEffectApply>,
     bitmask_enums: &BTreeSet<String>,
 ) {
@@ -1668,7 +1666,7 @@ fn build_tv_exec_arm_body(
     ctors: &[LeanCtorRecord],
     inp: &TvInputSpec,
     extracted: &TvExtractedModel,
-    cp_emitted_effects: &BTreeMap<String, Vec<(String, Vec<(String, TvExpr)>)>>,
+    cp_emitted_effects: &TvCpEmittedEffectsMap,
     effect_apply_map: &BTreeMap<String, &TvEffectApply>,
     bitmask_enums: &BTreeSet<String>,
 ) -> String {

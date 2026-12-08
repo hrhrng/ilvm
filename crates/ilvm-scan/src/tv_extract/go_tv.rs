@@ -971,7 +971,7 @@ fn lift_go_expr(
     bytes: &[u8],
     schema: &TvTypeSchema,
     locals: &BTreeSet<String>,
-    type_hint: Option<&TypeExpr>,
+    _type_hint: Option<&TypeExpr>,
 ) -> TvExpr {
     let n = unwrap_go_parens(n);
     match n.kind() {
@@ -1035,7 +1035,7 @@ fn lift_go_expr(
                     Some(&TypeExpr::Bool),
                 )))
             } else if t.starts_with('&') || t.starts_with('*') {
-                lift_go_expr(op, bytes, schema, locals, type_hint)
+                lift_go_expr(op, bytes, schema, locals, _type_hint)
             } else {
                 TvExpr::Unrecognized(t.to_string())
             }
@@ -1143,7 +1143,7 @@ fn lift_go_expr(
                 })
                 .unwrap_or_default();
             if (fn_t == "uint64" || fn_t == "int" || fn_t == "string") && args.len() == 1 {
-                return lift_go_expr(args[0], bytes, schema, locals, type_hint);
+                return lift_go_expr(args[0], bytes, schema, locals, _type_hint);
             }
             if fn_t == "len" && args.len() == 1 {
                 return TvExpr::SetLen(Box::new(lift_go_expr(
@@ -1162,16 +1162,18 @@ fn lift_go_expr(
                     key: Box::new(lift_go_expr(args[1], bytes, schema, locals, None)),
                 };
             }
-            if fn_t.ends_with(".Expose") && args.is_empty() {
-                if let Some(op) = fn_n.child_by_field_name("operand") {
-                    return lift_go_expr(op, bytes, schema, locals, type_hint);
-                }
+            if fn_t.ends_with(".Expose")
+                && args.is_empty()
+                && let Some(op) = fn_n.child_by_field_name("operand")
+            {
+                return lift_go_expr(op, bytes, schema, locals, _type_hint);
             }
             // Quantifier IIFE: `func() bool { for ... := range ... { if ... { return ... } }; return ... }()`
-            if fn_n.kind() == "func_literal" && args.is_empty() {
-                if let Some(q) = extract_go_quantifier_iife(fn_n, bytes, schema, locals) {
-                    return q;
-                }
+            if fn_n.kind() == "func_literal"
+                && args.is_empty()
+                && let Some(q) = extract_go_quantifier_iife(fn_n, bytes, schema, locals)
+            {
+                return q;
             }
             if fn_t == "ilvmSubU64" && args.len() == 2 {
                 return TvExpr::BinOp {

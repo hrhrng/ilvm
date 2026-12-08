@@ -475,7 +475,7 @@ impl TvTypeSchema {
         // Go prefixes enum constants with `<EnumName><Variant>`, e.g., `PhaseRunning`, `NodeIdNodeA`
         for (en, vars) in &self.enums {
             for v in vars {
-                if variant == v || variant == &format!("{en}{v}") {
+                if variant == v || variant == format!("{en}{v}") {
                     return Some((en.clone(), v.clone()));
                 }
             }

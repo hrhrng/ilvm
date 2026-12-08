@@ -606,27 +606,26 @@ fn extract_flow_arm(
             else_branch: None,
             ..
         }), _) = st
+            && is_return_err_block(&then_branch.stmts)
         {
-            if is_return_err_block(&then_branch.stmts) {
-                // Active frame check: `if self.active_frame.is_some() { return Err(...); }`
-                if expr_contains_method(cond, "is_some") && is_self_active_frame_method(cond) {
-                    requires_idle = true;
-                    continue;
-                }
-                // Precondition guard: `if !(<cond>) { return Err(...); }`
-                if let Expr::Unary(ExprUnary {
-                    op: UnOp::Not(_),
-                    expr: inner,
-                    ..
-                }) = unwrap_parens(cond)
-                {
-                    guards.push(lift_rust_expr(inner, schema, &locals));
-                    continue;
-                }
-                // Non-negated early error guard `if cond { return Err(...); }` -> guard is `!cond`
-                guards.push(TvExpr::Not(Box::new(lift_rust_expr(cond, schema, &locals))));
+            // Active frame check: `if self.active_frame.is_some() { return Err(...); }`
+            if expr_contains_method(cond, "is_some") && is_self_active_frame_method(cond) {
+                requires_idle = true;
                 continue;
             }
+            // Precondition guard: `if !(<cond>) { return Err(...); }`
+            if let Expr::Unary(ExprUnary {
+                op: UnOp::Not(_),
+                expr: inner,
+                ..
+            }) = unwrap_parens(cond)
+            {
+                guards.push(lift_rust_expr(inner, schema, &locals));
+                continue;
+            }
+            // Non-negated early error guard `if cond { return Err(...); }` -> guard is `!cond`
+            guards.push(TvExpr::Not(Box::new(lift_rust_expr(cond, schema, &locals))));
+            continue;
         }
         lift_rust_stmt(st, schema, &mut locals, &mut out_stmts);
     }
@@ -891,13 +890,14 @@ fn parse_outcome_pat(pat: &Pat, schema: &TvTypeSchema) -> Option<TvOutcomeKind> 
                 Some(TvOutcomeKind::Ambiguous)
             } else if v == "Cancel" {
                 Some(TvOutcomeKind::Cancel)
-            } else if let Some(ename) = schema.outcome_ok_variants.get(&v) {
-                Some(TvOutcomeKind::EffectOk {
-                    effect_name: ename.clone(),
-                    bind_var: None,
-                })
             } else {
-                None
+                schema
+                    .outcome_ok_variants
+                    .get(&v)
+                    .map(|ename| TvOutcomeKind::EffectOk {
+                        effect_name: ename.clone(),
+                        bind_var: None,
+                    })
             }
         }
         Pat::TupleStruct(pts) => {
@@ -913,13 +913,14 @@ fn parse_outcome_pat(pat: &Pat, schema: &TvTypeSchema) -> Option<TvOutcomeKind> 
                     effect_name: ename.clone(),
                     bind_var,
                 })
-            } else if let Some(ename) = schema.outcome_rej_variants.get(&v) {
-                Some(TvOutcomeKind::Rejected {
-                    effect_name: Some(ename.clone()),
-                    code_var: bind_var,
-                })
             } else {
-                None
+                schema
+                    .outcome_rej_variants
+                    .get(&v)
+                    .map(|ename| TvOutcomeKind::Rejected {
+                        effect_name: Some(ename.clone()),
+                        code_var: bind_var,
+                    })
             }
         }
         _ => None,
@@ -1289,13 +1290,13 @@ fn lift_rust_expr(e: &Expr, schema: &TvTypeSchema, locals: &BTreeSet<String>) ->
                 }
                 return TvExpr::LocalVar(id.clone());
             }
-            if segs.len() == 2 {
-                if let Some((en, var)) = schema.resolve_enum_variant(Some(&segs[0]), &segs[1]) {
-                    return TvExpr::EnumLit {
-                        enum_name: en,
-                        variant: var,
-                    };
-                }
+            if segs.len() == 2
+                && let Some((en, var)) = schema.resolve_enum_variant(Some(&segs[0]), &segs[1])
+            {
+                return TvExpr::EnumLit {
+                    enum_name: en,
+                    variant: var,
+                };
             }
             TvExpr::Unrecognized(segs.join("::"))
         }
@@ -1357,18 +1358,19 @@ fn lift_rust_expr(e: &Expr, schema: &TvTypeSchema, locals: &BTreeSet<String>) ->
                                 enum_name: ename.to_string(),
                             };
                         }
-                        if meth == "from_array" && args.len() == 1 {
-                            if let Expr::Array(arr) = unwrap_parens(&args[0]) {
-                                let elems = arr
-                                    .elems
-                                    .iter()
-                                    .map(|x| lift_rust_expr(x, schema, locals))
-                                    .collect();
-                                return TvExpr::SetLit {
-                                    enum_name: ename.to_string(),
-                                    elems,
-                                };
-                            }
+                        if meth == "from_array"
+                            && args.len() == 1
+                            && let Expr::Array(arr) = unwrap_parens(&args[0])
+                        {
+                            let elems = arr
+                                .elems
+                                .iter()
+                                .map(|x| lift_rust_expr(x, schema, locals))
+                                .collect();
+                            return TvExpr::SetLit {
+                                enum_name: ename.to_string(),
+                                elems,
+                            };
                         }
                     }
                 }
