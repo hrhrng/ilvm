@@ -14,7 +14,7 @@ use ilvm_core::invariant_gap::{
 use ilvm_core::{compile_source, lint_graph_source, sync_contract_sources};
 use ilvm_scan::extract::{
     extract_all_stateful_fsms_with_options, extract_fsm_from_sources_with_options,
-    inject_cli_invariants,
+    extract_multi_object_fsm_with_options, inject_cli_invariants,
 };
 use ilvm_scan::model::ScanOptions;
 use ilvm_scan::repro::{
@@ -26,7 +26,7 @@ use crate::repro_runner;
 use super::cegar::{CliCegarPort, drive_cegar_verified, run_live_cegar_harness};
 use super::distributed::print_composition_result;
 use super::fsm_diff::run_fsm_check_diff_mode;
-use super::{json_escape_cli, load_workspace_sources, read_src};
+use super::{env_disable_v06_extractor, json_escape_cli, load_workspace_sources, read_src};
 
 pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
@@ -38,6 +38,8 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
 
     let mut target_type: Option<String> = None;
     let mut pair_types: Option<(String, String)> = None;
+    let mut multi_types: Vec<String> = Vec::new();
+    let mut multi_object = false;
     let mut joint_invariants: Vec<String> = Vec::new();
     let mut strict_ag = false;
     let mut suggest_invariants = false;
@@ -50,6 +52,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut verify_repro = false;
     let mut cegar_max_iters: usize = 5;
     let mut audit_locate = false;
+    let mut disable_v06_extract = env_disable_v06_extractor();
     let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
     let mut json_output = false;
@@ -80,6 +83,26 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 }
                 eprintln!("error: --pair requires 'TypeA,TypeB'");
                 return ExitCode::FAILURE;
+            }
+            "--types" => {
+                if let Some(v) = args.get(i + 1) {
+                    multi_types = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if multi_types.len() >= 2 {
+                        multi_object = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                eprintln!("error: --types requires comma-separated types (e.g. Controller,Store,Worker)");
+                return ExitCode::FAILURE;
+            }
+            "--multi-object" => {
+                multi_object = true;
+                i += 1;
             }
             "--joint-invariant" => {
                 if let Some(v) = args.get(i + 1) {
@@ -168,6 +191,10 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
             "--audit" => {
                 audit_locate = true;
+                i += 1;
+            }
+            "--no-extract-v06" => {
+                disable_v06_extract = true;
                 i += 1;
             }
             "--max-reachable-states" => {
@@ -300,6 +327,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let scan_opts = ScanOptions {
         audit_outer_enums: false,
         heuristic_audit: audit_locate,
+        disable_v06_extractor_semantics: disable_v06_extract,
     };
 
     if let Some((ref type_a, ref type_b)) = pair_types {
@@ -326,8 +354,8 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
         );
     }
 
-    if !cli_invariants.is_empty() && target_type.is_none() {
-        eprintln!("error: --invariant requires --type <Type>");
+    if !cli_invariants.is_empty() && target_type.is_none() && multi_types.is_empty() {
+        eprintln!("error: --invariant requires --type <Type> or --types <A,B,...>");
         return ExitCode::FAILURE;
     }
 
@@ -348,7 +376,24 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
         );
     }
 
-    let mut fsms = if let Some(ref tname) = target_type {
+    let mut fsms = if multi_object {
+        let owned: Vec<String> = if !multi_types.is_empty() {
+            multi_types.clone()
+        } else if let Some(ref tname) = target_type {
+            vec![tname.clone()]
+        } else {
+            eprintln!("error: --multi-object requires --type <Root> or --types <A,B,...>");
+            return ExitCode::FAILURE;
+        };
+        let t_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        match extract_multi_object_fsm_with_options(refs, &t_refs, scan_opts) {
+            Ok(f) => vec![f],
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(ref tname) = target_type {
         match extract_fsm_from_sources_with_options(refs, tname, scan_opts) {
             Ok(f) => vec![f],
             Err(e) => {

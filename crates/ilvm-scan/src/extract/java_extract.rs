@@ -6,7 +6,7 @@ use crate::workspace::{java_simple_type_name, normalize_rel_path};
 use super::annotations::*;
 use super::assertions::*;
 use super::ir_render::*;
-use super::py_extract::inline_helper_stmts;
+use super::py_extract::inline_helper_stmts_with_try_ctx;
 use super::util::*;
 use super::{
     AbsCond, AbsStmt, ExtractedField, ExtractedFieldDomain, ExtractedFlow, ExtractedFsm,
@@ -21,6 +21,7 @@ use super::{
 pub(super) fn extract_java_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
+    v06_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let target_norm = normalize_rel_path(&matrix.file);
     let (_, target_src) = all_files
@@ -202,6 +203,7 @@ pub(super) fn extract_java_fsm(
                 enum_variants: &java_enum_variant_map,
                 helpers: &snapshot,
                 super_clears: &super_clears,
+                v06_enabled,
             };
             let mut binder = ExtCondBinder::new();
             let mut cp_count = 0usize;
@@ -231,6 +233,7 @@ pub(super) fn extract_java_fsm(
         enum_variants: &java_enum_variant_map,
         helpers: &java_helpers,
         super_clears: &super_clears,
+        v06_enabled,
     };
 
     let mut flows = Vec::new();
@@ -398,6 +401,7 @@ pub(super) struct JavaLowerEnv<'a> {
     pub(super) enum_variants: &'a BTreeMap<(String, String), String>,
     pub(super) helpers: &'a BTreeMap<String, Vec<AbsStmt>>,
     pub(super) super_clears: &'a BTreeMap<String, Vec<AbsStmt>>,
+    pub(super) v06_enabled: bool,
 }
 
 #[derive(Default, Clone)]
@@ -453,6 +457,7 @@ pub(super) fn collect_java_super_clears(
         enum_variants,
         helpers: &empty_map,
         super_clears: &empty_map,
+        v06_enabled: false,
     };
     for m in &pcls.methods {
         if m.is_constructor || m.is_static {
@@ -1117,7 +1122,19 @@ pub(super) fn lower_java_expr(
                     if current_method != Some(method.as_str())
                         && let Some(hstmts) = env.helpers.get(method.as_str())
                     {
-                        inline_helper_stmts(hstmts, binder, cp_count, out);
+                        let mut err_cl = ctx.catch_err_stmts.clone();
+                        err_cl.extend(ctx.finally_stmts.iter().cloned());
+                        let mut intr_cl = ctx.catch_interrupt_stmts.clone();
+                        intr_cl.extend(ctx.finally_stmts.iter().cloned());
+                        inline_helper_stmts_with_try_ctx(
+                            hstmts,
+                            binder,
+                            cp_count,
+                            &err_cl,
+                            &intr_cl,
+                            env.v06_enabled,
+                            out,
+                        );
                     }
                 }
                 Some(JavaExpr::Super { .. }) => {

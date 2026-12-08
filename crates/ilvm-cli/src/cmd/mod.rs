@@ -7,12 +7,17 @@ pub(crate) mod fsm_scan;
 pub(crate) mod spec_check;
 pub(crate) mod traces;
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ilvm_core::compact_grammar_card;
 use ilvm_scan::detect_language;
+
+pub(crate) fn env_disable_v06_extractor() -> bool {
+    env::var("ILVM_EXTRACT_V06").ok().as_deref() == Some("0")
+}
 
 pub(crate) fn read_src(path: &str) -> Result<String, ExitCode> {
     fs::read_to_string(path).map_err(|e| {

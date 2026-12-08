@@ -4,11 +4,17 @@ use std::process::ExitCode;
 
 use ilvm_core::compile_source;
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
-use ilvm_scan::extract::{extract_fsm_from_sources_with_options, inject_cli_invariants};
+use ilvm_scan::extract::{
+    extract_fsm_from_sources_with_options, extract_multi_object_fsm_with_options,
+    inject_cli_invariants,
+};
 use ilvm_scan::model::ScanOptions;
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::scan_sources_with_options;
-use super::{collect_rust_and_ts_prod_files, collect_rust_prod_files, load_workspace_sources};
+use super::{
+    collect_rust_and_ts_prod_files, collect_rust_prod_files, env_disable_v06_extractor,
+    load_workspace_sources,
+};
 
 pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let Some(target_path_str) = args.first() else {
@@ -165,6 +171,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             ScanOptions {
                 audit_outer_enums: core_canon.is_some(),
                 heuristic_audit: false,
+                disable_v06_extractor_semantics: env_disable_v06_extractor(),
             },
         );
         if min_score > 0 {
@@ -627,8 +634,11 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut target_type: Option<String> = None;
+    let mut multi_types: Vec<String> = Vec::new();
+    let mut multi_object = false;
     let mut out_path: Option<String> = None;
     let mut audit_locate = false;
+    let mut disable_v06_extract = env_disable_v06_extractor();
     let mut cli_invariants: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -641,6 +651,26 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
                 }
                 eprintln!("error: --type requires a struct or class name");
                 return ExitCode::FAILURE;
+            }
+            "--types" => {
+                if let Some(v) = args.get(i + 1) {
+                    multi_types = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if multi_types.len() >= 2 {
+                        multi_object = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                eprintln!("error: --types requires comma-separated types (e.g. Controller,Store,Worker)");
+                return ExitCode::FAILURE;
+            }
+            "--multi-object" => {
+                multi_object = true;
+                i += 1;
             }
             "--out" => {
                 if let Some(v) = args.get(i + 1) {
@@ -664,6 +694,10 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
                 audit_locate = true;
                 i += 1;
             }
+            "--no-extract-v06" => {
+                disable_v06_extract = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown fsm-extract option '{other}'");
                 return ExitCode::FAILURE;
@@ -671,10 +705,10 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         }
     }
 
-    let Some(tname) = target_type else {
-        eprintln!("error: --type <Type> is required for `ilvm fsm-extract`");
+    if target_type.is_none() && multi_types.is_empty() {
+        eprintln!("error: --type <Type> or --types <A,B,...> is required for `ilvm fsm-extract`");
         return ExitCode::FAILURE;
-    };
+    }
 
     let Ok(loaded) = load_workspace_sources(target) else {
         return ExitCode::FAILURE;
@@ -684,18 +718,33 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
 
-    let mut fsm = match extract_fsm_from_sources_with_options(
-        refs,
-        &tname,
-        ScanOptions {
-            audit_outer_enums: false,
-            heuristic_audit: audit_locate,
-        },
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+    let scan_opts = ScanOptions {
+        audit_outer_enums: false,
+        heuristic_audit: audit_locate,
+        disable_v06_extractor_semantics: disable_v06_extract,
+    };
+    let mut fsm = if multi_object {
+        let owned: Vec<String> = if !multi_types.is_empty() {
+            multi_types.clone()
+        } else {
+            vec![target_type.clone().unwrap_or_default()]
+        };
+        let t_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        match extract_multi_object_fsm_with_options(refs, &t_refs, scan_opts) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let tname = target_type.unwrap_or_default();
+        match extract_fsm_from_sources_with_options(refs, &tname, scan_opts) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     if let Err(e) = inject_cli_invariants(&mut fsm, &cli_invariants) {

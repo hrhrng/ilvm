@@ -17,7 +17,7 @@ use crate::workspace::{normalize_rel_path, resolve_ts_relative_import, ts_file_s
 use super::annotations::*;
 use super::assertions::*;
 use super::ir_render::*;
-use super::py_extract::inline_helper_stmts;
+use super::py_extract::inline_helper_stmts_with_try_ctx;
 use super::ts_closure_extract::{
     extract_closure_slot_read, extract_ts_closure_unit_fsm, to_pascal_ident,
 };
@@ -35,6 +35,7 @@ use super::{
 pub(super) fn extract_ts_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
+    v06_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     // Collect workspace TS enums (`enum`, string-literal unions, and `as const` object enums)
     // and object-type schemas (`interface` / `type Foo = { ... }`) for CEGAR constructor/factory synthesis.
@@ -245,6 +246,7 @@ pub(super) fn extract_ts_fsm(
                 super_clears: &super_clears,
                 getters: &ts_getters,
                 helpers: &snapshot,
+                v06_enabled,
             };
             for elem in &cls.body.body {
                 let ClassElement::MethodDefinition(md) = elem else {
@@ -305,6 +307,7 @@ pub(super) fn extract_ts_fsm(
             super_clears: &super_clears,
             getters: &ts_getters,
             helpers: &ts_helpers,
+            v06_enabled,
         };
 
         for elem in &cls.body.body {
@@ -373,45 +376,113 @@ pub(super) fn extract_ts_fsm(
                     abs_body.append(&mut ctx.deferred_settlements);
                 }
                 let abs_body = prune_noop_stmts(abs_body);
-                if !has_effect_or_assign(&abs_body) {
-                    continue;
+                if has_effect_or_assign(&abs_body) {
+                    let is_teardown = meta
+                        .map(|m| m.is_teardown)
+                        .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
+                    let ext_params = retain_used_ext_params(&abs_body, binder.params);
+                    let params =
+                        extract_ts_params_with_schemas(&md.value.params, src, &ts_object_schemas);
+                    if is_teardown {
+                        has_teardown = true;
+                    }
+                    let base_flow = if is_teardown {
+                        format!("teardown_{}", sanitize_lower_ident(&mname, "m"))
+                    } else {
+                        sanitize_lower_ident(&mname, "m")
+                    };
+                    let mut ilvm_name = base_flow;
+                    let mut suffix = 2usize;
+                    while !used_flow_names.insert(ilvm_name.clone()) {
+                        ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&mname, "m"));
+                        suffix += 1;
+                    }
+                    let line = byte_offset_to_line(src, md.span.start as usize);
+                    flows.push(ExtractedFlow {
+                        source_name: mname.clone(),
+                        ilvm_name,
+                        line,
+                        is_async: md.value.r#async,
+                        is_teardown,
+                        is_drop: false,
+                        is_mut_self: true,
+                        consumes_self: false,
+                        consumes_self_terminally: false,
+                        returns_result: false,
+                        params,
+                        ext_params,
+                        body: abs_body,
+                    });
                 }
-                let is_teardown = meta
-                    .map(|m| m.is_teardown)
-                    .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
-                let ext_params = retain_used_ext_params(&abs_body, binder.params);
-                let params =
-                    extract_ts_params_with_schemas(&md.value.params, src, &ts_object_schemas);
-                if is_teardown {
-                    has_teardown = true;
+
+                // v0.6 Returned Closures & Disposal Callbacks (Issue #5):
+                // Lower returned arrow/function closures (and disposer handle properties like
+                // `return { dispose: () => { ... } }`) that mutate `this.*` or call `this._helper()`
+                // into reachable non-teardown flows (`<method>_ret`) so disposer bugs are verified.
+                if v06_enabled {
+                    let ret_closures = collect_ts_returned_closures(&body.statements);
+                    let mut seen_ret_bodies: Vec<Vec<AbsStmt>> = Vec::new();
+                    for (ret_is_async, ret_span_start, ret_stmts, ret_expr) in ret_closures {
+                        let mut rbinder = ExtCondBinder::new();
+                        let mut rcp = 0usize;
+                        let mut rbody = Vec::new();
+                        let mut rctx = TsTryCtx::default();
+                        if let Some(expr) = ret_expr {
+                            lower_ts_expr(
+                                expr,
+                                &ts_env,
+                                Some(&mname),
+                                &mut rctx,
+                                &mut rbinder,
+                                &mut rcp,
+                                &mut rbody,
+                            );
+                        } else {
+                            lower_ts_stmts(
+                                ret_stmts,
+                                &ts_env,
+                                Some(&mname),
+                                &mut rctx,
+                                &mut rbinder,
+                                &mut rcp,
+                                &mut rbody,
+                            );
+                        }
+                        if !rctx.deferred_settlements.is_empty()
+                            && !ends_with_terminal_return(&rbody)
+                        {
+                            rbody.append(&mut rctx.deferred_settlements);
+                        }
+                        let rbody = prune_noop_stmts(rbody);
+                        if !has_effect_or_assign(&rbody) || seen_ret_bodies.contains(&rbody) {
+                            continue;
+                        }
+                        seen_ret_bodies.push(rbody.clone());
+                        let rext = retain_used_ext_params(&rbody, rbinder.params);
+                        let base_ret = format!("{}_ret", sanitize_lower_ident(&mname, "m"));
+                        let mut rilvm = base_ret.clone();
+                        let mut rsuf = 2usize;
+                        while !used_flow_names.insert(rilvm.clone()) {
+                            rilvm = format!("{base_ret}_{rsuf}");
+                            rsuf += 1;
+                        }
+                        flows.push(ExtractedFlow {
+                            source_name: format!("{mname}::<closure>"),
+                            ilvm_name: rilvm,
+                            line: byte_offset_to_line(src, ret_span_start as usize),
+                            is_async: ret_is_async,
+                            is_teardown: false,
+                            is_drop: false,
+                            is_mut_self: true,
+                            consumes_self: false,
+                            consumes_self_terminally: false,
+                            returns_result: false,
+                            params: Vec::new(),
+                            ext_params: rext,
+                            body: rbody,
+                        });
+                    }
                 }
-                let base_flow = if is_teardown {
-                    format!("teardown_{}", sanitize_lower_ident(&mname, "m"))
-                } else {
-                    sanitize_lower_ident(&mname, "m")
-                };
-                let mut ilvm_name = base_flow;
-                let mut suffix = 2usize;
-                while !used_flow_names.insert(ilvm_name.clone()) {
-                    ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&mname, "m"));
-                    suffix += 1;
-                }
-                let line = byte_offset_to_line(src, md.span.start as usize);
-                flows.push(ExtractedFlow {
-                    source_name: mname,
-                    ilvm_name,
-                    line,
-                    is_async: md.value.r#async,
-                    is_teardown,
-                    is_drop: false,
-                    is_mut_self: true,
-                    consumes_self: false,
-                    consumes_self_terminally: false,
-                    returns_result: false,
-                    params,
-                    ext_params,
-                    body: abs_body,
-                });
             }
         }
         let ts_default_ok = ts_ctor_params.iter().all(|p| p.has_default);
@@ -832,6 +903,7 @@ pub(super) fn collect_ts_super_clears(
                     super_clears: &empty_super,
                     getters: &empty_getters,
                     helpers: &empty_helpers,
+                    v06_enabled: false,
                 };
                 lower_ts_stmts(
                     &body.statements,
@@ -1147,6 +1219,123 @@ pub(super) struct TsLowerEnv<'a, 'b> {
     pub(super) super_clears: &'b BTreeMap<String, Vec<AbsStmt>>,
     pub(super) getters: &'b BTreeMap<String, &'a Expression<'a>>,
     pub(super) helpers: &'b BTreeMap<String, Vec<AbsStmt>>,
+    pub(super) v06_enabled: bool,
+}
+
+/// Collect returned arrow/function closures (`return () => { ... }`, `return function() { ... }`,
+/// `const f = () => { ... }; return f;`, `return { dispose: () => { ... } }`) from a TS/JS
+/// method body without descending into nested function bodies.
+type TsReturnedClosureSlice<'a> = (bool, u32, &'a [Statement<'a>], Option<&'a Expression<'a>>);
+
+pub(super) fn collect_ts_returned_closures<'a>(
+    stmts: &'a [Statement<'a>],
+) -> Vec<TsReturnedClosureSlice<'a>> {
+    let mut local_fns: BTreeMap<&'a str, TsReturnedClosureSlice<'a>> = BTreeMap::new();
+    let mut out = Vec::new();
+
+    fn unwrap_ts_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+        loop {
+            match expr {
+                Expression::ParenthesizedExpression(p) => expr = &p.expression,
+                Expression::TSAsExpression(a) => expr = &a.expression,
+                Expression::TSSatisfiesExpression(s) => expr = &s.expression,
+                Expression::TSNonNullExpression(n) => expr = &n.expression,
+                _ => return expr,
+            }
+        }
+    }
+
+    fn extract_fn_slice<'a>(expr: &'a Expression<'a>) -> Option<TsReturnedClosureSlice<'a>> {
+        match unwrap_ts_expr(expr) {
+            Expression::ArrowFunctionExpression(af) => match &af.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                    Some((af.r#async, af.span.start, fb.statements.as_slice(), None))
+                }
+                other => other
+                    .as_expression()
+                    .map(|expr| (af.r#async, af.span.start, &[][..], Some(expr))),
+            },
+            Expression::FunctionExpression(fe) => fe
+                .body
+                .as_ref()
+                .map(|b| (fe.r#async, fe.span.start, b.statements.as_slice(), None)),
+            _ => None,
+        }
+    }
+
+    fn walk<'a>(
+        stmts: &'a [Statement<'a>],
+        local_fns: &mut BTreeMap<&'a str, TsReturnedClosureSlice<'a>>,
+        out: &mut Vec<TsReturnedClosureSlice<'a>>,
+    ) {
+        for s in stmts {
+            match s {
+                Statement::FunctionDeclaration(fd) => {
+                    if let (Some(id), Some(body)) = (&fd.id, &fd.body) {
+                        local_fns.insert(
+                            id.name.as_str(),
+                            (fd.r#async, fd.span.start, body.statements.as_slice(), None),
+                        );
+                    }
+                }
+                Statement::VariableDeclaration(vd) => {
+                    for decl in &vd.declarations {
+                        if let oxc_ast::ast::BindingPattern::BindingIdentifier(bi) = &decl.id
+                            && let Some(init) = &decl.init
+                            && let Some(slice) = extract_fn_slice(init)
+                        {
+                            local_fns.insert(bi.name.as_str(), slice);
+                        }
+                    }
+                }
+                Statement::ReturnStatement(ret) => {
+                    if let Some(arg) = &ret.argument {
+                        let inner = unwrap_ts_expr(arg);
+                        if let Some(slice) = extract_fn_slice(inner) {
+                            out.push(slice);
+                        } else if let Expression::Identifier(id) = inner {
+                            if let Some(&slice) = local_fns.get(id.name.as_str()) {
+                                out.push(slice);
+                            }
+                        } else if let Expression::ObjectExpression(oe) = inner {
+                            for prop in &oe.properties {
+                                if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) = prop {
+                                    if let Some(slice) = extract_fn_slice(&op.value) {
+                                        out.push(slice);
+                                    } else if let Expression::Identifier(id) =
+                                        unwrap_ts_expr(&op.value)
+                                        && let Some(&slice) = local_fns.get(id.name.as_str())
+                                    {
+                                        out.push(slice);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::BlockStatement(bs) => walk(&bs.body, local_fns, out),
+                Statement::IfStatement(ifs) => {
+                    walk(std::slice::from_ref(&ifs.consequent), local_fns, out);
+                    if let Some(alt) = &ifs.alternate {
+                        walk(std::slice::from_ref(alt), local_fns, out);
+                    }
+                }
+                Statement::TryStatement(ts) => {
+                    walk(&ts.block.body, local_fns, out);
+                    if let Some(h) = &ts.handler {
+                        walk(&h.body.body, local_fns, out);
+                    }
+                    if let Some(f) = &ts.finalizer {
+                        walk(&f.body, local_fns, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk(stmts, &mut local_fns, &mut out);
+    out
 }
 
 pub(super) fn lower_ts_stmts<'a>(
@@ -1610,7 +1799,17 @@ pub(super) fn lower_ts_call<'a>(
                 && current_method != Some(mname.as_str())
                 && let Some(helper_stmts) = env.helpers.get(mname.as_str())
             {
-                inline_helper_stmts(helper_stmts, binder, cp_count, out);
+                let err_cl = ctx.error_cleanup();
+                let cancel_cl = ctx.cancel_cleanup();
+                inline_helper_stmts_with_try_ctx(
+                    helper_stmts,
+                    binder,
+                    cp_count,
+                    &err_cl,
+                    &cancel_cl,
+                    env.v06_enabled,
+                    out,
+                );
                 return;
             }
             // this.<field>.<method>(...)

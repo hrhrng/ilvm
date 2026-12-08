@@ -19,6 +19,7 @@ mod fallback;
 mod go_extract;
 mod ir_render;
 mod java_extract;
+mod multi_object;
 mod py_extract;
 mod rust_extract;
 mod ts_closure_extract;
@@ -44,6 +45,7 @@ use crate::workspace::normalize_rel_path;
 
 pub(crate) use annotations::collect_annotation_invariants;
 pub(crate) use ir_render::{byte_offset_to_line, render_extracted_ilvm};
+pub use multi_object::{extract_multi_object_fsm, extract_multi_object_fsm_with_options};
 pub(crate) use util::{sanitize_lower_ident, to_snake_module};
 
 use annotations::parse_and_resolve_user_invariant;
@@ -298,7 +300,12 @@ pub fn extract_fsm_from_sources_with_options<'a>(
     } else {
         None
     };
-    extract_for_matrix(&all_files, &matrix, rust_pre_index.as_ref())
+    extract_for_matrix(
+        &all_files,
+        &matrix,
+        rust_pre_index.as_ref(),
+        options.v06_semantics_enabled(),
+    )
 }
 
 /// Extract abstract `.ilvm` models for ALL active stateful types discovered in the workspace.
@@ -363,8 +370,12 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
             let batch_out = run_on_isolated_rust_thread(batch.len() >= 8, || {
                 let mut local = Vec::new();
                 for bm in batch {
-                    if let Ok(fsm) = extract_for_matrix(&all_files, bm, rust_pre_index.as_ref())
-                        && !fsm.fields.is_empty()
+                    if let Ok(fsm) = extract_for_matrix(
+                        &all_files,
+                        bm,
+                        rust_pre_index.as_ref(),
+                        options.v06_semantics_enabled(),
+                    ) && !fsm.fields.is_empty()
                         && !fsm.flows.is_empty()
                     {
                         local.push(fsm);
@@ -374,8 +385,12 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
             });
             out.extend(batch_out);
         } else {
-            if let Ok(fsm) = extract_for_matrix(&all_files, m, rust_pre_index.as_ref())
-                && !fsm.fields.is_empty()
+            if let Ok(fsm) = extract_for_matrix(
+                &all_files,
+                m,
+                rust_pre_index.as_ref(),
+                options.v06_semantics_enabled(),
+            ) && !fsm.fields.is_empty()
                 && !fsm.flows.is_empty()
             {
                 out.push(fsm);
@@ -407,8 +422,12 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                         continue;
                     }
                     if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname)
-                        && let Ok(fsm) =
-                            extract_for_matrix(&all_files, &m, rust_pre_index.as_ref())
+                        && let Ok(fsm) = extract_for_matrix(
+                            &all_files,
+                            &m,
+                            rust_pre_index.as_ref(),
+                            options.v06_semantics_enabled(),
+                        )
                         && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                         && !fsm.fields.is_empty()
                         && !fsm.flows.is_empty()
@@ -604,13 +623,14 @@ fn extract_for_matrix(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
     rust_pre_index: Option<&RustWorkspacePreIndex>,
+    v06_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let mut fsm = match matrix.language {
-        Language::Rust => extract_rust_fsm(all_files, matrix, rust_pre_index)?,
-        Language::TypeScript => extract_ts_fsm(all_files, matrix)?,
-        Language::Python => extract_py_fsm(all_files, matrix)?,
-        Language::Go => extract_go_fsm(all_files, matrix)?,
-        Language::Java => extract_java_fsm(all_files, matrix)?,
+        Language::Rust => extract_rust_fsm(all_files, matrix, rust_pre_index, v06_enabled)?,
+        Language::TypeScript => extract_ts_fsm(all_files, matrix, v06_enabled)?,
+        Language::Python => extract_py_fsm(all_files, matrix, v06_enabled)?,
+        Language::Go => extract_go_fsm(all_files, matrix, v06_enabled)?,
+        Language::Java => extract_java_fsm(all_files, matrix, v06_enabled)?,
     };
     demote_reusable_reset_flows(&mut fsm);
     demote_raii_rust_drop_flows(&mut fsm);

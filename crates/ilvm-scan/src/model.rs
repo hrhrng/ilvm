@@ -50,6 +50,18 @@ pub struct ScanOptions {
     /// auditors to opt into ecosystem container/reactive-subject/poll-FSM & lifecycle-teardown
     /// advisory heuristics (`Severity::Medium`).
     pub heuristic_audit: bool,
+    /// Controlled single-commit ablation switch (`OFF` vs `ON`, Issue `#5`): when `true`
+    /// (`--no-extract-v06` / `ILVM_EXTRACT_V06=0`), disables v0.6 extractor semantics
+    /// (returned-closure lowering, inter-procedural `try/except/finally` unwinding on inlined
+    /// helpers, `Pin<&mut Self>` / returning `match`-arm precision, and multi-object delegation)
+    /// so exact `OFF vs ON` ablation snapshots can be regenerated without cross-commit drift.
+    pub disable_v06_extractor_semantics: bool,
+}
+
+impl ScanOptions {
+    pub fn v06_semantics_enabled(self) -> bool {
+        !self.disable_v06_extractor_semantics
+    }
 }
 
 /// Lifecycle teardown method-name heuristic, strictly gated behind `ScanOptions::heuristic_audit`.

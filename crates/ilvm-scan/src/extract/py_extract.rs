@@ -22,6 +22,7 @@ use super::{
 pub(super) fn extract_py_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
+    v06_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let empty_enums = BTreeMap::new();
     let mut fields = build_extracted_fields(&matrix.state_fields, &empty_enums, &[]);
@@ -183,6 +184,7 @@ pub(super) fn extract_py_fsm(
                 super_clears: &super_clears,
                 properties: &py_properties,
                 helpers: &snapshot,
+                v06_enabled,
             };
             for item in &cls.body {
                 let (mname, body, is_prop) = match item {
@@ -227,6 +229,7 @@ pub(super) fn extract_py_fsm(
             super_clears: &super_clears,
             properties: &py_properties,
             helpers: &py_helpers,
+            v06_enabled,
         };
 
         for item in &cls.body {
@@ -287,43 +290,106 @@ pub(super) fn extract_py_fsm(
                 &mut abs_body,
             );
             let abs_body = prune_noop_stmts(abs_body);
-            if !has_effect_or_assign(&abs_body) {
-                continue;
+            let outer_has_effect = has_effect_or_assign(&abs_body);
+            if outer_has_effect {
+                let is_teardown = meta
+                    .map(|m| m.is_teardown)
+                    .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
+                let ext_params = retain_used_ext_params(&abs_body, binder.params);
+                let params = extract_py_params(args, src);
+                if is_teardown {
+                    has_teardown = true;
+                }
+                let base_flow = if is_teardown {
+                    format!("teardown_{}", sanitize_lower_ident(&mname, "m"))
+                } else {
+                    sanitize_lower_ident(&mname, "m")
+                };
+                let mut ilvm_name = base_flow;
+                let mut suffix = 2usize;
+                while !used_flow_names.insert(ilvm_name.clone()) {
+                    ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&mname, "m"));
+                    suffix += 1;
+                }
+                flows.push(ExtractedFlow {
+                    source_name: mname.clone(),
+                    ilvm_name,
+                    line: byte_offset_to_line(src, range_start),
+                    is_async,
+                    is_teardown,
+                    is_drop: false,
+                    is_mut_self: true,
+                    consumes_self: false,
+                    consumes_self_terminally: false,
+                    returns_result: false,
+                    params,
+                    ext_params,
+                    body: abs_body,
+                });
             }
-            let is_teardown = meta
-                .map(|m| m.is_teardown)
-                .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
-            let ext_params = retain_used_ext_params(&abs_body, binder.params);
-            let params = extract_py_params(args, src);
-            if is_teardown {
-                has_teardown = true;
+
+            // v0.6 Returned Closures & Disposal Callbacks (Issue #5):
+            // Lower returned nested `def`/`async def`/`lambda` closures mutating `self.*` into
+            // reachable non-teardown flows (`<method>_ret`) so disposer bugs are verified by BFS.
+            if v06_enabled {
+                let ret_closures = collect_py_returned_closures(body);
+                let mut seen_ret_bodies: Vec<Vec<AbsStmt>> = Vec::new();
+                for (ret_is_async, ret_line_off, ret_stmts, ret_expr) in ret_closures {
+                    let mut rbinder = ExtCondBinder::new();
+                    let mut rcp = 0usize;
+                    let mut rbody = Vec::new();
+                    let mut rctx = PyTryCtx::default();
+                    if let Some(expr) = ret_expr {
+                        lower_py_expr(
+                            expr,
+                            &py_env,
+                            Some(&mname),
+                            &mut rctx,
+                            &mut rbinder,
+                            &mut rcp,
+                            &mut rbody,
+                        );
+                    } else {
+                        lower_py_stmts(
+                            ret_stmts,
+                            &py_env,
+                            Some(&mname),
+                            &mut rctx,
+                            &mut rbinder,
+                            &mut rcp,
+                            &mut rbody,
+                        );
+                    }
+                    let rbody = prune_noop_stmts(rbody);
+                    if !has_effect_or_assign(&rbody) || seen_ret_bodies.contains(&rbody) {
+                        continue;
+                    }
+                    seen_ret_bodies.push(rbody.clone());
+                    let rext = retain_used_ext_params(&rbody, rbinder.params);
+                    let base_ret = format!("{}_ret", sanitize_lower_ident(&mname, "m"));
+                    let mut rilvm = base_ret.clone();
+                    let mut rsuf = 2usize;
+                    while !used_flow_names.insert(rilvm.clone()) {
+                        rilvm = format!("{base_ret}_{rsuf}");
+                        rsuf += 1;
+                    }
+                    flows.push(ExtractedFlow {
+                        source_name: format!("{mname}::<closure>"),
+                        ilvm_name: rilvm,
+                        line: byte_offset_to_line(src, ret_line_off),
+                        is_async: ret_is_async,
+                        is_teardown: false,
+                        is_drop: false,
+                        is_mut_self: true,
+                        consumes_self: false,
+                        consumes_self_terminally: false,
+                        returns_result: false,
+                        params: Vec::new(),
+                        ext_params: rext,
+                        body: rbody,
+                    });
+                }
             }
-            let base_flow = if is_teardown {
-                format!("teardown_{}", sanitize_lower_ident(&mname, "m"))
-            } else {
-                sanitize_lower_ident(&mname, "m")
-            };
-            let mut ilvm_name = base_flow;
-            let mut suffix = 2usize;
-            while !used_flow_names.insert(ilvm_name.clone()) {
-                ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&mname, "m"));
-                suffix += 1;
-            }
-            flows.push(ExtractedFlow {
-                source_name: mname,
-                ilvm_name,
-                line: byte_offset_to_line(src, range_start),
-                is_async,
-                is_teardown,
-                is_drop: false,
-                is_mut_self: true,
-                consumes_self: false,
-                consumes_self_terminally: false,
-                returns_result: false,
-                params,
-                ext_params,
-                body: abs_body,
-            });
         }
         let py_default_ok = py_ctor_params.iter().all(|p| p.has_default);
         for fld in &mut fields {
@@ -525,6 +591,7 @@ pub(super) fn collect_py_super_clears(
                     super_clears: &empty_super,
                     properties: &empty_props,
                     helpers: &empty_helpers,
+                    v06_enabled: false,
                 };
                 lower_py_stmts(
                     body,
@@ -622,6 +689,7 @@ pub(super) struct PyLowerEnv<'a, 'b> {
     pub(super) super_clears: &'b BTreeMap<String, Vec<AbsStmt>>,
     pub(super) properties: &'b BTreeMap<String, &'a PyExpr>,
     pub(super) helpers: &'b BTreeMap<String, Vec<AbsStmt>>,
+    pub(super) v06_enabled: bool,
 }
 
 pub(super) fn py_has_property_decorator(decorators: &[PyExpr]) -> bool {
@@ -726,25 +794,127 @@ pub(super) fn collect_py_called_self_methods(
     }
 }
 
+/// Collect returned nested closures (`def f(): ...; return f`, `async def f(): ...; return f`,
+/// `return lambda ...: ...`) from a Python method body (without descending into nested defs).
+pub(super) fn collect_py_returned_closures<'a>(
+    stmts: &'a [PyStmt],
+) -> Vec<(bool, usize, &'a [PyStmt], Option<&'a PyExpr>)> {
+    let mut local_defs: BTreeMap<&'a str, (bool, usize, &'a [PyStmt])> = BTreeMap::new();
+    let mut local_lambdas: BTreeMap<&'a str, (usize, &'a PyExpr)> = BTreeMap::new();
+    let mut out = Vec::new();
+
+    fn walk<'a>(
+        stmts: &'a [PyStmt],
+        local_defs: &mut BTreeMap<&'a str, (bool, usize, &'a [PyStmt])>,
+        local_lambdas: &mut BTreeMap<&'a str, (usize, &'a PyExpr)>,
+        out: &mut Vec<(bool, usize, &'a [PyStmt], Option<&'a PyExpr>)>,
+    ) {
+        for s in stmts {
+            match s {
+                PyStmt::FunctionDef(f) => {
+                    local_defs.insert(
+                        f.name.as_str(),
+                        (false, f.range.start().to_usize(), f.body.as_slice()),
+                    );
+                }
+                PyStmt::AsyncFunctionDef(f) => {
+                    local_defs.insert(
+                        f.name.as_str(),
+                        (true, f.range.start().to_usize(), f.body.as_slice()),
+                    );
+                }
+                PyStmt::Assign(a) => {
+                    if let PyExpr::Lambda(lam) = a.value.as_ref()
+                        && let Some(PyExpr::Name(n)) = a.targets.first()
+                    {
+                        local_lambdas
+                            .insert(n.id.as_str(), (lam.range.start().to_usize(), &lam.body));
+                    }
+                }
+                PyStmt::Return(r) => {
+                    if let Some(val) = &r.value {
+                        match val.as_ref() {
+                            PyExpr::Lambda(lam) => {
+                                out.push((
+                                    false,
+                                    lam.range.start().to_usize(),
+                                    &[],
+                                    Some(&lam.body),
+                                ));
+                            }
+                            PyExpr::Name(n) => {
+                                if let Some(&(is_async, off, body)) = local_defs.get(n.id.as_str()) {
+                                    out.push((is_async, off, body, None));
+                                } else if let Some(&(off, body_expr)) =
+                                    local_lambdas.get(n.id.as_str())
+                                {
+                                    out.push((false, off, &[], Some(body_expr)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                PyStmt::If(pif) => {
+                    walk(&pif.body, local_defs, local_lambdas, out);
+                    walk(&pif.orelse, local_defs, local_lambdas, out);
+                }
+                PyStmt::Try(pt) => {
+                    walk(&pt.body, local_defs, local_lambdas, out);
+                    for h in &pt.handlers {
+                        let py::ExceptHandler::ExceptHandler(eh) = h;
+                        walk(&eh.body, local_defs, local_lambdas, out);
+                    }
+                    walk(&pt.orelse, local_defs, local_lambdas, out);
+                    walk(&pt.finalbody, local_defs, local_lambdas, out);
+                }
+                PyStmt::With(w) => walk(&w.body, local_defs, local_lambdas, out),
+                PyStmt::AsyncWith(w) => walk(&w.body, local_defs, local_lambdas, out),
+                _ => {}
+            }
+        }
+    }
+
+    walk(stmts, &mut local_defs, &mut local_lambdas, &mut out);
+    out
+}
+
 /// Inline a pre-lowered private helper's abstract statements into a caller, remapping any
 /// `ExternalParam` names through the caller's `ExtCondBinder`, enforcing `MAX_CHECKPOINTS_PER_FLOW`
-/// and `MAX_INLINED_STMTS` to prevent exponential 2-hop IR blowup, and stripping void `ReturnOk`
-/// statements so the helper never returns early from the caller.
-pub(super) fn inline_helper_stmts(
+/// and `MAX_INLINED_STMTS` to prevent exponential 2-hop IR blowup, stripping void `ReturnOk`
+/// statements, and (when `v06_enabled`) propagating the caller's enclosing `try/except/finally`
+/// error & cancellation cleanup handlers across the inlined call frame.
+pub(super) fn inline_helper_stmts_with_try_ctx(
     stmts: &[AbsStmt],
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
+    err_cleanup: &[AbsStmt],
+    cancel_cleanup: &[AbsStmt],
+    v06_enabled: bool,
     out: &mut Vec<AbsStmt>,
 ) {
     let mut budget = MAX_INLINED_STMTS;
-    inline_helper_stmts_bounded(stmts, binder, cp_count, &mut budget, out);
+    inline_helper_stmts_bounded(
+        stmts,
+        binder,
+        cp_count,
+        &mut budget,
+        err_cleanup,
+        cancel_cleanup,
+        v06_enabled,
+        out,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_helper_stmts_bounded(
     stmts: &[AbsStmt],
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
     budget: &mut usize,
+    err_cleanup: &[AbsStmt],
+    cancel_cleanup: &[AbsStmt],
+    v06_enabled: bool,
     out: &mut Vec<AbsStmt>,
 ) {
     fn remap_cond(cond: &AbsCond, binder: &mut ExtCondBinder) -> Option<AbsCond> {
@@ -763,6 +933,80 @@ pub(super) fn inline_helper_stmts_bounded(
         }
     }
 
+    fn remap_arm_stmts(stmts: &[AbsStmt], binder: &mut ExtCondBinder) -> Vec<AbsStmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            match s {
+                AbsStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let tb = remap_arm_stmts(then_body, binder);
+                    let eb = remap_arm_stmts(else_body, binder);
+                    if let Some(rc) = remap_cond(cond, binder) {
+                        out.push(AbsStmt::If {
+                            cond: rc,
+                            then_body: tb,
+                            else_body: eb,
+                        });
+                    } else {
+                        out.extend(tb);
+                        out.extend(eb);
+                    }
+                }
+                AbsStmt::IoCheckpoint {
+                    line,
+                    reason,
+                    on_error,
+                    on_cancel,
+                } => {
+                    out.push(AbsStmt::IoCheckpoint {
+                        line: *line,
+                        reason: reason.clone(),
+                        on_error: remap_arm_stmts(on_error, binder),
+                        on_cancel: remap_arm_stmts(on_cancel, binder),
+                    });
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        out
+    }
+
+    fn splice_caller_cleanup(arm: &[AbsStmt], caller_cleanup: &[AbsStmt]) -> Vec<AbsStmt> {
+        let caller_prefix: Vec<AbsStmt> = caller_cleanup
+            .iter()
+            .take_while(|s| !matches!(s, AbsStmt::ReturnOk | AbsStmt::ReturnErr(_)))
+            .cloned()
+            .collect();
+        if caller_prefix.is_empty() {
+            return arm.to_vec();
+        }
+        let mut out = Vec::with_capacity(arm.len() + caller_prefix.len());
+        for s in arm {
+            match s {
+                AbsStmt::ReturnErr(tag) => {
+                    out.extend(caller_prefix.clone());
+                    out.push(AbsStmt::ReturnErr(tag.clone()));
+                }
+                AbsStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    out.push(AbsStmt::If {
+                        cond: cond.clone(),
+                        then_body: splice_caller_cleanup(then_body, caller_cleanup),
+                        else_body: splice_caller_cleanup(else_body, caller_cleanup),
+                    });
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        out
+    }
+
     for st in stmts {
         if *budget == 0 {
             break;
@@ -772,11 +1016,27 @@ pub(super) fn inline_helper_stmts_bounded(
                 *budget -= 1;
                 out.push(st.clone());
             }
-            AbsStmt::IoCheckpoint { .. } => {
+            AbsStmt::IoCheckpoint {
+                line,
+                reason,
+                on_error,
+                on_cancel,
+            } => {
                 if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
                     *cp_count += 1;
                     *budget -= 1;
-                    out.push(st.clone());
+                    if v06_enabled {
+                        let remapped_err = remap_arm_stmts(on_error, binder);
+                        let remapped_cancel = remap_arm_stmts(on_cancel, binder);
+                        out.push(AbsStmt::IoCheckpoint {
+                            line: *line,
+                            reason: reason.clone(),
+                            on_error: splice_caller_cleanup(&remapped_err, err_cleanup),
+                            on_cancel: splice_caller_cleanup(&remapped_cancel, cancel_cleanup),
+                        });
+                    } else {
+                        out.push(st.clone());
+                    }
                 }
             }
             AbsStmt::If {
@@ -785,9 +1045,27 @@ pub(super) fn inline_helper_stmts_bounded(
                 else_body,
             } => {
                 let mut tb = Vec::new();
-                inline_helper_stmts_bounded(then_body, binder, cp_count, budget, &mut tb);
+                inline_helper_stmts_bounded(
+                    then_body,
+                    binder,
+                    cp_count,
+                    budget,
+                    err_cleanup,
+                    cancel_cleanup,
+                    v06_enabled,
+                    &mut tb,
+                );
                 let mut eb = Vec::new();
-                inline_helper_stmts_bounded(else_body, binder, cp_count, budget, &mut eb);
+                inline_helper_stmts_bounded(
+                    else_body,
+                    binder,
+                    cp_count,
+                    budget,
+                    err_cleanup,
+                    cancel_cleanup,
+                    v06_enabled,
+                    &mut eb,
+                );
                 if tb.is_empty() && eb.is_empty() {
                     continue;
                 }
@@ -1041,7 +1319,17 @@ pub(super) fn lower_py_expr(
                     && current_method != Some(mname)
                     && let Some(helper_stmts) = env.helpers.get(mname)
                 {
-                    inline_helper_stmts(helper_stmts, binder, cp_count, out);
+                    let err_cl = ctx.error_cleanup();
+                    let cancel_cl = ctx.cancel_cleanup();
+                    inline_helper_stmts_with_try_ctx(
+                        helper_stmts,
+                        binder,
+                        cp_count,
+                        &err_cl,
+                        &cancel_cl,
+                        env.v06_enabled,
+                        out,
+                    );
                     return;
                 }
                 if let Some(fname) = py_expr_self_attr(&attr.value)

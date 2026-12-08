@@ -6,7 +6,7 @@ use crate::workspace::{go_base_type_name, go_package_key, normalize_rel_path};
 use super::annotations::*;
 use super::assertions::*;
 use super::ir_render::*;
-use super::py_extract::inline_helper_stmts;
+use super::py_extract::inline_helper_stmts_with_try_ctx;
 use super::util::*;
 use super::{
     AbsCond, AbsStmt, ExtractedField, ExtractedFieldDomain, ExtractedFlow, ExtractedFsm,
@@ -21,6 +21,7 @@ use super::{
 pub(super) fn extract_go_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
+    v06_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let target_norm = normalize_rel_path(&matrix.file);
     let (_, target_src) = all_files
@@ -204,6 +205,7 @@ pub(super) fn extract_go_fsm(
                     helpers: &BTreeMap::new(),
                     embedded_clears: &BTreeMap::new(),
                     returns_error: func.return_types.last().is_some_and(|t| t.trim() == "error"),
+                    v06_enabled,
                 };
                 lower_go_stmts(&func.body, &env, Some(&func.name), &mut Vec::new(), &mut binder, &mut cp_count, &mut abs);
                 let abs = prune_noop_stmts(abs);
@@ -260,6 +262,7 @@ pub(super) fn extract_go_fsm(
                 helpers: &snapshot,
                 embedded_clears: &embedded_clears,
                 returns_error: func.return_types.last().is_some_and(|t| t.trim() == "error"),
+                v06_enabled,
             };
             let mut binder = ExtCondBinder::new();
             let mut cp_count = 0usize;
@@ -296,6 +299,7 @@ pub(super) fn extract_go_fsm(
             helpers: &go_helpers,
             embedded_clears: &embedded_clears,
             returns_error,
+            v06_enabled,
         };
         let mut binder = ExtCondBinder::new();
         let mut cp_count = 0usize;
@@ -481,6 +485,7 @@ pub(super) struct GoLowerEnv<'a> {
     pub(super) helpers: &'a BTreeMap<String, Vec<AbsStmt>>,
     pub(super) embedded_clears: &'a BTreeMap<String, Vec<AbsStmt>>,
     pub(super) returns_error: bool,
+    pub(super) v06_enabled: bool,
 }
 
 pub(super) fn go_expr_recv_field(
@@ -1121,7 +1126,15 @@ pub(super) fn lower_go_call(
             if current_method != Some(field.as_str()) {
                 if let Some(hstmts) = env.helpers.get(field.as_str()) {
                     let mut helper_cp = 0usize;
-                    inline_helper_stmts(hstmts, binder, &mut helper_cp, out);
+                    inline_helper_stmts_with_try_ctx(
+                        hstmts,
+                        binder,
+                        &mut helper_cp,
+                        &[],
+                        &[],
+                        env.v06_enabled,
+                        out,
+                    );
                     return;
                 }
                 if let Some(estmts) = env.embedded_clears.get(field.as_str()) {

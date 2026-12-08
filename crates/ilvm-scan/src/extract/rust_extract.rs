@@ -22,6 +22,7 @@ pub(super) fn extract_rust_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
     rust_pre_index: Option<&RustWorkspacePreIndex>,
+    v06_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     // 1. Reuse workspace-wide enum index (zero cross-crate recall loss) and parse ONLY the
     //    target file + its Rust module family instead of re-parsing the entire workspace per type.
@@ -190,6 +191,7 @@ pub(super) fn extract_rust_fsm(
             &mut impls_default,
             &mut adopted_fields,
             &mut overwritten_presence_fields,
+            v06_enabled,
         );
     }
 
@@ -438,15 +440,33 @@ pub(super) fn rust_sig_returns_result(output: &syn::ReturnType) -> bool {
     base == "Result"
 }
 
-pub(super) fn extract_rust_fn_params(sig: &syn::Signature) -> (bool, bool, Vec<ExtractedParam>) {
+pub(super) fn extract_rust_fn_params(
+    sig: &syn::Signature,
+    v06_enabled: bool,
+) -> (bool, bool, Vec<ExtractedParam>) {
     let mut is_mut_self = false;
     let mut consumes_self = false;
     let mut params = Vec::new();
     for arg in &sig.inputs {
         match arg {
             syn::FnArg::Receiver(r) => {
-                consumes_self = r.reference.is_none();
-                is_mut_self = r.mutability.is_some();
+                if r.reference.is_some() {
+                    consumes_self = false;
+                    is_mut_self = r.mutability.is_some();
+                } else if v06_enabled && r.colon_token.is_some() {
+                    // Explicit arbitrary self types like `self: Pin<&mut Self>`, `self: &mut Self`,
+                    // `self: Arc<Self>`, `self: Rc<Self>` do NOT consume `self` by value.
+                    let ty_s = compact_rust_type(&r.ty);
+                    let is_borrowed_or_pinned = ty_s.contains('&')
+                        || ty_s.starts_with("Pin<")
+                        || ty_s.starts_with("Arc<")
+                        || ty_s.starts_with("Rc<");
+                    consumes_self = !is_borrowed_or_pinned;
+                    is_mut_self = r.mutability.is_some() || ty_s.contains("&mut");
+                } else {
+                    consumes_self = true;
+                    is_mut_self = r.mutability.is_some();
+                }
             }
             syn::FnArg::Typed(pt) => {
                 let pname = match pt.pat.as_ref() {
@@ -470,6 +490,7 @@ pub(super) struct RustLowerState<'a> {
     pub(super) cp_count: usize,
     pub(super) adopted_fields: &'a mut BTreeSet<String>,
     pub(super) overwritten_presence_fields: &'a mut BTreeSet<String>,
+    pub(super) v06_enabled: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +509,7 @@ pub(super) fn collect_rust_impls(
     impls_default: &mut bool,
     adopted_fields: &mut BTreeSet<String>,
     overwritten_presence_fields: &mut BTreeSet<String>,
+    v06_enabled: bool,
 ) {
     for item in items {
         match item {
@@ -539,7 +561,7 @@ pub(super) fn collect_rust_impls(
                             if imp.trait_.is_none()
                                 && rust_sig_returns_self(&method.sig.output, target_type)
                             {
-                                let (_, _, cparams) = extract_rust_fn_params(&method.sig);
+                                let (_, _, cparams) = extract_rust_fn_params(&method.sig, v06_enabled);
                                 ctor_candidates.push((mname, cparams));
                             }
                         }
@@ -566,6 +588,7 @@ pub(super) fn collect_rust_impls(
                         cp_count: 0,
                         adopted_fields,
                         overwritten_presence_fields,
+                        v06_enabled,
                     };
                     let mut body = Vec::new();
                     lower_rust_block(
@@ -576,54 +599,109 @@ pub(super) fn collect_rust_impls(
                         &mut body,
                     );
                     let body = prune_noop_stmts(body);
-                    // Outer wrapper methods are only pulled into the inner struct's FSM if they
-                    // actually mutate at least one tracked field of the inner struct.
-                    if is_outer_wrapper {
-                        if !has_field_assign(&body) {
-                            continue;
-                        }
-                    } else if !has_effect_or_assign(&body) && !is_drop_impl {
-                        continue;
-                    }
-                    let ext_params = retain_used_ext_params(&body, state.binder.params);
-                    let (is_mut_self, consumes_self, params) = extract_rust_fn_params(&method.sig);
-                    let consumes_self_terminally = !is_outer_wrapper
-                        && consumes_self
-                        && !rust_sig_returns_self_or_wrapped(&method.sig.output, target_type);
-                    let returns_result = rust_sig_returns_result(&method.sig.output);
-
-                    if is_teardown {
-                        *has_teardown = true;
-                    }
-                    let base_flow = if is_drop_impl {
-                        "drop".to_string()
-                    } else if is_teardown {
-                        format!("teardown_{}", sanitize_lower_ident(&mname, "m"))
+                    let outer_emit = if is_outer_wrapper {
+                        has_field_assign(&body)
                     } else {
-                        sanitize_lower_ident(&mname, "m")
+                        has_effect_or_assign(&body) || is_drop_impl
                     };
-                    let mut ilvm_name = base_flow;
-                    let mut suffix = 2usize;
-                    while !used_flow_names.insert(ilvm_name.clone()) {
-                        ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&mname, "m"));
-                        suffix += 1;
+                    if outer_emit {
+                        let ext_params = retain_used_ext_params(&body, state.binder.params);
+                        let (is_mut_self, consumes_self, params) =
+                            extract_rust_fn_params(&method.sig, v06_enabled);
+                        let consumes_self_terminally = !is_outer_wrapper
+                            && consumes_self
+                            && !rust_sig_returns_self_or_wrapped(&method.sig.output, target_type);
+                        let returns_result = rust_sig_returns_result(&method.sig.output);
+
+                        if is_teardown {
+                            *has_teardown = true;
+                        }
+                        let base_flow = if is_drop_impl {
+                            "drop".to_string()
+                        } else if is_teardown {
+                            format!("teardown_{}", sanitize_lower_ident(&mname, "m"))
+                        } else {
+                            sanitize_lower_ident(&mname, "m")
+                        };
+                        let mut ilvm_name = base_flow;
+                        let mut suffix = 2usize;
+                        while !used_flow_names.insert(ilvm_name.clone()) {
+                            ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&mname, "m"));
+                            suffix += 1;
+                        }
+
+                        flows.push(ExtractedFlow {
+                            source_name: if is_outer_wrapper {
+                                qual_name.clone()
+                            } else {
+                                mname.clone()
+                            },
+                            ilvm_name,
+                            line: method.sig.ident.span().start().line,
+                            is_async: method.sig.asyncness.is_some(),
+                            is_teardown,
+                            is_drop: is_drop_impl,
+                            is_mut_self,
+                            consumes_self,
+                            consumes_self_terminally,
+                            returns_result,
+                            params,
+                            ext_params,
+                            body,
+                        });
                     }
 
-                    flows.push(ExtractedFlow {
-                        source_name: if is_outer_wrapper { qual_name } else { mname },
-                        ilvm_name,
-                        line: method.sig.ident.span().start().line,
-                        is_async: method.sig.asyncness.is_some(),
-                        is_teardown,
-                        is_drop: is_drop_impl,
-                        is_mut_self,
-                        consumes_self,
-                        consumes_self_terminally,
-                        returns_result,
-                        params,
-                        ext_params,
-                        body,
-                    });
+                    // v0.6 Returned Closures & Disposal Callbacks (Issue #5):
+                    if v06_enabled && !is_outer_wrapper && !is_drop_impl {
+                        let ret_closures = collect_rust_returned_closures(&method.block);
+                        let mut seen_ret_bodies: Vec<Vec<AbsStmt>> = Vec::new();
+                        for (ret_is_async, ret_line, ret_expr) in ret_closures {
+                            let mut rstate = RustLowerState {
+                                guard_aliases: BTreeSet::new(),
+                                binder: ExtCondBinder::new(),
+                                cp_count: 0,
+                                adopted_fields,
+                                overwritten_presence_fields,
+                                v06_enabled,
+                            };
+                            let mut rbody = Vec::new();
+                            lower_rust_expr(
+                                ret_expr,
+                                field_map,
+                                active_wrapper_fields,
+                                &mut rstate,
+                                &mut rbody,
+                            );
+                            let rbody = prune_noop_stmts(rbody);
+                            if !has_effect_or_assign(&rbody) || seen_ret_bodies.contains(&rbody) {
+                                continue;
+                            }
+                            seen_ret_bodies.push(rbody.clone());
+                            let rext = retain_used_ext_params(&rbody, rstate.binder.params);
+                            let base_ret = format!("{}_ret", sanitize_lower_ident(&mname, "m"));
+                            let mut rilvm = base_ret.clone();
+                            let mut rsuf = 2usize;
+                            while !used_flow_names.insert(rilvm.clone()) {
+                                rilvm = format!("{base_ret}_{rsuf}");
+                                rsuf += 1;
+                            }
+                            flows.push(ExtractedFlow {
+                                source_name: format!("{mname}::<closure>"),
+                                ilvm_name: rilvm,
+                                line: ret_line,
+                                is_async: ret_is_async,
+                                is_teardown: false,
+                                is_drop: false,
+                                is_mut_self: true,
+                                consumes_self: false,
+                                consumes_self_terminally: false,
+                                returns_result: false,
+                                params: Vec::new(),
+                                ext_params: rext,
+                                body: rbody,
+                            });
+                        }
+                    }
                 }
             }
             Item::Mod(m) => {
@@ -643,12 +721,60 @@ pub(super) fn collect_rust_impls(
                         impls_default,
                         adopted_fields,
                         overwritten_presence_fields,
+                        v06_enabled,
                     );
                 }
             }
             _ => {}
         }
     }
+}
+
+pub(super) fn collect_rust_returned_closures(block: &Block) -> Vec<(bool, usize, &Expr)> {
+    let mut out = Vec::new();
+    fn inspect_ret<'a>(expr: &'a Expr, out: &mut Vec<(bool, usize, &'a Expr)>) {
+        match expr {
+            Expr::Closure(cl) => {
+                out.push((false, cl.span().start().line, &cl.body));
+            }
+            Expr::Paren(p) => inspect_ret(&p.expr, out),
+            Expr::Call(c) => {
+                // Box::new(move || { ... })
+                if c.args.len() == 1
+                    && let Some(arg) = c.args.first()
+                {
+                    inspect_ret(arg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_block<'a>(block: &'a Block, out: &mut Vec<(bool, usize, &'a Expr)>) {
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Expr(Expr::Return(er), _) => {
+                    if let Some(inner) = &er.expr {
+                        inspect_ret(inner, out);
+                    }
+                }
+                Stmt::Expr(expr, None) if idx + 1 == block.stmts.len() => {
+                    inspect_ret(expr, out);
+                }
+                Stmt::Expr(Expr::If(ei), _) => {
+                    walk_block(&ei.then_branch, out);
+                    if let Some((_, eb)) = &ei.else_branch
+                        && let Expr::Block(b) = eb.as_ref()
+                    {
+                        walk_block(&b.block, out);
+                    }
+                }
+                Stmt::Expr(Expr::Block(b), _) => walk_block(&b.block, out),
+                _ => {}
+            }
+        }
+    }
+    walk_block(block, &mut out);
+    out
 }
 
 pub(super) fn extract_rust_ctor_inits(
@@ -941,7 +1067,22 @@ pub(super) fn lower_rust_expr(
                     }
                 }
                 if stateful_arms.len() == 1 {
-                    out.extend(stateful_arms.remove(0));
+                    let arm = stateful_arms.remove(0);
+                    if state.v06_enabled
+                        && em.arms.len() > 1
+                        && has_return_stmt(&arm)
+                        && let Some(c) = state
+                            .binder
+                            .bind(format!("match_{}", em.expr.span().start().line))
+                    {
+                        out.push(AbsStmt::If {
+                            cond: c,
+                            then_body: arm,
+                            else_body: Vec::new(),
+                        });
+                    } else {
+                        out.extend(arm);
+                    }
                 } else if stateful_arms.len() >= 2
                     && let Some(c) = state
                         .binder
