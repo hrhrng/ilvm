@@ -45,12 +45,58 @@ pub struct ReproViolationPlan {
     pub trace: Vec<ReproTraceInputStep>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReproRunnerKind {
+    #[default]
+    Auto,
+    Standalone,
+    Vitest,
+    Pytest,
+    CargoTest,
+    GoTest,
+    Junit,
+}
+
+impl ReproRunnerKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "standalone" => Some(Self::Standalone),
+            "vitest" => Some(Self::Vitest),
+            "pytest" => Some(Self::Pytest),
+            "cargo" | "cargo-test" | "cargo_test" => Some(Self::CargoTest),
+            "go" | "go-test" | "go_test" => Some(Self::GoTest),
+            "junit" | "maven" | "gradle" => Some(Self::Junit),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Standalone => "standalone",
+            Self::Vitest => "vitest",
+            Self::Pytest => "pytest",
+            Self::CargoTest => "cargo-test",
+            Self::GoTest => "go-test",
+            Self::Junit => "junit",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReproEmitOptions {
     /// Absolute or workspace-relative path to the target source file (for `include!()` / dynamic import).
     pub source_path: String,
     /// Raw source text of the target file (used to detect standalone Rust files safely).
     pub source_text: String,
+    /// Target test runner format (`auto`, `standalone`, `vitest`, `pytest`, `cargo-test`, `go-test`, `junit`).
+    pub runner: ReproRunnerKind,
+    /// Optional resolved repo-native import specifier (e.g. `./worktree-stat-queries` for Vitest,
+    /// `my_crate` / `my_crate::mod` for Cargo test, or dotted Python module `pkg.submod` for pytest).
+    pub import_specifier: Option<String>,
+    /// Optional detected repository root hint (for documentation comments in emitted test files).
+    pub repo_root_hint: Option<String>,
     /// Deterministic PRNG seed for Stateless Replay / DST.
     pub replay_seed: u64,
     /// Maximum prefix depth for Phase A bounded coverage-guided replay.
@@ -68,6 +114,9 @@ impl Default for ReproEmitOptions {
         Self {
             source_path: String::new(),
             source_text: String::new(),
+            runner: ReproRunnerKind::Auto,
+            import_specifier: None,
+            repo_root_hint: None,
             replay_seed: 0x517c_c1b7_2722_0a95,
             replay_max_depth: 4,
             replay_max_runs: 256,
@@ -106,33 +155,70 @@ impl<'a> ParsedCallStep<'a> {
 }
 
 /// Emit a runnable concrete Counterexample Concretization (CEGAR Verdict) harness
-/// for `fsm` and its abstract BFS `violations`.
+/// for `fsm` and its abstract BFS `violations`, targeting either a standalone script
+/// or a repo-native test framework (`vitest`, `pytest`, `cargo-test`, `go-test`, `junit`).
 pub fn emit_repro_harness(
     fsm: &ExtractedFsm,
     violations: &[ReproViolationPlan],
     opts: &ReproEmitOptions,
 ) -> EmittedHarness {
     match fsm.language {
-        Language::Rust => EmittedHarness {
-            file_name: format!("repro_{}.rs", fsm.module_name),
-            content: emit_rust_repro(fsm, violations, opts),
-        },
-        Language::TypeScript => EmittedHarness {
-            file_name: format!("repro_{}.mjs", fsm.module_name),
-            content: emit_js_repro(fsm, violations, opts),
-        },
-        Language::Python => EmittedHarness {
-            file_name: format!("repro_{}.py", fsm.module_name),
-            content: emit_py_repro(fsm, violations, opts),
-        },
+        Language::Rust => {
+            if opts.runner == ReproRunnerKind::CargoTest {
+                EmittedHarness {
+                    file_name: format!("ilvm_repro_{}.rs", fsm.module_name),
+                    content: emit_rust_repro(fsm, violations, opts),
+                }
+            } else {
+                EmittedHarness {
+                    file_name: format!("repro_{}.rs", fsm.module_name),
+                    content: emit_rust_repro(fsm, violations, opts),
+                }
+            }
+        }
+        Language::TypeScript => {
+            if opts.runner == ReproRunnerKind::Vitest {
+                EmittedHarness {
+                    file_name: format!("{}.ilvm_repro.test.ts", fsm.module_name),
+                    content: emit_ts_vitest_repro(fsm, violations, opts),
+                }
+            } else {
+                EmittedHarness {
+                    file_name: format!("repro_{}.mjs", fsm.module_name),
+                    content: emit_js_repro(fsm, violations, opts),
+                }
+            }
+        }
+        Language::Python => {
+            if opts.runner == ReproRunnerKind::Pytest {
+                EmittedHarness {
+                    file_name: format!("test_ilvm_repro_{}.py", fsm.module_name),
+                    content: emit_py_repro(fsm, violations, opts),
+                }
+            } else {
+                EmittedHarness {
+                    file_name: format!("repro_{}.py", fsm.module_name),
+                    content: emit_py_repro(fsm, violations, opts),
+                }
+            }
+        }
         Language::Go => EmittedHarness {
             file_name: format!("repro_{}_test.go", fsm.module_name),
             content: emit_go_repro(fsm, violations, opts),
         },
-        Language::Java => EmittedHarness {
-            file_name: format!("Repro{}.java", fsm.type_name),
-            content: emit_java_repro(fsm, violations, opts),
-        },
+        Language::Java => {
+            if opts.runner == ReproRunnerKind::Junit {
+                EmittedHarness {
+                    file_name: format!("IlvmRepro{}Test.java", fsm.type_name),
+                    content: emit_java_junit_repro(fsm, violations, opts),
+                }
+            } else {
+                EmittedHarness {
+                    file_name: format!("Repro{}.java", fsm.type_name),
+                    content: emit_java_repro(fsm, violations, opts),
+                }
+            }
+        }
     }
 }
 
@@ -256,7 +342,7 @@ fn escape_str(s: &str) -> String {
     out
 }
 
-fn is_standalone_rust_source(src: &str) -> bool {
+pub fn is_standalone_rust_source(src: &str) -> bool {
     if src.trim().is_empty() {
         return false;
     }
@@ -544,7 +630,14 @@ fn emit_rust_repro(
     violations: &[ReproViolationPlan],
     opts: &ReproEmitOptions,
 ) -> String {
-    let standalone = is_standalone_rust_source(&opts.source_text) && !opts.source_path.is_empty();
+    let cargo_crate_import = if opts.runner == ReproRunnerKind::CargoTest {
+        opts.import_specifier.as_deref().filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let standalone = cargo_crate_import.is_none()
+        && is_standalone_rust_source(&opts.source_text)
+        && !opts.source_path.is_empty();
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -555,7 +648,13 @@ fn emit_rust_repro(
         "// Target: `{}` ({}:{}) — ZERO production edits, ZERO Clone/Hash/Eq required.",
         fsm.type_name, fsm.file, fsm.line
     );
-    if standalone {
+    if let Some(crate_spec) = cargo_crate_import {
+        let _ = writeln!(
+            out,
+            "// Cargo integration test runner: `cargo test --test ilvm_repro_{} -- --nocapture` (import: `{crate_spec}`)",
+            fsm.module_name
+        );
+    } else if standalone {
         let _ = writeln!(
             out,
             "// Run directly: `rustc --test repro_{}.rs -o repro_bin && ./repro_bin --nocapture`",
@@ -571,7 +670,15 @@ fn emit_rust_repro(
     let _ = writeln!(out, "#![allow(dead_code, unused_imports, unused_variables, unused_mut)]");
     let _ = writeln!(out);
 
-    if standalone {
+    if let Some(crate_spec) = cargo_crate_import {
+        let _ = writeln!(out, "pub mod ilvm_repro_{} {{", fsm.module_name);
+        for spec_part in crate_spec.split(';') {
+            let trimmed = spec_part.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(out, "    use {trimmed}::*;");
+            }
+        }
+    } else if standalone {
         let _ = writeln!(out, "mod __ilvm_sut {{");
         let _ = writeln!(out, "    include!(\"{}\");", escape_str(&opts.source_path));
         let _ = writeln!(out);
@@ -1040,17 +1147,150 @@ fn emit_rust_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
 // TypeScript / JavaScript (.mjs) Concrete Repro & Stateless Replay Emitters
 // ---------------------------------------------------------------------------
 
+fn split_top_level_ts_fields(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth_brace = 0usize;
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '<' => depth_angle += 1,
+            '>' => depth_angle = depth_angle.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            ';' | ','
+                if depth_brace == 0
+                    && depth_paren == 0
+                    && depth_angle == 0
+                    && depth_bracket == 0 =>
+            {
+                let seg = inner[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn synthesize_js_value_for_type(raw_ty: &str, depth: usize) -> String {
+    let trimmed = raw_ty.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("=>") {
+        if lower.contains("promise") {
+            return "async () => ({})".to_string();
+        }
+        return "() => ({})".to_string();
+    }
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && depth < 2 {
+        return synthesize_js_object_literal(trimmed, depth + 1);
+    }
+    // String-literal union: pick the first literal
+    if let Some(first_union) = trimmed.split('|').next().map(str::trim)
+        && ((first_union.starts_with('"') && first_union.ends_with('"'))
+            || (first_union.starts_with('\'') && first_union.ends_with('\'')))
+    {
+        return first_union.to_string();
+    }
+    if lower == "boolean" || lower.starts_with("boolean |") {
+        "false".to_string()
+    } else if lower == "number" || lower.starts_with("number |") {
+        "1".to_string()
+    } else if lower == "string" || lower.starts_with("string |") {
+        "\"ilvm\"".to_string()
+    } else if lower.contains("uint8array") || lower.contains("buffer") {
+        "new Uint8Array(0)".to_string()
+    } else if lower.ends_with("[]")
+        || lower.starts_with("array<")
+        || lower.starts_with("readonlyarray<")
+        || lower.starts_with("readonly ")
+            && lower.ends_with("[]")
+    {
+        "[]".to_string()
+    } else if lower.starts_with("map<") || lower == "map" {
+        "new Map()".to_string()
+    } else if lower.starts_with("set<") || lower == "set" {
+        "new Set()".to_string()
+    } else if lower.starts_with("promise<") {
+        "Promise.resolve({})".to_string()
+    } else {
+        "{}".to_string()
+    }
+}
+
+fn synthesize_js_object_literal(schema: &str, depth: usize) -> String {
+    let inner = schema
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("")
+        .trim();
+    if inner.is_empty() {
+        return "{}".to_string();
+    }
+    let mut entries = Vec::new();
+    for field in split_top_level_ts_fields(inner) {
+        let Some((raw_key, raw_ty)) = field.split_once(':') else {
+            continue;
+        };
+        let key = raw_key
+            .trim()
+            .trim_start_matches("readonly ")
+            .trim();
+        if key.is_empty() || key.starts_with('[') || key.ends_with('?') {
+            continue;
+        }
+        let val = synthesize_js_value_for_type(raw_ty, depth);
+        entries.push(format!("{key}: {val}"));
+        if entries.len() >= 12 {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{ {} }}", entries.join(", "))
+    }
+}
+
 fn js_arg_candidates(param: &ExtractedParam) -> Vec<String> {
     if param.has_default {
         return vec!["undefined".to_string()];
     }
-    let ty = param.ty.trim().to_ascii_lowercase();
+    let raw_ty = param.ty.trim();
+    if raw_ty.starts_with('{') && raw_ty.ends_with('}') {
+        let lit = synthesize_js_object_literal(raw_ty, 0);
+        if lit == "{}" {
+            return vec!["{}".to_string()];
+        }
+        return vec![lit, "{}".to_string()];
+    }
+    let ty = raw_ty.to_ascii_lowercase();
     if ty == "boolean" {
         vec!["false".to_string(), "true".to_string()]
     } else if ty == "number" {
         vec!["0".to_string(), "1".to_string(), "-1".to_string()]
     } else if ty == "string" {
         vec!["\"\"".to_string(), "\"ilvm\"".to_string()]
+    } else if ty.contains("=>") {
+        if ty.contains("promise") {
+            vec!["async () => ({})".to_string()]
+        } else {
+            vec!["() => ({})".to_string()]
+        }
     } else if ty.contains("uint8array") || ty.contains("buffer") {
         vec!["new Uint8Array(0)".to_string(), "new Uint8Array([1])".to_string()]
     } else if ty.ends_with("[]") || ty.starts_with("array") {
@@ -1059,6 +1299,8 @@ fn js_arg_candidates(param: &ExtractedParam) -> Vec<String> {
         vec!["new Map()".to_string()]
     } else if ty.starts_with("set") {
         vec!["new Set()".to_string()]
+    } else if !matches!(ty.as_str(), "" | "any" | "unknown" | "undefined" | "void" | "null") {
+        vec!["{}".to_string(), "undefined".to_string()]
     } else {
         vec!["undefined".to_string(), "{}".to_string()]
     }
@@ -1106,8 +1348,13 @@ fn js_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
                 .unwrap_or_else(|| "undefined".to_string())
         })
         .collect();
+    let is_factory = fsm.ctor_name.as_deref() == Some("ts_factory");
     let _ = writeln!(out, "function makeSut() {{");
-    let _ = writeln!(out, "  return new TargetClass({});", ctor_args.join(", "));
+    if is_factory {
+        let _ = writeln!(out, "  return TargetClass({});", ctor_args.join(", "));
+    } else {
+        let _ = writeln!(out, "  return new TargetClass({});", ctor_args.join(", "));
+    }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -1299,6 +1546,299 @@ fn emit_js_repro(
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
     }
+    out
+}
+
+/// Emit a repo-native Vitest TypeScript test harness (`*.ilvm_repro.test.ts`) that uses static ESM
+/// imports so Vitest/Vite resolves workspace aliases (`@pkg/*`), TS parameter properties, and fake timers.
+fn emit_ts_vitest_repro(
+    fsm: &ExtractedFsm,
+    violations: &[ReproViolationPlan],
+    opts: &ReproEmitOptions,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `ilvm fsm-check --emit-repro --runner vitest` (Tier 2.8 Repo-Native CEGAR Harness)"
+    );
+    let _ = writeln!(
+        out,
+        "// Target: `{}` ({}:{}) — ZERO production edits.",
+        fsm.type_name, fsm.file, fsm.line
+    );
+    if let Some(ref root) = opts.repo_root_hint {
+        let _ = writeln!(out, "// Repo root: {root}");
+    }
+    let _ = writeln!(
+        out,
+        "// Run with Vitest: `pnpm exec vitest run {}.ilvm_repro.test.ts`",
+        fsm.module_name
+    );
+    let _ = writeln!(out, "/* eslint-disable @typescript-eslint/no-explicit-any */");
+    let _ = writeln!(out, "import {{ afterEach, describe, it, vi }} from 'vitest';");
+
+    let import_spec = opts
+        .import_specifier
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| opts.source_path.clone());
+    let _ = writeln!(
+        out,
+        "import * as _ilvmTargetMod from \"{}\";",
+        escape_str(&import_spec)
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "const TargetClass: any = (_ilvmTargetMod as Record<string, any>)[\"{}\"] ?? (_ilvmTargetMod as Record<string, any>).default;",
+        escape_str(&fsm.type_name)
+    );
+    let _ = writeln!(out, "if (!TargetClass) {{");
+    let _ = writeln!(
+        out,
+        "  throw new Error('ilvm vitest harness: could not load exported class `{}` from {}');",
+        escape_str(&fsm.type_name),
+        escape_str(&import_spec)
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let ctor_args: Vec<String> = fsm
+        .ctor_params
+        .iter()
+        .map(|p| {
+            js_arg_candidates(p)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "undefined".to_string())
+        })
+        .collect();
+    let is_factory = fsm.ctor_name.as_deref() == Some("ts_factory");
+    let _ = writeln!(out, "function makeSut(): any {{");
+    if is_factory {
+        let _ = writeln!(out, "  return TargetClass({});", ctor_args.join(", "));
+    } else {
+        let _ = writeln!(out, "  return new TargetClass({});", ctor_args.join(", "));
+    }
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "interface ProjectedState {{ summary: string; activeResources: string[]; }}");
+    let _ = writeln!(out, "function projectState(sut: any): ProjectedState {{");
+    let _ = writeln!(out, "  const parts: string[] = [];");
+    let _ = writeln!(out, "  const activeResources: string[] = [];");
+    for fld in &fsm.fields {
+        let read = js_prop_read_expr(&fld.source_name);
+        match &fld.domain {
+            ExtractedFieldDomain::Bool => {
+                let _ = writeln!(
+                    out,
+                    "  {{ const v = Boolean({read}); parts.push(\"{}=\" + v); }}",
+                    fld.ilvm_name
+                );
+            }
+            ExtractedFieldDomain::Presence => {
+                let _ = writeln!(
+                    out,
+                    "  {{ const v = ({read}) != null; parts.push(\"{}=\" + v);",
+                    fld.ilvm_name
+                );
+                if fld.is_resource {
+                    let _ = writeln!(
+                        out,
+                        "     if (v) activeResources.push(\"{}\");",
+                        escape_str(&fld.source_name)
+                    );
+                }
+                let _ = writeln!(out, "  }}");
+            }
+            ExtractedFieldDomain::Occupancy => {
+                let _ = writeln!(
+                    out,
+                    "  {{ const raw = {read}; const v = raw != null && ((typeof raw.size === 'number' ? raw.size : (typeof raw.length === 'number' ? raw.length : Object.keys(raw).length)) > 0); parts.push(\"{}=\" + v);",
+                    fld.ilvm_name
+                );
+                if fld.is_resource {
+                    let _ = writeln!(
+                        out,
+                        "     if (v) activeResources.push(\"{}\");",
+                        escape_str(&fld.source_name)
+                    );
+                }
+                let _ = writeln!(out, "  }}");
+            }
+            ExtractedFieldDomain::Enum { .. } => {
+                let _ = writeln!(
+                    out,
+                    "  {{ const v = String({read}); parts.push(\"{}=\" + v); }}",
+                    fld.ilvm_name
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "  return {{ summary: parts.join(','), activeResources }};");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "function checkStepInvariants(prev: ProjectedState, curr: ProjectedState, prevTornDown: boolean, isTeardown: boolean, stepFault: boolean): string | null {{"
+    );
+    let _ = writeln!(
+        out,
+        "  if (isTeardown && !prevTornDown && curr.activeResources.length > 0) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    return `INV_TEARDOWN_CLEAN violated: teardown left resources active: [${{curr.activeResources.join(', ')}}] (state: ${{curr.summary}})`;"
+    );
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(
+        out,
+        "  if (prevTornDown && !isTeardown && (curr.summary !== prev.summary || curr.activeResources.length > 0)) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    return `TERMINAL_RESURRECTION violated: post-teardown call mutated state ${{prev.summary}} -> ${{curr.summary}}`;"
+    );
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(
+        out,
+        "  if (stepFault && !isTeardown && curr.activeResources.length > prev.activeResources.length) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    return `INV_CANCEL_SAFE violated: failed/aborted call leaked new resources [${{prev.activeResources}}] -> [${{curr.activeResources}}] (state: ${{curr.summary}})`;"
+    );
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  return null;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let trace_violations: Vec<&ReproViolationPlan> = violations
+        .iter()
+        .filter(|v| !v.trace.is_empty())
+        .collect();
+
+    let _ = writeln!(
+        out,
+        "describe('ILVM CEGAR Repro: {}', () => {{",
+        escape_str(&fsm.type_name)
+    );
+    let _ = writeln!(out, "  afterEach(() => {{");
+    let _ = writeln!(out, "    vi.useRealTimers();");
+    let _ = writeln!(out, "  }});");
+    let _ = writeln!(out);
+
+    if trace_violations.is_empty() {
+        let _ = writeln!(out, "  it('smoke_initial_invariants', () => {{");
+        let _ = writeln!(out, "    const sut = makeSut();");
+        let _ = writeln!(out, "    const snap = projectState(sut);");
+        let _ = writeln!(
+            out,
+            "    console.log(`ILVM_CEGAR_VERDICT case=smoke verdict=OK_NO_ABSTRACT_VIOLATIONS detail=state=${{snap.summary}}`);"
+        );
+        let _ = writeln!(out, "  }});");
+    } else {
+        for (idx, v) in trace_violations.iter().enumerate() {
+            let calls = parse_violation_calls(fsm, &v.trace);
+            let fn_name = format!("repro_{}_{}", idx + 1, sanitize_ident(&v.id));
+            let _ = writeln!(
+                out,
+                "  async function {fn_name}(): Promise<{{ verdict: string; detail: string }}> {{"
+            );
+            let _ = writeln!(out, "    for (let variant = 0; variant < 4; variant++) {{");
+            let _ = writeln!(out, "      const sut = makeSut();");
+            let _ = writeln!(out, "      let prev = projectState(sut);");
+            let _ = writeln!(out, "      let tornDown = false;");
+            for (sidx, step) in calls.iter().enumerate() {
+                let arg_exprs: Vec<String> = step
+                    .flow
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let cands = js_arg_candidates(p);
+                        if cands.len() <= 1 {
+                            cands[0].clone()
+                        } else {
+                            format!("[{}][variant % {}]", cands.join(", "), cands.len())
+                        }
+                    })
+                    .collect();
+                let args = arg_exprs.join(", ");
+                let await_kw = if step.flow.is_async { "await " } else { "" };
+                let _ = writeln!(
+                    out,
+                    "      {{ // Step {}: `{}` (want_cancel={} want_err={})",
+                    sidx + 1,
+                    step.flow.source_name,
+                    step.wants_cancel(),
+                    step.wants_error()
+                );
+                let _ = writeln!(out, "        let stepFault = false;");
+                let _ = writeln!(out, "        try {{");
+                let _ = writeln!(
+                    out,
+                    "          {await_kw}sut[\"{}\"]({args});",
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "        }} catch (_err: any) {{");
+                let _ = writeln!(out, "          if (_err && (_err.name === 'AssertionError' || _err.code === 'ERR_ASSERTION')) {{");
+                let _ = writeln!(
+                    out,
+                    "            return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}' assertion failed: ${{_err.message}}` }};",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "          }}");
+                let _ = writeln!(out, "          stepFault = true;");
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "        const curr = projectState(sut);");
+                let _ = writeln!(
+                    out,
+                    "        const err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
+                    step.flow.is_teardown
+                );
+                let _ = writeln!(out, "        if (err) {{");
+                let _ = writeln!(
+                    out,
+                    "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': ${{err}}` }};",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "        }}");
+                if step.flow.is_teardown {
+                    let _ = writeln!(out, "        tornDown = true;");
+                }
+                let _ = writeln!(out, "        prev = curr;");
+                let _ = writeln!(out, "      }}");
+            }
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "    return {{ verdict: 'SPURIOUS_ABSTRACT_PATH', detail: 'All concrete variants satisfied invariants' }};"
+            );
+            let _ = writeln!(out, "  }}");
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "  it('{}', async () => {{",
+                escape_str(&v.id)
+            );
+            let _ = writeln!(out, "    const res = await {fn_name}();");
+            let _ = writeln!(
+                out,
+                "    console.log(`ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=${{res.verdict}} detail=${{res.detail}}`);",
+                escape_str(&v.id),
+                escape_str(&v.kind),
+                escape_str(&v.confidence)
+            );
+            let _ = writeln!(out, "  }});");
+            let _ = writeln!(out);
+        }
+    }
+    let _ = writeln!(out, "}});");
     out
 }
 
@@ -1628,15 +2168,28 @@ fn emit_py_repro(
     opts: &ReproEmitOptions,
 ) -> String {
     let mut out = String::new();
+    let is_pytest = opts.runner == ReproRunnerKind::Pytest;
     let _ = writeln!(
         out,
-        "# Auto-generated by `ilvm fsm-check --emit-repro` (Tier 2.8 Zero-Intrusion Concrete CEGAR Harness)"
+        "# Auto-generated by `ilvm fsm-check --emit-repro{}` (Tier 2.8 Zero-Intrusion Concrete CEGAR Harness)",
+        if is_pytest { " --runner pytest" } else { "" }
     );
-    let _ = writeln!(
-        out,
-        "# Target: `{}` ({}:{}) — ZERO production edits. Run: `python3 repro_{}.py`",
-        fsm.type_name, fsm.file, fsm.line, fsm.module_name
-    );
+    if is_pytest {
+        let _ = writeln!(
+            out,
+            "# Target: `{}` ({}:{}) — ZERO production edits. Run: `pytest -q -s test_ilvm_repro_{}.py`",
+            fsm.type_name, fsm.file, fsm.line, fsm.module_name
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "# Target: `{}` ({}:{}) — ZERO production edits. Run: `python3 repro_{}.py`",
+            fsm.type_name, fsm.file, fsm.line, fsm.module_name
+        );
+    }
+    if let Some(ref root) = opts.repo_root_hint {
+        let _ = writeln!(out, "# Repo root: {root}");
+    }
     py_emit_common_runtime(&mut out, fsm, opts);
 
     let trace_violations: Vec<&ReproViolationPlan> = violations
@@ -2699,6 +3252,139 @@ fn emit_java_repro(
         }
     }
     let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Emit a repo-native JUnit 5 test class (`IlvmRepro<TypeName>Test.java`) runnable under Maven or Gradle.
+fn emit_java_junit_repro(
+    fsm: &ExtractedFsm,
+    violations: &[ReproViolationPlan],
+    opts: &ReproEmitOptions,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `ilvm fsm-check --emit-repro --runner junit` (Tier 2.8 Repo-Native JUnit 5 CEGAR Harness)"
+    );
+    let _ = writeln!(
+        out,
+        "// Target: `{}` ({}:{}) — ZERO production edits. Run: `mvn -q test -Dtest=IlvmRepro{}Test` or `./gradlew test --tests *IlvmRepro{}Test`",
+        fsm.type_name, fsm.file, fsm.line, fsm.type_name, fsm.type_name
+    );
+    java_emit_common_runtime(&mut out, fsm, opts);
+    let _ = writeln!(out, "import org.junit.jupiter.api.Test;");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "public final class IlvmRepro{}Test {{", fsm.type_name);
+    java_emit_projection_methods(&mut out, fsm);
+
+    let trace_violations: Vec<&ReproViolationPlan> = violations
+        .iter()
+        .filter(|v| !v.trace.is_empty())
+        .collect();
+
+    if trace_violations.is_empty() {
+        let _ = writeln!(out, "    @Test");
+        let _ = writeln!(out, "    void reproSmokeInitialInvariants() throws Exception {{");
+        let _ = writeln!(out, "        {} sut = makeSut();", fsm.type_name);
+        let _ = writeln!(out, "        Projected p = projectState(sut);");
+        let _ = writeln!(
+            out,
+            "        System.out.println(\"ILVM_CEGAR_VERDICT case=smoke verdict=OK_NO_ABSTRACT_VIOLATIONS detail=state=\" + p.fp);"
+        );
+        let _ = writeln!(out, "    }}");
+    } else {
+        for (idx, v) in trace_violations.iter().enumerate() {
+            let calls = parse_violation_calls(fsm, &v.trace);
+            let test_name = format!("repro_{}_{}", idx + 1, sanitize_ident(&v.id));
+            let _ = writeln!(out, "    @Test");
+            let _ = writeln!(out, "    void {test_name}() throws Exception {{");
+            let _ = writeln!(out, "        // Case {}: [{}] {}", idx + 1, v.id, v.message);
+            let _ = writeln!(out, "        String verdict = \"SPURIOUS_ABSTRACT_PATH\";");
+            let _ = writeln!(
+                out,
+                "        String detail = \"All concrete variants satisfied invariants\";"
+            );
+            let _ = writeln!(out, "        for (int variant = 0; variant < 4; variant++) {{");
+            let _ = writeln!(out, "            {} sut = makeSut();", fsm.type_name);
+            let _ = writeln!(out, "            Projected prev = projectState(sut);");
+            let _ = writeln!(out, "            boolean tornDown = false;");
+            let _ = writeln!(out, "            boolean confirmed = false;");
+            for (sidx, step) in calls.iter().enumerate() {
+                let args: Vec<String> = step
+                    .flow
+                    .params
+                    .iter()
+                    .map(|p| {
+                        java_arg_candidates(p)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "null".to_string())
+                    })
+                    .collect();
+                let _ = writeln!(out, "            if (!confirmed) {{");
+                let _ = writeln!(out, "                boolean stepFault = false;");
+                if step.wants_cancel() {
+                    let _ = writeln!(out, "                Thread.currentThread().interrupt();");
+                }
+                let _ = writeln!(out, "                try {{");
+                let _ = writeln!(
+                    out,
+                    "                    sut.{}({});",
+                    step.flow.source_name,
+                    args.join(", ")
+                );
+                let _ = writeln!(out, "                }} catch (AssertionError ae) {{");
+                let _ = writeln!(out, "                    verdict = \"CONFIRMED_REAL_BUG\";");
+                let _ = writeln!(
+                    out,
+                    "                    detail = \"step {} `{}` assertion failed: \" + ae.getMessage();",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "                    confirmed = true;");
+                let _ = writeln!(out, "                }} catch (Throwable th) {{");
+                let _ = writeln!(out, "                    stepFault = true;");
+                let _ = writeln!(out, "                }} finally {{");
+                let _ = writeln!(out, "                    Thread.interrupted();");
+                let _ = writeln!(out, "                }}");
+                let _ = writeln!(out, "                if (!confirmed) {{");
+                let _ = writeln!(out, "                    Projected curr = projectState(sut);");
+                let _ = writeln!(
+                    out,
+                    "                    String err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
+                    if step.flow.is_teardown { "true" } else { "false" }
+                );
+                let _ = writeln!(out, "                    if (err != null) {{");
+                let _ = writeln!(out, "                        verdict = \"CONFIRMED_REAL_BUG\";");
+                let _ = writeln!(
+                    out,
+                    "                        detail = \"step {} `{}`: \" + err;",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "                        confirmed = true;");
+                let _ = writeln!(out, "                    }}");
+                if step.flow.is_teardown {
+                    let _ = writeln!(out, "                    tornDown = true;");
+                }
+                let _ = writeln!(out, "                    prev = curr;");
+                let _ = writeln!(out, "                }}");
+                let _ = writeln!(out, "            }}");
+            }
+            let _ = writeln!(out, "            if (confirmed) break;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(
+                out,
+                "        System.out.println(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=\" + verdict + \" detail=\" + detail);",
+                escape_str(&v.id),
+                escape_str(&v.kind),
+                escape_str(&v.confidence)
+            );
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out);
+        }
+    }
     let _ = writeln!(out, "}}");
     out
 }

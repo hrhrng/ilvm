@@ -389,6 +389,12 @@ pub fn validate_jsonl_trace(ir: &IrModule, jsonl: &str) -> Result<TraceCheckRepo
                     }
                     "effect_rejected" => {
                         outcomes_observed.insert((cp_label, "Rejected".to_string()));
+                        if let Some((rname, rty)) = &cp.rejected_bind
+                            && let Some(raw_code) = obj.get("code")
+                            && let Ok(v) = json_to_typed_value(raw_code, rty, ir)
+                        {
+                            locals.insert(rname.clone(), v);
+                        }
                         state.active_frames = exec_trace_actions(
                             ir,
                             &frame.flow,
@@ -838,6 +844,9 @@ fn json_to_typed_value(j: &JsonVal, ty: &TypeExpr, ir: &IrModule) -> Result<Valu
         (TypeExpr::Option(_), JsonVal::Null) => Ok(Value::None),
         (TypeExpr::Option(inner), other) => {
             Ok(Value::Some(Box::new(json_to_typed_value(other, inner, ir)?)))
+        }
+        (TypeExpr::Named(ename), _) if ir.opaques.contains(ename) => {
+            Ok(Value::Opaque(ename.clone()))
         }
         (TypeExpr::Named(ename), JsonVal::Str(v)) => {
             if ir

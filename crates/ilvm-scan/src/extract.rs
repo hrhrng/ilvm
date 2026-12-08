@@ -15,6 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use crate::detect_language;
+
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentTarget, BinaryOperator, CallExpression, ClassElement, Expression, LogicalOperator,
@@ -33,6 +35,11 @@ use crate::java_ast::classify_java_field_type;
 use crate::java_parser::{JavaClassDecl, JavaExpr, JavaFile, JavaStmt, parse_java_file};
 use crate::model::{AstStateField, Language, ScanOptions, TypeStateMatrix};
 use crate::scan_sources_with_options;
+use crate::ts_closure::{
+    ClosureSlot, collect_closure_slots, collect_ts_enums_from_program,
+    collect_top_level_units, match_ts_enum_expr_variant, parse_inline_string_union_from_str,
+    resolve_ts_enum_type_name,
+};
 use crate::workspace::{
     go_base_type_name, go_package_key, java_simple_type_name, normalize_rel_path,
     peel_rust_wrapper_inner_type, py_file_stem, resolve_py_import_file, resolve_ts_relative_import,
@@ -242,29 +249,40 @@ pub fn extract_fsm_from_sources_with_options<'a>(
     let all_files: Vec<(&'a str, &'a str)> = files.into_iter().collect();
     let report = scan_sources_with_options(all_files.iter().copied(), options);
 
-    let matrix = report
+    let matrix_opt = report
         .matrices
         .iter()
         .find(|m| m.type_name == target_type)
         .cloned()
-        .or_else(|| find_fallback_type_matrix(&all_files, target_type))
-        .ok_or_else(|| {
-            let mut available: Vec<&str> = report
-                .matrices
-                .iter()
-                .map(|m| m.type_name.as_str())
-                .collect();
-            available.sort_unstable();
-            available.dedup();
-            format!(
-                "type `{target_type}` not found in scanned workspace (discovered stateful types: {})",
-                if available.is_empty() {
-                    "none".to_string()
-                } else {
-                    available.into_iter().take(12).collect::<Vec<_>>().join(", ")
+        .or_else(|| find_fallback_type_matrix(&all_files, target_type));
+
+    let Some(matrix) = matrix_opt else {
+        // Fallback: check TypeScript pure-function discriminated-union reducers & transition tables
+        for &(path, src) in &all_files {
+            if detect_language(path) == Some(Language::TypeScript) {
+                let mut pure_fsms =
+                    crate::ts_pure_fsm::extract_ts_pure_fsms_from_file(path, src, Some(target_type));
+                if let Some(fsm) = pure_fsms.pop() {
+                    return Ok(fsm);
                 }
-            )
-        })?;
+            }
+        }
+        let mut available: Vec<&str> = report
+            .matrices
+            .iter()
+            .map(|m| m.type_name.as_str())
+            .collect();
+        available.sort_unstable();
+        available.dedup();
+        return Err(format!(
+            "type `{target_type}` not found in scanned workspace (discovered stateful types: {})",
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.into_iter().take(12).collect::<Vec<_>>().join(", ")
+            }
+        ));
+    };
 
     let rust_pre_index = if matrix.language == Language::Rust {
         Some(build_rust_workspace_pre_index(&all_files))
@@ -395,6 +413,19 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
         for (key, fsm) in extra {
             if seen_types.insert(key) {
                 out.push(fsm);
+            }
+        }
+    }
+
+    // Also auto-discover TypeScript pure-function discriminated-union reducers & transition tables
+    // (Sans-I/O functional cores like `(state: Union, action: Union) => nextState`).
+    for &(path, src) in &all_files {
+        if detect_language(path) == Some(Language::TypeScript) {
+            for fsm in crate::ts_pure_fsm::extract_ts_pure_fsms_from_file(path, src, None) {
+                let key = (fsm.file.clone(), fsm.type_name.clone());
+                if seen_types.insert(key) {
+                    out.push(fsm);
+                }
             }
         }
     }
@@ -620,10 +651,14 @@ fn demote_raii_rust_drop_flows(fsm: &mut ExtractedFsm) {
     }
 }
 
-/// Reusable container/cache reset methods (`clear`, `reset*`, `flush`, `evict`, `prune`) that
-/// do NOT set any boolean or enum terminal latch are reusable resets — NOT permanent one-way
-/// destruction. Demoting them prevents false `TERMINAL_RESURRECTION` alarms when callers reuse
-/// a queue/cache after `clear()` or `resetForReconnect()`.
+/// Reusable container/cache/subscription reset methods (`clear`, `reset*`, `flush`, `evict`,
+/// `prune`, `onUnsubscribe`/`unsubscribe`, `pause`, `release`, `idle`, `detach`, `deactivate`)
+/// OR conditional-only resource releases (`if (cond_k) { ... }`) that do NOT set any boolean or
+/// enum terminal latch are reusable/re-entrant lifecycle transitions — NOT permanent one-way
+/// destruction. Demoting them prevents false `TERMINAL_RESURRECTION` alarms on frontend
+/// subscribables (`TanStack/query` `QueryObserver`), backend pooled slots (`PooledSlot.release`),
+/// and keep-alive connections (`Conn.idle`), while preserving `TERMINAL_RESURRECTION` on genuine
+/// irreversible teardowns (`close`/`destroy`/`dispose` or latch-setting transitions).
 fn demote_reusable_reset_flows(fsm: &mut ExtractedFsm) {
     let latch_fields: BTreeSet<&str> = fsm
         .fields
@@ -644,10 +679,38 @@ fn demote_reusable_reset_flows(fsm: &mut ExtractedFsm) {
             continue;
         }
         let low = fl.source_name.trim_start_matches('_').to_ascii_lowercase();
-        let is_reusable_reset = matches!(low.as_str(), "clear" | "reset" | "flush" | "evict" | "prune")
-            || low.starts_with("clear_")
-            || low.starts_with("reset");
-        if !is_reusable_reset {
+        let is_reusable_reset = matches!(
+            low.as_str(),
+            "clear"
+                | "reset"
+                | "flush"
+                | "evict"
+                | "prune"
+                | "onunsubscribe"
+                | "unsubscribe"
+                | "pause"
+                | "release"
+                | "idle"
+                | "detach"
+                | "deactivate"
+        ) || low.starts_with("clear_")
+            || low.starts_with("reset")
+            || low.starts_with("onunsubscribe")
+            || low.starts_with("unsubscribe");
+        // Purely structural re-entrant check: a non-latching teardown whose entire body is guarded
+        // by a pure external condition (`if (cond_1) { clear... }` or `if !(cond_1) { clear... }`,
+        // e.g. subscriber count == 0) is a conditional resource release rather than an unconditional
+        // permanent object destruction.
+        let is_conditional_only_release = fl.body.len() == 1
+            && matches!(
+                &fl.body[0],
+                AbsStmt::If {
+                    cond,
+                    else_body,
+                    ..
+                } if !cond_uses_state_field(cond) && else_body.is_empty()
+            );
+        if !is_reusable_reset && !is_conditional_only_release {
             continue;
         }
         let sets_latch = flow_writes_any_field(&fl.body, &latch_fields);
@@ -659,6 +722,75 @@ fn demote_reusable_reset_flows(fsm: &mut ExtractedFsm) {
             demoted_any = true;
         }
     }
+
+    // Structural hibernation subsumption (100% alpha-invariant, zero wordlists):
+    // If a non-teardown flow executes a teardown's exact body inside a pure-external conditional
+    // (`if (!hasListeners()) { <destroy body> }`), that teardown is a reusable hibernation/reset
+    // subroutine rather than an irreversible once-in-a-lifetime destruction (provided it sets no
+    // terminal bool/enum latch).
+    let conditional_release_bodies: Vec<Vec<AbsStmt>> = fsm
+        .flows
+        .iter()
+        .filter(|fl| !fl.is_teardown)
+        .filter_map(|fl| {
+            if fl.body.len() == 1
+                && let AbsStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } = &fl.body[0]
+                && !cond_uses_state_field(cond)
+                && else_body.is_empty()
+                && !then_body.is_empty()
+            {
+                Some(then_body.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !conditional_release_bodies.is_empty() {
+        for fl in &mut fsm.flows {
+            if !fl.is_teardown || fl.is_drop || fl.body.is_empty() {
+                continue;
+            }
+            if flow_writes_any_field(&fl.body, &latch_fields) {
+                continue;
+            }
+            if conditional_release_bodies.contains(&fl.body) {
+                fl.is_teardown = false;
+                if let Some(stripped) = fl.ilvm_name.strip_prefix("teardown_") {
+                    fl.ilvm_name = stripped.to_string();
+                }
+                demoted_any = true;
+            }
+        }
+    }
+
+    // Structural latch dominance (100% alpha-invariant, zero wordlists):
+    // When a type already has at least one teardown flow that sets an explicit terminal bool/enum
+    // latch (e.g., `dispose()` sets `_isDisposed = true`), any sibling teardown flow on the same
+    // type that sets NO latch (e.g., `cancel()` only clears the active timer handle) is a reusable
+    // resource reset rather than an irreversible terminal teardown.
+    let any_teardown_sets_latch = fsm
+        .flows
+        .iter()
+        .any(|fl| fl.is_teardown && flow_writes_any_field(&fl.body, &latch_fields));
+    if any_teardown_sets_latch {
+        for fl in &mut fsm.flows {
+            if !fl.is_teardown || fl.is_drop {
+                continue;
+            }
+            if !flow_writes_any_field(&fl.body, &latch_fields) {
+                fl.is_teardown = false;
+                if let Some(stripped) = fl.ilvm_name.strip_prefix("teardown_") {
+                    fl.ilvm_name = stripped.to_string();
+                }
+                demoted_any = true;
+            }
+        }
+    }
+
     if demoted_any {
         let user_uses_torn_down = fsm
             .user_invariants
@@ -903,7 +1035,7 @@ fn is_ilvm_keyword(s: &str) -> bool {
     )
 }
 
-fn sanitize_lower_ident(raw: &str, prefix: &str) -> String {
+pub(crate) fn sanitize_lower_ident(raw: &str, prefix: &str) -> String {
     let trimmed = raw.trim_start_matches(['_', '#']);
     let mut out = String::new();
     for ch in trimmed.chars() {
@@ -944,7 +1076,7 @@ fn sanitize_pascal_ident(raw: &str, prefix: &str) -> String {
     out
 }
 
-fn to_snake_module(raw: &str) -> String {
+pub(crate) fn to_snake_module(raw: &str) -> String {
     let mut out = String::new();
     for (i, ch) in raw.chars().enumerate() {
         if ch.is_ascii_uppercase() {
@@ -1123,8 +1255,11 @@ fn find_fallback_type_matrix(
         } else if path.ends_with(".ts")
             || path.ends_with(".tsx")
             || path.ends_with(".mts")
+            || path.ends_with(".cts")
             || path.ends_with(".js")
+            || path.ends_with(".jsx")
             || path.ends_with(".mjs")
+            || path.ends_with(".cjs")
         {
             let alloc = Allocator::default();
             let st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
@@ -1202,6 +1337,41 @@ fn find_fallback_type_matrix(
                         combo_states: 1,
                     });
                 }
+            }
+            // Also support top-level closure / Hooks / Vue composable StateUnits when `--type <fn>` is passed.
+            let mut units = Vec::new();
+            collect_top_level_units(&parsed.program.body, &mut units);
+            if let Some(unit) = units.into_iter().find(|u| u.name == target_type) {
+                let ts_enums = collect_ts_enums_from_program(&parsed.program.body);
+                let slots = collect_closure_slots(unit.stmts, src, &ts_enums, true);
+                let state_fields = slots
+                    .into_values()
+                    .map(|s| {
+                        let mut f = AstStateField {
+                            name: s.name,
+                            ty: s.ty,
+                            kind: s.kind.to_string(),
+                            populated_in: BTreeSet::new(),
+                            cleared_in: BTreeSet::new(),
+                            read_in: BTreeSet::new(),
+                            guarded_in: BTreeSet::new(),
+                        };
+                        f.populated_in.insert("<ast>".to_string());
+                        f.guarded_in.insert("<ast>".to_string());
+                        f
+                    })
+                    .collect();
+                return Some(TypeStateMatrix {
+                    file: path.to_string(),
+                    line: byte_offset_to_line(src, unit.start_offset as usize),
+                    language: Language::TypeScript,
+                    type_name: target_type.to_string(),
+                    suppressed_clippy_bools: false,
+                    has_teardown_method: false,
+                    state_fields,
+                    methods: Vec::new(),
+                    combo_states: 1,
+                });
             }
         } else if path.ends_with(".py") {
             let Ok(py::Mod::Module(module)) = py_parse(src, Mode::Module, path) else {
@@ -2885,8 +3055,51 @@ fn extract_ts_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
 ) -> Result<ExtractedFsm, String> {
-    let empty_enums = BTreeMap::new();
-    let mut fields = build_extracted_fields(&matrix.state_fields, &empty_enums, &[]);
+    // Collect workspace TS enums (`enum`, string-literal unions, and `as const` object enums)
+    // and object-type schemas (`interface` / `type Foo = { ... }`) for CEGAR constructor/factory synthesis.
+    let mut workspace_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ts_object_schemas: BTreeMap<String, String> = BTreeMap::new();
+    for &(p, s) in all_files {
+        if p.ends_with(".ts")
+            || p.ends_with(".tsx")
+            || p.ends_with(".mts")
+            || p.ends_with(".cts")
+            || p.ends_with(".js")
+            || p.ends_with(".jsx")
+            || p.ends_with(".mjs")
+            || p.ends_with(".cjs")
+        {
+            let alloc = Allocator::default();
+            let st = SourceType::from_path(p).unwrap_or_else(|_| SourceType::ts());
+            let parsed_f = Parser::new(&alloc, s, st).parse();
+            for (ename, vars) in collect_ts_enums_from_program(&parsed_f.program.body) {
+                workspace_enums.entry(ename).or_insert(vars);
+            }
+            for (tname, schema) in collect_ts_object_type_schemas(&parsed_f.program.body, s) {
+                ts_object_schemas.entry(tname).or_insert(schema);
+            }
+        }
+    }
+
+    // Also synthesize enums for inline string-literal union field types (`status: 'idle' | 'loading'`)
+    let mut extra_enum_fields: Vec<(String, String)> = Vec::new();
+    for sf in &matrix.state_fields {
+        if sf.kind == "enum" {
+            if let Some(ename) = resolve_ts_enum_type_name(&sf.ty, &workspace_enums) {
+                extra_enum_fields.push((sf.name.clone(), ename));
+            } else if let Some(vars) = parse_inline_string_union_from_str(&sf.ty) {
+                let synth_name = format!(
+                    "{}{}Enum",
+                    to_pascal_ident(&matrix.type_name),
+                    to_pascal_ident(&sf.name)
+                );
+                workspace_enums.insert(synth_name.clone(), vars);
+                extra_enum_fields.push((sf.name.clone(), synth_name));
+            }
+        }
+    }
+
+    let mut fields = build_extracted_fields(&matrix.state_fields, &workspace_enums, &extra_enum_fields);
     if fields.is_empty() {
         return Err(format!(
             "class `{}` has no extractable finite state fields",
@@ -2896,6 +3109,16 @@ fn extract_ts_fsm(
     let mut field_map: BTreeMap<String, ExtractedField> = fields
         .iter()
         .map(|f| (f.source_name.clone(), f.clone()))
+        .collect();
+    let used_enums: BTreeMap<String, Vec<String>> = fields
+        .iter()
+        .filter_map(|f| match &f.domain {
+            ExtractedFieldDomain::Enum {
+                enum_name,
+                variants,
+            } => Some((enum_name.clone(), variants.clone())),
+            _ => None,
+        })
         .collect();
 
     let matrix_methods: BTreeMap<&str, &crate::model::MethodFieldSummary> = matrix
@@ -3085,6 +3308,9 @@ fn extract_ts_fsm(
                     &mut cp_count,
                     &mut abs_body,
                 );
+                if !ctx.deferred_settlements.is_empty() && !ends_with_terminal_return(&abs_body) {
+                    abs_body.append(&mut ctx.deferred_settlements);
+                }
                 let abs_body = prune_noop_stmts(abs_body);
                 if has_effect_or_assign(&abs_body) {
                     ts_helpers.insert(mname, abs_body);
@@ -3117,7 +3343,8 @@ fn extract_ts_fsm(
                     continue;
                 };
                 if md.kind == oxc_ast::ast::MethodDefinitionKind::Constructor {
-                    ts_ctor_params = extract_ts_params(&md.value.params, src);
+                    ts_ctor_params =
+                        extract_ts_params_with_schemas(&md.value.params, src, &ts_object_schemas);
                     for s in &body.statements {
                         extract_ts_ctor_init(s, &field_map, &mut init_overrides);
                     }
@@ -3161,6 +3388,9 @@ fn extract_ts_fsm(
                     &mut cp_count,
                     &mut abs_body,
                 );
+                if !ctx.deferred_settlements.is_empty() && !ends_with_terminal_return(&abs_body) {
+                    abs_body.append(&mut ctx.deferred_settlements);
+                }
                 let abs_body = prune_noop_stmts(abs_body);
                 if !has_effect_or_assign(&abs_body) {
                     continue;
@@ -3169,7 +3399,8 @@ fn extract_ts_fsm(
                     .map(|m| m.is_teardown)
                     .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields));
                 let ext_params = retain_used_ext_params(&abs_body, binder.params);
-                let params = extract_ts_params(&md.value.params, src);
+                let params =
+                    extract_ts_params_with_schemas(&md.value.params, src, &ts_object_schemas);
                 if is_teardown {
                     has_teardown = true;
                 }
@@ -3220,7 +3451,7 @@ fn extract_ts_fsm(
             src,
             &[(cls_start, cls_end)],
             &fields,
-            &empty_enums,
+            &used_enums,
             has_teardown,
             false,
             &mut inv_seq,
@@ -3271,7 +3502,7 @@ fn extract_ts_fsm(
             language: Language::TypeScript,
             type_name: matrix.type_name.clone(),
             module_name: to_snake_module(&matrix.type_name),
-            enums: empty_enums,
+            enums: used_enums,
             fields,
             has_teardown,
             ctor_name: Some("constructor".to_string()),
@@ -3284,6 +3515,24 @@ fn extract_ts_fsm(
             overwritten_presence_fields: BTreeSet::new(),
             ilvm_source: String::new(),
         });
+    }
+
+    // Fallback: extract top-level closure factory / React Hook / Vue composable `StateUnit`
+    let mut top_units = Vec::new();
+    collect_top_level_units(&parsed.program.body, &mut top_units);
+    if let Some(unit) = top_units.into_iter().find(|u| u.name == matrix.type_name) {
+        return extract_ts_closure_unit_fsm(
+            src,
+            &parsed.program.body,
+            matrix,
+            &unit,
+            &workspace_enums,
+            &ts_object_schemas,
+            used_enums,
+            fields,
+            field_map,
+            &matrix_methods,
+        );
     }
 
     for fld in &mut fields {
@@ -3299,7 +3548,7 @@ fn extract_ts_fsm(
         language: Language::TypeScript,
         type_name: matrix.type_name.clone(),
         module_name: to_snake_module(&matrix.type_name),
-        enums: empty_enums,
+        enums: used_enums,
         fields,
         has_teardown,
         ctor_name: Some("constructor".to_string()),
@@ -3314,17 +3563,216 @@ fn extract_ts_fsm(
     })
 }
 
+fn collect_ts_object_type_schemas(
+    stmts: &[Statement<'_>],
+    src: &str,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for stmt in stmts {
+        let decl_opt = match stmt {
+            Statement::TSInterfaceDeclaration(i) => {
+                if let Some(schema) = render_ts_signature_members(&i.body.body, src) {
+                    out.insert(i.id.name.to_string(), schema);
+                }
+                None
+            }
+            Statement::TSTypeAliasDeclaration(ta) => {
+                if let oxc_ast::ast::TSType::TSTypeLiteral(tl) = &ta.type_annotation
+                    && let Some(schema) = render_ts_signature_members(&tl.members, src)
+                {
+                    out.insert(ta.id.name.to_string(), schema);
+                }
+                None
+            }
+            Statement::ExportDeclaration(e) => Some(&e.declaration),
+            _ => None,
+        };
+        if let Some(decl) = decl_opt {
+            match decl {
+                oxc_ast::ast::Declaration::TSInterfaceDeclaration(i) => {
+                    if let Some(schema) = render_ts_signature_members(&i.body.body, src) {
+                        out.insert(i.id.name.to_string(), schema);
+                    }
+                }
+                oxc_ast::ast::Declaration::TSTypeAliasDeclaration(ta) => {
+                    if let oxc_ast::ast::TSType::TSTypeLiteral(tl) = &ta.type_annotation
+                        && let Some(schema) = render_ts_signature_members(&tl.members, src)
+                    {
+                        out.insert(ta.id.name.to_string(), schema);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn render_ts_signature_members(
+    members: &[oxc_ast::ast::TSSignature<'_>],
+    src: &str,
+) -> Option<String> {
+    let mut fields = Vec::new();
+    for m in members {
+        match m {
+            oxc_ast::ast::TSSignature::TSPropertySignature(ps) => {
+                if ps.optional {
+                    continue;
+                }
+                let Some(k) = ts_prop_key_name(&ps.key) else {
+                    continue;
+                };
+                let ty = ps
+                    .type_annotation
+                    .as_ref()
+                    .and_then(|ta| {
+                        let sp = oxc_span::GetSpan::span(&ta.type_annotation);
+                        src.get(sp.start as usize..sp.end as usize)
+                    })
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_else(|| "any".to_string());
+                fields.push(format!("{k}: {ty}"));
+            }
+            oxc_ast::ast::TSSignature::TSMethodSignature(ms) => {
+                if ms.optional {
+                    continue;
+                }
+                let Some(k) = ts_prop_key_name(&ms.key) else {
+                    continue;
+                };
+                let ret_ty = ms
+                    .return_type
+                    .as_ref()
+                    .and_then(|ta| {
+                        let sp = oxc_span::GetSpan::span(&ta.type_annotation);
+                        src.get(sp.start as usize..sp.end as usize)
+                    })
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_else(|| "void".to_string());
+                fields.push(format!("{k}: () => {ret_ty}"));
+            }
+            _ => {}
+        }
+        if fields.len() >= 12 {
+            break;
+        }
+    }
+    Some(format!("{{ {} }}", fields.join("; ")))
+}
+
+fn resolve_ts_schema_type(raw_ty: &str, schemas: &BTreeMap<String, String>) -> String {
+    let trimmed = raw_ty.trim();
+    if let Some(schema) = schemas.get(trimmed) {
+        return schema.clone();
+    }
+    for wrapper in ["Readonly<", "Partial<", "Required<"] {
+        if let Some(inner) = trimmed
+            .strip_prefix(wrapper)
+            .and_then(|rest| rest.strip_suffix('>'))
+            && let Some(schema) = schemas.get(inner.trim())
+        {
+            return schema.clone();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn find_ts_top_level_fn_params(
+    stmts: &[Statement<'_>],
+    target_name: &str,
+    src: &str,
+    schemas: &BTreeMap<String, String>,
+) -> Vec<ExtractedParam> {
+    for stmt in stmts {
+        match stmt {
+            Statement::FunctionDeclaration(f)
+                if f.id.as_ref().is_some_and(|i| i.name.as_str() == target_name) =>
+            {
+                return extract_ts_params_with_schemas(&f.params, src, schemas);
+            }
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &decl.id
+                        && id.name.as_str() == target_name
+                        && let Some(init) = &decl.init
+                    {
+                        match init {
+                            Expression::ArrowFunctionExpression(af) => {
+                                return extract_ts_params_with_schemas(&af.params, src, schemas);
+                            }
+                            Expression::FunctionExpression(fe) => {
+                                return extract_ts_params_with_schemas(&fe.params, src, schemas);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                oxc_ast::ast::Declaration::FunctionDeclaration(f)
+                    if f.id.as_ref().is_some_and(|i| i.name.as_str() == target_name) =>
+                {
+                    return extract_ts_params_with_schemas(&f.params, src, schemas);
+                }
+                oxc_ast::ast::Declaration::VariableDeclaration(vd) => {
+                    for decl in &vd.declarations {
+                        if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &decl.id
+                            && id.name.as_str() == target_name
+                            && let Some(init) = &decl.init
+                        {
+                            match init {
+                                Expression::ArrowFunctionExpression(af) => {
+                                    return extract_ts_params_with_schemas(
+                                        &af.params, src, schemas,
+                                    );
+                                }
+                                Expression::FunctionExpression(fe) => {
+                                    return extract_ts_params_with_schemas(
+                                        &fe.params, src, schemas,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(e) => {
+                if let oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) =
+                    &e.declaration
+                    && f.id.as_ref().is_some_and(|i| i.name.as_str() == target_name)
+                {
+                    return extract_ts_params_with_schemas(&f.params, src, schemas);
+                }
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+#[allow(dead_code)]
 fn extract_ts_params(
     params: &oxc_ast::ast::FormalParameters<'_>,
     src: &str,
 ) -> Vec<ExtractedParam> {
+    extract_ts_params_with_schemas(params, src, &BTreeMap::new())
+}
+
+fn extract_ts_params_with_schemas(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    src: &str,
+    schemas: &BTreeMap<String, String>,
+) -> Vec<ExtractedParam> {
     let mut out = Vec::new();
     for (idx, p) in params.items.iter().enumerate() {
+        let is_obj_pattern = matches!(&p.pattern, oxc_ast::ast::BindingPattern::ObjectPattern(_));
         let name = match &p.pattern {
             oxc_ast::ast::BindingPattern::BindingIdentifier(id) => id.name.to_string(),
             _ => format!("arg_{idx}"),
         };
-        let ty = p
+        let raw_ty = p
             .type_annotation
             .as_ref()
             .and_then(|ta| {
@@ -3332,7 +3780,14 @@ fn extract_ts_params(
                 src.get(sp.start as usize..sp.end as usize)
             })
             .map(|s| s.trim().trim_start_matches(':').trim().to_string())
-            .unwrap_or_else(|| "any".to_string());
+            .unwrap_or_else(|| {
+                if is_obj_pattern {
+                    "{}".to_string()
+                } else {
+                    "any".to_string()
+                }
+            });
+        let ty = resolve_ts_schema_type(&raw_ty, schemas);
         out.push(ExtractedParam {
             name,
             ty,
@@ -3420,13 +3875,21 @@ fn collect_ts_super_clears(
     out
 }
 
-#[derive(Default)]
-struct TsTryCtx {
-    catch_stack: Vec<Vec<AbsStmt>>,
-    finally_stack: Vec<Vec<AbsStmt>>,
+enum LocalTsCallback<'a> {
+    Stmts(&'a [Statement<'a>]),
+    Expr(&'a Expression<'a>),
 }
 
-impl TsTryCtx {
+#[derive(Default)]
+struct TsTryCtx<'a> {
+    catch_stack: Vec<Vec<AbsStmt>>,
+    finally_stack: Vec<Vec<AbsStmt>>,
+    deferred_settlements: Vec<AbsStmt>,
+    in_cleanup: bool,
+    local_callbacks: BTreeMap<String, LocalTsCallback<'a>>,
+}
+
+impl<'a> TsTryCtx<'a> {
     fn error_cleanup(&self) -> Vec<AbsStmt> {
         let mut out = Vec::new();
         if let Some(c) = self.catch_stack.last() {
@@ -3435,6 +3898,7 @@ impl TsTryCtx {
         for f in self.finally_stack.iter().rev() {
             out.extend(f.clone());
         }
+        out.extend(self.deferred_settlements.clone());
         out.push(AbsStmt::ReturnErr("thrown".to_string()));
         out
     }
@@ -3450,9 +3914,234 @@ impl TsTryCtx {
         for f in self.finally_stack.iter().rev() {
             out.extend(f.clone());
         }
+        out.extend(self.deferred_settlements.clone());
         out.push(AbsStmt::ReturnErr("cancelled".to_string()));
         out
     }
+}
+
+fn ends_with_terminal_return(stmts: &[AbsStmt]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(AbsStmt::ReturnOk | AbsStmt::ReturnErr(_))
+    )
+}
+
+fn ts_local_callback<'a>(expr: &'a Expression<'a>) -> Option<LocalTsCallback<'a>> {
+    match expr {
+        Expression::ParenthesizedExpression(p) => ts_local_callback(&p.expression),
+        Expression::ArrowFunctionExpression(af) => match &af.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                Some(LocalTsCallback::Stmts(&fb.statements))
+            }
+            other => other.as_expression().map(LocalTsCallback::Expr),
+        },
+        Expression::FunctionExpression(fe) => fe
+            .body
+            .as_ref()
+            .map(|fb| LocalTsCallback::Stmts(&fb.statements)),
+        _ => None,
+    }
+}
+
+fn is_ts_literal_expr(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(p) => is_ts_literal_expr(&p.expression),
+        Expression::NullLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_) => true,
+        Expression::Identifier(id) if id.name == "undefined" => true,
+        _ => false,
+    }
+}
+
+/// Extract the tracked `this.<field>` name from a direct read, optional-chained property read
+/// (`this.pending?.id`), or collection `.get(...)` lookup (`this.inflight.get(k)`).
+fn ts_identity_guard_field(
+    expr: &Expression<'_>,
+    field_map: &BTreeMap<String, ExtractedField>,
+) -> Option<String> {
+    match expr {
+        Expression::ParenthesizedExpression(p) => ts_identity_guard_field(&p.expression, field_map),
+        Expression::ChainExpression(ce) => match &ce.expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(sm) => {
+                ts_expr_this_prop(&sm.object)
+                    .filter(|f| field_map.contains_key(f))
+                    .or_else(|| ts_identity_guard_field(&sm.object, field_map))
+            }
+            oxc_ast::ast::ChainElement::CallExpression(call) => {
+                if let Some(mem) = call.callee.as_member_expression()
+                    && matches!(mem, MemberExpression::StaticMemberExpression(s) if s.property.name == "get")
+                {
+                    ts_expr_this_prop(mem.object()).filter(|f| field_map.contains_key(f))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Expression::StaticMemberExpression(sm) => ts_expr_this_prop(expr)
+            .filter(|f| field_map.contains_key(f))
+            .or_else(|| ts_expr_this_prop(&sm.object).filter(|f| field_map.contains_key(f))),
+        Expression::PrivateFieldExpression(_) => {
+            ts_expr_this_prop(expr).filter(|f| field_map.contains_key(f))
+        }
+        Expression::CallExpression(call) => {
+            if let Some(mem) = call.callee.as_member_expression()
+                && matches!(mem, MemberExpression::StaticMemberExpression(s) if s.property.name == "get")
+            {
+                ts_expr_this_prop(mem.object()).filter(|f| field_map.contains_key(f))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_ts_identity_cleanup_guard(
+    test: &Expression<'_>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    then_body: &[AbsStmt],
+    else_body: &[AbsStmt],
+) -> bool {
+    if !else_body.is_empty() || then_body.is_empty() {
+        return false;
+    }
+    let inner = match test {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let Expression::BinaryExpression(be) = inner else {
+        return false;
+    };
+    if !matches!(
+        be.operator,
+        BinaryOperator::StrictEquality | BinaryOperator::Equality
+    ) {
+        return false;
+    }
+    let matched_field = if let Some(f) = ts_identity_guard_field(&be.left, field_map)
+        && !is_ts_literal_expr(&be.right)
+    {
+        Some(f)
+    } else if let Some(f) = ts_identity_guard_field(&be.right, field_map)
+        && !is_ts_literal_expr(&be.left)
+    {
+        Some(f)
+    } else {
+        None
+    };
+    let Some(fname) = matched_field else {
+        return false;
+    };
+    let Some(fld) = field_map.get(&fname) else {
+        return false;
+    };
+    if !matches!(
+        fld.domain,
+        ExtractedFieldDomain::Presence | ExtractedFieldDomain::Occupancy
+    ) {
+        return false;
+    }
+    then_body.iter().all(|s| {
+        matches!(
+            s,
+            AbsStmt::Assign { ilvm_field, expr } if ilvm_field == &fld.ilvm_name && expr == "false"
+        )
+    })
+}
+
+fn closure_identity_guard_slot(
+    expr: &Expression<'_>,
+    slots: &BTreeMap<String, ClosureSlot>,
+) -> Option<String> {
+    match expr {
+        Expression::ParenthesizedExpression(p) => closure_identity_guard_slot(&p.expression, slots),
+        Expression::ChainExpression(ce) => match &ce.expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(sm) => {
+                extract_closure_slot_read(&sm.object, slots)
+                    .or_else(|| closure_identity_guard_slot(&sm.object, slots))
+            }
+            oxc_ast::ast::ChainElement::CallExpression(call) => {
+                if let Some(mem) = call.callee.as_member_expression()
+                    && matches!(mem, MemberExpression::StaticMemberExpression(s) if s.property.name == "get")
+                {
+                    extract_closure_slot_read(mem.object(), slots)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Expression::StaticMemberExpression(sm) => extract_closure_slot_read(expr, slots)
+            .or_else(|| extract_closure_slot_read(&sm.object, slots)),
+        Expression::CallExpression(call) => {
+            if let Some(mem) = call.callee.as_member_expression()
+                && matches!(mem, MemberExpression::StaticMemberExpression(s) if s.property.name == "get")
+            {
+                extract_closure_slot_read(mem.object(), slots)
+            } else {
+                None
+            }
+        }
+        _ => extract_closure_slot_read(expr, slots),
+    }
+}
+
+fn is_closure_identity_cleanup_guard(
+    test: &Expression<'_>,
+    slots: &BTreeMap<String, ClosureSlot>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    then_body: &[AbsStmt],
+    else_body: &[AbsStmt],
+) -> bool {
+    if !else_body.is_empty() || then_body.is_empty() {
+        return false;
+    }
+    let inner = match test {
+        Expression::ParenthesizedExpression(p) => &p.expression,
+        other => other,
+    };
+    let Expression::BinaryExpression(be) = inner else {
+        return false;
+    };
+    if !matches!(
+        be.operator,
+        BinaryOperator::StrictEquality | BinaryOperator::Equality
+    ) {
+        return false;
+    }
+    let matched_slot = if let Some(s) = closure_identity_guard_slot(&be.left, slots)
+        && !is_ts_literal_expr(&be.right)
+    {
+        Some(s)
+    } else if let Some(s) = closure_identity_guard_slot(&be.right, slots)
+        && !is_ts_literal_expr(&be.left)
+    {
+        Some(s)
+    } else {
+        None
+    };
+    let Some(sname) = matched_slot else {
+        return false;
+    };
+    let Some(fld) = field_map.get(&sname) else {
+        return false;
+    };
+    if !matches!(
+        fld.domain,
+        ExtractedFieldDomain::Presence | ExtractedFieldDomain::Occupancy
+    ) {
+        return false;
+    }
+    then_body.iter().all(|s| {
+        matches!(
+            s,
+            AbsStmt::Assign { ilvm_field, expr } if ilvm_field == &fld.ilvm_name && expr == "false"
+        )
+    })
 }
 
 fn extract_ts_ctor_init(
@@ -3479,11 +4168,11 @@ struct TsLowerEnv<'a, 'b> {
     helpers: &'b BTreeMap<String, Vec<AbsStmt>>,
 }
 
-fn lower_ts_stmts(
-    stmts: &[Statement<'_>],
+fn lower_ts_stmts<'a>(
+    stmts: &'a [Statement<'a>],
     env: &TsLowerEnv<'_, '_>,
     current_method: Option<&str>,
-    ctx: &mut TsTryCtx,
+    ctx: &mut TsTryCtx<'a>,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
     out: &mut Vec<AbsStmt>,
@@ -3511,12 +4200,19 @@ fn lower_ts_stmts(
             Statement::VariableDeclaration(vd) => {
                 for decl in &vd.declarations {
                     if let Some(init) = &decl.init {
+                        if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &decl.id
+                            && let Some(cb) = ts_local_callback(init)
+                        {
+                            ctx.local_callbacks.insert(id.name.to_string(), cb);
+                            continue;
+                        }
                         lower_ts_expr(init, env, current_method, ctx, binder, cp_count, out);
                     }
                 }
             }
             Statement::IfStatement(ifs) => {
                 let mut then_body = Vec::new();
+                let then_mark = ctx.deferred_settlements.len();
                 lower_ts_stmts(
                     std::slice::from_ref(&ifs.consequent),
                     env,
@@ -3526,8 +4222,16 @@ fn lower_ts_stmts(
                     cp_count,
                     &mut then_body,
                 );
+                if ctx.deferred_settlements.len() > then_mark {
+                    let branch_deferred: Vec<AbsStmt> =
+                        ctx.deferred_settlements.drain(then_mark..).collect();
+                    if !ends_with_terminal_return(&then_body) {
+                        then_body.extend(branch_deferred);
+                    }
+                }
                 let mut else_body = Vec::new();
                 if let Some(alt) = &ifs.alternate {
+                    let else_mark = ctx.deferred_settlements.len();
                     lower_ts_stmts(
                         std::slice::from_ref(alt),
                         env,
@@ -3537,8 +4241,21 @@ fn lower_ts_stmts(
                         cp_count,
                         &mut else_body,
                     );
+                    if ctx.deferred_settlements.len() > else_mark {
+                        let branch_deferred: Vec<AbsStmt> =
+                            ctx.deferred_settlements.drain(else_mark..).collect();
+                        if !ends_with_terminal_return(&else_body) {
+                            else_body.extend(branch_deferred);
+                        }
+                    }
                 }
                 if then_body.is_empty() && else_body.is_empty() {
+                    continue;
+                }
+                if ctx.in_cleanup
+                    && is_ts_identity_cleanup_guard(&ifs.test, env.field_map, &then_body, &else_body)
+                {
+                    out.extend(then_body);
                     continue;
                 }
                 let cond = extract_ts_cond_with_getters(
@@ -3566,6 +4283,8 @@ fn lower_ts_stmts(
                 let mut fin_stmts = Vec::new();
                 if let Some(fin) = &ts.finalizer {
                     let mut dummy_cp = *cp_count;
+                    let prev_cleanup = ctx.in_cleanup;
+                    ctx.in_cleanup = true;
                     lower_ts_stmts(
                         &fin.body,
                         env,
@@ -3575,6 +4294,7 @@ fn lower_ts_stmts(
                         &mut dummy_cp,
                         &mut fin_stmts,
                     );
+                    ctx.in_cleanup = prev_cleanup;
                 }
                 let mut catch_stmts = Vec::new();
                 if let Some(handler) = &ts.handler {
@@ -3631,6 +4351,7 @@ fn lower_ts_stmts(
                 for f in ctx.finally_stack.iter().rev() {
                     out.extend(f.clone());
                 }
+                out.extend(ctx.deferred_settlements.clone());
                 out.push(AbsStmt::ReturnOk);
             }
             _ => {}
@@ -3638,11 +4359,11 @@ fn lower_ts_stmts(
     }
 }
 
-fn lower_ts_expr(
-    expr: &Expression<'_>,
+fn lower_ts_expr<'a>(
+    expr: &'a Expression<'a>,
     env: &TsLowerEnv<'_, '_>,
     current_method: Option<&str>,
-    ctx: &mut TsTryCtx,
+    ctx: &mut TsTryCtx<'a>,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
     out: &mut Vec<AbsStmt>,
@@ -3650,14 +4371,22 @@ fn lower_ts_expr(
     match expr {
         Expression::AssignmentExpression(ae) => {
             lower_ts_expr(&ae.right, env, current_method, ctx, binder, cp_count, out);
-            if let Some(fname) = ts_assign_target_this_prop(&ae.left)
-                && let Some(fld) = env.field_map.get(&fname)
-                && let Some(val) = ts_rhs_for_field(&ae.right, fld)
-            {
-                out.push(AbsStmt::Assign {
-                    ilvm_field: fld.ilvm_name.clone(),
-                    expr: val,
+            if let Some(raw_fname) = ts_assign_target_this_prop(&ae.left) {
+                // Resolve direct field OR backing field of a trivial getter/setter pair (`this.state = X` -> `this._state = X`)
+                let resolved_fld = env.field_map.get(&raw_fname).or_else(|| {
+                    env.getters
+                        .get(&raw_fname)
+                        .and_then(|g| ts_expr_this_prop(g))
+                        .and_then(|bf| env.field_map.get(&bf))
                 });
+                if let Some(fld) = resolved_fld
+                    && let Some(val) = ts_rhs_for_field(&ae.right, fld)
+                {
+                    out.push(AbsStmt::Assign {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expr: val,
+                    });
+                }
             }
         }
         Expression::AwaitExpression(aw) => {
@@ -3674,6 +4403,48 @@ fn lower_ts_expr(
         }
         Expression::CallExpression(ce) => {
             lower_ts_call(ce, env, current_method, ctx, binder, cp_count, out);
+        }
+        Expression::UnaryExpression(ue) => {
+            lower_ts_expr(&ue.argument, env, current_method, ctx, binder, cp_count, out);
+        }
+        Expression::ChainExpression(ce) => match &ce.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => {
+                lower_ts_call(call, env, current_method, ctx, binder, cp_count, out);
+            }
+            oxc_ast::ast::ChainElement::StaticMemberExpression(sm) => {
+                lower_ts_expr(&sm.object, env, current_method, ctx, binder, cp_count, out);
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(cm) => {
+                lower_ts_expr(&cm.object, env, current_method, ctx, binder, cp_count, out);
+                lower_ts_expr(&cm.expression, env, current_method, ctx, binder, cp_count, out);
+            }
+            oxc_ast::ast::ChainElement::TSNonNullExpression(nn) => {
+                lower_ts_expr(&nn.expression, env, current_method, ctx, binder, cp_count, out);
+            }
+            _ => {}
+        },
+        Expression::LogicalExpression(le) => {
+            lower_ts_expr(&le.left, env, current_method, ctx, binder, cp_count, out);
+            lower_ts_expr(&le.right, env, current_method, ctx, binder, cp_count, out);
+        }
+        Expression::ConditionalExpression(ce) => {
+            lower_ts_expr(&ce.test, env, current_method, ctx, binder, cp_count, out);
+            lower_ts_expr(&ce.consequent, env, current_method, ctx, binder, cp_count, out);
+            lower_ts_expr(&ce.alternate, env, current_method, ctx, binder, cp_count, out);
+        }
+        Expression::SequenceExpression(se) => {
+            for e in &se.expressions {
+                lower_ts_expr(e, env, current_method, ctx, binder, cp_count, out);
+            }
+        }
+        Expression::TSAsExpression(a) => {
+            lower_ts_expr(&a.expression, env, current_method, ctx, binder, cp_count, out);
+        }
+        Expression::TSNonNullExpression(n) => {
+            lower_ts_expr(&n.expression, env, current_method, ctx, binder, cp_count, out);
+        }
+        Expression::TSSatisfiesExpression(s) => {
+            lower_ts_expr(&s.expression, env, current_method, ctx, binder, cp_count, out);
         }
         Expression::NewExpression(ne) => {
             // Lower `new Promise((resolve, reject) => { ... })` executor callbacks so async TS
@@ -3743,11 +4514,48 @@ fn lower_ts_expr(
     }
 }
 
-fn lower_ts_call(
-    ce: &CallExpression<'_>,
+fn lower_ts_settlement_cb<'a>(
+    arg_expr: &'a Expression<'a>,
     env: &TsLowerEnv<'_, '_>,
     current_method: Option<&str>,
-    ctx: &mut TsTryCtx,
+    ctx: &mut TsTryCtx<'a>,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+) {
+    let cb = ts_local_callback(arg_expr).or_else(|| {
+        if let Expression::Identifier(id) = arg_expr {
+            ctx.local_callbacks.get(id.name.as_str()).map(|c| match c {
+                LocalTsCallback::Stmts(s) => LocalTsCallback::Stmts(s),
+                LocalTsCallback::Expr(e) => LocalTsCallback::Expr(e),
+            })
+        } else {
+            None
+        }
+    });
+    let Some(cb) = cb else { return };
+    let mut cb_stmts = Vec::new();
+    let mut dummy_cp = *cp_count;
+    let prev_cleanup = ctx.in_cleanup;
+    ctx.in_cleanup = true;
+    match cb {
+        LocalTsCallback::Stmts(s) => {
+            lower_ts_stmts(s, env, current_method, ctx, binder, &mut dummy_cp, &mut cb_stmts);
+        }
+        LocalTsCallback::Expr(e) => {
+            lower_ts_expr(e, env, current_method, ctx, binder, &mut dummy_cp, &mut cb_stmts);
+        }
+    }
+    ctx.in_cleanup = prev_cleanup;
+    if !cb_stmts.is_empty() {
+        ctx.deferred_settlements.extend(cb_stmts);
+    }
+}
+
+fn lower_ts_call<'a>(
+    ce: &'a CallExpression<'a>,
+    env: &TsLowerEnv<'_, '_>,
+    current_method: Option<&str>,
+    ctx: &mut TsTryCtx<'a>,
     binder: &mut ExtCondBinder,
     cp_count: &mut usize,
     out: &mut Vec<AbsStmt>,
@@ -3783,6 +4591,32 @@ fn lower_ts_call(
             _ => None,
         };
         if let Some(mname) = mname {
+            // Promise settlement chaining: `.finally(cb)` and symmetric `.then(settled, settled)`
+            if mname == "finally" {
+                lower_ts_expr(mem.object(), env, current_method, ctx, binder, cp_count, out);
+                if let Some(cb_arg) = ce.arguments.first().and_then(|a| a.as_expression()) {
+                    lower_ts_settlement_cb(cb_arg, env, current_method, ctx, binder, cp_count);
+                }
+                return;
+            }
+            if mname == "then" {
+                lower_ts_expr(mem.object(), env, current_method, ctx, binder, cp_count, out);
+                if let (Some(ok_arg), Some(err_arg)) = (
+                    ce.arguments.first().and_then(|a| a.as_expression()),
+                    ce.arguments.get(1).and_then(|a| a.as_expression()),
+                ) && let (Expression::Identifier(id1), Expression::Identifier(id2)) =
+                    (ok_arg, err_arg)
+                    && id1.name == id2.name
+                {
+                    lower_ts_settlement_cb(ok_arg, env, current_method, ctx, binder, cp_count);
+                    return;
+                }
+                return;
+            }
+            if mname == "catch" {
+                lower_ts_expr(mem.object(), env, current_method, ctx, binder, cp_count, out);
+                return;
+            }
             // super.close() -> inline ancestor clears
             if matches!(mem.object(), Expression::Super(_)) {
                 if let Some(stmts) = env.super_clears.get(mname.as_str()) {
@@ -3823,6 +4657,7 @@ fn lower_ts_call(
                         | "cancel"
                         | "dispose"
                         | "destroy"
+                        | "stop"
                         | "complete"
                         | "unsubscribe"
                         | "removeAllListeners",
@@ -3834,6 +4669,9 @@ fn lower_ts_call(
                     }
                     _ => {}
                 }
+            } else {
+                // Recurse on chained receiver expressions like `a().b()`
+                lower_ts_expr(mem.object(), env, current_method, ctx, binder, cp_count, out);
             }
         }
     }
@@ -3891,16 +4729,41 @@ fn extract_ts_cond_with_getters(
                 be.operator,
                 BinaryOperator::Inequality | BinaryOperator::StrictInequality
             );
-            if (is_eq || is_ne)
-                && let Some(fname) = ts_expr_this_prop(&be.left)
-                && let Some(fld) = field_map.get(&fname)
-                && let Some(val) = ts_rhs_for_field(&be.right, fld)
-            {
-                let b = val == "true";
-                return Some(AbsCond::FieldBool {
-                    ilvm_field: fld.ilvm_name.clone(),
-                    expected: if is_eq { b } else { !b },
+            if is_eq || is_ne {
+                let lhs_fld = ts_expr_this_prop(&be.left).and_then(|fname| {
+                    field_map.get(&fname).or_else(|| {
+                        getters
+                            .get(&fname)
+                            .and_then(|g| ts_expr_this_prop(g))
+                            .and_then(|bf| field_map.get(&bf))
+                    })
                 });
+                if let Some(fld) = lhs_fld
+                    && let Some(val) = ts_rhs_for_field(&be.right, fld)
+                {
+                    return match &fld.domain {
+                        ExtractedFieldDomain::Enum { .. } => {
+                            if is_eq {
+                                Some(AbsCond::FieldEnumEq {
+                                    ilvm_field: fld.ilvm_name.clone(),
+                                    variant: val,
+                                })
+                            } else {
+                                Some(AbsCond::FieldEnumNe {
+                                    ilvm_field: fld.ilvm_name.clone(),
+                                    variant: val,
+                                })
+                            }
+                        }
+                        _ => {
+                            let b = val == "true";
+                            Some(AbsCond::FieldBool {
+                                ilvm_field: fld.ilvm_name.clone(),
+                                expected: if is_eq { b } else { !b },
+                            })
+                        }
+                    };
+                }
             }
             let span = oxc_span::GetSpan::span(expr);
             let slice = src
@@ -4027,7 +4890,1157 @@ fn ts_rhs_for_field(expr: &Expression<'_>, fld: &ExtractedField) -> Option<Strin
             Expression::Identifier(id) if id.name == "undefined" => Some("false".to_string()),
             _ => None,
         },
-        ExtractedFieldDomain::Enum { .. } => None,
+        ExtractedFieldDomain::Enum {
+            enum_name,
+            variants,
+        } => match_ts_enum_expr_variant(expr, enum_name, variants),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_ts_closure_unit_fsm(
+    src: &str,
+    program_stmts: &[Statement<'_>],
+    matrix: &TypeStateMatrix,
+    unit: &crate::ts_closure::TopLevelUnit<'_>,
+    workspace_enums: &BTreeMap<String, Vec<String>>,
+    ts_object_schemas: &BTreeMap<String, String>,
+    used_enums: BTreeMap<String, Vec<String>>,
+    mut fields: Vec<ExtractedField>,
+    field_map: BTreeMap<String, ExtractedField>,
+    matrix_methods: &BTreeMap<&str, &crate::model::MethodFieldSummary>,
+) -> Result<ExtractedFsm, String> {
+    let slots = collect_closure_slots(unit.stmts, src, workspace_enums, true);
+    let mut setter_to_slot: BTreeMap<String, String> = BTreeMap::new();
+    for (sname, slot) in &slots {
+        if let Some(ref setter) = slot.setter_name {
+            setter_to_slot.insert(setter.clone(), sname.clone());
+        }
+        if slot.bool_initial_true
+            && let Some(ef) = fields.iter_mut().find(|f| f.source_name == *sname)
+        {
+            ef.init_expr = "true".to_string();
+        }
+    }
+
+    let line_starts: Vec<u32> = std::iter::once(0u32)
+        .chain(
+            src.bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n').then_some((i + 1) as u32)),
+        )
+        .collect();
+    let line_of = |off: u32| -> usize {
+        match line_starts.binary_search(&off) {
+            Ok(i) => i + 1,
+            Err(i) => i.max(1),
+        }
+    };
+
+    // Collect nested transitions using our shared closure transition collector
+    // Tuple: (name, line, is_async, is_reentrant_effect_cleanup, is_terminal_cleanup, body_stmts)
+    let mut raw_transitions: Vec<ClosureTransitionSlice<'_>> = Vec::new();
+    collect_closure_transition_slices(unit.stmts, &line_of, &mut raw_transitions);
+
+    let mut flows = Vec::new();
+    let mut has_teardown = false;
+    let mut used_flow_names = BTreeSet::new();
+
+    for (tname, tline, is_async, is_reentrant_cleanup, is_terminal_cleanup, body_stmts) in
+        raw_transitions
+    {
+        let mut binder = ExtCondBinder::new();
+        let mut cp_count = 0usize;
+        let mut abs_body = Vec::new();
+        let mut ctx = TsTryCtx::default();
+        lower_closure_stmts(
+            body_stmts,
+            src,
+            &slots,
+            &setter_to_slot,
+            &field_map,
+            &mut ctx,
+            &mut binder,
+            &mut cp_count,
+            &mut abs_body,
+        );
+        if !ctx.deferred_settlements.is_empty() && !ends_with_terminal_return(&abs_body) {
+            abs_body.append(&mut ctx.deferred_settlements);
+        }
+        let abs_body = prune_noop_stmts(abs_body);
+        if !has_effect_or_assign(&abs_body) {
+            continue;
+        }
+        let meta = matrix_methods.get(tname.as_str()).copied();
+        // React `useEffect`/`useLayoutEffect`/`useIsomorphicLayoutEffect` and Vue `watch`/`watchEffect`
+        // cleanups are re-entrant cycle resets (invoked repeatedly on dependency updates), whereas
+        // `onScopeDispose`/`onUnmounted` are irreversible unmount teardowns.
+        let is_teardown = if is_reentrant_cleanup {
+            false
+        } else {
+            is_terminal_cleanup
+                || meta
+                    .map(|m| m.is_teardown)
+                    .unwrap_or_else(|| is_structural_teardown_body(&abs_body, &fields))
+        };
+        if is_teardown {
+            has_teardown = true;
+        }
+        let ext_params = retain_used_ext_params(&abs_body, binder.params);
+        let base_flow = if is_teardown {
+            format!("teardown_{}", sanitize_lower_ident(&tname, "t"))
+        } else {
+            sanitize_lower_ident(&tname, "t")
+        };
+        let mut ilvm_name = base_flow;
+        let mut suffix = 2usize;
+        while !used_flow_names.insert(ilvm_name.clone()) {
+            ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(&tname, "t"));
+            suffix += 1;
+        }
+        flows.push(ExtractedFlow {
+            source_name: tname,
+            ilvm_name,
+            line: tline,
+            is_async,
+            is_teardown,
+            is_drop: false,
+            is_mut_self: true,
+            consumes_self: false,
+            consumes_self_terminally: false,
+            returns_result: false,
+            params: Vec::new(),
+            ext_params,
+            body: abs_body,
+        });
+    }
+
+    let mut user_invariants = Vec::new();
+    let mut user_liveness = Vec::new();
+    let mut used_inv_ids = BTreeSet::new();
+    let mut seen_inv_exprs = BTreeSet::new();
+    let mut inv_seq = 1usize;
+    let mut live_seq = 1usize;
+    let u_start = byte_offset_to_line(src, unit.start_offset as usize);
+    let u_end = byte_offset_to_line(src, unit.end_offset as usize).max(u_start);
+    collect_annotation_invariants(
+        src,
+        &[(u_start, u_end)],
+        &fields,
+        &used_enums,
+        has_teardown,
+        false,
+        &mut inv_seq,
+        &mut live_seq,
+        &mut used_inv_ids,
+        &mut seen_inv_exprs,
+        &mut user_invariants,
+        &mut user_liveness,
+    )?;
+
+    let factory_params =
+        find_ts_top_level_fn_params(program_stmts, &matrix.type_name, src, ts_object_schemas);
+    let factory_default_ok = factory_params.iter().all(|p| p.has_default);
+
+    flows.truncate(MAX_FLOWS_PER_TYPE);
+    Ok(ExtractedFsm {
+        file: matrix.file.clone(),
+        line: matrix.line,
+        language: Language::TypeScript,
+        type_name: matrix.type_name.clone(),
+        module_name: to_snake_module(&matrix.type_name),
+        enums: used_enums,
+        fields,
+        has_teardown,
+        ctor_name: Some("ts_factory".to_string()),
+        ctor_params: factory_params,
+        is_default_constructible: factory_default_ok,
+        flows,
+        user_invariants,
+        user_liveness,
+        adopted_fields: BTreeSet::new(),
+        overwritten_presence_fields: BTreeSet::new(),
+        ilvm_source: String::new(),
+    })
+}
+
+type ClosureTransitionSlice<'a> = (String, usize, bool, bool, bool, &'a [Statement<'a>]);
+
+fn collect_closure_transition_slices<'a>(
+    stmts: &'a [Statement<'a>],
+    line_of: &dyn Fn(u32) -> usize,
+    out: &mut Vec<ClosureTransitionSlice<'a>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id
+                    && let Some(body) = &f.body
+                {
+                    out.push((
+                        id.name.as_str().to_string(),
+                        line_of(f.span.start),
+                        f.r#async,
+                        false,
+                        false,
+                        &body.statements,
+                    ));
+                }
+            }
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    if let oxc_ast::ast::BindingPattern::BindingIdentifier(bi) = &decl.id
+                        && let Some(init) = &decl.init
+                        && let Some((is_async, sp, body_stmts)) = closure_fn_body_slice(init)
+                    {
+                        out.push((
+                            bi.name.as_str().to_string(),
+                            line_of(sp),
+                            is_async,
+                            false,
+                            false,
+                            body_stmts,
+                        ));
+                    }
+                }
+            }
+            Statement::ExpressionStatement(es) => {
+                if let Expression::CallExpression(call) = &es.expression
+                    && let Some(hname) = match &call.callee {
+                        Expression::Identifier(id) => Some(id.name.as_str()),
+                        Expression::StaticMemberExpression(sm) => Some(sm.property.name.as_str()),
+                        _ => None,
+                    }
+                {
+                    if matches!(
+                        hname,
+                        "useEffect"
+                            | "useLayoutEffect"
+                            | "useIsomorphicLayoutEffect"
+                            | "watch"
+                            | "watchEffect"
+                    ) {
+                        let cb_arg = if hname == "watch" {
+                            call.arguments.get(1)
+                        } else {
+                            call.arguments.first()
+                        };
+                        if let Some(cb) = cb_arg.and_then(|a| a.as_expression())
+                            && let Some((is_async, sp, body_stmts)) = closure_fn_body_slice(cb)
+                        {
+                            let line = line_of(sp);
+                            out.push((
+                                format!("{hname}_L{line}"),
+                                line,
+                                is_async,
+                                false,
+                                false,
+                                body_stmts,
+                            ));
+                            for s in body_stmts {
+                                if let Statement::ReturnStatement(r) = s
+                                    && let Some(arg) = &r.argument
+                                    && let Some((ca, csp, cstmts)) = closure_fn_body_slice(arg)
+                                {
+                                    let cline = line_of(csp);
+                                    out.push((
+                                        format!("{hname}_cleanup_L{cline}"),
+                                        cline,
+                                        ca,
+                                        true,
+                                        false,
+                                        cstmts,
+                                    ));
+                                }
+                            }
+                        }
+                    } else if matches!(hname, "onScopeDispose" | "onUnmounted" | "onBeforeUnmount")
+                        && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
+                        && let Some((is_async, sp, body_stmts)) = closure_fn_body_slice(cb)
+                    {
+                        let line = line_of(sp);
+                        out.push((
+                            format!("{hname}_cleanup_L{line}"),
+                            line,
+                            is_async,
+                            false,
+                            true,
+                            body_stmts,
+                        ));
+                    }
+                }
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(Expression::ObjectExpression(oe)) = &ret.argument {
+                    for prop in &oe.properties {
+                        if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) = prop
+                            && let oxc_ast::ast::PropertyKey::StaticIdentifier(id) = &op.key
+                            && let Some((is_async, sp, body_stmts)) = closure_fn_body_slice(&op.value)
+                        {
+                            out.push((
+                                id.name.as_str().to_string(),
+                                line_of(sp),
+                                is_async,
+                                false,
+                                false,
+                                body_stmts,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn closure_fn_body_slice<'a>(expr: &'a Expression<'a>) -> Option<(bool, u32, &'a [Statement<'a>])> {
+    match expr {
+        Expression::ParenthesizedExpression(p) => closure_fn_body_slice(&p.expression),
+        Expression::TSAsExpression(a) => closure_fn_body_slice(&a.expression),
+        Expression::ArrowFunctionExpression(af) => match &af.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                Some((af.r#async, af.span.start, &fb.statements))
+            }
+            _ => None,
+        },
+        Expression::FunctionExpression(fe) => fe
+            .body
+            .as_ref()
+            .map(|fb| (fe.r#async, fe.span.start, fb.statements.as_slice())),
+        Expression::CallExpression(call) => {
+            let cname = match &call.callee {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                Expression::StaticMemberExpression(sm) => Some(sm.property.name.as_str()),
+                _ => None,
+            };
+            if matches!(cname, Some("useCallback" | "useMemo"))
+                && let Some(first) = call.arguments.first().and_then(|a| a.as_expression())
+            {
+                return closure_fn_body_slice(first);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_closure_stmts<'a>(
+    stmts: &'a [Statement<'a>],
+    src: &str,
+    slots: &BTreeMap<String, ClosureSlot>,
+    setter_to_slot: &BTreeMap<String, String>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    ctx: &mut TsTryCtx<'a>,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    for stmt in stmts {
+        if out.len() >= MAX_INLINED_STMTS {
+            break;
+        }
+        match stmt {
+            Statement::BlockStatement(b) => lower_closure_stmts(
+                &b.body,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            ),
+            Statement::ExpressionStatement(es) => lower_closure_expr(
+                &es.expression,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            ),
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    if let Some(init) = &decl.init {
+                        if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &decl.id
+                            && let Some(cb) = ts_local_callback(init)
+                        {
+                            ctx.local_callbacks.insert(id.name.to_string(), cb);
+                            continue;
+                        }
+                        lower_closure_expr(
+                            init,
+                            src,
+                            slots,
+                            setter_to_slot,
+                            field_map,
+                            ctx,
+                            binder,
+                            cp_count,
+                            out,
+                        );
+                    }
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                let mut then_body = Vec::new();
+                let then_mark = ctx.deferred_settlements.len();
+                lower_closure_stmts(
+                    std::slice::from_ref(&ifs.consequent),
+                    src,
+                    slots,
+                    setter_to_slot,
+                    field_map,
+                    ctx,
+                    binder,
+                    cp_count,
+                    &mut then_body,
+                );
+                if ctx.deferred_settlements.len() > then_mark {
+                    let branch_deferred: Vec<AbsStmt> =
+                        ctx.deferred_settlements.drain(then_mark..).collect();
+                    if !ends_with_terminal_return(&then_body) {
+                        then_body.extend(branch_deferred);
+                    }
+                }
+                let mut else_body = Vec::new();
+                if let Some(alt) = &ifs.alternate {
+                    let else_mark = ctx.deferred_settlements.len();
+                    lower_closure_stmts(
+                        std::slice::from_ref(alt),
+                        src,
+                        slots,
+                        setter_to_slot,
+                        field_map,
+                        ctx,
+                        binder,
+                        cp_count,
+                        &mut else_body,
+                    );
+                    if ctx.deferred_settlements.len() > else_mark {
+                        let branch_deferred: Vec<AbsStmt> =
+                            ctx.deferred_settlements.drain(else_mark..).collect();
+                        if !ends_with_terminal_return(&else_body) {
+                            else_body.extend(branch_deferred);
+                        }
+                    }
+                }
+                if then_body.is_empty() && else_body.is_empty() {
+                    continue;
+                }
+                if ctx.in_cleanup
+                    && is_closure_identity_cleanup_guard(
+                        &ifs.test,
+                        slots,
+                        field_map,
+                        &then_body,
+                        &else_body,
+                    )
+                {
+                    out.extend(then_body);
+                    continue;
+                }
+                if let Some(c) = extract_closure_cond(&ifs.test, src, slots, field_map, binder) {
+                    if branch_is_meaningful(&c, &then_body, &else_body) {
+                        out.push(AbsStmt::If {
+                            cond: c,
+                            then_body,
+                            else_body,
+                        });
+                    }
+                } else {
+                    out.extend(then_body);
+                    out.extend(else_body);
+                }
+            }
+            Statement::TryStatement(ts) => {
+                let mut fin_stmts = Vec::new();
+                if let Some(fin) = &ts.finalizer {
+                    let mut dummy = *cp_count;
+                    let prev_cleanup = ctx.in_cleanup;
+                    ctx.in_cleanup = true;
+                    lower_closure_stmts(
+                        &fin.body,
+                        src,
+                        slots,
+                        setter_to_slot,
+                        field_map,
+                        ctx,
+                        binder,
+                        &mut dummy,
+                        &mut fin_stmts,
+                    );
+                    ctx.in_cleanup = prev_cleanup;
+                }
+                let mut catch_stmts = Vec::new();
+                if let Some(h) = &ts.handler {
+                    let mut dummy = *cp_count;
+                    lower_closure_stmts(
+                        &h.body.body,
+                        src,
+                        slots,
+                        setter_to_slot,
+                        field_map,
+                        ctx,
+                        binder,
+                        &mut dummy,
+                        &mut catch_stmts,
+                    );
+                }
+                if !fin_stmts.is_empty() {
+                    ctx.finally_stack.push(fin_stmts.clone());
+                }
+                if !catch_stmts.is_empty() {
+                    ctx.catch_stack.push(catch_stmts);
+                }
+                lower_closure_stmts(
+                    &ts.block.body,
+                    src,
+                    slots,
+                    setter_to_slot,
+                    field_map,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+                if ts.handler.is_some() && !ctx.catch_stack.is_empty() {
+                    ctx.catch_stack.pop();
+                }
+                if !fin_stmts.is_empty() {
+                    ctx.finally_stack.pop();
+                    out.extend(fin_stmts);
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    lower_closure_expr(
+                        arg,
+                        src,
+                        slots,
+                        setter_to_slot,
+                        field_map,
+                        ctx,
+                        binder,
+                        cp_count,
+                        out,
+                    );
+                }
+                for f in ctx.finally_stack.iter().rev() {
+                    out.extend(f.clone());
+                }
+                out.extend(ctx.deferred_settlements.clone());
+                out.push(AbsStmt::ReturnOk);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_closure_settlement_cb<'a>(
+    arg_expr: &'a Expression<'a>,
+    src: &str,
+    slots: &BTreeMap<String, ClosureSlot>,
+    setter_to_slot: &BTreeMap<String, String>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    ctx: &mut TsTryCtx<'a>,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+) {
+    let cb = ts_local_callback(arg_expr).or_else(|| {
+        if let Expression::Identifier(id) = arg_expr {
+            ctx.local_callbacks.get(id.name.as_str()).map(|c| match c {
+                LocalTsCallback::Stmts(s) => LocalTsCallback::Stmts(s),
+                LocalTsCallback::Expr(e) => LocalTsCallback::Expr(e),
+            })
+        } else {
+            None
+        }
+    });
+    let Some(cb) = cb else { return };
+    let mut cb_stmts = Vec::new();
+    let mut dummy_cp = *cp_count;
+    let prev_cleanup = ctx.in_cleanup;
+    ctx.in_cleanup = true;
+    match cb {
+        LocalTsCallback::Stmts(s) => {
+            lower_closure_stmts(
+                s,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                &mut dummy_cp,
+                &mut cb_stmts,
+            );
+        }
+        LocalTsCallback::Expr(e) => {
+            lower_closure_expr(
+                e,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                &mut dummy_cp,
+                &mut cb_stmts,
+            );
+        }
+    }
+    ctx.in_cleanup = prev_cleanup;
+    if !cb_stmts.is_empty() {
+        ctx.deferred_settlements.extend(cb_stmts);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
+fn lower_closure_expr<'a>(
+    expr: &'a Expression<'a>,
+    src: &str,
+    slots: &BTreeMap<String, ClosureSlot>,
+    setter_to_slot: &BTreeMap<String, String>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    ctx: &mut TsTryCtx<'a>,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    match expr {
+        Expression::AssignmentExpression(ae) => {
+            lower_closure_expr(
+                &ae.right,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            let slot_name = match &ae.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id)
+                    if slots.get(id.name.as_str()).is_some_and(|s| s.box_prop.is_none()) =>
+                {
+                    Some(id.name.as_str().to_string())
+                }
+                AssignmentTarget::StaticMemberExpression(sm) => {
+                    if let Expression::Identifier(id) = &sm.object
+                        && slots
+                            .get(id.name.as_str())
+                            .is_some_and(|s| s.box_prop == Some(sm.property.name.as_str()))
+                    {
+                        Some(id.name.as_str().to_string())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(sname) = slot_name
+                && let Some(fld) = field_map.get(&sname)
+                && let Some(val) = ts_rhs_for_field(&ae.right, fld)
+            {
+                out.push(AbsStmt::Assign {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expr: val,
+                });
+            }
+        }
+        Expression::AwaitExpression(aw) => {
+            lower_closure_expr(
+                &aw.argument,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                *cp_count += 1;
+                let line = byte_offset_to_line(src, aw.span.start as usize);
+                out.push(AbsStmt::IoCheckpoint {
+                    line,
+                    reason: "await".to_string(),
+                    on_error: ctx.error_cleanup(),
+                    on_cancel: ctx.cancel_cleanup(),
+                });
+            }
+        }
+        Expression::UnaryExpression(ue) => {
+            lower_closure_expr(
+                &ue.argument,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::ParenthesizedExpression(pe) => {
+            lower_closure_expr(
+                &pe.expression,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::TSAsExpression(a) => {
+            lower_closure_expr(
+                &a.expression,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::TSNonNullExpression(n) => {
+            lower_closure_expr(
+                &n.expression,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::TSSatisfiesExpression(s) => {
+            lower_closure_expr(
+                &s.expression,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::LogicalExpression(le) => {
+            lower_closure_expr(
+                &le.left,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            lower_closure_expr(
+                &le.right,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::ConditionalExpression(ce) => {
+            lower_closure_expr(
+                &ce.test,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            lower_closure_expr(
+                &ce.consequent,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            lower_closure_expr(
+                &ce.alternate,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        Expression::ChainExpression(ce) => match &ce.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => {
+                lower_closure_call(
+                    call,
+                    src,
+                    slots,
+                    setter_to_slot,
+                    field_map,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+            }
+            oxc_ast::ast::ChainElement::StaticMemberExpression(sm) => {
+                lower_closure_expr(
+                    &sm.object,
+                    src,
+                    slots,
+                    setter_to_slot,
+                    field_map,
+                    ctx,
+                    binder,
+                    cp_count,
+                    out,
+                );
+            }
+            _ => {}
+        },
+        Expression::CallExpression(call) => {
+            lower_closure_call(
+                call,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_closure_call<'a>(
+    call: &'a CallExpression<'a>,
+    src: &str,
+    slots: &BTreeMap<String, ClosureSlot>,
+    setter_to_slot: &BTreeMap<String, String>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    ctx: &mut TsTryCtx<'a>,
+    binder: &mut ExtCondBinder,
+    cp_count: &mut usize,
+    out: &mut Vec<AbsStmt>,
+) {
+    if let Expression::Identifier(id) = &call.callee {
+        let name = id.name.as_str();
+        if matches!(name, "clearTimeout" | "clearInterval" | "cancelAnimationFrame") {
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression()
+                    && let Some(sname) = extract_closure_slot_read(e, slots)
+                    && let Some(fld) = field_map.get(&sname)
+                {
+                    out.push(AbsStmt::Assign {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expr: "false".to_string(),
+                    });
+                }
+            }
+            return;
+        } else if let Some(sname) = setter_to_slot.get(name)
+            && let Some(fld) = field_map.get(sname)
+            && let Some(first) = call.arguments.first().and_then(|a| a.as_expression())
+            && let Some(val) = ts_rhs_for_field(first, fld)
+        {
+            out.push(AbsStmt::Assign {
+                ilvm_field: fld.ilvm_name.clone(),
+                expr: val,
+            });
+            return;
+        }
+    } else if let Expression::StaticMemberExpression(sm) = &call.callee {
+        let mname = sm.property.name.as_str();
+        if mname == "finally" {
+            lower_closure_expr(
+                &sm.object,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            if let Some(cb_arg) = call.arguments.first().and_then(|a| a.as_expression()) {
+                lower_closure_settlement_cb(
+                    cb_arg,
+                    src,
+                    slots,
+                    setter_to_slot,
+                    field_map,
+                    ctx,
+                    binder,
+                    cp_count,
+                );
+            }
+            return;
+        }
+        if mname == "then" {
+            lower_closure_expr(
+                &sm.object,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            if let (Some(ok_arg), Some(err_arg)) = (
+                call.arguments.first().and_then(|a| a.as_expression()),
+                call.arguments.get(1).and_then(|a| a.as_expression()),
+            ) && let (Expression::Identifier(id1), Expression::Identifier(id2)) = (ok_arg, err_arg)
+                && id1.name == id2.name
+            {
+                lower_closure_settlement_cb(
+                    ok_arg,
+                    src,
+                    slots,
+                    setter_to_slot,
+                    field_map,
+                    ctx,
+                    binder,
+                    cp_count,
+                );
+            }
+            return;
+        }
+        if mname == "catch" {
+            lower_closure_expr(
+                &sm.object,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+            return;
+        }
+        if let Some(sname) = extract_closure_slot_read(&sm.object, slots)
+            && let Some(fld) = field_map.get(&sname)
+        {
+            match mname {
+                "set" | "add" | "push" => {
+                    out.push(AbsStmt::Assign {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expr: "true".to_string(),
+                    });
+                }
+                "clear" | "abort" | "close" | "cancel" | "dispose" | "disconnect" | "delete"
+                | "stop" => {
+                    out.push(AbsStmt::Assign {
+                        ilvm_field: fld.ilvm_name.clone(),
+                        expr: "false".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        } else {
+            lower_closure_expr(
+                &sm.object,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+    }
+    for arg in &call.arguments {
+        if let Some(e) = arg.as_expression() {
+            lower_closure_expr(
+                e,
+                src,
+                slots,
+                setter_to_slot,
+                field_map,
+                ctx,
+                binder,
+                cp_count,
+                out,
+            );
+        }
+    }
+}
+
+fn extract_closure_slot_read(
+    expr: &Expression<'_>,
+    slots: &BTreeMap<String, ClosureSlot>,
+) -> Option<String> {
+    match expr {
+        Expression::Identifier(id)
+            if slots.get(id.name.as_str()).is_some_and(|s| s.box_prop.is_none()) =>
+        {
+            Some(id.name.as_str().to_string())
+        }
+        Expression::StaticMemberExpression(sm) => {
+            if let Expression::Identifier(id) = &sm.object
+                && slots
+                    .get(id.name.as_str())
+                    .is_some_and(|s| s.box_prop == Some(sm.property.name.as_str()))
+            {
+                Some(id.name.as_str().to_string())
+            } else {
+                None
+            }
+        }
+        Expression::ParenthesizedExpression(p) => extract_closure_slot_read(&p.expression, slots),
+        Expression::TSNonNullExpression(n) => extract_closure_slot_read(&n.expression, slots),
+        _ => None,
+    }
+}
+
+fn extract_closure_cond(
+    expr: &Expression<'_>,
+    src: &str,
+    slots: &BTreeMap<String, ClosureSlot>,
+    field_map: &BTreeMap<String, ExtractedField>,
+    binder: &mut ExtCondBinder,
+) -> Option<AbsCond> {
+    match expr {
+        Expression::ParenthesizedExpression(p) => {
+            extract_closure_cond(&p.expression, src, slots, field_map, binder)
+        }
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            let inner = extract_closure_cond(&u.argument, src, slots, field_map, binder)?;
+            Some(AbsCond::Not(Box::new(inner)))
+        }
+        Expression::LogicalExpression(le) => {
+            let l = extract_closure_cond(&le.left, src, slots, field_map, binder)?;
+            let r = extract_closure_cond(&le.right, src, slots, field_map, binder)?;
+            match le.operator {
+                LogicalOperator::And => Some(AbsCond::And(Box::new(l), Box::new(r))),
+                LogicalOperator::Or => Some(AbsCond::Or(Box::new(l), Box::new(r))),
+                LogicalOperator::Coalesce => Some(l),
+            }
+        }
+        Expression::BinaryExpression(be) => {
+            let is_eq = matches!(
+                be.operator,
+                BinaryOperator::Equality | BinaryOperator::StrictEquality
+            );
+            let is_ne = matches!(
+                be.operator,
+                BinaryOperator::Inequality | BinaryOperator::StrictInequality
+            );
+            if (is_eq || is_ne)
+                && let Some(sname) = extract_closure_slot_read(&be.left, slots)
+                && let Some(fld) = field_map.get(&sname)
+                && let Some(val) = ts_rhs_for_field(&be.right, fld)
+            {
+                return match &fld.domain {
+                    ExtractedFieldDomain::Enum { .. } => {
+                        if is_eq {
+                            Some(AbsCond::FieldEnumEq {
+                                ilvm_field: fld.ilvm_name.clone(),
+                                variant: val,
+                            })
+                        } else {
+                            Some(AbsCond::FieldEnumNe {
+                                ilvm_field: fld.ilvm_name.clone(),
+                                variant: val,
+                            })
+                        }
+                    }
+                    _ => {
+                        let b = val == "true";
+                        Some(AbsCond::FieldBool {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expected: if is_eq { b } else { !b },
+                        })
+                    }
+                };
+            }
+            let span = oxc_span::GetSpan::span(expr);
+            let slice = src
+                .get(span.start as usize..span.end as usize)
+                .unwrap_or("ext");
+            binder.bind(slice.to_string())
+        }
+        _ => {
+            if let Some(sname) = extract_closure_slot_read(expr, slots)
+                && let Some(fld) = field_map.get(&sname)
+            {
+                return Some(AbsCond::FieldBool {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expected: true,
+                });
+            }
+            let span = oxc_span::GetSpan::span(expr);
+            let slice = src
+                .get(span.start as usize..span.end as usize)
+                .unwrap_or("ext");
+            binder.bind(slice.to_string())
+        }
+    }
+}
+
+fn to_pascal_ident(s: &str) -> String {
+    let mut out = String::new();
+    let mut cap = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if cap {
+                out.push(ch.to_ascii_uppercase());
+                cap = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            cap = true;
+        }
+    }
+    if out.is_empty() {
+        "State".to_string()
+    } else {
+        out
     }
 }
 
@@ -5102,7 +7115,16 @@ fn py_handler_catches_cancelled(ty: Option<&PyExpr>) -> bool {
     };
     match t {
         PyExpr::Name(n) => matches!(n.id.as_str(), "BaseException" | "CancelledError"),
-        PyExpr::Attribute(a) => matches!(a.attr.as_str(), "BaseException" | "CancelledError"),
+        PyExpr::Attribute(a) => {
+            matches!(a.attr.as_str(), "BaseException" | "CancelledError")
+                || (a.attr.as_str() == "Cancelled"
+                    && matches!(a.value.as_ref(), PyExpr::Name(v) if v.id.as_str() == "trio"))
+        }
+        PyExpr::Call(c) => match c.func.as_ref() {
+            PyExpr::Name(n) => n.id.as_str() == "get_cancelled_exc_class",
+            PyExpr::Attribute(a) => a.attr.as_str() == "get_cancelled_exc_class",
+            _ => false,
+        },
         PyExpr::Tuple(tup) => tup.elts.iter().any(|e| py_handler_catches_cancelled(Some(e))),
         _ => false,
     }
@@ -5671,29 +7693,52 @@ fn scan_ok_path_field_lifecycle<'a>(
                 else_body,
                 ..
             } => {
+                let mut then_seen_io = *seen_io;
+                let mut then_set = *set_before_io;
+                let mut then_cleared = false;
+                let mut then_last = *last_val;
                 scan_ok_path_field_lifecycle(
                     then_body,
                     field,
-                    seen_io,
-                    set_before_io,
-                    cleared_after_io,
-                    last_val,
+                    &mut then_seen_io,
+                    &mut then_set,
+                    &mut then_cleared,
+                    &mut then_last,
                 );
+                let mut else_seen_io = *seen_io;
+                let mut else_set = *set_before_io;
+                let mut else_cleared = false;
+                let mut else_last = *last_val;
                 scan_ok_path_field_lifecycle(
                     else_body,
                     field,
-                    seen_io,
-                    set_before_io,
-                    cleared_after_io,
-                    last_val,
+                    &mut else_seen_io,
+                    &mut else_set,
+                    &mut else_cleared,
+                    &mut else_last,
                 );
+                *seen_io = then_seen_io || else_seen_io;
+                *set_before_io = then_set || else_set;
+                if then_cleared && else_cleared {
+                    *cleared_after_io = true;
+                }
+                if then_last == Some("true") || else_last == Some("true") {
+                    *last_val = Some("true");
+                } else if then_last == Some("false") && else_last == Some("false") {
+                    *last_val = Some("false");
+                } else if then_last.is_some() && else_body.is_empty() && *last_val == Some("true")
+                {
+                    *last_val = Some("true");
+                } else if let Some(v) = then_last.or(else_last) {
+                    *last_val = Some(v);
+                }
             }
             _ => {}
         }
     }
 }
 
-fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
+pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -5995,37 +8040,60 @@ fn render_stmts(
     }
 }
 
-fn render_inline_arm(
+fn render_inline_stmts(
     stmts: &[AbsStmt],
-    fallback_err: &str,
     ends_rust_lifetime: bool,
     out: &mut String,
-) {
-    let mut has_ret = false;
+) -> bool {
     for s in stmts {
         match s {
             AbsStmt::Assign { ilvm_field, expr } => {
                 let _ = write!(out, "{ilvm_field} = {expr}; ");
+            }
+            AbsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = write!(out, "if {} {{ ", render_cond(cond));
+                let then_ret = render_inline_stmts(then_body, ends_rust_lifetime, out);
+                let _ = write!(out, "}} ");
+                if !else_body.is_empty() {
+                    let _ = write!(out, "else {{ ");
+                    let else_ret = render_inline_stmts(else_body, ends_rust_lifetime, out);
+                    let _ = write!(out, "}} ");
+                    if then_ret && else_ret {
+                        return true;
+                    }
+                }
             }
             AbsStmt::ReturnOk => {
                 if ends_rust_lifetime {
                     let _ = write!(out, "dropped = true; ");
                 }
                 let _ = write!(out, "return Ok(()); ");
-                has_ret = true;
-                break;
+                return true;
             }
             AbsStmt::ReturnErr(msg) => {
                 if ends_rust_lifetime {
                     let _ = write!(out, "dropped = true; ");
                 }
                 let _ = write!(out, "return Err(\"{msg}\"); ");
-                has_ret = true;
-                break;
+                return true;
             }
-            _ => {}
+            AbsStmt::IoCheckpoint { .. } => {}
         }
     }
+    false
+}
+
+fn render_inline_arm(
+    stmts: &[AbsStmt],
+    fallback_err: &str,
+    ends_rust_lifetime: bool,
+    out: &mut String,
+) {
+    let has_ret = render_inline_stmts(stmts, ends_rust_lifetime, out);
     if !has_ret {
         if ends_rust_lifetime {
             let _ = write!(out, "dropped = true; ");
@@ -6068,7 +8136,7 @@ fn render_cond(cond: &AbsCond) -> String {
     }
 }
 
-fn byte_offset_to_line(src: &str, offset: usize) -> usize {
+pub(crate) fn byte_offset_to_line(src: &str, offset: usize) -> usize {
     let clamped = offset.min(src.len());
     src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
 }
@@ -6491,7 +8559,7 @@ fn format_available_fields(
 /// Extract `@ilvm-invariant` and `@ilvm-eventually` comment directives attached to a type
 /// definition's leading comment/decorator block or inside the type/impl spans.
 #[allow(clippy::too_many_arguments)]
-fn collect_annotation_invariants(
+pub(crate) fn collect_annotation_invariants(
     src: &str,
     line_ranges: &[(usize, usize)],
     fields: &[ExtractedField],

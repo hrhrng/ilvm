@@ -13,6 +13,9 @@ pub fn emit_quint(ir: &IrModule) -> String {
     let _ = writeln!(out, "// Quint / TLA+ formal specification.");
     let _ = writeln!(out, "module {}_v{} {{", ir.name, ir.version);
 
+    for oname in &ir.opaques {
+        let _ = writeln!(out, "  type {oname} = str // data-independent opaque payload");
+    }
     for (ename, variants) in &ir.enums {
         let sum = variants.join(" | ");
         let _ = writeln!(out, "  type {ename} = {sum}");
@@ -104,6 +107,7 @@ fn emit_quint_expr(expr: &Expr) -> String {
         Expr::None => "None".to_string(),
         Expr::Some(inner) => format!("Some({})", emit_quint_expr(inner)),
         Expr::Secret(inner) => emit_quint_expr(inner),
+        Expr::Opaque(_) => "\"<opaque>\"".to_string(),
         Expr::SetLit(elems) => {
             let items: Vec<String> = elems.iter().map(emit_quint_expr).collect();
             format!("Set({})", items.join(", "))

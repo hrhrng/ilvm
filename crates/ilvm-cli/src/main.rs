@@ -1,4 +1,6 @@
 mod cegar_verifier_v1;
+mod repro_runner;
+mod v05_cli;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -14,11 +16,19 @@ use ilvm_core::compose::{
     CallerSide, CompositionConfig, EffectLink, JointInvariantSpec, auto_discover_pair_links,
     check_composition, format_composition_report_json,
 };
+use ilvm_core::contract_diff::{
+    ContractDiffConfig, ContractDiffReport, analyze_contract_diff, canonical_fingerprint,
+    format_contract_diff_json, format_seam_review_card,
+};
 use ilvm_core::distributed::{ClusterCheckConfig, format_cluster_report_json};
+use ilvm_core::emit::lean::{emit_lean_concurrent_with_hints, emit_lean_with_config, emit_lean_with_hints};
+use ilvm_core::emit::lean_cluster::emit_lean_cluster;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
 use ilvm_core::emit::test_harness::HarnessLang;
-use ilvm_core::emit::tla::emit_tla_cfg;
+use ilvm_core::emit::tla::{emit_tla_cfg, emit_tla_cfg_with_config, emit_tla_with_config};
+use ilvm_core::emit::tla_cluster::emit_tla_cluster;
+use ilvm_core::emit::typescript::{TsAdapter, emit_ts_adapter};
 use ilvm_core::emit::{Target, emit_target};
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
@@ -31,6 +41,7 @@ use ilvm_core::invariant_gap::{
     format_invariant_gap_json,
 };
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
+use ilvm_core::ledger_ilvm::parse_and_validate_ledger;
 use ilvm_core::mutate::MutantStatus;
 use ilvm_core::{
     check_cluster_source, check_source, compact_grammar_card, compile_source, compose_sources,
@@ -45,8 +56,8 @@ use ilvm_scan::extract::{
 };
 use ilvm_scan::model::ScanOptions;
 use ilvm_scan::repro::{
-    ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_replay_harness,
-    emit_repro_harness,
+    ReproEmitOptions, ReproRunnerKind, ReproTraceInputStep, ReproViolationPlan,
+    emit_replay_harness, emit_repro_harness,
 };
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::{detect_language, scan_sources_with_options};
@@ -59,13 +70,18 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        // Canonical Occam's Razor 6-Verb CLI (`INV-ILVM-38`)
+        "check" => v05_cli::cmd_unified_check(&args[1..]),
+        "diff" => v05_cli::cmd_unified_diff(&args[1..]),
+        "trace" => v05_cli::cmd_unified_trace(&args[1..]),
+        "extract" => v05_cli::cmd_unified_extract(&args[1..]),
+        "build" => v05_cli::cmd_unified_build(&args[1..]),
+        "inspect" => v05_cli::cmd_unified_inspect(&args[1..]),
+        // 100% Backward-Compatible Legacy Subcommand Aliases
         "validate" => cmd_validate(&args[1..]),
-        "check" => cmd_check(&args[1..]),
         "cluster-check" => cmd_cluster_check(&args[1..]),
         "compose" => cmd_compose(&args[1..]),
         "hyper-check" => cmd_hyper_check(&args[1..]),
-        "diff" => cmd_diff(&args[1..]),
-        "inspect" => cmd_inspect(&args[1..]),
         "graph" => cmd_graph(&args[1..]),
         "traces" => cmd_traces(&args[1..]),
         "test-harness" => cmd_test_harness(&args[1..]),
@@ -78,7 +94,6 @@ fn main() -> ExitCode {
         "fsm-check" => cmd_fsm_check(&args[1..]),
         "mutate" => cmd_mutate(&args[1..]),
         "grammar" => cmd_grammar(),
-        "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'\n");
             print_usage();
@@ -92,29 +107,24 @@ fn print_usage() {
     eprintln!(
         "ILVM — Intent-Level Virtual Machine (v{ver})\n\
          \n\
-         ZERO-INTRUSION FVDD SMALL TOOLS (run on any Rust/TS/Python/Go/Java repo today):\n\
-           ilvm ledger-check   <invariants.md> [--root <dir>] [--require-prefix INV-S,INV-L,INV-SEC] [--no-path-check]\n\
-           ilvm fsm-scan       <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]\n\
-           ilvm fsm-extract    <file_or_dir> --type <Type> [--audit] [--invariant <expr>] [--out <file.ilvm>]\n\
-           ilvm fsm-check      <file_or_dir> [--type <Type>] [--pair TypeA,TypeB] [--joint-invariant <expr>] [--strict-ag] [--suggest-invariants] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]\n\
-           ilvm trace-check    <spec.ilvm> <actual.jsonl>\n\
-           ilvm trace-coverage <spec.ilvm> <trace1.jsonl> [trace2.jsonl ...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
-           ilvm trace-mine     <trace1.jsonl> [trace2.jsonl ...] [--spec <file.ilvm>] [--out-graph <file.mmd>] [--emit-ilvm <file.ilvm>]\n\
+         6 ORTHOGONAL CORE COMMANDS (zero-TLA+, zero-JVM; Rust/TS/Python/Go/Java + .ilvm):\n\
+           ilvm check   <target>   Single-target verification (auto-dispatches .ilvm, cluster, compiled ledger.ilvm, invariants.md, or source code)\n\
+                                   [--static | --mutate | --shadow-safe | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json]\n\
+           ilvm diff    <a> [b]    Relational comparison: rolling upgrade (v1.ilvm v2.ilvm [--bidirectional]), tamper-resistant PR gate (--base <ref> [--ledger <l.ilvm>] [--format text|json|seam]), same/cross-language parity (<left> <right> --mode bisim|refine [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]), or --parity-manifest / --sync\n\
+           ilvm trace   <subcmd>   Formal Runtime Verification lifecycle:\n\
+                                     check <spec.ilvm> <actual.jsonl>\n\
+                                     cov   <spec.ilvm> <t1.jsonl> [...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
+                                     mine  <t1.jsonl> [...] [--spec <s.ilvm>] [--out-graph <g.mmd>] [--emit-ilvm <f.ilvm>]\n\
+                                     diff  <old.jsonl> <new.jsonl> [--spec <s.ilvm>] [--ledger <l.ilvm>] [--baseline-old <bo> --baseline-new <bn>] [--export-cex <dir>] [--format text|json]\n\
+                                     export <spec.ilvm> [--out <file.json>]\n\
+           ilvm extract <target>   Reverse projection from source code or JSONL logs into valid .ilvm [--type <T>] [--scaffold <T>] [--out <f.ilvm>]\n\
+           ilvm build   <target>   Forward verified codegen, TCK harnesses, diagrams & rendered ledger views:\n\
+                                   --emit rust,ts,go,java,quint,tla,lean,mermaid,traces,harness,markdown [--adapter react,effect] [--layout single|fvdd] [--no-std] [--shadow-probe] [--run] [--out <dir>]\n\
+           ilvm inspect <target>   Read-only FlowIR / compiled ledger inspection, or `ilvm inspect --grammar` (<400-token LLM card)\n\
          \n\
-         MODEL CHECKING, DISTRIBUTED CLUSTER, COMPOSITION, HYPERPROPERTIES & CODEGEN:\n\
-           ilvm validate       <file.ilvm>\n\
-           ilvm check          <file.ilvm> [--max-states N] [--concurrency K] [--por] [--fairness none|weak|strong] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--suggest-invariants] [--format text|json] [--counterexamples-dir <dir>]\n\
-           ilvm cluster-check  <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]\n\
-           ilvm compose        <a.ilvm> <b.ilvm> [--link a:eff=flow] [--joint-invariant <expr>] [--strict-ag] [--max-states N] [--format text|json]\n\
-           ilvm hyper-check    <file.ilvm> --mode non-interference|crash-transparency|equivalence --obs <f1,f2> [--high <fl1,fl2>] [--volatile <f1,f2>] [--other <opt.ilvm>] [--max-states N] [--format text|json]\n\
-           ilvm mutate         <file.ilvm> [--min-score N]\n\
-           ilvm diff           <v1.ilvm> <v2.ilvm> [--bidirectional]\n\
-           ilvm inspect        <file.ilvm>\n\
-           ilvm graph          <file.ilvm> [--out <file.mmd>]\n\
-           ilvm traces         <file.ilvm> [--out <file.json>]\n\
-           ilvm test-harness   <file.ilvm> [--lang rust|ts|go|java] [--out <dir>] [--run]\n\
-           ilvm grammar\n\
-           ilvm build          <file.ilvm> --emit rust,ts,go,java,quint,tla,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
+         LEGACY ALIASES (100% preserved for existing CI scripts):\n\
+           validate, cluster-check, compose, hyper-check, mutate, graph, traces, test-harness,\n\
+           trace-check, trace-coverage, trace-mine, ledger-check, fsm-scan, fsm-extract, fsm-check, grammar"
     );
 }
 
@@ -304,7 +314,7 @@ fn cmd_test_harness(args: &[String]) -> ExitCode {
             HarnessLang::Go => {
                 let go_bin = env::var("ILVM_CEGAR_GO").unwrap_or_else(|_| "go".to_string());
                 let run = Command::new(&go_bin)
-                    .args(["test", "-v", "./..."])
+                    .args(["test", "-vet=off", "-v", "./..."])
                     .current_dir(&out_dir)
                     .output();
                 match run {
@@ -386,6 +396,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut json_output = false;
     let mut suggest_invariants = false;
     let mut cex_dir: Option<PathBuf> = None;
+    let mut emit_tla_dir: Option<PathBuf> = None;
+    let mut emit_lean_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -398,6 +410,17 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     continue;
                 }
                 eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--max-u64" => {
+                if let Some(val) = args.get(i + 1)
+                    && let Ok(n) = val.parse::<u64>()
+                {
+                    cfg.max_u64_bound = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-u64 requires an unsigned integer");
                 return ExitCode::FAILURE;
             }
             "--concurrency" => {
@@ -495,6 +518,24 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --counterexamples-dir requires a directory path");
                 return ExitCode::FAILURE;
             }
+            "--emit-tla" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_tla_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-tla requires an output directory path");
+                return ExitCode::FAILURE;
+            }
+            "--emit-lean" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_lean_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-lean requires an output directory path");
+                return ExitCode::FAILURE;
+            }
             other => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -565,6 +606,44 @@ fn cmd_check(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
         Ok((ir, report)) => {
+            if let Some(dir) = &emit_tla_dir {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create TLA+ output dir `{}`: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let stem = format!("{}_v{}", ir.name, ir.version);
+                let tla_path = dir.join(format!("{stem}.tla"));
+                let cfg_path = dir.join(format!("{stem}.cfg"));
+                if let Err(e) = fs::write(&tla_path, emit_tla_with_config(&ir, &cfg)) {
+                    eprintln!("error: cannot write `{}`: {e}", tla_path.display());
+                    return ExitCode::FAILURE;
+                }
+                if let Err(e) = fs::write(&cfg_path, emit_tla_cfg_with_config(&ir, &cfg)) {
+                    eprintln!("error: cannot write `{}`: {e}", cfg_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(dir) = &emit_lean_dir {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create Lean output dir `{}`: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let stem = format!("{}_v{}", ir.name, ir.version);
+                let lean_path = dir.join(format!("{stem}.lean"));
+                let lean_src = if !report.u64_bound_clipped && !report.truncated && report.is_ok() {
+                    if cfg.max_concurrent_frames > 1 {
+                        emit_lean_concurrent_with_hints(&ir, cfg.max_concurrent_frames, &report.reachable_states)
+                    } else {
+                        emit_lean_with_hints(&ir, &report.reachable_states)
+                    }
+                } else {
+                    emit_lean_with_config(&ir, &cfg)
+                };
+                if let Err(e) = fs::write(&lean_path, lean_src) {
+                    eprintln!("error: cannot write `{}`: {e}", lean_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
             if let Some(cex) = &report.violation
                 && let Some(dir) = &cex_dir
             {
@@ -662,6 +741,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     println!(
                         "   warning: state space truncated at max_states={}",
                         cfg.max_states
+                    );
+                }
+                if report.u64_bound_clipped {
+                    println!(
+                        "   note: u64_bound_clipped=true (some u64 transitions exceeded max_u64_bound={}; verify unbounded safety with `--emit lean`)",
+                        cfg.max_u64_bound
                     );
                 }
                 ExitCode::SUCCESS
@@ -871,14 +956,16 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
 fn cmd_build(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm build <file.ilvm> --emit rust,ts,go,java,quint,tla,lean,mermaid [--layout single|fvdd] [--no-std] [--out <dir>]"
+            "usage: ilvm build <file.ilvm> --emit rust,ts,go,java,quint,tla,lean,mermaid [--adapter react,effect] [--layout single|fvdd] [--no-std] [--out <dir>]"
         );
         return ExitCode::FAILURE;
     };
     let mut targets = Vec::new();
+    let mut ts_adapters = Vec::new();
     let mut out_dir = PathBuf::from("out");
     let mut fvdd_layout = false;
     let mut no_std = false;
+    let mut shadow_probe = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--emit"
@@ -889,6 +976,21 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     Some(t) => targets.push(t),
                     None => {
                         eprintln!("error: unknown emit target '{item}' (expected rust, ts, go, java, quint, tla, lean, mermaid)");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if args[i] == "--adapter"
+            && let Some(list) = args.get(i + 1)
+        {
+            for item in list.split(',') {
+                match TsAdapter::parse(item) {
+                    Some(a) => ts_adapters.push(a),
+                    None => {
+                        eprintln!("error: unknown --adapter '{item}' (expected react, effect)");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -912,6 +1014,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
         if args[i] == "--no-std" {
             no_std = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--shadow-probe" {
+            shadow_probe = true;
             i += 1;
             continue;
         }
@@ -961,7 +1068,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let rust_opts = RustEmitOptions { no_std };
+    let rust_opts = RustEmitOptions {
+        no_std,
+        shadow_probe,
+    };
     for target in targets {
         if target == Target::Rust && fvdd_layout {
             let sub_dir = out_dir.join(format!("{}_v{}", ir.name, ir.version));
@@ -991,6 +1101,17 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         println!("emitted {}", dest.display());
+        if target == Target::TypeScript {
+            for adapter in &ts_adapters {
+                let ad_name = adapter.output_file_name(&ir);
+                let ad_dest = Path::new(&out_dir).join(&ad_name);
+                if let Err(e) = fs::write(&ad_dest, emit_ts_adapter(&ir, *adapter)) {
+                    eprintln!("error: failed to write '{}': {e}", ad_dest.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("emitted {}", ad_dest.display());
+            }
+        }
         if target == Target::Tla {
             let cfg_name = format!("{}_v{}.cfg", ir.name, ir.version);
             let cfg_dest = Path::new(&out_dir).join(&cfg_name);
@@ -1364,6 +1485,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut use_ast = false;
     let mut scaffold_type: Option<String> = None;
     let mut max_suspects: usize = 25;
+    let mut min_score: u16 = 0;
     let mut json_output = false;
 
     let mut i = 1;
@@ -1396,7 +1518,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 purity_check = true;
                 i += 1;
             }
-            "--max-suspects" => {
+            "--max-suspects" | "--top" => {
                 if let Some(v) = args.get(i + 1)
                     && let Ok(n) = v.parse::<usize>()
                 {
@@ -1404,7 +1526,18 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --max-suspects requires an integer");
+                eprintln!("error: {} requires an integer", args[i]);
+                return ExitCode::FAILURE;
+            }
+            "--min-score" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(s) = v.parse::<u16>()
+                {
+                    min_score = s;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --min-score requires an integer (0..=100)");
                 return ExitCode::FAILURE;
             }
             "--format" => {
@@ -1433,7 +1566,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     // Automatically activate real AST+CFG mode when pointing directly at a TS/JS or Python file
     if target_path.is_file()
         && let Some(ext) = target_path.extension().and_then(|e| e.to_str())
-        && matches!(ext, "ts" | "tsx" | "mts" | "js" | "mjs" | "py")
+        && matches!(ext, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py")
     {
         use_ast = true;
     }
@@ -1489,13 +1622,18 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             .iter()
             .filter(|(_, _, is_core)| !*is_core)
             .map(|(p, s, _)| (p.as_str(), s.as_str()));
-        let ast_report = scan_sources_with_options(
+        let mut ast_report = scan_sources_with_options(
             ast_input,
             ScanOptions {
                 audit_outer_enums: core_canon.is_some(),
                 heuristic_audit: false,
             },
         );
+        if min_score > 0 {
+            ast_report
+                .findings
+                .retain(|f| f.signal_score() >= min_score);
+        }
 
         if let Some(target_type) = &scaffold_type {
             if let Some(matrix) = ast_report
@@ -1513,25 +1651,50 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        // Optionally run pure-core Sans-I/O purity gate on Rust core files too
+        // Optionally run pure-core Sans-I/O purity gate across Rust + TS/Python/Go/Java core files
         let mut purity_failed = false;
         if purity_check {
             let rust_core_input = loaded
                 .iter()
                 .filter(|(p, _, _)| p.ends_with(".rs"))
                 .map(|(p, s, c)| (p.as_str(), s.as_str(), *c || core_canon.is_none()));
-            let purity_rep = scan_rust_files(rust_core_input, true);
-            if !purity_rep.purity_violations.is_empty() {
+            let rust_purity_rep = scan_rust_files(rust_core_input, true);
+            let multilang_core_input = loaded
+                .iter()
+                .filter(|(p, _, c)| !p.ends_with(".rs") && (*c || core_canon.is_none()))
+                .map(|(p, s, _)| (p.as_str(), s.as_str()));
+            let ml_purity_rep = ilvm_scan::purity::check_multilang_purity(multilang_core_input);
+            let total_core_files =
+                rust_purity_rep.core_files_scanned + ml_purity_rep.files_scanned;
+            let total_violations =
+                rust_purity_rep.purity_violations.len() + ml_purity_rep.violations.len();
+            if total_core_files == 0 {
                 purity_failed = true;
                 if !json_output {
                     eprintln!(
-                        "FAIL purity-check: {} violation(s) found inside pure core:",
-                        purity_rep.purity_violations.len()
+                        "FAIL purity-check: 0 supported pure-core source files found under `{}` (fail-closed).",
+                        target_path.display()
                     );
-                    for v in &purity_rep.purity_violations {
+                }
+            } else if total_violations > 0 {
+                purity_failed = true;
+                if !json_output {
+                    eprintln!(
+                        "FAIL purity-check: {} violation(s) found across {} pure-core file(s):",
+                        total_violations, total_core_files
+                    );
+                    for v in &rust_purity_rep.purity_violations {
+                        eprintln!("  {}:{}: forbidden {} (`{}`)", v.file, v.line, v.rule, v.token);
+                    }
+                    for v in &ml_purity_rep.violations {
                         eprintln!("  {}:{}: forbidden {} (`{}`)", v.file, v.line, v.rule, v.token);
                     }
                 }
+            } else if !json_output {
+                println!(
+                    "OK purity-check: 0 forbidden impure constructs across {} pure-core file(s).",
+                    total_core_files
+                );
             }
         }
 
@@ -1584,27 +1747,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 wl.cross_file_super_calls,
             );
         }
-        let mut prioritized_findings: Vec<&ilvm_scan::model::AstFinding> =
-            ast_report.findings.iter().collect();
-        prioritized_findings.sort_by(|a, b| {
-            let rank = |k: ilvm_scan::model::FindingKind| -> u8 {
-                match k {
-                    ilvm_scan::model::FindingKind::AsyncAwaitCancelUnsafe => 0,
-                    ilvm_scan::model::FindingKind::EarlyReturnStateTear => 1,
-                    ilvm_scan::model::FindingKind::AsymmetricCleanup => 2,
-                    ilvm_scan::model::FindingKind::MissingTeardownCleanup => 3,
-                    ilvm_scan::model::FindingKind::ImplicitFsm => 4,
-                    ilvm_scan::model::FindingKind::OuterStatefulEnum => 5,
-                }
-            };
-            (rank(a.kind), a.severity, &a.file, a.line, &a.type_name).cmp(&(
-                rank(b.kind),
-                b.severity,
-                &b.file,
-                b.line,
-                &b.type_name,
-            ))
-        });
+        let prioritized_findings = ast_report.prioritized_findings();
         for f in prioritized_findings.iter().take(max_suspects) {
             let meth = f
                 .method_name
@@ -1617,10 +1760,19 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 .filter(|s| *s != "public")
                 .map(|s| format!(" [{s}]"))
                 .unwrap_or_default();
+            let pat_tag = if !f.patterns.is_empty()
+                && !matches!(f.kind, ilvm_scan::model::FindingKind::ImplicitFsm)
+            {
+                format!(" [{}]", f.patterns.join("+"))
+            } else {
+                String::new()
+            };
             println!(
-                "    - [{}][{}]{} {}:{} `{}{}` — {}",
+                "    - [score={}][{}][{}]{}{} {}:{} `{}{}` — {}",
+                f.signal_score(),
                 f.severity.as_str(),
                 f.kind.as_str(),
+                pat_tag,
                 scope,
                 f.file,
                 f.line,
@@ -1646,7 +1798,7 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         };
     }
 
-    // Fast L1 lexer mode (zero-dep Rust scanner + pure-core gate)
+    // Fast L1 lexer mode (zero-dep Rust scanner + multi-language pure-core gate)
     if purity_check && core_dir.is_none() {
         core_dir = Some(target_path.clone());
     }
@@ -1660,6 +1812,130 @@ fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         },
         None => None,
     };
+
+    if purity_check {
+        let mut all_source_files: Vec<PathBuf> = Vec::new();
+        if target_canon.is_file() {
+            all_source_files.push(target_canon.clone());
+        } else {
+            collect_rust_and_ts_prod_files(&target_canon, &mut all_source_files);
+            all_source_files.sort();
+        }
+        let has_non_rust = all_source_files
+            .iter()
+            .any(|p| p.extension().and_then(|e| e.to_str()) != Some("rs"));
+        if has_non_rust || all_source_files.is_empty() {
+            let mut loaded_all: Vec<(String, String, bool)> = Vec::new();
+            for path in &all_source_files {
+                let Ok(content) = fs::read_to_string(path) else {
+                    continue;
+                };
+                let rel = if target_canon.is_file() {
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string_lossy().to_string())
+                } else {
+                    path.strip_prefix(&target_canon)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                };
+                let is_core = core_canon
+                    .as_ref()
+                    .is_some_and(|cc| path.starts_with(cc));
+                loaded_all.push((rel, content, is_core));
+            }
+            let rust_rep = scan_rust_files(
+                loaded_all
+                    .iter()
+                    .filter(|(p, _, _)| p.ends_with(".rs"))
+                    .map(|(p, s, c)| (p.as_str(), s.as_str(), *c)),
+                true,
+            );
+            let ml_rep = ilvm_scan::purity::check_multilang_purity(
+                loaded_all
+                    .iter()
+                    .filter(|(p, _, c)| !p.ends_with(".rs") && *c)
+                    .map(|(p, s, _)| (p.as_str(), s.as_str())),
+            );
+            let total_core_files = rust_rep.core_files_scanned + ml_rep.files_scanned;
+            let total_violations =
+                rust_rep.purity_violations.len() + ml_rep.violations.len();
+            if json_output {
+                let mut viol_json = Vec::new();
+                for v in &rust_rep.purity_violations {
+                    viol_json.push(format!(
+                        "{{\"file\":\"{}\",\"line\":{},\"language\":\"rust\",\"rule\":\"{}\",\"token\":\"{}\"}}",
+                        v.file.replace('\\', "\\\\").replace('"', "\\\""),
+                        v.line,
+                        v.rule.replace('"', "\\\""),
+                        v.token.replace('\\', "\\\\").replace('"', "\\\""),
+                    ));
+                }
+                for v in &ml_rep.violations {
+                    viol_json.push(format!(
+                        "{{\"file\":\"{}\",\"line\":{},\"language\":\"{}\",\"rule\":\"{}\",\"token\":\"{}\"}}",
+                        v.file.replace('\\', "\\\\").replace('"', "\\\""),
+                        v.line,
+                        v.language.as_str(),
+                        v.rule.replace('"', "\\\""),
+                        v.token.replace('\\', "\\\\").replace('"', "\\\""),
+                    ));
+                }
+                println!(
+                    "{{\"files_scanned\":{},\"core_files_scanned\":{},\"rust_files\":{},\"ts_files\":{},\"py_files\":{},\"go_files\":{},\"java_files\":{},\"purity_violations\":[{}]}}",
+                    loaded_all.len(),
+                    total_core_files,
+                    rust_rep.core_files_scanned,
+                    ml_rep.ts_files,
+                    ml_rep.py_files,
+                    ml_rep.go_files,
+                    ml_rep.java_files,
+                    viol_json.join(","),
+                );
+                return if total_core_files == 0 || total_violations > 0 {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
+            println!(
+                "fsm-scan `{}`: {} pure-core file(s) scanned (Rust={}, TypeScript={}, Python={}, Go={}, Java={})",
+                target_path.display(),
+                total_core_files,
+                rust_rep.core_files_scanned,
+                ml_rep.ts_files,
+                ml_rep.py_files,
+                ml_rep.go_files,
+                ml_rep.java_files
+            );
+            if total_core_files == 0 {
+                eprintln!(
+                    "FAIL purity-check: 0 supported pure-core source files found under `{}` (fail-closed).",
+                    target_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            if total_violations == 0 {
+                println!(
+                    "OK purity-check: 0 forbidden impure constructs across {} pure-core file(s).",
+                    total_core_files
+                );
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "FAIL purity-check: {} violation(s) found inside pure core:",
+                total_violations
+            );
+            for v in &rust_rep.purity_violations {
+                eprintln!("  {}:{}: forbidden {} (`{}`)", v.file, v.line, v.rule, v.token);
+            }
+            for v in &ml_rep.violations {
+                eprintln!("  {}:{}: forbidden {} (`{}`)", v.file, v.line, v.rule, v.token);
+            }
+            return ExitCode::FAILURE;
+        }
+    }
 
     let mut rust_files: Vec<PathBuf> = Vec::new();
     if target_canon.is_file() {
@@ -2130,7 +2406,7 @@ fn cmd_fsm_extract(args: &[String]) -> ExitCode {
 fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--replay-seed N] [--replay-depth N] [--format text|json]"
+            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--runner auto|standalone|vitest|pytest|cargo|go-test|junit] [--replay-seed N] [--replay-depth N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
@@ -2142,6 +2418,7 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut suggest_invariants = false;
     let mut sync_path: Option<String> = None;
     let mut diff_base: Option<String> = None;
+    let mut ledger_path: Option<String> = None;
     let mut cli_invariants: Vec<String> = Vec::new();
     let mut emit_repro_dir: Option<PathBuf> = None;
     let mut emit_replay_dir: Option<PathBuf> = None;
@@ -2150,6 +2427,7 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
     let mut json_output = false;
+    let mut seam_output = false;
     let mut cfg = GraphLintConfig::default();
 
     let mut i = 1;
@@ -2212,6 +2490,15 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --diff-base requires a git ref (e.g. origin/main) or file/directory path");
                 return ExitCode::FAILURE;
             }
+            "--ledger" | "--known-issues" => {
+                if let Some(v) = args.get(i + 1) {
+                    ledger_path = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --ledger requires a compiled `.ilvm` ledger path");
+                return ExitCode::FAILURE;
+            }
             "--concurrency" => {
                 if let Some(v) = args.get(i + 1)
                     && let Ok(k) = v.parse::<usize>()
@@ -2227,6 +2514,19 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             "--verify-repro" => {
                 verify_repro = true;
                 i += 1;
+            }
+            "--runner" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some(kind) = ReproRunnerKind::parse(v)
+                {
+                    replay_opts.runner = kind;
+                    i += 2;
+                    continue;
+                }
+                eprintln!(
+                    "error: --runner requires one of: auto, standalone, vitest, pytest, cargo, go-test, junit"
+                );
+                return ExitCode::FAILURE;
             }
             "--audit" => {
                 audit_locate = true;
@@ -2321,17 +2621,27 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             "--format" => {
                 if let Some(fmt) = args.get(i + 1) {
                     match fmt.as_str() {
-                        "json" => json_output = true,
-                        "text" => json_output = false,
+                        "json" => {
+                            json_output = true;
+                            seam_output = false;
+                        }
+                        "text" => {
+                            json_output = false;
+                            seam_output = false;
+                        }
+                        "seam" => {
+                            json_output = false;
+                            seam_output = true;
+                        }
                         other => {
-                            eprintln!("error: unknown --format '{other}' (expected text or json)");
+                            eprintln!("error: unknown --format '{other}' (expected text, json, or seam)");
                             return ExitCode::FAILURE;
                         }
                     }
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --format requires 'text' or 'json'");
+                eprintln!("error: --format requires 'text', 'json', or 'seam'");
                 return ExitCode::FAILURE;
             }
             other => {
@@ -2391,8 +2701,12 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             target_type.as_deref(),
             scan_opts,
             &cli_invariants,
+            ledger_path.as_deref(),
+            verify_repro,
+            &replay_opts,
             &cfg,
             json_output,
+            seam_output,
         );
     }
 
@@ -2515,7 +2829,15 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 .unwrap_or_default();
             let mut per_type_opts = replay_opts.clone();
             per_type_opts.source_path = resolved_file.to_string_lossy().replace('\\', "/");
-            per_type_opts.source_text = source_text;
+            per_type_opts.source_text = source_text.clone();
+            let resolved_runner = repro_runner::detect_repo_runner(
+                fsm.language,
+                &resolved_file,
+                &source_text,
+                emit_repro_dir.as_deref(),
+                replay_opts.runner,
+            );
+            repro_runner::apply_resolved_runner(&mut per_type_opts, &resolved_runner);
 
             let mut emitted_repro_path: Option<(PathBuf, bool)> = None;
             if emit_repro_dir.is_some() || verify_repro {
@@ -2560,13 +2882,26 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 if !is_temp && !json_output {
-                    println!("  emitted_concrete_repro: {}", dest.display());
+                    println!(
+                        "  emitted_concrete_repro: {} (runner={})",
+                        dest.display(),
+                        resolved_runner.display_name
+                    );
                 }
                 emitted_repro_path = Some((dest, is_temp));
             }
 
             if verify_repro && let Some((ref repro_file, is_temp)) = emitted_repro_path {
-                let run_res = run_live_cegar_harness(fsm.language, repro_file, &resolved_file);
+                let run_res = repro_runner::run_repo_native_cegar_harness(
+                    fsm.language,
+                    &resolved_runner,
+                    repro_file,
+                    &resolved_file,
+                    &source_text,
+                )
+                .unwrap_or_else(|| {
+                    run_live_cegar_harness(fsm.language, repro_file, &resolved_file)
+                });
                 let harness_prepared = repro_file.exists();
                 let mut retained = Vec::with_capacity(analysis.violations.len());
                 for mut v in analysis.violations.drain(..) {
@@ -3107,9 +3442,30 @@ fn run_fsm_check_diff_mode(
     target_type: Option<&str>,
     scan_opts: ScanOptions,
     cli_invariants: &[String],
+    ledger_path: Option<&str>,
+    verify_repro: bool,
+    replay_opts: &ReproEmitOptions,
     cfg: &GraphLintConfig,
     json_output: bool,
+    seam_output: bool,
 ) -> ExitCode {
+    let exemptions: BTreeMap<String, String> = if let Some(lp) = ledger_path {
+        let Ok(lsrc) = read_src(lp) else {
+            return ExitCode::FAILURE;
+        };
+        match parse_and_validate_ledger(&lsrc, &[]) {
+            Ok(ledger) => ledger.exemption_map(),
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{d}");
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
+
     let DiffBaseWorkspace {
         sources: base_loaded,
         changed_files: changed_files_opt,
@@ -3155,9 +3511,11 @@ fn run_fsm_check_diff_mode(
         if changed.is_empty() {
             if json_output {
                 println!(
-                    "{{\n  \"diff_mode\": true,\n  \"diff_base\": \"{}\",\n  \"types_checked\": 0,\n  \"blocking_regressions\": false,\n  \"new_count\": 0,\n  \"fixed_count\": 0,\n  \"pre_existing_count\": 0,\n  \"new_violations\": [],\n  \"fixed_violations\": [],\n  \"pre_existing_violations\": [],\n  \"results\": []\n}}",
+                    "{{\n  \"diff_mode\": true,\n  \"diff_base\": \"{}\",\n  \"types_checked\": 0,\n  \"blocking_regressions\": false,\n  \"blocking_guard_regressions\": false,\n  \"new_count\": 0,\n  \"fixed_count\": 0,\n  \"pre_existing_count\": 0,\n  \"new_violations\": [],\n  \"fixed_violations\": [],\n  \"pre_existing_violations\": [],\n  \"contract_diffs\": [],\n  \"results\": []\n}}",
                     json_escape_cli(diff_base)
                 );
+            } else if seam_output {
+                println!("{}", format_seam_review_card(diff_base, &[], 0, 0, 0));
             } else {
                 println!(
                     "=== [DIFF-PASS] fsm-check --diff-base {diff_base} (0 changed source files) ==="
@@ -3182,9 +3540,17 @@ fn run_fsm_check_diff_mode(
     type ViolKey = (String, ilvm_core::graph_lint::GraphLintKind, String);
     let mut base_viols: BTreeMap<ViolKey, (String, ilvm_core::graph_lint::GraphLintViolation)> =
         BTreeMap::new();
+    let mut base_models: BTreeMap<
+        String,
+        (
+            ilvm_core::ir::IrModule,
+            ilvm_core::graph_lint::StateGraphAnalysis,
+            ExtractedFsm,
+        ),
+    > = BTreeMap::new();
     for fsm in &base_fsms {
-        if let Ok((_, analysis)) = lint_graph_source(&fsm.ilvm_source, cfg) {
-            for v in analysis.violations {
+        if let Ok((ir, analysis)) = lint_graph_source(&fsm.ilvm_source, cfg) {
+            for v in &analysis.violations {
                 let key = (
                     fsm.type_name.clone(),
                     v.kind,
@@ -3198,21 +3564,30 @@ fn run_fsm_check_diff_mode(
                             *existing = (fsm.file.clone(), v.clone());
                         }
                     })
-                    .or_insert((fsm.file.clone(), v));
+                    .or_insert((fsm.file.clone(), v.clone()));
             }
+            base_models.insert(fsm.type_name.clone(), (ir, analysis, fsm.clone()));
         }
     }
 
     let mut head_viols: BTreeMap<ViolKey, (String, ilvm_core::graph_lint::GraphLintViolation)> =
         BTreeMap::new();
+    let mut head_models: BTreeMap<
+        String,
+        (
+            ilvm_core::ir::IrModule,
+            ilvm_core::graph_lint::StateGraphAnalysis,
+            ExtractedFsm,
+        ),
+    > = BTreeMap::new();
     let mut head_json_entries: Vec<String> = Vec::new();
     for fsm in &head_fsms {
         match lint_graph_source(&fsm.ilvm_source, cfg) {
-            Ok((_, analysis)) => {
+            Ok((ir, analysis)) => {
                 if json_output {
                     head_json_entries.push(format_graph_analysis_json(&analysis));
                 }
-                for v in analysis.violations {
+                for v in &analysis.violations {
                     let key = (
                         fsm.type_name.clone(),
                         v.kind,
@@ -3225,8 +3600,9 @@ fn run_fsm_check_diff_mode(
                                 *existing = (fsm.file.clone(), v.clone());
                             }
                         })
-                        .or_insert((fsm.file.clone(), v));
+                        .or_insert((fsm.file.clone(), v.clone()));
                 }
+                head_models.insert(fsm.type_name.clone(), (ir, analysis, fsm.clone()));
             }
             Err(diags) => {
                 let joined = diags
@@ -3247,12 +3623,35 @@ fn run_fsm_check_diff_mode(
         }
     }
 
+    // Formal Contract Monotonicity, Vacuity & Abstraction-Precision Analysis (`INV-ILVM-34`)
+    let cdiff_cfg = ContractDiffConfig {
+        exemptions: exemptions.clone(),
+        ..ContractDiffConfig::default()
+    };
+    let mut contract_diffs: Vec<ContractDiffReport> = Vec::new();
+    for (tname, (head_ir, head_analysis, _)) in &head_models {
+        if let Some((base_ir, base_analysis, _)) = base_models.get(tname)
+            && let Ok(rep) = analyze_contract_diff(
+                tname,
+                base_ir,
+                head_ir,
+                base_analysis,
+                head_analysis,
+                &cdiff_cfg,
+            )
+        {
+            contract_diffs.push(rep);
+        }
+    }
+
     let mut new_entries: Vec<DiffViolationEntry> = Vec::new();
     let mut fixed_entries: Vec<DiffViolationEntry> = Vec::new();
     let mut pre_existing_entries: Vec<DiffViolationEntry> = Vec::new();
 
     for (key, (file, hv)) in &head_viols {
-        let is_blocking = is_blocking_lint_kind(hv.kind);
+        let fp = canonical_fingerprint(&key.0, key.1.as_str(), &key.2);
+        let is_exempt = exemptions.contains_key(&fp);
+        let is_blocking = is_blocking_lint_kind(hv.kind) && !is_exempt;
         match base_viols.get(key) {
             None => {
                 new_entries.push(DiffViolationEntry {
@@ -3286,7 +3685,9 @@ fn run_fsm_check_diff_mode(
                         });
                     }
                     (Exact, Symbolic) => {
-                        fixed_entries.push(DiffViolationEntry {
+                        // `INV-ILVM-34`: EXACT -> SYMBOLIC is abstraction-precision loss, NEVER FIXED!
+                        // Tracked as blocking `VERIFICATION_COVERAGE_REGRESSED` inside `contract_diffs`.
+                        pre_existing_entries.push(DiffViolationEntry {
                             type_name: key.0.clone(),
                             file: file.clone(),
                             kind: key.1,
@@ -3294,7 +3695,10 @@ fn run_fsm_check_diff_mode(
                             is_blocking,
                             base_confidence: Some(Exact),
                             head_confidence: Some(Symbolic),
-                            message: format!("{} (downgraded EXACT -> SYMBOLIC)", hv.message),
+                            message: format!(
+                                "{} (precision loss EXACT -> SYMBOLIC; blocked by VERIFICATION_COVERAGE_REGRESSED)",
+                                hv.message
+                            ),
                             fix_hint: hv.fix_hint.clone(),
                             trace: Vec::new(),
                         });
@@ -3330,14 +3734,141 @@ fn run_fsm_check_diff_mode(
                 head_confidence: None,
                 message: bv.message.clone(),
                 fix_hint: bv.fix_hint.clone(),
-                trace: Vec::new(),
+                trace: bv.trace.clone(),
             });
         }
     }
 
-    let blocking_regressions = new_entries.iter().any(|e| e.is_blocking);
+    // Bidirectional Non-Vacuous CEGAR Verification (`--verify-repro` paired with `--diff-base`):
+    // For any concretizable FIXED violation, verify `base` reproduces CONFIRMED_REAL_BUG
+    // (`M_base |/= phi`) and `head` passes (`M_head |= phi`).
+    let mut bidirectional_vacuous_failures: Vec<String> = Vec::new();
+    if verify_repro && !fixed_entries.is_empty() {
+        let base_src_map: BTreeMap<String, String> = base_loaded
+            .iter()
+            .map(|(p, c)| (p.clone(), c.clone()))
+            .collect();
+        let head_src_map: BTreeMap<String, String> = head_loaded
+            .iter()
+            .map(|(p, c)| (p.clone(), c.clone()))
+            .collect();
+        for fe in &fixed_entries {
+            if fe.trace.is_empty() {
+                continue;
+            }
+            let concretizable = matches!(
+                fe.kind,
+                ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
+            ) || (matches!(
+                fe.kind,
+                ilvm_core::graph_lint::GraphLintKind::InvariantViolation
+            ) && (fe.id == "INV_TEARDOWN_CLEAN"
+                || fe.id.starts_with("INV_CANCEL_SAFE_")));
+            if !concretizable {
+                continue;
+            }
+            let (Some((_, _, base_fsm)), Some((_, _, head_fsm))) = (
+                base_models.get(&fe.type_name),
+                head_models.get(&fe.type_name),
+            ) else {
+                continue;
+            };
+            let Some(base_code) = base_src_map.get(&base_fsm.file) else {
+                continue;
+            };
+            let Some(head_code) = head_src_map.get(&head_fsm.file) else {
+                continue;
+            };
+            let plan = ReproViolationPlan {
+                kind: fe.kind.as_str().to_string(),
+                id: fe.id.clone(),
+                confidence: fe
+                    .base_confidence
+                    .map(|c| c.as_str())
+                    .unwrap_or("EXACT")
+                    .to_string(),
+                message: fe.message.clone(),
+                trace: fe
+                    .trace
+                    .iter()
+                    .map(|s| ReproTraceInputStep {
+                        event: s.event.clone(),
+                        state_summary: s.state_summary.clone(),
+                    })
+                    .collect(),
+            };
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "ilvm_bidir_repro_{}_{}",
+                std::process::id(),
+                fe.type_name
+            ));
+            let _ = fs::create_dir_all(&tmp_dir);
+            let ext = Path::new(&base_fsm.file)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("rs");
+            let base_tmp = tmp_dir.join(format!("base_sut.{ext}"));
+            let head_tmp = tmp_dir.join(format!("head_sut.{ext}"));
+            if fs::write(&base_tmp, base_code).is_ok() && fs::write(&head_tmp, head_code).is_ok() {
+                let mut b_opts = replay_opts.clone();
+                b_opts.source_path = base_tmp.to_string_lossy().to_string();
+                b_opts.source_text = base_code.clone();
+                let mut h_opts = replay_opts.clone();
+                h_opts.source_path = head_tmp.to_string_lossy().to_string();
+                h_opts.source_text = head_code.clone();
 
-    if json_output {
+                let b_harness = emit_repro_harness(base_fsm, std::slice::from_ref(&plan), &b_opts);
+                let h_harness = emit_repro_harness(head_fsm, std::slice::from_ref(&plan), &h_opts);
+                let b_repro = tmp_dir.join(format!("base_{}", b_harness.file_name));
+                let h_repro = tmp_dir.join(format!("head_{}", h_harness.file_name));
+                if fs::write(&b_repro, &b_harness.content).is_ok()
+                    && fs::write(&h_repro, &h_harness.content).is_ok()
+                {
+                    let b_run = run_live_cegar_harness(base_fsm.language, &b_repro, &base_tmp);
+                    let h_run = run_live_cegar_harness(head_fsm.language, &h_repro, &head_tmp);
+                    if let (Some(bv), Some(hv)) = (b_run.verdicts, h_run.verdicts) {
+                        let base_verdict = bv.get(&fe.id).map(|(v, _)| v.as_str());
+                        let head_verdict = hv.get(&fe.id).map(|(v, _)| v.as_str());
+                        if base_verdict != Some("CONFIRMED_REAL_BUG") {
+                            bidirectional_vacuous_failures.push(format!(
+                                "VACUOUS_REGRESSION_TEST: `{}` `{}` did not reproduce CONFIRMED_REAL_BUG on base (got {:?})",
+                                fe.type_name, fe.id, base_verdict
+                            ));
+                        } else if head_verdict == Some("CONFIRMED_REAL_BUG") {
+                            bidirectional_vacuous_failures.push(format!(
+                                "UNFIXED_CONCRETE_BUG: `{}` `{}` still reproduces CONFIRMED_REAL_BUG on head",
+                                fe.type_name, fe.id
+                            ));
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    let blocking_guard_regressions = contract_diffs
+        .iter()
+        .any(|r| r.has_blocking_regressions())
+        || !bidirectional_vacuous_failures.is_empty();
+    let blocking_regressions =
+        new_entries.iter().any(|e| e.is_blocking) || blocking_guard_regressions;
+
+    if seam_output {
+        print!(
+            "{}",
+            format_seam_review_card(
+                diff_base,
+                &contract_diffs,
+                new_entries.len(),
+                fixed_entries.len(),
+                pre_existing_entries.len(),
+            )
+        );
+        for bvf in &bidirectional_vacuous_failures {
+            println!("- **[BLOCKING | BIDIRECTIONAL_CEGAR]** {bvf}");
+        }
+    } else if json_output {
         let fmt_entries = |list: &[DiffViolationEntry]| -> String {
             let items: Vec<String> = list
                 .iter()
@@ -3350,8 +3881,10 @@ fn run_fsm_check_diff_mode(
                         .head_confidence
                         .map(|c| format!("\"{}\"", c.as_str()))
                         .unwrap_or_else(|| "null".to_string());
+                    let fp = canonical_fingerprint(&e.type_name, e.kind.as_str(), &e.id);
                     format!(
-                        "    {{\"type_name\": \"{}\", \"file\": \"{}\", \"kind\": \"{}\", \"id\": \"{}\", \"blocking\": {}, \"base_confidence\": {bc}, \"head_confidence\": {hc}, \"message\": \"{}\"}}",
+                        "    {{\"fingerprint\": \"{}\", \"type_name\": \"{}\", \"file\": \"{}\", \"kind\": \"{}\", \"id\": \"{}\", \"blocking\": {}, \"base_confidence\": {bc}, \"head_confidence\": {hc}, \"message\": \"{}\"}}",
+                        json_escape_cli(&fp),
                         json_escape_cli(&e.type_name),
                         json_escape_cli(&e.file),
                         e.kind.as_str(),
@@ -3367,17 +3900,23 @@ fn run_fsm_check_diff_mode(
                 format!("[\n{}\n  ]", items.join(",\n"))
             }
         };
+        let cdiff_json: Vec<String> = contract_diffs
+            .iter()
+            .map(format_contract_diff_json)
+            .collect();
         println!(
-            "{{\n  \"diff_mode\": true,\n  \"diff_base\": \"{}\",\n  \"types_checked\": {},\n  \"blocking_regressions\": {},\n  \"new_count\": {},\n  \"fixed_count\": {},\n  \"pre_existing_count\": {},\n  \"new_violations\": {},\n  \"fixed_violations\": {},\n  \"pre_existing_violations\": {},\n  \"results\": [\n{}\n  ]\n}}",
+            "{{\n  \"diff_mode\": true,\n  \"diff_base\": \"{}\",\n  \"types_checked\": {},\n  \"blocking_regressions\": {},\n  \"blocking_guard_regressions\": {},\n  \"new_count\": {},\n  \"fixed_count\": {},\n  \"pre_existing_count\": {},\n  \"new_violations\": {},\n  \"fixed_violations\": {},\n  \"pre_existing_violations\": {},\n  \"contract_diffs\": [\n{}\n  ],\n  \"results\": [\n{}\n  ]\n}}",
             json_escape_cli(diff_base),
             head_fsms.len(),
             blocking_regressions,
+            blocking_guard_regressions,
             new_entries.len(),
             fixed_entries.len(),
             pre_existing_entries.len(),
             fmt_entries(&new_entries),
             fmt_entries(&fixed_entries),
             fmt_entries(&pre_existing_entries),
+            cdiff_json.join(",\n"),
             head_json_entries.join(",\n"),
         );
     } else {
@@ -3389,21 +3928,48 @@ fn run_fsm_check_diff_mode(
             "DIFF-PASS"
         };
         println!(
-            "=== [{banner}] fsm-check --diff-base {diff_base} (types={}, new={}, fixed={}, pre_existing={}) ===",
+            "=== [{banner}] fsm-check --diff-base {diff_base} (types={}, new={}, fixed={}, pre_existing={}, guard_regressions={}) ===",
             head_fsms.len(),
             new_entries.len(),
             fixed_entries.len(),
-            pre_existing_entries.len()
+            pre_existing_entries.len(),
+            contract_diffs
+                .iter()
+                .flat_map(|r| r.regressions.iter())
+                .filter(|g| g.exempted_by.is_none())
+                .count()
+                + bidirectional_vacuous_failures.len()
         );
+        for cd in &contract_diffs {
+            for g in &cd.regressions {
+                let tag = match &g.exempted_by {
+                    Some(ex) => format!("EXEMPTED ({ex})"),
+                    None => g.kind.category().to_string(),
+                };
+                println!(
+                    "  [GUARD | {} | {}] `{}` [{}]: {}",
+                    tag,
+                    g.kind.code(),
+                    g.type_name,
+                    g.fingerprint,
+                    g.message
+                );
+            }
+        }
+        for bvf in &bidirectional_vacuous_failures {
+            println!("  [GUARD | BIDIRECTIONAL_CEGAR] {bvf}");
+        }
         for e in &new_entries {
             let conf = e.head_confidence.map(|c| c.as_str()).unwrap_or("EXACT");
+            let fp = canonical_fingerprint(&e.type_name, e.kind.as_str(), &e.id);
             println!(
-                "  [NEW | {} | {}] `{}` ({}) {}: {}",
+                "  [NEW | {} | {}] `{}` ({}) {} [{}]: {}",
                 e.kind.as_str(),
                 conf,
                 e.type_name,
                 e.file,
                 e.id,
+                fp,
                 e.message
             );
             println!("    hint: {}", e.fix_hint);
@@ -3462,36 +4028,48 @@ fn collect_rust_and_ts_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         };
         if path.is_dir() {
-            if matches!(
-                name,
-                "target"
-                    | ".git"
-                    | "test"
-                    | "tests"
-                    | "test-utils"
-                    | "testing"
-                    | "__tests__"
-                    | "__pycache__"
-                    | ".venv"
-                    | "venv"
-                    | "benches"
-                    | "examples"
-                    | "docs"
-                    | "docs_src"
-                    | "node_modules"
-                    | "dist"
-                    | "build"
-                    | "vendor"
-                    | ".gradle"
-                    | "out"
-                    | "bin"
-            ) {
+            if name.starts_with("build-")
+                || matches!(
+                    name,
+                    "target"
+                        | ".git"
+                        | ".next"
+                        | ".nuxt"
+                        | ".astro"
+                        | ".output"
+                        | ".vercel"
+                        | "coverage"
+                        | "test"
+                        | "tests"
+                        | "test-utils"
+                        | "testing"
+                        | "__tests__"
+                        | "__pycache__"
+                        | ".venv"
+                        | "venv"
+                        | "benches"
+                        | "examples"
+                        | "docs"
+                        | "docs_src"
+                        | "node_modules"
+                        | "dist"
+                        | "build"
+                        | "vendor"
+                        | ".gradle"
+                        | "out"
+                        | "bin"
+                )
+            {
                 continue;
             }
             collect_rust_and_ts_prod_files(&path, out);
         } else if !name.ends_with(".test.ts")
             && !name.ends_with(".spec.ts")
             && !name.ends_with(".d.ts")
+            && !name.ends_with(".min.js")
+            && !name.ends_with(".min.mjs")
+            && !name.ends_with(".bundle.js")
+            && !name.ends_with(".bundle.mjs")
             && !name.starts_with("test_")
             && !name.ends_with("_test.py")
             && !name.ends_with("_test.go")
@@ -3622,13 +4200,13 @@ fn drive_cegar_verified<P: cegar_verifier_v1::CegarStatePort>(
     Ok(fin)
 }
 
-struct CegarRunResult {
-    verdicts: Option<BTreeMap<String, (String, String)>>,
-    runner_desc: String,
-    failure_reason: Option<String>,
+pub(crate) struct CegarRunResult {
+    pub(crate) verdicts: Option<BTreeMap<String, (String, String)>>,
+    pub(crate) runner_desc: String,
+    pub(crate) failure_reason: Option<String>,
 }
 
-fn extract_concise_error(stderr: &str, stdout: &str) -> String {
+pub(crate) fn extract_concise_error(stderr: &str, stdout: &str) -> String {
     let pick_from = |text: &str| -> Option<String> {
         let lines: Vec<&str> = text
             .lines()
@@ -3666,7 +4244,7 @@ fn extract_concise_error(stderr: &str, stdout: &str) -> String {
     out
 }
 
-fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>) {
+pub(crate) fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>) {
     let mut extra_paths: Vec<PathBuf> = Vec::new();
     let mut discovered_venv_py: Option<PathBuf> = None;
 
@@ -3758,7 +4336,7 @@ fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>) {
 fn discover_js_env(source_file: &Path) -> (PathBuf, Vec<String>, Option<PathBuf>, Option<PathBuf>) {
     let is_ts = matches!(
         source_file.extension().and_then(|e| e.to_str()),
-        Some("ts" | "tsx" | "mts" | "cts")
+        Some("ts" | "tsx" | "mts" | "cts" | "jsx")
     );
     let mut node_modules_dir: Option<PathBuf> = None;
     let mut pkg_root: Option<PathBuf> = None;
@@ -3817,7 +4395,7 @@ fn discover_js_env(source_file: &Path) -> (PathBuf, Vec<String>, Option<PathBuf>
     (PathBuf::from("node"), Vec::new(), node_modules_dir, pkg_root)
 }
 
-fn find_ancestor_file(start: &Path, file_name: &str) -> Option<PathBuf> {
+pub(crate) fn find_ancestor_file(start: &Path, file_name: &str) -> Option<PathBuf> {
     let mut cur = start.parent();
     let mut depth = 0usize;
     while let Some(dir) = cur {
@@ -3834,7 +4412,7 @@ fn find_ancestor_file(start: &Path, file_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn parse_cegar_verdicts(stdout: &str) -> BTreeMap<String, (String, String)> {
+pub(crate) fn parse_cegar_verdicts(stdout: &str) -> BTreeMap<String, (String, String)> {
     let mut verdicts = BTreeMap::new();
     for line in stdout.lines() {
         let Some(rest) = line.strip_prefix("ILVM_CEGAR_VERDICT ") else {
@@ -4174,12 +4752,14 @@ fn run_live_cegar_harness(
 fn cmd_cluster_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm cluster-check <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]"
+            "usage: ilvm cluster-check <file.ilvm> [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] [--no-symmetry] [--fairness none|weak|strong] [--max-states N] [--max-u64 N] [--max-in-flight N] [--max-dup N] [--emit-tla <dir>] [--emit-lean <dir>] [--seed N] [--swarm] [--dst-trials N] [--dst-steps N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
     let mut cfg = ClusterCheckConfig::default();
     let mut json_output = false;
+    let mut emit_tla_dir: Option<PathBuf> = None;
+    let mut emit_lean_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -4239,6 +4819,58 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
                     continue;
                 }
                 eprintln!("error: --max-states requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--max-u64" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<u64>()
+                {
+                    cfg.max_u64_bound = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-u64 requires an unsigned integer");
+                return ExitCode::FAILURE;
+            }
+            "--max-in-flight" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.faults.max_in_flight = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-in-flight requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--max-dup" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<u8>()
+                    && n >= 1
+                {
+                    cfg.faults.max_dup_count = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-dup requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--emit-tla" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_tla_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-tla requires an output directory path");
+                return ExitCode::FAILURE;
+            }
+            "--emit-lean" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_lean_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-lean requires an output directory path");
                 return ExitCode::FAILURE;
             }
             "--seed" => {
@@ -4315,6 +4947,38 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(dir) = &emit_tla_dir {
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("error: cannot create TLA+ output dir `{}`: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let stem = format!("{}_cluster_v{}", ir.name, ir.version);
+        let (tla_src, cfg_src) = emit_tla_cluster(&ir, &cfg);
+        let tla_path = dir.join(format!("{stem}.tla"));
+        let cfg_path = dir.join(format!("{stem}.cfg"));
+        if let Err(e) = fs::write(&tla_path, tla_src) {
+            eprintln!("error: cannot write `{}`: {e}", tla_path.display());
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = fs::write(&cfg_path, cfg_src) {
+            eprintln!("error: cannot write `{}`: {e}", cfg_path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(dir) = &emit_lean_dir {
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("error: cannot create Lean output dir `{}`: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let stem = format!("{}_cluster_v{}", ir.name, ir.version);
+        let lean_src = emit_lean_cluster(&ir, &cfg);
+        let lean_path = dir.join(format!("{stem}.lean"));
+        if let Err(e) = fs::write(&lean_path, lean_src) {
+            eprintln!("error: cannot write `{}`: {e}", lean_path.display());
+            return ExitCode::FAILURE;
+        }
+    }
 
     if json_output {
         print!("{}", format_cluster_report_json(&ir, &report));

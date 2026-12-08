@@ -1907,3 +1907,85 @@ fn test_v025_mabox_and_oma_upgrades_and_alpha_invariance() {
         rep_js.findings
     );
 }
+
+#[test]
+fn test_python_trio_and_anyio_cancellation_handlers() {
+    let py_src = r#"
+import anyio
+import trio
+from anyio import get_cancelled_exc_class
+
+class TrioSafeStream:
+    def __init__(self, stream):
+        self._stream = stream
+        self._busy = False
+
+    async def start(self):
+        self._busy = True
+        try:
+            await self._stream.handshake()
+        except trio.Cancelled:
+            self._busy = False
+            await self._stream.aclose()
+            raise
+        self._busy = False
+
+class AnyioSafePortal:
+    def __init__(self, event):
+        self._event = event
+        self._pending = False
+
+    async def call(self):
+        self._pending = True
+        try:
+            await self._event.wait()
+        except get_cancelled_exc_class():
+            self._pending = False
+            raise
+        self._pending = False
+
+class AnyioQualifiedSafePortal:
+    def __init__(self, event):
+        self._event = event
+        self._pending = False
+
+    async def call(self):
+        self._pending = True
+        try:
+            await self._event.wait()
+        except anyio.get_cancelled_exc_class():
+            self._pending = False
+            raise
+        self._pending = False
+
+class StillUnsafeTlsStream:
+    def __init__(self, stream):
+        self._stream = stream
+
+    async def start_tls(self):
+        try:
+            return await self._stream.wrap()
+        except Exception:
+            await self._stream.aclose()
+            raise
+"#;
+
+    let rep = scan_sources([("src/cancel_idioms.py", py_src)]);
+    assert!(rep.parse_errors.is_empty(), "{:?}", rep.parse_errors);
+    for safe_cls in ["TrioSafeStream", "AnyioSafePortal", "AnyioQualifiedSafePortal"] {
+        assert!(
+            !rep.findings.iter().any(|f| {
+                f.type_name == safe_cls && f.kind == FindingKind::AsyncAwaitCancelUnsafe
+            }),
+            "{safe_cls} handles framework cancellation and must NOT trigger AsyncAwaitCancelUnsafe: {:?}",
+            rep.findings
+        );
+    }
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.type_name == "StillUnsafeTlsStream" && f.kind == FindingKind::AsyncAwaitCancelUnsafe
+        }),
+        "StillUnsafeTlsStream with `except Exception:` MUST still trigger AsyncAwaitCancelUnsafe: {:?}",
+        rep.findings
+    );
+}

@@ -151,18 +151,20 @@ fn pick_valid_flow_args(
             TypeExpr::U64 => vec![Value::U64(1), Value::U64(2)],
             TypeExpr::String => vec![Value::Str("s1".to_string())],
             TypeExpr::Unit => vec![Value::Unit],
-            TypeExpr::Named(ename) => ir
-                .enums
-                .get(ename)
-                .map(|vs| {
+            TypeExpr::Named(ename) => {
+                if let Some(vs) = ir.enums.get(ename) {
                     vs.iter()
                         .map(|v| Value::Enum {
                             enum_name: ename.clone(),
                             variant: v.clone(),
                         })
                         .collect()
-                })
-                .unwrap_or_default(),
+                } else if ir.opaques.contains(ename) {
+                    vec![Value::Opaque(ename.clone())]
+                } else {
+                    Vec::new()
+                }
+            }
             TypeExpr::Option(_) => vec![Value::None],
             TypeExpr::Secret(inner) => vec![Value::Secret(Box::new(match inner.as_ref() {
                 TypeExpr::U64 => Value::U64(1),
@@ -216,15 +218,18 @@ fn pick_ok_value(
                 Value::U64(1)
             }
         }
-        TypeExpr::Named(ename) => ir
-            .enums
-            .get(ename)
-            .and_then(|vs| vs.first())
-            .map(|v| Value::Enum {
-                enum_name: ename.clone(),
-                variant: v.clone(),
-            })
-            .unwrap_or(Value::Unit),
+        TypeExpr::Named(ename) => {
+            if let Some(v) = ir.enums.get(ename).and_then(|vs| vs.first()) {
+                Value::Enum {
+                    enum_name: ename.clone(),
+                    variant: v.clone(),
+                }
+            } else if ir.opaques.contains(ename) {
+                Value::Opaque(ename.clone())
+            } else {
+                Value::Unit
+            }
+        }
         TypeExpr::Option(_) => Value::None,
         TypeExpr::Secret(_) => Value::Secret(Box::new(Value::Str("redacted".to_string()))),
         TypeExpr::Set(_) => Value::Set(Default::default()),
@@ -635,6 +640,7 @@ fn json_value(v: &Value) -> String {
         Value::Unit | Value::None => "null".to_string(),
         Value::Some(inner) => json_value(inner),
         Value::Secret(_) => json_str("<REDACTED>"),
+        Value::Opaque(_) => json_str("<opaque>"),
         Value::Enum { variant, .. } => json_str(variant),
         Value::Set(elems) => {
             let items: Vec<String> = elems.iter().map(json_value).collect();

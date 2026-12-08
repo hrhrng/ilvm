@@ -1,0 +1,52 @@
+// Self-Dogfooded Compiled Formal Verification Ledger (`INV-ILVM-37`)
+// Single Source of Truth for ILVM's verified specifications and anti-vacuity proof floors.
+// Verify directly with: `ilvm check spec/ledger.ilvm --root .`
+// Render Markdown view: `ilvm build spec/ledger.ilvm --emit markdown`
+
+ledger ilvm_self_dogfood version 1
+
+obligation INV-SELF-1 {
+  category: SelfHosting,
+  description: "Self-hosted CEGAR verifier decision core satisfies safety, SF liveness, and 100% mutation kill score",
+  spec: "spec/cegar_verifier.ilvm",
+  min_mutation: 100,
+  anti_vacuity: "test_self_hosted_cegar_verifier_zero_drift_100pct_mutation_and_cli_bidirectional_diff",
+}
+
+obligation INV-SELF-2 {
+  category: Safety,
+  description: "MinIO EC Quorum Write + Heal satisfies all safety invariants, SF liveness, and 100% mutation kill score",
+  spec: "examples/minio_ec_quorum_heal.ilvm",
+  min_mutation: 100,
+  anti_vacuity: "test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_oracle",
+}
+
+obligation INV-SELF-3 {
+  category: Safety,
+  description: "Ray Plasma shared-memory object lifecycle prevents SIGBUS/leaks with >= 85% mutation kill score",
+  spec: "examples/ray_plasma_lifecycle.ilvm",
+  min_mutation: 85,
+  anti_vacuity: "test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_oracle",
+}
+
+obligation INV-SELF-4 {
+  category: Concurrency,
+  description: "Structured quorum(k of n) write satisfies Fail-Closed Ambiguous and 100% mutation kill score",
+  spec: "examples/quorum_ec_write.ilvm",
+  min_mutation: 100,
+  anti_vacuity: "test_v03_quorum_bfs_fail_closed_race_parallel_and_nostd_rust_codegen",
+}
+
+obligation INV-SELF-5 {
+  category: Security,
+  description: "Codex Agent Harness enforces secret<T> non-leakage, capability gates, and tool cancellation safety",
+  spec: "examples/codex_agent_harness.ilvm",
+  anti_vacuity: "test_v03_value_types_secret_non_leakage_pure_fn_and_quantifiers",
+}
+
+obligation INV-SELF-6 {
+  category: Upgrade,
+  description: "Sandbox migration v1 fencing protocol prevents dual-active split-brain under Ambiguous faults",
+  spec: "examples/sandbox_migrate_v1.ilvm",
+  anti_vacuity: "test_neg_buggy_migration_catches_dual_active",
+}

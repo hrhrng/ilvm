@@ -131,6 +131,7 @@ fn infer_expr_type(
             state_fields,
             locals,
         ))),
+        Expr::Opaque(opt) => TypeExpr::Named(opt.clone().unwrap_or_else(|| "any".to_string())),
         Expr::SetLit(elems) => {
             if let Some(first) = elems.first() {
                 TypeExpr::Set(Box::new(infer_expr_type(first, ir, state_fields, locals)))
@@ -338,6 +339,19 @@ pub fn emit_go(ir: &IrModule) -> String {
             out,
             "func (s Secret[T]) MarshalJSON() ([]byte, error) {{ return []byte(\"\\\"<REDACTED>\\\"\"), nil }}"
         );
+        let _ = writeln!(
+            out,
+            "func (s *Secret[T]) UnmarshalJSON(data []byte) error {{ var zero T; s.value = zero; return nil }}"
+        );
+        let _ = writeln!(out);
+    }
+
+    // Data-independent opaque payload aliases
+    for oname in &ir.opaques {
+        let _ = writeln!(out, "// {oname} is a data-independent host payload carrier (erased in BFS).");
+        let _ = writeln!(out, "type {oname} = any");
+    }
+    if !ir.opaques.is_empty() {
         let _ = writeln!(out);
     }
 
@@ -1337,6 +1351,10 @@ fn emit_go_expr(
                 emit_go_expr(inner, inner_expected, ir, state_fields, locals, state_prefix)
             )
         }
+        Expr::Opaque(opt) => match opt {
+            Some(n) => format!("{n}(struct{{}}{{}})"),
+            None => "struct{}{}".to_string(),
+        },
         Expr::SetLit(elems) => {
             if let Some(TypeExpr::Map(k, v)) = expected_ty
                 && elems.is_empty()

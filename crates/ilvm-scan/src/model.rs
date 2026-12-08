@@ -206,6 +206,13 @@ pub struct AstFinding {
     pub fix_hint: String,
 }
 
+impl AstFinding {
+    /// Deterministic 0..=100 Signal-to-Noise Ratio (SNR) priority score.
+    pub fn signal_score(&self) -> u16 {
+        crate::ranking::compute_signal_score(self)
+    }
+}
+
 impl Ord for AstFinding {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.severity
@@ -269,6 +276,11 @@ impl AstScanReport {
             .count()
     }
 
+    /// Findings sorted deterministically from highest SNR priority (`signal_score` DESC) to lowest.
+    pub fn prioritized_findings(&self) -> Vec<&AstFinding> {
+        crate::ranking::prioritize_findings(&self.findings)
+    }
+
     pub fn format_json(&self) -> String {
         let mut out = String::new();
         out.push_str("{\n");
@@ -308,8 +320,9 @@ impl AstScanReport {
                 None => "null".to_string(),
             };
             out.push_str(&format!(
-                "    {{\n      \"severity\": \"{}\",\n      \"kind\": \"{}\",\n      \"patterns\": [{}],\n      \"language\": \"{}\",\n      \"file\": \"{}\",\n      \"line\": {},\n      \"type_name\": \"{}\",\n      \"method_name\": {},\n      \"caller_scope\": {},\n      \"fields\": [{}],\n      \"summary\": \"{}\",\n      \"fix_hint\": \"{}\"\n    }}{}\n",
+                "    {{\n      \"severity\": \"{}\",\n      \"signal_score\": {},\n      \"kind\": \"{}\",\n      \"patterns\": [{}],\n      \"language\": \"{}\",\n      \"file\": \"{}\",\n      \"line\": {},\n      \"type_name\": \"{}\",\n      \"method_name\": {},\n      \"caller_scope\": {},\n      \"fields\": [{}],\n      \"summary\": \"{}\",\n      \"fix_hint\": \"{}\"\n    }}{}\n",
                 f.severity.as_str(),
+                f.signal_score(),
                 f.kind.as_str(),
                 patterns_json.join(", "),
                 f.language.as_str(),

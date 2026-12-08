@@ -9,7 +9,65 @@ cargo build --release -p ilvm-cli
 
 ---
 
-## Command Overview (20 Subcommands)
+## Canonical 6-Verb CLI (v0.5 — Occam's Razor Consolidation)
+
+Starting in v0.5 (`INV-ILVM-38`), all verification, diff/parity, runtime trace, extraction, codegen, and inspection workflows are unified under **6 orthogonal canonical verbs**. All **20 legacy subcommands** remain 100% supported as backward-compatible aliases.
+
+| Canonical Verb | Responsibility | Subsumed Legacy Aliases | Key v0.5 Capabilities |
+| :--- | :--- | :--- | :--- |
+| **`ilvm check`** | Single-target formal verification (auto-dispatches `.ilvm` specs, `cluster`, compiled `ledger.ilvm`, source dirs/files, or legacy `.md` ledgers) | `check`, `validate` (`--static`), `cluster-check` (`--cluster`), `mutate` (`--mutate`), `compose` (`--compose`/`--pair`), `hyper-check` (`--hyper`), `fsm-check`, `fsm-scan` (`--fast`/`--purity-check`), `ledger-check` | Compiled `ledger.ilvm` & Liskov-Wing behavioral subtyping (`E_VACUOUS_CONTRACT_SCOPE`), `--shadow-safe` static non-interference, canonical diagnostic fingerprints |
+| **`ilvm diff`** | Relational two-system / two-version verification: upgrade lenses (`v1 ↔ v2`), tamper-resistant `--base` PR gates, stutter-invariant bisimulation/refinement parity (`--mode bisim\|refine`), and `--parity-manifest` dual-change CI | `diff`, `fsm-check --diff-base`, `fsm-check --sync`, `hyper-check --mode equivalence` | Semantic entailment `CONTRACT_WEAKENED` ($\Phi_{\text{head}} \models \Phi_{\text{base}}$ with witness $s^*$), `LIVENESS_CONTRACT_WEAKENED`, `MUTATION_SCORE_REGRESSED`, `VERIFICATION_COVERAGE_REGRESSED` (`EXACT -> SYMBOLIC`, dropped `perform`), bidirectional `--verify-repro`, `--format seam`, `EquivLens` (`--map`/`--proj`) & `--emit-parity-replay` |
+| **`ilvm trace`** | Runtime verification & trace lifecycle (`check \| cov \| mine \| diff`) | `trace-check`, `trace-coverage`, `trace-mine` | `ilvm trace diff` zero-PII equivalence-class quotienting, I/O Automata `env_outcome` replay check, causal prefix-masking order, `--baseline-old`/`--baseline-new` feature-stratified A/B clearance, `--export-cex` |
+| **`ilvm extract`** | Project source code (5 languages) or runtime JSONL logs into `.ilvm` | `fsm-extract`, `fsm-scan --scaffold`, `trace-mine --emit-ilvm` | Unified single extraction entry point |
+| **`ilvm build`** | Fail-closed codegen, concrete harnesses, Mermaid graphs, DRT traces, rendered ledger Markdown & monitors | `build`, `graph` (`--emit mermaid`), `traces` (`--emit traces`), `test-harness` (`--emit harness`) | `--shadow-probe` zero-PII `observe_shadow_jsonl` Rust monitor; `ilvm build <ledger.ilvm> --emit markdown` read-only view |
+| **`ilvm inspect`** | Read-only IR, ledger summary & LLM grammar introspection | `inspect`, `grammar` (`--grammar`) | Unified read-only introspection |
+
+---
+
+## v0.5 Canonical Commands Quick Reference
+
+### `ilvm diff` — Tamper-Resistant PR Gate, Stutter-Invariant Parity & Moving-Target Manifest
+
+```bash
+# 1. Tamper-resistant semantic contract diff + Human-at-the-Seam PR review card
+ilvm diff <path> --base <git-ref|path> [--type <Type>] [--ledger <ledger.ilvm>] \
+  [--verify-repro] [--format text|json|seam]
+
+# 2. Same-language refactor/ADT-folding or cross-language Parallel-Ship parity
+ilvm diff <left_path[:Type]> <right_path[:Type]> --mode bisim|refine \
+  [--map left_field=right_field] [--map flow:old=new] [--map variant:Old=New] \
+  [--proj left_field="<right_expr>"] [--no-stutter] \
+  [--emit-parity-replay <dir>] [--format text|json]
+
+# 3. Moving-target dual-change CI gate (JSON manifest of paired legacy/new implementations)
+ilvm diff --parity-manifest <parity.json> [--base <git-ref>] [--format text|json]
+```
+
+### `ilvm trace diff` — Formal RV Shadowing, Zero-PII Quotienting & Stratified A/B Clearance
+
+```bash
+# Static Type-and-Effect shadow side-effect non-interference check
+ilvm check <spec.ilvm> --shadow-safe <flow1,flow2> [--allow-shadow-cap <Cap1,Cap2>]
+
+# Zero-PII equivalence-class quotienting + causal prefix-masking + feature-stratified A/B clearance
+ilvm trace diff <old.jsonl> <new.jsonl> \
+  [--baseline-old <base_old.jsonl> --baseline-new <base_new.jsonl>] \
+  [--export-cex <work_orders.jsonl>] [--format text|json]
+```
+
+### Compiled `.ilvm` Ledger & Liskov-Wing Behavioral Subtyping
+
+```bash
+# Verify compiled ledger obligations + 5-language trait/interface behavioral subtyping (Fail-Closed on 0 targets)
+ilvm check spec/ledger.ilvm --root . [--format text|json]
+
+# Render read-only Markdown view from compiled ledger.ilvm
+ilvm build spec/ledger.ilvm --emit markdown --out spec/ledger_view.md
+```
+
+---
+
+## Complete Legacy Alias Matrix (All 20 Subcommands Preserved)
 
 | Tier | Subcommand | Purpose | Exit Non-Zero On |
 | :--- | :--- | :--- | :--- |
@@ -124,9 +182,10 @@ Runs `fsm-extract` in-memory and feeds directly into `ilvm-core`'s pure-Rust BFS
   - **Sound relational assertion mining**: Automatically mines pure tracked-field relational invariants from `assert!`/`debug_assert!` (Rust), `assert`/`console.assert`/`invariant` (TS), `assert` (Python/Java), and guarded `panic(...)` checks (Go) — including `if cond_a { debug_assert!(cond_b); }` (`cond_a => cond_b`) and `*_invariant*` helper methods — while rejecting single-field or precondition assertions that do not hold in `Init`.
   - **CLI `--invariant <expr>`** *(repeatable, requires `--type <Type>`)*: Inject custom business state-machine invariants directly on the command line without editing source code (fail-closed with available field names on typos).
 - **Incremental Brownfield CI Gate (`--diff-base <git-ref|path>`)**:
-  - Compares `base` (either a filesystem file/directory path or a Git ref such as `HEAD` / `origin/main`, overlaid in-memory without temp checkouts) against the current target using canonical renumbering-invariant violation keys.
-  - Classifies findings into **`NEW`** (absent in base, or upgraded `SYMBOLIC -> EXACT`), **`FIXED`** (cleared in head, or downgraded `EXACT -> SYMBOLIC`), and **`PRE-EXISTING`** (non-blocking legacy debt).
-  - Exits non-zero **only** when `NEW` contains a blocking regression — enabling day-1 CI adoption on legacy repositories.
+  - Compares `base` (either a filesystem file/directory path or a Git ref such as `HEAD` / `origin/main`, overlaid in-memory without temp checkouts) against the current target using canonical line-independent fingerprints (`fp:<scope>::<kind>::<id>`).
+  - Enforces **Semantic Contract Monotonicity (`INV-ILVM-34`)**: verifies $\Phi_{\text{head}} \models \Phi_{\text{base}}$ (concrete witness $s^*$ on `CONTRACT_WEAKENED`), liveness fairness monotonicity (`LIVENESS_CONTRACT_WEAKENED`), mutant kill-set monotonicity (`MUTATION_SCORE_REGRESSED`), and abstraction/effect-alphabet monotonicity (`EXACT -> SYMBOLIC` precision downgrade is **never** rewarded as `FIXED`, dropped tracked fields/unreachable flows/omitted `perform` effects trigger `VERIFICATION_COVERAGE_REGRESSED`), with audited `exempt` entries via `--ledger <ledger.ilvm>` and Markdown+Mermaid review cards via `--format seam`.
+  - Classifies findings into **`NEW`** (absent in base, or upgraded `SYMBOLIC -> EXACT`), **`FIXED`** (cleared in head at preserved precision; verified bidirectionally when combined with `--verify-repro`), and **`PRE-EXISTING`** (non-blocking legacy debt).
+  - Exits non-zero whenever `NEW` or any unexempted guard regression occurs — enabling tamper-resistant day-1 CI adoption on legacy repositories.
 
 - **Two-Stage Heuristic Locator → Strict Formal Judge (`--audit`, default off)**:
   - **Stage 1 (Locator ONLY, 0 raw heuristic alerts)**: widens candidate discovery to Rust ecosystem collections (`IndexMap`/`FuturesUnordered`/`TimeCache`/`Slab`/`SlotMap`) & async `Future`/`Stream`/`Service` poll drivers, TS/JS reactive `Subject`/`EventEmitter`/`WeakMap`/`this[k*]` classes, and single-resource teardown classes.
@@ -254,3 +313,4 @@ ilvm build examples/sandbox_migrate_v1.ilvm --emit rust --no-std --out out/
 `ilvm build` is **fail-closed**: it runs `check_source` first and refuses to emit code if any safety invariant or liveness property fails.
 - `--layout single|fvdd`: `single` emits `<name>_v<ver>.rs`; `fvdd` emits the canonical 5-file FVDD pure-core module (`mod.rs`, `state.rs`, `input.rs`, `invariants.rs`, `transition.rs`, `effect.rs`).
 - `--no-std`: emits strict `#![no_std]` zero-heap Rust (`u64` bitmask sets, `&'static str`, callback `step_into`/`step_batch`/`observe`, and fixed-stack `InMemoryPort<N>`).
+- `--shadow-probe`: adds an optional zero-PII `observe_shadow_jsonl(...)` shadow telemetry emitter onto generated Rust machines (matching `ilvm trace diff`'s schema).

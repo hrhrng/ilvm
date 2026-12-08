@@ -439,27 +439,56 @@ pub fn check_cluster_with_topology(
                 truncated = true;
                 None
             };
-            if let Some(v_idx) = v_idx_opt {
-                let liveness_ev = if cfg.symmetry_reduction {
-                    normalize_sym_event(&event)
-                } else {
-                    event
-                };
-                adj[u_idx].push((liveness_ev, v_idx));
+            if let Some(v_idx) = v_idx_opt
+                && !cfg.symmetry_reduction
+                && !cluster.liveness.is_empty()
+            {
+                adj[u_idx].push((event, v_idx));
             }
         }
     }
 
-    // Check cluster liveness on complete (non-truncated) state graphs
+    // Check cluster liveness on complete (non-truncated), UNREDUCED per-node state graphs.
+    // Standard S_N quotient graphs preserve all symmetric Safety properties exactly,
+    // but collapsing per-node action IDs (`node[0]` vs `node[1]`) breaks per-process
+    // WF/SF fairness semantics (classic Emerson-Sistla / TLC symmetry+liveness caveat).
+    // When symmetry_reduction is enabled and liveness properties exist, Phase 1 has already
+    // verified all Safety invariants at S_N speed; Phase 2 builds the exact unreduced graph
+    // solely for sound per-node fairness liveness checking.
     let liveness_violation = if !truncated && !cluster.liveness.is_empty() {
-        check_cluster_liveness(
-            ir,
-            cluster,
-            &reachable_states,
-            &adj,
-            &parents,
-            cfg.fairness,
-        )?
+        if !cfg.symmetry_reduction {
+            check_cluster_liveness(
+                ir,
+                cluster,
+                &reachable_states,
+                &adj,
+                &parents,
+                cfg.fairness,
+            )?
+        } else {
+            match build_unreduced_cluster_graph_for_liveness(
+                ir,
+                &node_init,
+                &raw_init,
+                &route_by_effect,
+                &routed_receiver_flows,
+                &durable_set,
+                cfg,
+            )? {
+                Some((full_states, full_adj, full_parents)) => check_cluster_liveness(
+                    ir,
+                    cluster,
+                    &full_states,
+                    &full_adj,
+                    &full_parents,
+                    cfg.fairness,
+                )?,
+                None => {
+                    truncated = true;
+                    None
+                }
+            }
+        }
     } else {
         None
     };
@@ -500,25 +529,67 @@ pub fn check_cluster_with_topology(
     })
 }
 
-/// Strip node-specific indices from event labels when symmetry reduction permutes node IDs,
-/// preserving exact fairness action identity across canonicalized quotient states.
-fn normalize_sym_event(ev: &str) -> String {
-    if let Some(rest) = ev.strip_prefix("node[")
-        && let Some((_, tail)) = rest.split_once(']')
-    {
-        return format!("node[*]{tail}");
+/// Build the exact unreduced per-node transition graph for sound `WF`/`SF` cluster liveness
+/// after Phase 1 ($S_N$ symmetry-reduced Safety check) has succeeded.
+/// Returns `Ok(None)` if the unreduced state space exceeds `cfg.max_states`.
+#[allow(clippy::type_complexity)]
+fn build_unreduced_cluster_graph_for_liveness(
+    ir: &IrModule,
+    node_init: &MachineState,
+    raw_init: &ClusterState,
+    route_by_effect: &BTreeMap<&str, &ClusterRouteDecl>,
+    routed_receiver_flows: &BTreeSet<&str>,
+    durable_set: &BTreeSet<String>,
+    cfg: &ClusterCheckConfig,
+) -> Result<
+    Option<(
+        Vec<ClusterState>,
+        Vec<Vec<(String, usize)>>,
+        BTreeMap<ClusterState, (Option<ClusterState>, String)>,
+    )>,
+    Diagnostic,
+> {
+    let mut state_index: BTreeMap<ClusterState, usize> = BTreeMap::new();
+    let mut states: Vec<ClusterState> = Vec::new();
+    let mut adj: Vec<Vec<(String, usize)>> = Vec::new();
+    let mut parents: BTreeMap<ClusterState, (Option<ClusterState>, String)> = BTreeMap::new();
+    let mut queue: VecDeque<ClusterState> = VecDeque::new();
+
+    state_index.insert(raw_init.clone(), 0);
+    states.push(raw_init.clone());
+    adj.push(Vec::new());
+    parents.insert(raw_init.clone(), (None, "Init".to_string()));
+    queue.push_back(raw_init.clone());
+
+    while let Some(state) = queue.pop_front() {
+        let u_idx = state_index[&state];
+        let transitions = next_cluster_transitions(
+            ir,
+            node_init,
+            &state,
+            route_by_effect,
+            routed_receiver_flows,
+            durable_set,
+            cfg,
+        )?;
+        for (event, raw_next) in transitions {
+            let v_idx = if let Some(&existing) = state_index.get(&raw_next) {
+                existing
+            } else if states.len() < cfg.max_states {
+                let new_idx = states.len();
+                state_index.insert(raw_next.clone(), new_idx);
+                parents.insert(raw_next.clone(), (Some(state.clone()), event.clone()));
+                states.push(raw_next.clone());
+                adj.push(Vec::new());
+                queue.push_back(raw_next);
+                new_idx
+            } else {
+                return Ok(None);
+            };
+            adj[u_idx].push((event, v_idx));
+        }
     }
-    if let Some(rest) = ev.strip_prefix("net deliver ")
-        && let Some((_, tail)) = rest.split_once(' ')
-    {
-        return format!("net deliver {tail}");
-    }
-    if let Some(rest) = ev.strip_prefix("net deliver_ignored ")
-        && let Some((_, tail)) = rest.split_once(' ')
-    {
-        return format!("net deliver_ignored {tail}");
-    }
-    ev.to_string()
+    Ok(Some((states, adj, parents)))
 }
 
 fn check_cluster_liveness(
@@ -619,7 +690,7 @@ fn eval_cluster_quantified(
     }
 }
 
-fn check_cluster_invariants(
+pub(crate) fn check_cluster_invariants(
     ir: &IrModule,
     cluster_invs: &[ClusterInvariantDecl],
     state: &ClusterState,
@@ -1091,7 +1162,7 @@ fn decrement_msg(in_flight: &mut BTreeMap<NetMessage, u8>, msg: &NetMessage) {
     }
 }
 
-fn is_routed_receiver_call(ev: &str, routed_receiver_flows: &BTreeSet<&str>) -> bool {
+pub(crate) fn is_routed_receiver_call(ev: &str, routed_receiver_flows: &BTreeSet<&str>) -> bool {
     let rest = ev
         .strip_prefix("concurrent call ")
         .or_else(|| ev.strip_prefix("call "));
@@ -1167,7 +1238,7 @@ fn maybe_canonicalize(state: &ClusterState, enable: bool) -> ClusterState {
     }
 }
 
-fn generate_permutations(n: usize) -> Vec<Vec<usize>> {
+pub(crate) fn generate_permutations(n: usize) -> Vec<Vec<usize>> {
     let mut cur: Vec<usize> = (0..n).collect();
     let mut out = Vec::new();
     permute_rec(&mut cur, 0, &mut out);

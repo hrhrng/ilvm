@@ -1,0 +1,151 @@
+// Golden Frontend/Client + Co-Evolved State Machine Reference:
+// Demonstrates Wolper Data-Independent `opaque` payloads (`CartPayload`, `ReceiptData`),
+// redacted `secret<string>` auth tokens, monotonic request sequencing (`attempt_seq`),
+// `mutating idempotent(...)` payment charges, Fail-Closed `Ambiguous` reconciliation,
+// mid-flight cancellation (`on user_cancel while @validate_cart` vs `@charge_card`),
+// and Tarjan SCC anti-infinite-spinner liveness (`eventually`).
+//
+// Build zero-dependency TypeScript core + React & Effect adapters:
+//   ilvm build examples/frontend_checkout_flow.ilvm --emit ts --adapter react,effect --out out/
+
+module frontend_checkout_flow version 1
+
+type CartPayload = opaque
+type ReceiptData = opaque
+type CheckoutPhase = enum { Editing, Validating, Charging, Succeeded, Cancelled, NeedsReconcile }
+type ChargeErr = enum { CardDeclined, RateLimited }
+
+state CheckoutFlow {
+  phase: CheckoutPhase = Editing,
+  auth_token: secret<string> = secret("tok-redacted"),
+  cart: option<CartPayload> = None,
+  receipt: option<ReceiptData> = None,
+  in_flight_charge: bool = false,
+  settled: bool = false,
+  monotonic attempt_seq: u64 = 0,
+}
+
+effects {
+  readonly validate_cart(payload: CartPayload, token: secret<string>) -> bool;
+  mutating idempotent(attempt_id) charge_card(
+    attempt_id: u64,
+    payload: CartPayload,
+    token: secret<string>,
+  ) -> ReceiptData
+    rejects ChargeErr;
+  readonly poll_charge_status(attempt_id: u64, token: secret<string>) -> option<ReceiptData>;
+}
+
+invariant INV_SUCCEEDED_HAS_RECEIPT "Succeeded checkout must always hold a confirmed receipt, cart, and attempt sequence" {
+  phase == Succeeded => (receipt != None && cart != None && attempt_seq >= 1)
+}
+
+invariant INV_SETTLED_IRREVERSIBLE "Once settled, checkout stays Succeeded with receipt intact (no double-charge or reset)" {
+  settled => (phase == Succeeded && receipt != None)
+}
+
+invariant INV_CHARGING_HAS_CART "Charging phase requires an active in-flight flag and cart payload" {
+  phase == Charging => (in_flight_charge && cart != None)
+}
+
+invariant INV_IDLE_NOT_CHARGING "Editing or Cancelled phases must never retain an in-flight charge flag" {
+  (phase == Editing || phase == Cancelled) => !in_flight_charge
+}
+
+invariant INV_CANCELLED_NO_RECEIPT "Cancelled checkout must never expose a receipt" {
+  phase == Cancelled => receipt == None
+}
+
+eventually LIVE_NO_ETERNAL_SPINNER "Validating or Charging always settles to a non-loading phase" {
+  (phase == Validating || phase == Charging) ~>
+    (phase == Editing || phase == Succeeded || phase == Cancelled || phase == NeedsReconcile)
+}
+
+flow submit_checkout(submitted_cart: CartPayload) requires phase == Editing {
+  cart = Some(submitted_cart);
+  receipt = None;
+  attempt_seq = attempt_seq + 1;
+  phase = Validating;
+
+  @validate_cart
+  let valid = perform validate_cart(submitted_cart, auth_token) on {
+    Rejected | Ambiguous => {
+      phase = Editing;
+      return Err("validation_failed");
+    }
+  };
+
+  if !valid {
+    phase = Editing;
+    return Err("cart_invalid");
+  }
+
+  in_flight_charge = true;
+  phase = Charging;
+
+  @charge_card
+  let confirmed = perform charge_card(attempt_seq, submitted_cart, auth_token) on {
+    Rejected(code) => {
+      in_flight_charge = false;
+      if code == CardDeclined {
+        phase = Editing;
+        return Err("card_declined");
+      } else {
+        phase = Editing;
+        return Err("rate_limited");
+      }
+    }
+    Ambiguous => {
+      // Fail-Closed: network drop or tab crash after charge request may have debited the card.
+      in_flight_charge = false;
+      phase = NeedsReconcile;
+      return Err("charge_ambiguous_reconcile");
+    }
+  };
+
+  in_flight_charge = false;
+  receipt = Some(confirmed);
+  settled = true;
+  phase = Succeeded;
+  return Ok();
+}
+
+flow reconcile_charge() requires phase == NeedsReconcile {
+  @poll_status
+  let maybe_receipt = perform poll_charge_status(attempt_seq, auth_token) on {
+    Rejected | Ambiguous => {
+      return Err("reconcile_retry");
+    }
+  };
+
+  if maybe_receipt != None {
+    receipt = maybe_receipt;
+    settled = true;
+    phase = Succeeded;
+    return Ok();
+  }
+
+  phase = Editing;
+  return Ok();
+}
+
+flow resume_editing() requires phase == Cancelled {
+  cart = None;
+  receipt = None;
+  phase = Editing;
+  return Ok();
+}
+
+on user_cancel while @validate_cart {
+  in_flight_charge = false;
+  receipt = None;
+  phase = Cancelled;
+  return Err("cancelled_before_charge");
+}
+
+on user_cancel while @charge_card {
+  // User clicked cancel/unmounted after charge was dispatched: must reconcile, never silently retry.
+  in_flight_charge = false;
+  phase = NeedsReconcile;
+  return Err("cancelled_during_charge_reconcile");
+}

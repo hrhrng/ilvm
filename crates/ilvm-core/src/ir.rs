@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
     ClusterDecl, EffectDecl, Expr, FnDecl, InvariantDecl, LivenessDecl, MigrateDecl, Param,
@@ -11,6 +11,8 @@ pub struct IrModule {
     pub version: u64,
     pub enums: BTreeMap<String, Vec<String>>,
     pub structs: BTreeMap<String, Vec<Param>>,
+    /// Data-independent host payload types (`type T = opaque` / `opaque type T`).
+    pub opaques: BTreeSet<String>,
     pub functions: BTreeMap<String, FnDecl>,
     pub state_name: String,
     pub fields: Vec<StateField>,

@@ -823,6 +823,14 @@ fn analyze_java_class(
             })
             .map(|f| f.name.clone())
             .collect();
+        let cleared_tracked_count = cleared_in_teardown
+            .iter()
+            .filter(|name| {
+                field_tracks.get(*name).is_some_and(|sf| {
+                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                })
+            })
+            .count();
         let uncleaned: Vec<String> = tracked_resources
             .into_iter()
             .filter(|name| !cleared_in_teardown.contains(name))
@@ -832,10 +840,14 @@ fn analyze_java_class(
                 .iter()
                 .map(|m| m.method_name.as_str())
                 .collect();
+            let mut patterns = Vec::new();
+            if cleared_tracked_count >= 2 && uncleaned.len() <= 2 {
+                patterns.push("sibling_teardown_omission".to_string());
+            }
             report.findings.push(AstFinding {
                 severity: Severity::High,
                 kind: FindingKind::AsymmetricCleanup,
-                patterns: Vec::new(),
+                patterns,
                 language: Language::Java,
                 file: file.to_string(),
                 line: class_line,

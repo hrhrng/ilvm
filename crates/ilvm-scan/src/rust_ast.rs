@@ -1292,6 +1292,14 @@ fn scan_rust_workspace_inner(
                 .collect();
 
             if !tracked_resources.is_empty() && !cleared_in_teardown.is_empty() {
+                let cleared_tracked_count = cleared_in_teardown
+                    .iter()
+                    .filter(|name| {
+                        fmap.get(*name).is_some_and(|sf| {
+                            matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                        })
+                    })
+                    .count();
                 let uncleaned: Vec<String> = tracked_resources
                     .into_iter()
                     .filter(|name| !cleared_in_teardown.contains(name))
@@ -1301,10 +1309,14 @@ fn scan_rust_workspace_inner(
                         .iter()
                         .map(|m| m.method_name.as_str())
                         .collect();
+                    let mut patterns = Vec::new();
+                    if cleared_tracked_count >= 2 && uncleaned.len() <= 2 {
+                        patterns.push("sibling_teardown_omission".to_string());
+                    }
                     report.findings.push(AstFinding {
                         severity: Severity::High,
                         kind: FindingKind::AsymmetricCleanup,
-                        patterns: Vec::new(),
+                        patterns,
                         language: Language::Rust,
                         file: file.to_string(),
                         line: sinfo.line,
@@ -1456,6 +1468,9 @@ fn scan_rust_workspace_inner(
             }
         }
     }
+
+    // Pass 4C: Rust Synchronous Re-entrant State Tear Before Resource Arming (`sync_reentrant_arm_after_stop`)
+    detect_rust_sync_reentrant_arm_after_stop(files, &file_impls, report);
 }
 
 fn collect_prod_items<'a>(
@@ -3967,4 +3982,309 @@ fn collect_expr_idents(expr: &Expr) -> Vec<String> {
     }
     IdentCollector(&mut out).visit_expr(expr);
     out
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4C: Rust Synchronous Re-entrant State Tear Before Resource Arming
+// (`sync_reentrant_arm_after_stop`) — 100% zero-wordlist & alpha-invariant
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RustMethodReentrantInfo {
+    direct_self_calls: BTreeSet<String>,
+    conditional_self_calls: BTreeSet<String>,
+    direct_resource_clears: BTreeSet<String>,
+}
+
+fn detect_rust_sync_reentrant_arm_after_stop(
+    files: &[(&str, &str)],
+    file_impls: &[(usize, &ItemImpl)],
+    report: &mut AstScanReport,
+) {
+    let mut methods_by_owner: BTreeMap<(usize, String), Vec<&syn::ImplItemFn>> = BTreeMap::new();
+    for &(file_idx, imp) in file_impls {
+        let Some(owner) = extract_impl_type_name(&imp.self_ty) else {
+            continue;
+        };
+        for item in &imp.items {
+            if let ImplItem::Fn(m) = item
+                && !has_cfg_test(&m.attrs)
+            {
+                methods_by_owner
+                    .entry((file_idx, owner.clone()))
+                    .or_default()
+                    .push(m);
+            }
+        }
+    }
+
+    for ((file_idx, owner), methods) in methods_by_owner {
+        let file = files[file_idx].0;
+        let mut infos: BTreeMap<String, RustMethodReentrantInfo> = BTreeMap::new();
+        for m in &methods {
+            let mname = m.sig.ident.to_string();
+            let mut info = RustMethodReentrantInfo::default();
+            collect_rust_reentrant_info_stmts(&m.block.stmts, false, &mut info);
+            infos.insert(mname, info);
+        }
+
+        let mut reentrant_method_clears: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (mname, start_info) in &infos {
+            let mut reachable = BTreeSet::new();
+            let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
+            let mut queue: std::collections::VecDeque<(String, bool)> =
+                std::collections::VecDeque::new();
+            queue.push_back((mname.clone(), false));
+            visited.insert((mname.clone(), false));
+
+            while let Some((cur, crossed)) = queue.pop_front() {
+                let Some(info) = infos.get(&cur) else {
+                    continue;
+                };
+                if crossed {
+                    for f in &info.direct_resource_clears {
+                        if !start_info.direct_resource_clears.contains(f) {
+                            reachable.insert(f.clone());
+                        }
+                    }
+                    for callee in &info.direct_self_calls {
+                        if visited.insert((callee.clone(), true)) {
+                            queue.push_back((callee.clone(), true));
+                        }
+                    }
+                }
+                for callee in &info.conditional_self_calls {
+                    if callee != &cur && visited.insert((callee.clone(), true)) {
+                        queue.push_back((callee.clone(), true));
+                    }
+                }
+            }
+            if !reachable.is_empty() {
+                reentrant_method_clears.insert(mname.clone(), reachable);
+            }
+        }
+
+        if reentrant_method_clears.is_empty() {
+            continue;
+        }
+
+        for m in &methods {
+            let mname = m.sig.ident.to_string();
+            let mut emitted: BTreeSet<(usize, String)> = BTreeSet::new();
+            scan_rust_block_reentrant_arm(
+                &m.block.stmts,
+                file,
+                &owner,
+                &mname,
+                &reentrant_method_clears,
+                &mut emitted,
+                report,
+            );
+        }
+    }
+}
+
+fn collect_rust_reentrant_info_stmts(
+    stmts: &[syn::Stmt],
+    in_cond: bool,
+    info: &mut RustMethodReentrantInfo,
+) {
+    for stmt in stmts {
+        match stmt {
+            syn::Stmt::Expr(expr, _) => collect_rust_reentrant_info_expr(expr, in_cond, info),
+            syn::Stmt::Local(loc) => {
+                if let Some(init) = &loc.init {
+                    collect_rust_reentrant_info_expr(&init.expr, in_cond, info);
+                    if let Some((_, div)) = &init.diverge {
+                        collect_rust_reentrant_info_expr(div, true, info);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_rust_reentrant_info_expr(
+    expr: &Expr,
+    in_cond: bool,
+    info: &mut RustMethodReentrantInfo,
+) {
+    match expr {
+        Expr::Block(b) => collect_rust_reentrant_info_stmts(&b.block.stmts, in_cond, info),
+        Expr::If(ifs) => {
+            collect_rust_reentrant_info_stmts(&ifs.then_branch.stmts, true, info);
+            if let Some((_, eb)) = &ifs.else_branch {
+                collect_rust_reentrant_info_expr(eb, true, info);
+            }
+        }
+        Expr::Match(m) => {
+            for arm in &m.arms {
+                collect_rust_reentrant_info_expr(&arm.body, true, info);
+            }
+        }
+        Expr::Assign(a) => {
+            if let Some(field) = extract_self_field_expr(&a.left)
+                && matches!(&*a.right, Expr::Path(p) if p.path.is_ident("None"))
+            {
+                info.direct_resource_clears.insert(field);
+            }
+            collect_rust_reentrant_info_expr(&a.right, in_cond, info);
+        }
+        Expr::MethodCall(mc) => {
+            let mname = mc.method.to_string();
+            if is_self_expr(&mc.receiver) {
+                if in_cond {
+                    info.conditional_self_calls.insert(mname);
+                } else {
+                    info.direct_self_calls.insert(mname);
+                }
+            } else if let Some(field) = extract_self_field_expr(&mc.receiver)
+                && matches!(
+                    mname.as_str(),
+                    "take" | "clear" | "drain" | "abort" | "cancel" | "close" | "shutdown"
+                )
+            {
+                info.direct_resource_clears.insert(field);
+            }
+            for arg in &mc.args {
+                collect_rust_reentrant_info_expr(arg, in_cond, info);
+            }
+        }
+        Expr::Await(aw) => collect_rust_reentrant_info_expr(&aw.base, in_cond, info),
+        Expr::Try(t) => collect_rust_reentrant_info_expr(&t.expr, in_cond, info),
+        Expr::Paren(p) => collect_rust_reentrant_info_expr(&p.expr, in_cond, info),
+        Expr::Let(l) => collect_rust_reentrant_info_expr(&l.expr, in_cond, info),
+        _ => {}
+    }
+}
+
+fn extract_self_field_expr(expr: &Expr) -> Option<String> {
+    if let Expr::Field(ef) = expr
+        && is_self_expr(&ef.base)
+        && let syn::Member::Named(id) = &ef.member
+    {
+        return Some(id.to_string());
+    }
+    None
+}
+
+fn is_rust_some_arm_expr(expr: &Expr) -> bool {
+    if let Expr::Call(call) = expr
+        && let Expr::Path(p) = &*call.func
+        && p.path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "Some")
+    {
+        return true;
+    }
+    false
+}
+
+fn scan_rust_block_reentrant_arm(
+    stmts: &[syn::Stmt],
+    file: &str,
+    owner: &str,
+    method_name: &str,
+    reentrant_method_clears: &BTreeMap<String, BTreeSet<String>>,
+    emitted: &mut BTreeSet<(usize, String)>,
+    report: &mut AstScanReport,
+) {
+    let mut pending_clears: BTreeMap<String, String> = BTreeMap::new();
+    for stmt in stmts {
+        let syn::Stmt::Expr(expr, _) = stmt else {
+            continue;
+        };
+        match expr {
+            Expr::If(ifs) => {
+                pending_clears.clear();
+                scan_rust_block_reentrant_arm(
+                    &ifs.then_branch.stmts,
+                    file,
+                    owner,
+                    method_name,
+                    reentrant_method_clears,
+                    emitted,
+                    report,
+                );
+                if let Some((_, eb)) = &ifs.else_branch
+                    && let Expr::Block(b) = &**eb
+                {
+                    scan_rust_block_reentrant_arm(
+                        &b.block.stmts,
+                        file,
+                        owner,
+                        method_name,
+                        reentrant_method_clears,
+                        emitted,
+                        report,
+                    );
+                }
+                continue;
+            }
+            Expr::Match(_) => {
+                pending_clears.clear();
+                continue;
+            }
+            Expr::Block(b) => {
+                scan_rust_block_reentrant_arm(
+                    &b.block.stmts,
+                    file,
+                    owner,
+                    method_name,
+                    reentrant_method_clears,
+                    emitted,
+                    report,
+                );
+                continue;
+            }
+            Expr::Assign(a) => {
+                if let Some(armed_field) = extract_self_field_expr(&a.left)
+                    && is_rust_some_arm_expr(&a.right)
+                    && let Some(trigger) = pending_clears.remove(&armed_field)
+                {
+                    let line = a.left.span().start().line;
+                    if emitted.insert((line, armed_field.clone())) {
+                        report.findings.push(AstFinding {
+                            severity: Severity::High,
+                            kind: FindingKind::AsymmetricCleanup,
+                            patterns: vec!["sync_reentrant_arm_after_stop".to_string()],
+                            language: Language::Rust,
+                            file: file.to_string(),
+                            line,
+                            type_name: owner.to_string(),
+                            method_name: Some(method_name.to_string()),
+                            caller_scope: None,
+                            fields: vec![armed_field.clone()],
+                            summary: format!(
+                                "`{owner}::{method_name}()` invokes `{trigger}` (which can synchronously trigger teardown of `{armed_field}`) and then unconditionally arms `{armed_field}` without re-checking state — leaked handle/timer if teardown ran synchronously"
+                            ),
+                            fix_hint: "Arm the handle/timer before invoking the re-entrant helper, or re-check the active lifecycle state guard immediately before assigning it.".to_string(),
+                        });
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let inner = match expr {
+            Expr::Await(aw) => &*aw.base,
+            Expr::Try(t) => &*t.expr,
+            other => other,
+        };
+        if let Expr::MethodCall(mc) = inner
+            && is_self_expr(&mc.receiver)
+        {
+            let callee = mc.method.to_string();
+            if let Some(clears) = reentrant_method_clears.get(&callee) {
+                for f in clears {
+                    pending_clears
+                        .entry(f.clone())
+                        .or_insert_with(|| format!("self.{callee}()"));
+                }
+            }
+        }
+    }
 }

@@ -756,6 +756,9 @@ pub(crate) fn eval_joint_expr(
         Expr::Str(s) => Ok(Value::Str(s.clone())),
         Expr::Unit => Ok(Value::Unit),
         Expr::None => Ok(Value::None),
+        Expr::Opaque(opt) => Ok(Value::Opaque(
+            opt.clone().unwrap_or_else(|| "Opaque".to_string()),
+        )),
         Expr::Some(inner) => Ok(Value::Some(Box::new(eval_joint_expr(
             inner, mod_a, mod_b, state_a, state_b,
         )?))),

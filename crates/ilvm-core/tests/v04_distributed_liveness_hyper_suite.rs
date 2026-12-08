@@ -9,19 +9,26 @@
 use std::process::Command;
 
 use ilvm_core::ast::FairnessMode;
-use ilvm_core::checker::{CheckConfig, build_initial_state, check_all_invariants, check_module};
+use ilvm_core::checker::{
+    CheckConfig, build_initial_state, check_all_invariants, check_module, counterexample_to_jsonl,
+};
 use ilvm_core::compose::{
     CallerSide, CompositionConfig, EffectLink, JointInvariantSpec, check_composition,
 };
 use ilvm_core::distributed::{ClusterCheckConfig, NetFaultConfig};
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_with_options};
+use ilvm_core::emit::test_harness::HarnessLang;
 use ilvm_core::emit::tla::{emit_tla, emit_tla_cfg};
+use ilvm_core::emit::tla_cluster::emit_tla_cluster;
 use ilvm_core::emit::{Target, emit_target};
 use ilvm_core::hyper::{
     HyperConfig, check_crash_transparency, check_non_interference, check_refinement_equivalence,
 };
 use ilvm_core::invariant_gap::{InvariantGapConfig, SuggestionKind, analyze_invariant_gaps};
-use ilvm_core::{check_cluster_source, check_source, compile_source, mutate_source};
+use ilvm_core::{
+    check_cluster_source, check_source, compile_source, mutate_source, test_harness_from_source,
+    validate_trace_from_source,
+};
 
 const MINIO_EC_SRC: &str = include_str!("../../../examples/minio_ec_quorum_heal.ilvm");
 const RAY_PLASMA_SRC: &str = include_str!("../../../examples/ray_plasma_lifecycle.ilvm");
@@ -907,7 +914,7 @@ fn test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_or
         ("ray_plasma_lifecycle", RAY_PLASMA_SRC),
     ] {
         let ir = compile_source(src).expect(name);
-        let rs_code = emit_rust_with_options(&ir, RustEmitOptions { no_std: true });
+        let rs_code = emit_rust_with_options(&ir, RustEmitOptions { no_std: true, ..RustEmitOptions::default() });
         assert!(rs_code.contains("#![no_std]"), "{name} must emit #![no_std]");
         let rs_path = tmp.join(format!("{name}.rs"));
         let rlib_path = tmp.join(format!("lib{name}.rlib"));
@@ -931,4 +938,571 @@ fn test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_or
         );
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_tlc_audit_liveness_adversarial_stall_stuttering_fairness_and_tla_map_remove() {
+    // Regression 1 (Bug L1 discovered via official TLC 2.19 cross-oracle):
+    // A `!Q` state whose ONLY outgoing transitions are adversarial faults (`@clock` lease expiry)
+    // has zero enabled fair progress actions -> MUST fail liveness under both WF and SF!
+    let adv_stall_src = r#"
+module adv_stall_reg version 1
+type LeaseState = enum { Valid, Uncertain, Expired }
+state S {
+  lease lease_st: LeaseState = Valid,
+  done: bool = false,
+}
+effects { readonly noop() -> (); }
+eventually LIVE_DONE "cannot depend on adversarial clock expiry to finish" {
+  done == true
+}
+flow finish() requires lease_st == Expired && done == false {
+  done = true;
+}
+"#;
+    for mode in [FairnessMode::Weak, FairnessMode::Strong] {
+        let (_, rep) = check_source(
+            adv_stall_src,
+            &CheckConfig {
+                fairness: mode,
+                ..CheckConfig::default()
+            },
+        )
+        .expect("check adv stall");
+        assert_eq!(
+            rep.liveness_violation.as_ref().map(|v| v.kind.as_str()),
+            Some("LIVENESS_ADVERSARIAL_STALL"),
+            "adversarial-only escape must fail under {mode}"
+        );
+    }
+
+    // Regression 2 (Bug L2 discovered via official TLC 2.19 `<A>_vars` audit):
+    // When `finish()` is a no-op self-loop at `ready == false` and completes at `ready == true`,
+    // Lamport's `<Finish>_vars` is FALSE at `ready == false` and TRUE at `ready == true`:
+    //   WF -> FAIL (`LIVENESS_WF_VIOLATION`), SF -> PASS!
+    let stutter_src = r#"
+module stutter_fair_reg version 1
+state S {
+  ready: bool = false,
+  done: bool = false,
+}
+effects { readonly noop() -> (); }
+eventually LIVE_DONE "stuttering no-op branch must not falsely satisfy SF" {
+  done == true
+}
+flow toggle() requires done == false {
+  if ready == false { ready = true; } else { ready = false; }
+}
+flow finish() requires done == false {
+  if ready == true { done = true; }
+}
+"#;
+    let (_, rep_wf) = check_source(
+        stutter_src,
+        &CheckConfig {
+            fairness: FairnessMode::Weak,
+            ..CheckConfig::default()
+        },
+    )
+    .expect("stutter wf");
+    assert_eq!(
+        rep_wf.liveness_violation.as_ref().map(|v| v.kind.as_str()),
+        Some("LIVENESS_WF_VIOLATION")
+    );
+    let (_, rep_sf) = check_source(
+        stutter_src,
+        &CheckConfig {
+            fairness: FairnessMode::Strong,
+            ..CheckConfig::default()
+        },
+    )
+    .expect("stutter sf");
+    assert!(
+        rep_sf.is_ok(),
+        "SF must pass when <finish>_vars is infinitely often enabled: {:?}",
+        rep_sf.liveness_violation
+    );
+
+    // Regression 3 (discovered by F6_wild_ast_graph random fuzzer):
+    // Sequential `map.remove` statements must emit `IlvmMapRemove(...)` without bound-var `__rk` shadowing.
+    let nested_map_rm = r#"
+module nested_map_rm version 1
+type K = enum { K1, K2 }
+type V = enum { V1 }
+state S { kv: map<K, V> = {} }
+effects { readonly noop() -> (); }
+flow clean() {
+  kv.remove(K1);
+  kv.remove(K2);
+}
+"#;
+    let ir = compile_source(nested_map_rm).expect("compile nested map remove");
+    let tla = emit_tla(&ir);
+    assert!(tla.contains("IlvmMapRemove(m, k) =="));
+    assert!(tla.contains("IlvmMapRemove(IlvmMapRemove(kv, \"K1\"), \"K2\")"));
+}
+
+#[test]
+fn test_tlc_audit_d3_to_d8_cluster_symmetry_tck_trace_and_unfair_stutter() {
+    // Regression D3 (cluster S_N symmetry + per-node WF fairness):
+    // Collapsing `node[0] call step()` and `node[1] call step()` to `node[*]` on the quotient graph
+    // falsely failed LIVE_ALL_DONE. Phase-2 unreduced liveness must pass under BOTH sym=true and false.
+    let sym_clash_src = r#"
+module sym_live_clash version 1
+state Node { done: bool = false, tok: bool = false }
+effects { readonly nop() -> (); }
+flow step() requires true {
+  if done == true { tok = !tok; } else { done = true; }
+}
+cluster 2 {
+  eventually LIVE_ALL_DONE "all nodes eventually done" { all(done == true) }
+}
+"#;
+    for sym in [true, false] {
+        let (_, rep) = check_cluster_source(
+            sym_clash_src,
+            &ClusterCheckConfig {
+                faults: NetFaultConfig {
+                    drop: false,
+                    duplicate: false,
+                    reorder: true,
+                    partition: false,
+                    crash_restart: false,
+                    max_in_flight: 2,
+                    max_dup_count: 1,
+                },
+                symmetry_reduction: sym,
+                fairness: FairnessMode::Weak,
+                ..ClusterCheckConfig::default()
+            },
+        )
+        .expect("sym_live_clash check");
+        assert!(
+            rep.is_ok(),
+            "sym={sym} must pass per-node WF cluster liveness: {:?}",
+            rep.liveness_violation
+        );
+    }
+
+    // Regression D4/D4b (TS test-harness executes InMemoryPort.execute on Resume & does not swallow invariant errors)
+    let (_, ts_files, _) = test_harness_from_source(
+        SANDBOX_OK_SRC,
+        HarnessLang::TypeScript,
+        &CheckConfig::default(),
+    )
+    .expect("ts harness");
+    let ts_harness = &ts_files
+        .iter()
+        .find(|(name, _)| name.ends_with("_harness.ts"))
+        .expect("harness ts file")
+        .1;
+    assert!(ts_harness.contains("new sut.InMemoryPort([desired]).execute(pending, m.state)"));
+    assert!(ts_harness.contains("const probe = sut.tryStep(sut.initialMachine()"));
+    assert!(!ts_harness.contains("catch (_e) { /* precondition"));
+
+    // Regression D9 (TS test-harness opaque sample value must be non-null so option<Opaque> invariants hold)
+    let fe_src = include_str!("../../../examples/frontend_checkout_flow.ilvm");
+    let (_, fe_files, _) =
+        test_harness_from_source(fe_src, HarnessLang::TypeScript, &CheckConfig::default())
+            .expect("frontend ts harness");
+    let fe_harness = &fe_files
+        .iter()
+        .find(|(name, _)| name.ends_with("_harness.ts"))
+        .expect("frontend harness ts")
+        .1;
+    assert!(fe_harness.contains("__opaque: \"CartPayload\""));
+    assert!(!fe_harness.contains("submitted_cart: null"));
+
+    // Regression D5 (counterexample_to_jsonl + trace-check replays StaleRead faithfully)
+    let stale_buggy = include_str!("../../../examples/stale_read_buggy.ilvm");
+    let (stale_ir, stale_rep) = check_source(stale_buggy, &CheckConfig::default()).expect("stale");
+    let cex = stale_rep.violation.expect("stale violation");
+    let jsonl = counterexample_to_jsonl(&cex, &stale_ir);
+    assert!(jsonl.contains("\"effect\":\"read_informer_phase\""));
+    let (_, tc_rep) = validate_trace_from_source(stale_buggy, &jsonl).expect("trace-check");
+    assert_eq!(
+        tc_rep.failure.as_ref().map(|f| f.code.as_str()),
+        Some("E_TRACE_INVARIANT")
+    );
+
+    // Regression D6 (Rust InMemoryPort rebinds Copy/non-Copy effect params by value for compound apply exprs)
+    let set_lit_apply_ok = r#"
+module set_lit_apply version 1
+type Node = enum { N1, N2 }
+type ErrCode = enum { Retry }
+state S { active: set<Node> = {N1} }
+effects {
+  mutating reset_all(n: Node) -> () rejects ErrCode apply { active = {n}; };
+}
+flow f() {
+  @cp
+  perform reset_all(N2) on {
+    Rejected(code) => { return Err("r"); }
+    Ambiguous => { return Err("a"); }
+  };
+  return Ok();
+}
+"#;
+    let d6_ir = compile_source(set_lit_apply_ok).expect("compile d6");
+    let d6_rs = emit_rust_with_options(&d6_ir, RustEmitOptions::default());
+    assert!(d6_rs.contains("let n = *n;"));
+    assert!(d6_rs.contains("EffectOutcome::ResetAllRejected(_)"));
+
+    // Regression D7 (TypeScript emits `never` for empty CheckpointFrame union)
+    let no_cp_src = r#"
+module no_cp_ts version 1
+state S { done: bool = false }
+effects { readonly noop() -> (); }
+flow f() { done = true; }
+"#;
+    let d7_ir = compile_source(no_cp_src).expect("compile d7");
+    let d7_ts = emit_target(&d7_ir, Target::TypeScript);
+    assert!(d7_ts.contains("export type CheckpointFrame = never;"));
+
+    // Regression D8 (FairnessMode::None explicit self-loop starvation vs TLA+ `FairNone`):
+    // Under FairnessMode::None, explicit no-op `noop_self()` starves `finish()`, and emitted TLA+
+    // uses `FairNone == WF_vars((~ENABLED NextNoop) /\ Next)` so TLC agrees 1-to-1 with 0 extra states!
+    let unfair_stutter_src = r#"
+module unfair_stutter version 1
+state S { done: bool = false }
+effects { readonly noop() -> (); }
+eventually LIVE_DONE "explicit no-op spin starves finish under unfair scheduler" { done == true }
+flow noop_self() requires !done { return Err("early"); }
+flow finish() requires !done { done = true; }
+"#;
+    let d8_cfg = CheckConfig {
+        fairness: FairnessMode::None,
+        ..CheckConfig::default()
+    };
+    let (d8_ir, d8_rep) = check_source(unfair_stutter_src, &d8_cfg).expect("d8 check");
+    assert_eq!(
+        d8_rep.liveness_violation.as_ref().map(|v| v.kind.as_str()),
+        Some("LIVENESS_UNFAIR_CYCLE")
+    );
+    let d8_tla = ilvm_core::emit::tla::emit_tla_with_config(&d8_ir, &d8_cfg);
+    assert!(d8_tla.contains("NextNoop == Next /\\ UNCHANGED vars"));
+    assert!(d8_tla.contains("FairNone == WF_vars((~ENABLED NextNoop) /\\ Next)"));
+
+    // Cluster TLA+ emitter smoke test on 3-node Raft
+    let raft_ir = compile_source(DIST_RAFT_SRC).expect("compile raft");
+    let (cl_tla, cl_cfg) = emit_tla_cluster(&raft_ir, &ClusterCheckConfig::default());
+    assert!(cl_tla.contains("---- MODULE distributed_leader_lease_cluster_v1 ----"));
+    assert!(cl_tla.contains("NodeCrash(__n) =="));
+    assert!(cl_tla.contains("NetDeliver_recv_vote_req("));
+    assert!(cl_tla.contains("CALM_MONOTONIC =="));
+    assert!(cl_cfg.contains("INVARIANT INV_ONE_LEADER_T1"));
+    assert!(cl_cfg.contains("PROPERTY CALM_MONOTONIC"));
+}
+
+#[test]
+fn test_unbounded_lean4_u64_clipping_and_d10_to_d12_regressions() {
+    // 1. `u64_bound_clipped` anti-masking gate:
+    //    `cnt <= 2` passes silently if BFS drops transitions exceeding `max_u64_bound = 2`,
+    //    so `u64_bound_clipped` MUST be `true` at bound=2 and `INV_LE2` MUST fail at bound=4.
+    let masked_spec = r#"
+module bounded_mask_repro version 1
+state Counter { cnt: u64 = 0 }
+effects { readonly noop() -> (); }
+invariant INV_LE2 "counter never exceeds 2" { cnt <= 2 }
+flow inc() { cnt = cnt + 1; }
+"#;
+    let (_, rep_clipped) = check_source(
+        masked_spec,
+        &CheckConfig {
+            max_u64_bound: 2,
+            ..CheckConfig::default()
+        },
+    )
+    .expect("check bound 2");
+    assert!(rep_clipped.is_ok());
+    assert!(
+        rep_clipped.u64_bound_clipped,
+        "clipped u64 transitions MUST set u64_bound_clipped=true to prevent silent bounded masking"
+    );
+    let (_, rep_unmasked) = check_source(
+        masked_spec,
+        &CheckConfig {
+            max_u64_bound: 4,
+            ..CheckConfig::default()
+        },
+    )
+    .expect("check bound 4");
+    assert_eq!(
+        rep_unmasked.violation.as_ref().map(|v| v.invariant_id.as_str()),
+        Some("INV_LE2")
+    );
+
+    // 2. Regression D10 (Go `Secret[T].UnmarshalJSON` for durable outbox JSON roundtrip)
+    let codex_src = include_str!("../../../examples/codex_agent_harness.ilvm");
+    let codex_ir = compile_source(codex_src).expect("compile codex");
+    let go_src = emit_target(&codex_ir, Target::Go);
+    assert!(
+        go_src.contains("func (s *Secret[T]) UnmarshalJSON("),
+        "Go emitter must provide Secret[T].UnmarshalJSON for durable outbox recovery"
+    );
+
+    // 3. Regression D11 (Java emitter omits unreachable `break;` when module has 0 non-quorum checkpoints)
+    let no_cp_src = r#"
+module no_cp_java version 1
+state S { done: bool = false }
+effects { readonly noop() -> (); }
+flow f() { done = true; }
+"#;
+    let no_cp_ir = compile_source(no_cp_src).expect("compile no_cp");
+    let java_src = emit_target(&no_cp_ir, Target::Java);
+    assert!(
+        !java_src.contains("default: throw new IllegalStateException(\"unknown checkpoint: \" + frame.step);\n            }\n            break;"),
+        "Java emitter must not emit unreachable `break;` after empty checkpoint switch"
+    );
+
+    // 4. Regression D12 (Go test harness guards crash-point assertion on expected_cp_steps > 0)
+    let (_, go_files, _) = test_harness_from_source(
+        SANDBOX_OK_SRC,
+        HarnessLang::Go,
+        &CheckConfig::default(),
+    )
+    .expect("go harness");
+    let go_test = &go_files
+        .iter()
+        .find(|(n, _)| n.ends_with("_test.go"))
+        .expect("go test file")
+        .1;
+    assert!(go_test.contains("ILVM_TEST_HARNESS_GO_OK"));
+
+    // 5. Unbounded Lean 4 Emitter (`Step`, `Reachable`, `unbounded_safety`, `unbounded_calm_monotonic_*`, 0 `sorry`)
+    let sandbox_ir = compile_source(SANDBOX_OK_SRC).expect("compile sandbox");
+    let sandbox_lean = emit_target(&sandbox_ir, Target::Lean);
+    assert!(sandbox_lean.contains("inductive Step : Machine → Machine → Prop where"));
+    assert!(sandbox_lean.contains("inductive Reachable : Machine → Prop where"));
+    assert!(sandbox_lean.contains("theorem unbounded_safety : ∀ m, Reachable m → SafetyInv m := by"));
+    let has_code_sorry = |src: &str| {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .any(|l| l.contains("sorry"))
+    };
+    assert!(!has_code_sorry(&sandbox_lean), "emitted Lean 4 proof must contain zero `sorry`");
+
+    let codex_lean = emit_target(&codex_ir, Target::Lean);
+    assert!(codex_lean.contains("theorem unbounded_calm_monotonic_turn_epoch"));
+    assert!(!has_code_sorry(&codex_lean));
+
+    // Live Official Lean 4 Kernel Check (when `lean` or `$HOME/.elan/bin/lean` is present):
+    // Proves `sandbox_migrate_v1` unboundedly with 0 `sorryAx` AND REJECTS both `sandbox_migrate_v1_buggy`
+    // and bounded-masked `masked_spec` (`cnt <= 2` even with `--max-u64 2` hints!).
+    let lean_bin = std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::PathBuf::from(h).join(".elan/bin/lean"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            Command::new("which")
+                .arg("lean")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        });
+    if let Some(lean) = lean_bin {
+        let tmp = std::env::temp_dir().join("ilvm_test_lean4_unbounded");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // Positive: `sandbox_migrate_v1` MUST prove with 0 errors and 0 `sorryAx`
+        let ok_file = tmp.join("sandbox_ok.lean");
+        std::fs::write(
+            &ok_file,
+            format!("{sandbox_lean}\n#print axioms SandboxMigrateV1.unbounded_safety\n"),
+        )
+        .expect("write ok lean");
+        let ok_out = Command::new(&lean).arg(&ok_file).output().expect("run lean ok");
+        let ok_txt = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert!(
+            ok_out.status.success() && !ok_txt.contains("sorryAx") && ok_txt.contains("depends on axioms:"),
+            "Lean 4 kernel must prove unbounded sandbox_migrate_v1 with zero sorryAx:\n{ok_txt}"
+        );
+
+        // Negative 1: `sandbox_migrate_v1_buggy` MUST be rejected by Lean 4 kernel
+        let buggy_ir = compile_source(SANDBOX_BUGGY_SRC).expect("compile buggy");
+        let buggy_file = tmp.join("sandbox_buggy.lean");
+        std::fs::write(&buggy_file, emit_target(&buggy_ir, Target::Lean)).expect("write buggy lean");
+        let buggy_out = Command::new(&lean).arg(&buggy_file).output().expect("run lean buggy");
+        assert!(
+            !buggy_out.status.success(),
+            "Lean 4 kernel MUST reject buggy sandbox_migrate_v1_buggy"
+        );
+
+        // Negative 2: bounded-masked `cnt <= 2` (even fed `--max-u64 2` hints!) MUST be rejected by Lean 4 kernel!
+        let masked_ir = compile_source(masked_spec).expect("compile masked");
+        let masked_lean = ilvm_core::emit::lean::emit_lean_with_hints(
+            &masked_ir,
+            &rep_clipped.reachable_states,
+        );
+        let masked_file = tmp.join("masked_u64_2.lean");
+        std::fs::write(&masked_file, masked_lean).expect("write masked lean");
+        let masked_out = Command::new(&lean).arg(&masked_file).output().expect("run lean masked");
+        assert!(
+            !masked_out.status.success(),
+            "Lean 4 unbounded kernel MUST reject bounded-masked cnt <= 2 even with max_u64=2 hints!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn lean4_unbounded_multiframe_and_cluster_raft_proofs_and_anti_vacuity() {
+    use ilvm_core::checker::{CheckConfig, check_module};
+    use ilvm_core::distributed::ClusterCheckConfig;
+    use ilvm_core::emit::lean::emit_lean_concurrent_with_hints;
+    use ilvm_core::emit::lean_cluster::emit_lean_cluster;
+    use std::process::Command;
+
+    // 1. Multi-frame concurrency (`--concurrency 2` & `--concurrency 3`) on async_close_race
+    let acr_buggy_src = include_str!("../../../examples/async_close_race.ilvm");
+    let acr_fixed_src = acr_buggy_src.replace("has_conn = true;", "if !closed { has_conn = true; }");
+
+    let ir_buggy = compile_source(acr_buggy_src).expect("compile buggy async_close_race");
+    let ir_fixed = compile_source(&acr_fixed_src).expect("compile fixed async_close_race");
+    let cfg_k2 = CheckConfig {
+        max_concurrent_frames: 2,
+        ..CheckConfig::default()
+    };
+    let rep_fixed_k2 = check_module(&ir_fixed, &cfg_k2).expect("check fixed k=2");
+    assert!(rep_fixed_k2.is_ok());
+    let lean_k2_fixed = emit_lean_concurrent_with_hints(&ir_fixed, 2, &rep_fixed_k2.reachable_states);
+    let lean_k2_buggy = emit_lean_concurrent_with_hints(&ir_buggy, 2, &[]);
+    let has_code_sorry = |src: &str| {
+        src.lines().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with("--") && !t.starts_with("/-") && t.contains("sorry")
+        })
+    };
+    assert!(lean_k2_fixed.contains("theorem unbounded_safety"));
+    assert!(lean_k2_fixed.contains("frame_0 : CheckpointFrame"));
+    assert!(lean_k2_fixed.contains("frame_1 : CheckpointFrame"));
+    assert!(!has_code_sorry(&lean_k2_fixed));
+
+    let cfg_k3 = CheckConfig {
+        max_concurrent_frames: 3,
+        ..CheckConfig::default()
+    };
+    let rep_fixed_k3 = check_module(&ir_fixed, &cfg_k3).expect("check fixed k=3");
+    assert!(rep_fixed_k3.is_ok());
+    let lean_k3_fixed = emit_lean_concurrent_with_hints(&ir_fixed, 3, &rep_fixed_k3.reachable_states);
+    assert!(lean_k3_fixed.contains("frame_2 : CheckpointFrame"));
+    assert!(!has_code_sorry(&lean_k3_fixed));
+
+    // 2. Distributed 3-node Raft (`examples/distributed_leader_lease.ilvm`) under ALL 5 FAULTS + unbounded soup
+    let raft_safe_src = include_str!("../../../examples/distributed_leader_lease.ilvm");
+    let raft_buggy_src = raft_safe_src.replace("durable term, voted_in_term;", "durable term;");
+    let ir_raft_safe = compile_source(raft_safe_src).expect("compile raft safe");
+    let ir_raft_buggy = compile_source(&raft_buggy_src).expect("compile raft buggy");
+    let ccfg = ClusterCheckConfig::default(); // ALL 5 faults enabled!
+    let lean_raft_safe = emit_lean_cluster(&ir_raft_safe, &ccfg);
+    let lean_raft_buggy = emit_lean_cluster(&ir_raft_buggy, &ccfg);
+    assert!(lean_raft_safe.contains("theorem unbounded_cluster_safety"));
+    assert!(lean_raft_safe.contains("theorem unbounded_calm_monotonic_term"));
+    assert!(lean_raft_safe.contains("sent_recv_vote_grant"));
+    assert!(lean_raft_safe.contains("SenderUnique_recv_vote_grant"));
+    assert!(lean_raft_safe.contains("BackingInv_0"));
+    assert!(!has_code_sorry(&lean_raft_safe));
+
+    // Real-runtime verification via official Lean 4 kernel when installed
+    let lean_bin = std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::PathBuf::from(h).join(".elan/bin/lean"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            Command::new("which")
+                .arg("lean")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        });
+    if let Some(lean) = lean_bin {
+        let tmp = std::env::temp_dir().join("ilvm_test_lean4_mf_cluster");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // Positive 1: Multi-frame k=2 fixed async_close_race MUST prove zero-sorry
+        let f_k2 = tmp.join("acr_k2_fixed.lean");
+        std::fs::write(
+            &f_k2,
+            format!("{lean_k2_fixed}\n#print axioms AsyncCloseRaceV1.unbounded_safety\n"),
+        )
+        .expect("write k2 fixed");
+        let out_k2 = Command::new(&lean).arg(&f_k2).output().expect("run lean k2 fixed");
+        let txt_k2 = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out_k2.stdout),
+            String::from_utf8_lossy(&out_k2.stderr)
+        );
+        assert!(
+            out_k2.status.success() && !txt_k2.contains("sorryAx") && txt_k2.contains("depends on axioms:"),
+            "Lean 4 must prove fixed async_close_race k=2 with zero sorryAx:\n{txt_k2}"
+        );
+
+        // Positive 2: Multi-frame k=3 fixed async_close_race MUST prove zero-sorry
+        let f_k3 = tmp.join("acr_k3_fixed.lean");
+        std::fs::write(
+            &f_k3,
+            format!("{lean_k3_fixed}\n#print axioms AsyncCloseRaceV1.unbounded_safety\n"),
+        )
+        .expect("write k3 fixed");
+        let out_k3 = Command::new(&lean).arg(&f_k3).output().expect("run lean k3 fixed");
+        let txt_k3 = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out_k3.stdout),
+            String::from_utf8_lossy(&out_k3.stderr)
+        );
+        assert!(
+            out_k3.status.success() && !txt_k3.contains("sorryAx") && txt_k3.contains("depends on axioms:"),
+            "Lean 4 must prove fixed async_close_race k=3 with zero sorryAx:\n{txt_k3}"
+        );
+
+        // Negative 1: Multi-frame k=2 buggy async_close_race MUST be rejected
+        let f_k2_bug = tmp.join("acr_k2_buggy.lean");
+        std::fs::write(&f_k2_bug, lean_k2_buggy).expect("write k2 buggy");
+        let out_k2_bug = Command::new(&lean).arg(&f_k2_bug).output().expect("run lean k2 buggy");
+        assert!(
+            !out_k2_bug.status.success(),
+            "Lean 4 kernel MUST reject buggy async_close_race k=2"
+        );
+
+        // Positive 3: 3-node Raft under ALL 5 FAULTS + unbounded soup MUST prove zero-sorry
+        let f_raft = tmp.join("raft3_safe.lean");
+        std::fs::write(
+            &f_raft,
+            format!(
+                "{lean_raft_safe}\n#print axioms DistributedLeaderLeaseClusterV1.unbounded_cluster_safety\n#print axioms DistributedLeaderLeaseClusterV1.unbounded_calm_monotonic_term\n"
+            ),
+        )
+        .expect("write raft safe");
+        let out_raft = Command::new(&lean).arg(&f_raft).output().expect("run lean raft safe");
+        let txt_raft = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out_raft.stdout),
+            String::from_utf8_lossy(&out_raft.stderr)
+        );
+        assert!(
+            out_raft.status.success()
+                && !txt_raft.contains("sorryAx")
+                && txt_raft.contains("unbounded_cluster_safety' depends on axioms:")
+                && txt_raft.contains("unbounded_calm_monotonic_term' depends on axioms:"),
+            "Lean 4 must prove 3-node Raft ALL 5 FAULTS with zero sorryAx:\n{txt_raft}"
+        );
+
+        // Negative 2: Buggy Raft §5.2 (volatile voted_in_term) MUST be rejected
+        let f_raft_bug = tmp.join("raft3_buggy.lean");
+        std::fs::write(&f_raft_bug, lean_raft_buggy).expect("write raft buggy");
+        let out_raft_bug = Command::new(&lean).arg(&f_raft_bug).output().expect("run lean raft buggy");
+        assert!(
+            !out_raft_bug.status.success(),
+            "Lean 4 kernel MUST reject buggy 3-node Raft §5.2 volatile voted_in_term"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

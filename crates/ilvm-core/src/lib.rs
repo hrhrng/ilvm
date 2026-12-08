@@ -7,6 +7,7 @@
 pub mod ast;
 pub mod checker;
 pub mod compose;
+pub mod contract_diff;
 pub mod distributed;
 pub mod emit;
 pub mod fsm_scan;
@@ -15,12 +16,14 @@ pub mod hyper;
 pub mod invariant_gap;
 pub mod ir;
 pub mod ledger;
+pub mod ledger_ilvm;
 pub mod lexer;
 pub mod liveness;
 pub mod lower;
 pub mod mutate;
 pub mod parser;
 pub mod trace_check;
+pub mod trace_diff;
 pub mod trace_mine;
 pub mod traces;
 pub mod upgrade;
@@ -248,6 +251,7 @@ pub fn compact_grammar_card() -> &'static str {
 
 module <name> version <u64>
 type <Enum> = enum { VariantA, VariantB }
+type <Payload> = opaque                // Data-independent payload (erased in BFS; generic in TS)
 
 state <StateName> {
   <field>: <Type> = <init_expr>,

@@ -2,9 +2,9 @@ use crate::ast::{
     BinOp, ClusterDecl, ClusterInvariantDecl, ClusterInvariantKind, ClusterLivenessDecl,
     ClusterQuantifier, ClusterRouteDecl, Diagnostic, EffectDecl, EffectKind, Expr, FairnessMode,
     FlowDecl, FnDecl, InterruptDecl, InvariantDecl, LivenessDecl, MigrateDecl, MigrateRule,
-    Module, OutcomeArm, OutcomePattern, Param, QuantifierDomain, QuantifierKind, QuorumArm,
-    QuorumBranch, QuorumOutcomePattern, ReturnValue, RouteDelivery, Span, StateDecl, StateField,
-    Stmt, StructDecl, TypeDecl, TypeExpr, UnaryOp,
+    Module, OpaqueDecl, OutcomeArm, OutcomePattern, Param, QuantifierDomain, QuantifierKind,
+    QuorumArm, QuorumBranch, QuorumOutcomePattern, ReturnValue, RouteDelivery, Span, StateDecl,
+    StateField, Stmt, StructDecl, TypeDecl, TypeExpr, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind, tokenize};
 
@@ -179,6 +179,7 @@ impl Parser {
 
         let mut types = Vec::new();
         let mut structs = Vec::new();
+        let mut opaques = Vec::new();
         let mut functions = Vec::new();
         let mut state: Option<StateDecl> = None;
         let mut effects = Vec::new();
@@ -194,7 +195,20 @@ impl Parser {
                 TokenKind::Type => match self.parse_type_or_struct_decl()? {
                     ParsedType::Enum(td) => types.push(td),
                     ParsedType::Struct(sd) => structs.push(sd),
+                    ParsedType::Opaque(od) => opaques.push(od),
                 },
+                TokenKind::Ident(s)
+                    if s == "opaque"
+                        && matches!(self.peek_next_kind(), Some(TokenKind::Type)) =>
+                {
+                    let span = self.bump().span; // contextual 'opaque'
+                    self.expect(&TokenKind::Type, "'type'")?;
+                    let (name, _) = self.expect_ident("opaque type name")?;
+                    if matches!(self.peek_kind(), TokenKind::Semi) {
+                        self.bump();
+                    }
+                    opaques.push(OpaqueDecl { name, span });
+                }
                 TokenKind::Ident(s) if s == "fn" => functions.push(self.parse_fn_decl()?),
                 TokenKind::Ident(s) if s == "cluster" => {
                     let c = self.parse_cluster_decl()?;
@@ -251,6 +265,7 @@ impl Parser {
             version,
             types,
             structs,
+            opaques,
             functions,
             state,
             effects,
@@ -267,6 +282,13 @@ impl Parser {
         let span = self.expect(&TokenKind::Type, "'type'")?;
         let (name, _) = self.expect_ident("type name")?;
         self.expect(&TokenKind::Eq, "'='")?;
+        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "opaque") {
+            self.bump();
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+            }
+            return Ok(ParsedType::Opaque(OpaqueDecl { name, span }));
+        }
         if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "struct") {
             self.bump();
             self.expect(&TokenKind::LBrace, "'{'")?;
@@ -1506,6 +1528,18 @@ impl Parser {
                     let args = self.parse_arg_list()?;
                     if name == "secret" && args.len() == 1 {
                         Ok(Expr::Secret(Box::new(args.into_iter().next().unwrap())))
+                    } else if name == "opaque" && args.is_empty() {
+                        Ok(Expr::Opaque(None))
+                    } else if name == "opaque" && args.len() == 1 {
+                        if let Expr::Ident(tname) = args.into_iter().next().unwrap() {
+                            Ok(Expr::Opaque(Some(tname)))
+                        } else {
+                            Err(Diagnostic::new(
+                                Some(tok.span),
+                                "E_PARSE",
+                                "opaque(...) expects either no arguments or an opaque type name",
+                            ))
+                        }
                     } else {
                         Ok(Expr::FnCall { name, args })
                     }
@@ -1544,6 +1578,7 @@ impl Parser {
 enum ParsedType {
     Enum(TypeDecl),
     Struct(StructDecl),
+    Opaque(OpaqueDecl),
 }
 
 fn parse_v_tag(s: &str, span: Span) -> Result<u64, Diagnostic> {

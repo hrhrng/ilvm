@@ -419,6 +419,27 @@ pub fn emit_ts_test_harness(
     let _ = writeln!(out);
 
     let _ = writeln!(out, "let crashPoints = 0;");
+    for flow in &ir.flows {
+        let start_js = build_ts_start_input(ir, flow);
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "  // Flow `{}` — happy path + InMemoryPort TCK", flow.name);
+        let _ = writeln!(
+            out,
+            "  const probe = sut.tryStep(sut.initialMachine(), {start_js});"
+        );
+        let _ = writeln!(out, "  if (probe.ok) {{");
+        let _ = writeln!(
+            out,
+            "    const out = sut.driveWithPort(sut.initialMachine(), {start_js}, new sut.InMemoryPort(), 32);"
+        );
+        let _ = writeln!(
+            out,
+            "    assert.equal(sut.checkInvariants(out.machine.state), null, \"invariant failed after happy flow `{}`\");",
+            flow.name
+        );
+        let _ = writeln!(out, "  }}");
+        let _ = writeln!(out, "}}");
+    }
     if !has_q {
         for case in &suite.cases {
             let _ = writeln!(out, "{{");
@@ -427,12 +448,35 @@ pub fn emit_ts_test_harness(
                 out,
                 "  let m: sut.Machine = {{ state: sut.initialState(), activeFrame: null }};"
             );
+            let _ = writeln!(out, "  let pending: sut.Effect | null = null;");
             let _ = writeln!(out, "  assert.equal(sut.checkInvariants(m.state), null);");
             for step in &case.steps {
-                let in_js = render_ts_trace_input(ir, &step.input);
                 let _ = writeln!(out, "  {{");
-                let _ = writeln!(out, "    const res = sut.step(m, {in_js});");
-                let _ = writeln!(out, "    m = res.machine;");
+                match &step.input {
+                    TraceInput::StartFlow { .. } => {
+                        let in_js = render_ts_trace_input(ir, &step.input);
+                        let _ = writeln!(out, "    const res = sut.step(m, {in_js});");
+                        let _ = writeln!(out, "    m = res.machine;");
+                        let _ = writeln!(out, "    pending = res.effects[0] ?? null;");
+                    }
+                    TraceInput::ResumeOk { .. }
+                    | TraceInput::ResumeRejected
+                    | TraceInput::ResumeAmbiguous => {
+                        let outcome_js = render_ts_trace_outcome(&step.input);
+                        let _ = writeln!(out, "    const desired: sut.EffectOutcome = {outcome_js};");
+                        let _ = writeln!(
+                            out,
+                            "    const outcome = pending !== null ? new sut.InMemoryPort([desired]).execute(pending, m.state) : desired;"
+                        );
+                        let _ = writeln!(out, "    pending = null;");
+                        let _ = writeln!(
+                            out,
+                            "    const res = sut.step(m, {{ kind: \"Resume\", outcome }});"
+                        );
+                        let _ = writeln!(out, "    m = res.machine;");
+                        let _ = writeln!(out, "    pending = res.effects[0] ?? null;");
+                    }
+                }
                 let _ = writeln!(out, "    assert.equal(sut.checkInvariants(m.state), null);");
                 let _ = writeln!(out, "    if (m.activeFrame !== null) {{");
                 let _ = writeln!(out, "      verifyOutboxCrashPoint(m);");
@@ -529,6 +573,8 @@ fn sample_rust_val(ir: &IrModule, ty: &TypeExpr) -> String {
                     .map(|f| format!("{}: {}", f.name, sample_rust_val(ir, &f.ty)))
                     .collect();
                 format!("sut::{en} {{ {} }}", fs.join(", "))
+            } else if ir.opaques.contains(en) {
+                format!("sut::{en}")
             } else {
                 format!("sut::{en}::Default")
             }
@@ -619,6 +665,7 @@ fn render_rust_val(v: &Value, ty: &TypeExpr) -> String {
             format!("sut::Secret::new({})", render_rust_val(inner, inner_ty))
         }
         Value::Enum { enum_name, variant } => format!("sut::{enum_name}::{variant}"),
+        Value::Opaque(name) => format!("sut::{name}"),
         Value::Set(_) => "Default::default()".to_string(),
         Value::Map(_) => "std::collections::BTreeMap::new()".to_string(),
         Value::Struct {
@@ -667,6 +714,8 @@ fn sample_ts_val(ir: &IrModule, ty: &TypeExpr) -> String {
                     .map(|f| format!("{}: {}", f.name, sample_ts_val(ir, &f.ty)))
                     .collect();
                 format!("{{ {} }}", fs.join(", "))
+            } else if ir.opaques.contains(en) {
+                format!("({{ __opaque: \"{en}\" }} as unknown)")
             } else {
                 "\"\"".to_string()
             }
@@ -708,6 +757,21 @@ fn render_ts_trace_input(ir: &IrModule, input: &TraceInput) -> String {
     }
 }
 
+fn render_ts_trace_outcome(input: &TraceInput) -> String {
+    match input {
+        TraceInput::ResumeOk { effect, value } => {
+            let vname = format!("{}Ok", to_pascal_case(effect));
+            match value {
+                None => format!("{{ kind: \"{vname}\" }}"),
+                Some(v) => format!("{{ kind: \"{vname}\", value: {} }}", render_ts_val(v)),
+            }
+        }
+        TraceInput::ResumeRejected => "{ kind: \"Rejected\" }".to_string(),
+        TraceInput::ResumeAmbiguous => "{ kind: \"Ambiguous\" }".to_string(),
+        TraceInput::StartFlow { .. } => "{ kind: \"Ambiguous\" }".to_string(),
+    }
+}
+
 fn render_ts_val(v: &Value) -> String {
     match v {
         Value::Bool(b) => b.to_string(),
@@ -718,6 +782,7 @@ fn render_ts_val(v: &Value) -> String {
         Value::Some(inner) => render_ts_val(inner),
         Value::Secret(inner) => format!("sut.secret({})", render_ts_val(inner)),
         Value::Enum { variant, .. } => format!("\"{variant}\""),
+        Value::Opaque(name) => format!("({{ __opaque: \"{name}\" }} as unknown)"),
         Value::Set(elems) => {
             let items: Vec<String> = elems.iter().map(render_ts_val).collect();
             format!("[{}]", items.join(", "))
@@ -909,10 +974,15 @@ pub fn emit_go_test_harness(
         }
     }
 
+    let expected_cp_steps = if !has_q {
+        suite.cases.iter().filter(|c| c.steps.len() >= 2).count()
+    } else {
+        0
+    };
     let _ = writeln!(
         out,
         "\tif crashPoints == 0 && {} > 0 {{ t.Fatalf(\"expected at least 1 crash point verified\") }}",
-        ir.all_checkpoints().len()
+        expected_cp_steps
     );
     let _ = writeln!(
         out,
@@ -1192,6 +1262,8 @@ fn sample_go_val(ir: &IrModule, ty: &TypeExpr) -> String {
                     .map(|f| format!("{}: {}", to_pascal_case(&f.name), sample_go_val(ir, &f.ty)))
                     .collect();
                 format!("{en}{{{}}}", fs.join(", "))
+            } else if ir.opaques.contains(en) {
+                "nil".to_string()
             } else {
                 format!("{en}{{}}")
             }
@@ -1259,6 +1331,7 @@ fn render_go_val(v: &Value, ty: &TypeExpr) -> String {
             format!("NewSecret({})", render_go_val(inner, inner_ty))
         }
         Value::Enum { enum_name, variant } => format!("{enum_name}{variant}"),
+        Value::Opaque(name) => format!("{name}(struct{{}}{{}})"),
         Value::Set(_) => "nil".to_string(),
         Value::Map(_) => "nil".to_string(),
         Value::Struct {
@@ -1304,6 +1377,8 @@ fn sample_java_val(ir: &IrModule, ty: &TypeExpr, cls: &str) -> String {
                     .map(|f| sample_java_val(ir, &f.ty, cls))
                     .collect();
                 format!("new {cls}.{en}({})", fs.join(", "))
+            } else if ir.opaques.contains(en) {
+                format!("{cls}.{en}.empty()")
             } else {
                 "null".to_string()
             }
@@ -1372,6 +1447,7 @@ fn render_java_val(v: &Value, ty: &TypeExpr, cls: &str) -> String {
             format!("{cls}.Secret.of({})", render_java_val(inner, inner_ty, cls))
         }
         Value::Enum { enum_name, variant } => format!("{cls}.{enum_name}.{variant}"),
+        Value::Opaque(name) => format!("{cls}.{name}.empty()"),
         Value::Set(_) => "new LinkedHashSet<>()".to_string(),
         Value::Map(_) => "new LinkedHashMap<>()".to_string(),
         Value::Struct {

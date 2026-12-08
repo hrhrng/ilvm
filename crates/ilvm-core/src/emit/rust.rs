@@ -22,6 +22,8 @@ use crate::ir::{IrAction, IrModule, to_pascal_case};
 pub struct RustEmitOptions {
     /// Emit strict `#![no_std]` zero-heap Rust (no `std`, no `alloc`, no `Vec`, no `String`).
     pub no_std: bool,
+    /// Emit optional zero-PII shadow JSONL probe (`observe_shadow_jsonl`) on `Machine`.
+    pub shadow_probe: bool,
 }
 
 pub fn emit_rust(ir: &IrModule) -> String {
@@ -355,6 +357,20 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
             "    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ f.write_str(\"<REDACTED>\") }}"
         );
         let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    // 0b. Data-independent opaque payload carriers (erased to singleton during BFS)
+    for oname in &ir.opaques {
+        let _ = writeln!(
+            out,
+            "/// Data-independent host payload carrier (`type {oname} = opaque`; erased in BFS)."
+        );
+        let _ = writeln!(
+            out,
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]"
+        );
+        let _ = writeln!(out, "pub struct {oname};");
         let _ = writeln!(out);
     }
 
@@ -1381,6 +1397,55 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         let _ = writeln!(out, "    }}");
     }
 
+    if opts.shadow_probe && !opts.no_std {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "    /// Zero-PII Shadow RV Probe (`--shadow-probe`): steps `observe()` and returns a"
+        );
+        let _ = writeln!(
+            out,
+            "    /// single JSONL record compatible with `ilvm trace diff` (all `secret<T>` fields redacted)."
+        );
+        let _ = writeln!(
+            out,
+            "    pub fn observe_shadow_jsonl<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, request_id: &str, features: &[&str], input: Input, policy: OnViolation, emit: FE, on_violation: FV) -> Result<String, &'static str> {{"
+        );
+        let _ = writeln!(
+            out,
+            "        let fin = self.observe(input, policy, emit, on_violation)?;"
+        );
+        let _ = writeln!(
+            out,
+            "        let cp = self.current_checkpoint().unwrap_or(\"Idle\");"
+        );
+        let _ = writeln!(
+            out,
+            "        let outcome = match fin {{ Some(Ok(())) => \"finished_ok\", Some(Err(_)) => \"finished_err\", None => \"parked\" }};"
+        );
+        let _ = writeln!(
+            out,
+            "        let feats: Vec<String> = features.iter().map(|f| format!(\"\\\"{{}}\\\"\", f.replace('\"', \"\\\\\\\"\"))).collect();"
+        );
+        let _ = writeln!(
+            out,
+            "        let state_dbg = format!(\"{{:?}}\", self.state);"
+        );
+        let _ = writeln!(
+            out,
+            "        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;"
+        );
+        let _ = writeln!(
+            out,
+            "        for b in state_dbg.as_bytes() {{ hash ^= *b as u64; hash = hash.wrapping_mul(0x0000_0100_0000_01b3); }}"
+        );
+        let _ = writeln!(
+            out,
+            "        Ok(format!(\"{{\\\"request_id\\\":\\\"{{}}\\\",\\\"kind\\\":\\\"checkpoint\\\",\\\"checkpoint\\\":\\\"{{}}\\\",\\\"outcome\\\":\\\"{{}}\\\",\\\"features\\\":[{{}}],\\\"digest\\\":{{\\\"piece\\\":\\\"state\\\",\\\"len\\\":{{}},\\\"hash\\\":\\\"{{:016x}}\\\",\\\"shape\\\":\\\"redacted_state\\\"}}}}\", request_id.replace('\"', \"\\\\\\\"\"), cp, outcome, feats.join(\",\"), state_dbg.len(), hash))"
+        );
+        let _ = writeln!(out, "    }}");
+    }
+
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 }
@@ -1563,6 +1628,8 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
                         .map(|f| format!("{}: {}", f.name, default_rust_val(&f.ty, ir, opts)))
                         .collect();
                     format!("EffectOutcome::{vname}Ok({en} {{ {} }})", inits.join(", "))
+                } else if ir.opaques.contains(en) {
+                    format!("EffectOutcome::{vname}Ok({en})")
                 } else {
                     format!("EffectOutcome::{vname}Ok({en}::Default)")
                 }
@@ -1660,9 +1727,19 @@ fn emit_in_memory_port_apply(out: &mut String, ir: &IrModule, opts: RustEmitOpti
         .iter()
         .map(|f| (f.name.clone(), f.ty.clone()))
         .collect();
+    let mut non_ok_pats = vec![
+        "EffectOutcome::Rejected".to_string(),
+        "EffectOutcome::Ambiguous".to_string(),
+    ];
+    for eff in ir.effects.values() {
+        if eff.rejects.is_some() {
+            non_ok_pats.push(format!("EffectOutcome::{}Rejected(_)", to_pascal_case(&eff.name)));
+        }
+    }
     let _ = writeln!(
         out,
-        "        if !matches!(outcome, EffectOutcome::Rejected | EffectOutcome::Ambiguous) {{"
+        "        if !matches!(outcome, {}) {{",
+        non_ok_pats.join(" | ")
     );
     let _ = writeln!(out, "            match &effect {{");
     for eff in ir.effects.values() {
@@ -1683,6 +1760,13 @@ fn emit_in_memory_port_apply(out: &mut String, ir: &IrModule, opts: RustEmitOpti
                 "                Effect::{vname} {{ {} }} => {{",
                 pnames.join(", ")
             );
+            for p in &eff.params {
+                if is_rust_type_copy(&p.ty, ir, opts) {
+                    let _ = writeln!(out, "                    let {} = *{};", p.name, p.name);
+                } else {
+                    let _ = writeln!(out, "                    let {} = {}.clone();", p.name, p.name);
+                }
+            }
         }
         for stmt in &eff.apply {
             emit_apply_stmt(out, stmt, ir, &state_fields, &locals, 20, opts);
@@ -1707,7 +1791,7 @@ fn emit_apply_stmt(
     match stmt {
         crate::ast::Stmt::Assign { field, expr, .. } => {
             let exp = state_fields.get(field);
-            let code = emit_rust_expr_ref_locals(expr, ir, state_fields, locals, exp, "state.", opts);
+            let code = emit_rust_expr(expr, ir, state_fields, locals, exp, "state.", opts);
             let _ = writeln!(out, "{pad}state.{field} = {code};");
         }
         crate::ast::Stmt::SetInsert { field, expr, .. } => {
@@ -1715,7 +1799,7 @@ fn emit_apply_stmt(
                 Some(TypeExpr::Set(t)) => Some(t.as_ref()),
                 _ => None,
             };
-            let code = emit_rust_expr_ref_locals(expr, ir, state_fields, locals, elem_ty, "state.", opts);
+            let code = emit_rust_expr(expr, ir, state_fields, locals, elem_ty, "state.", opts);
             let _ = writeln!(out, "{pad}state.{field}.insert({code});");
         }
         crate::ast::Stmt::MapInsert {
@@ -1725,8 +1809,8 @@ fn emit_apply_stmt(
                 Some(TypeExpr::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
                 _ => (None, None),
             };
-            let kcode = emit_rust_expr_ref_locals(key, ir, state_fields, locals, k_ty, "state.", opts);
-            let vcode = emit_rust_expr_ref_locals(value, ir, state_fields, locals, v_ty, "state.", opts);
+            let kcode = emit_rust_expr(key, ir, state_fields, locals, k_ty, "state.", opts);
+            let vcode = emit_rust_expr(value, ir, state_fields, locals, v_ty, "state.", opts);
             let _ = writeln!(out, "{pad}state.{field}.insert({kcode}, {vcode});");
         }
         crate::ast::Stmt::SetRemove { field, expr, .. } => {
@@ -1735,32 +1819,11 @@ fn emit_apply_stmt(
                 Some(TypeExpr::Map(k, _)) => Some(k.as_ref()),
                 _ => None,
             };
-            let code = emit_rust_expr_ref_locals(expr, ir, state_fields, locals, elem_ty, "state.", opts);
+            let code = emit_rust_expr(expr, ir, state_fields, locals, elem_ty, "state.", opts);
             let _ = writeln!(out, "{pad}state.{field}.remove(&({code}));");
         }
         _ => {}
     }
-}
-
-fn emit_rust_expr_ref_locals(
-    expr: &Expr,
-    ir: &IrModule,
-    state_fields: &BTreeMap<String, TypeExpr>,
-    locals: &BTreeMap<String, TypeExpr>,
-    expected: Option<&TypeExpr>,
-    state_prefix: &str,
-    opts: RustEmitOptions,
-) -> String {
-    if let Expr::Ident(name) = expr
-        && let Some(ty) = locals.get(name)
-    {
-        return if is_rust_type_copy(ty, ir, opts) {
-            format!("*{name}")
-        } else {
-            format!("{name}.clone()")
-        };
-    }
-    emit_rust_expr(expr, ir, state_fields, locals, expected, state_prefix, opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -2048,6 +2111,8 @@ fn default_rust_val(ty: &TypeExpr, ir: &IrModule, opts: RustEmitOptions) -> Stri
                     .map(|f| format!("{}: {}", f.name, default_rust_val(&f.ty, ir, opts)))
                     .collect();
                 format!("{en} {{ {} }}", inits.join(", "))
+            } else if ir.opaques.contains(en) {
+                en.clone()
             } else {
                 format!("{en}::Default")
             }
@@ -2096,6 +2161,13 @@ fn emit_rust_expr(
                 emit_rust_expr(inner, ir, state_fields, locals, exp_i, state_prefix, opts)
             )
         }
+        Expr::Opaque(opt_name) => match opt_name {
+            Some(n) => n.clone(),
+            None => match expected {
+                Some(TypeExpr::Named(n)) => n.clone(),
+                _ => "()".to_string(),
+            },
+        },
         Expr::SetLit(elems) => {
             if elems.is_empty() && matches!(expected, Some(TypeExpr::Map(_, _))) {
                 return "BTreeMap::new()".to_string();

@@ -44,6 +44,7 @@ pub struct Module {
     pub version: u64,
     pub types: Vec<TypeDecl>,
     pub structs: Vec<StructDecl>,
+    pub opaques: Vec<OpaqueDecl>,
     pub functions: Vec<FnDecl>,
     pub state: StateDecl,
     pub effects: Vec<EffectDecl>,
@@ -53,6 +54,12 @@ pub struct Module {
     pub interrupts: Vec<InterruptDecl>,
     pub migrations: Vec<MigrateDecl>,
     pub cluster: Option<ClusterDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueDecl {
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,6 +513,9 @@ pub enum Expr {
     None,
     Some(Box<Expr>),
     Secret(Box<Expr>),
+    /// Host-supplied opaque payload placeholder (`opaque(TypeName)` or `opaque()`).
+    /// Erased to a singleton value during BFS (Wolper Data Independence, 0 state explosion).
+    Opaque(Option<String>),
     SetLit(Vec<Expr>),
     MapLit(Vec<(Expr, Expr)>),
     StructLit {

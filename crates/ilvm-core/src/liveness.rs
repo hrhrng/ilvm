@@ -171,21 +171,34 @@ pub(crate) fn find_fair_liveness_counterexample(
         return None;
     }
 
-    // Precompute fair actions enabled at each bad node in the FULL graph `adj`
+    // Precompute state-changing fair actions (`<A>_vars`, i.e. `v != u`) enabled at each bad node
+    // in the FULL graph `adj`, matching Lamport's stuttering-insensitive TLA+ `WF_vars` / `SF_vars`.
     let mut enabled_fair: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for &u in &bad_nodes {
         let mut acts = BTreeSet::new();
-        for (ev, _) in &adj[u] {
-            if let Some(k) = fair_action_key(ev) {
+        for (ev, v) in &adj[u] {
+            if *v != u
+                && let Some(k) = fair_action_key(ev)
+            {
                 acts.insert(k);
             }
         }
         enabled_fair.insert(u, acts);
     }
 
-    // 2. Check deadlocks first (deadlock in `!Q` violates liveness under ALL fairness modes)
+    // 2. Check deadlocks & adversarial-only stalls first:
+    //    - Under `FairnessMode::None`: `adj[u].is_empty()` is a hard deadlock; explicit self-loops
+    //      `u -> u` (e.g. `spin() { phase = Idle; }`) ARE valid unfair starvation cycles caught in Step 3.
+    //    - Under `Weak` / `Strong`: zero non-stuttering outgoing edges (`v != u`) is a deadlock, and
+    //      `enabled_fair[u].is_empty()` means only adversarial faults (or no-ops) exist at `u`, so
+    //      stalling at `u` forever violates liveness (`LIVENESS_ADVERSARIAL_STALL`).
     for &u in &bad_nodes {
-        if adj[u].is_empty() {
+        let is_dead = if fairness == FairnessMode::None {
+            adj[u].is_empty()
+        } else {
+            !adj[u].iter().any(|(_, v)| *v != u)
+        };
+        if is_dead {
             return Some(GraphLivenessWitness {
                 kind: "LIVENESS_DEADLOCK",
                 entry: u,
@@ -194,16 +207,33 @@ pub(crate) fn find_fair_liveness_counterexample(
             });
         }
     }
+    if fairness != FairnessMode::None {
+        for &u in &bad_nodes {
+            if enabled_fair[&u].is_empty() {
+                return Some(GraphLivenessWitness {
+                    kind: "LIVENESS_ADVERSARIAL_STALL",
+                    entry: u,
+                    bad_parent,
+                    cycle_edges: Vec::new(),
+                });
+            }
+        }
+    }
 
-    // 3. Initial Tarjan SCC decomposition of the `!Q` subgraph
+    // 3. Initial Tarjan SCC decomposition of the `!Q` subgraph.
+    //    - Under `None`: any internal edge (including explicit self-loop `u -> u`) is an unfair cycle.
+    //    - Under `Weak` / `Strong`: only `comp.len() >= 2` contains a genuine non-stuttering cycle.
     let mut worklist: VecDeque<Vec<usize>> = compute_subgraph_sccs(&bad_nodes, adj).into();
 
     while let Some(comp) = worklist.pop_front() {
         let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
-        let has_internal_edge = comp
-            .iter()
-            .any(|&u| adj[u].iter().any(|(_, v)| comp_set.contains(v)));
-        if !has_internal_edge {
+        let has_valid_cycle = if fairness == FairnessMode::None {
+            comp.iter()
+                .any(|&u| adj[u].iter().any(|(_, v)| comp_set.contains(v)))
+        } else {
+            comp.len() >= 2
+        };
+        if !has_valid_cycle {
             continue;
         }
 
@@ -337,7 +367,8 @@ fn collect_taken_fair_actions(
     let mut taken = BTreeSet::new();
     for &u in comp {
         for (ev, v) in &adj[u] {
-            if comp_set.contains(v)
+            if *v != u
+                && comp_set.contains(v)
                 && let Some(k) = fair_action_key(ev)
             {
                 taken.insert(k);

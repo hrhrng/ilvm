@@ -1,11 +1,13 @@
 pub mod go;
 pub mod java;
 pub mod lean;
+pub mod lean_cluster;
 pub mod mermaid;
 pub mod quint;
 pub mod rust;
 pub mod test_harness;
 pub mod tla;
+pub mod tla_cluster;
 pub mod typescript;
 
 use crate::ir::IrModule;

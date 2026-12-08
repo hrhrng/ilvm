@@ -152,6 +152,7 @@ fn infer_java_expr_type(
             state_fields,
             locals,
         ))),
+        Expr::Opaque(opt) => TypeExpr::Named(opt.clone().unwrap_or_else(|| "Object".to_string())),
         Expr::SetLit(elems) => {
             if let Some(first) = elems.first() {
                 TypeExpr::Set(Box::new(infer_java_expr_type(
@@ -282,6 +283,19 @@ pub fn emit_java(ir: &IrModule) -> String {
         let _ = writeln!(out, "            return Objects.equals(this.value, ((Secret<?>) o).value);");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "        @Override public int hashCode() {{ return Objects.hashCode(this.value); }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+    }
+
+    // Data-independent opaque payload carriers
+    for oname in &ir.opaques {
+        let _ = writeln!(out, "    public static final class {oname} {{");
+        let _ = writeln!(out, "        public final Object value;");
+        let _ = writeln!(out, "        public {oname}(Object value) {{ this.value = value; }}");
+        let _ = writeln!(out, "        public static {oname} empty() {{ return new {oname}(null); }}");
+        let _ = writeln!(out, "        @Override public boolean equals(Object o) {{ return o instanceof {oname}; }}");
+        let _ = writeln!(out, "        @Override public int hashCode() {{ return {oname}.class.hashCode(); }}");
+        let _ = writeln!(out, "        @Override public String toString() {{ return \"<opaque:{oname}>\"; }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out);
     }
@@ -845,11 +859,13 @@ pub fn emit_java(ir: &IrModule) -> String {
     );
     let _ = writeln!(out, "                    CheckpointFrame frame = activeFrame;");
     let _ = writeln!(out, "                    activeFrame = null;");
+    let mut has_non_q_cp = false;
     let _ = writeln!(out, "                    switch (frame.step) {{");
     for (_, cp) in ir.all_checkpoints() {
         if cp.quorum.is_some() {
             continue;
         }
+        has_non_q_cp = true;
         let tag = format!("v{}_{}", ir.version, cp.label);
         let cp_c = to_camel_case(&cp.label);
         let locals: BTreeMap<String, TypeExpr> = cp.live_locals.iter().cloned().collect();
@@ -944,7 +960,9 @@ pub fn emit_java(ir: &IrModule) -> String {
         "                        default: throw new IllegalStateException(\"mismatched checkpoint frame\");"
     );
     let _ = writeln!(out, "                    }}");
-    let _ = writeln!(out, "                    break;");
+    if has_non_q_cp {
+        let _ = writeln!(out, "                    break;");
+    }
     let _ = writeln!(out, "                }}");
 
     // ResumeBranch
@@ -1478,6 +1496,20 @@ fn emit_java_expr(
                 "Secret.of({})",
                 emit_java_expr(inner, inner_expected, ir, state_fields, locals, state_prefix)
             )
+        }
+        Expr::Opaque(opt) => {
+            let tname = opt
+                .as_deref()
+                .or(match expected_ty {
+                    Some(TypeExpr::Named(n)) => Some(n.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("Object");
+            if ir.opaques.contains(tname) {
+                format!("{tname}.empty()")
+            } else {
+                "null".to_string()
+            }
         }
         Expr::SetLit(elems) => {
             if let Some(TypeExpr::Map(_, _)) = expected_ty

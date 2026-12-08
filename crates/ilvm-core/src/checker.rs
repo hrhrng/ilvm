@@ -16,6 +16,8 @@ pub enum Value {
     None,
     Some(Box<Value>),
     Secret(Box<Value>),
+    /// Data-independent host payload erased to a singleton during BFS.
+    Opaque(String),
     Enum { enum_name: String, variant: String },
     Set(BTreeSet<Value>),
     Map(BTreeMap<Value, Value>),
@@ -35,6 +37,7 @@ impl fmt::Display for Value {
             Self::None => write!(f, "None"),
             Self::Some(v) => write!(f, "Some({v})"),
             Self::Secret(_) => write!(f, "<REDACTED>"),
+            Self::Opaque(name) => write!(f, "<opaque:{name}>"),
             Self::Enum { variant, .. } => write!(f, "{variant}"),
             Self::Set(elems) => {
                 write!(f, "{{")?;
@@ -238,6 +241,9 @@ pub struct CheckReport {
     pub dst_runs: usize,
     pub dst_steps: usize,
     pub truncated: bool,
+    /// True if any candidate transition was clipped by `cfg.max_u64_bound` during BFS.
+    /// Alerts callers to potential bounded-domain masking (e.g. `cnt <= K` checked with `max_u64 = K`).
+    pub u64_bound_clipped: bool,
 }
 
 impl CheckReport {
@@ -276,6 +282,10 @@ pub fn format_check_report_json(ir: &IrModule, report: &CheckReport) -> String {
     out.push_str(&format!("  \"dst_runs\": {},\n", report.dst_runs));
     out.push_str(&format!("  \"dst_steps\": {},\n", report.dst_steps));
     out.push_str(&format!("  \"truncated\": {},\n", report.truncated));
+    out.push_str(&format!(
+        "  \"u64_bound_clipped\": {},\n",
+        report.u64_bound_clipped
+    ));
     let cps: Vec<String> = report
         .reachable_checkpoints
         .iter()
@@ -403,7 +413,11 @@ pub fn counterexample_to_jsonl(cex: &Counterexample, ir: &IrModule) -> String {
             && let Some((left, right)) = rest.split_once(" -> ")
             && let Some((_, eff_name)) = left.split_once(' ')
         {
-            if let Some(val_inner) = right.strip_prefix("Ok(").and_then(|s| s.strip_suffix(')')) {
+            if let Some(val_inner) = right
+                .strip_prefix("Ok(")
+                .or_else(|| right.strip_prefix("StaleRead("))
+                .and_then(|s| s.strip_suffix(')'))
+            {
                 if val_inner == "()" {
                     lines.push(format!(
                         "{{\"kind\":\"effect_ok\",\"effect\":\"{}\"}}",
@@ -420,6 +434,15 @@ pub fn counterexample_to_jsonl(cex: &Counterexample, ir: &IrModule) -> String {
                 lines.push(format!(
                     "{{\"kind\":\"effect_rejected\",\"effect\":\"{}\"}}",
                     json_esc(eff_name)
+                ));
+            } else if let Some(code_inner) = right
+                .strip_prefix("Rejected(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                lines.push(format!(
+                    "{{\"kind\":\"effect_rejected\",\"effect\":\"{}\",\"code\":{}}}",
+                    json_esc(eff_name),
+                    format_bfs_val_as_json(code_inner)
                 ));
             } else if right == "Ambiguous(applied=false)" {
                 lines.push(format!(
@@ -495,6 +518,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
             dst_runs: 0,
             dst_steps: 0,
             truncated: false,
+            u64_bound_clipped: false,
         });
     }
 
@@ -508,6 +532,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
     let mut reachable_states = Vec::new();
     let mut edges_explored = 0usize;
     let mut truncated = false;
+    let mut u64_bound_clipped = false;
 
     visited.insert(init.clone());
     parents.insert(init.clone(), (None, "Init".to_string()));
@@ -533,10 +558,18 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
             break;
         }
 
-        let transitions = match &footprints {
-            Some(fp) => next_transitions_with_por(ir, &state, cfg, fp)?,
-            None => next_transitions(ir, &state, cfg)?,
-        };
+        let transitions = next_transitions_inner(
+            ir,
+            &state,
+            cfg,
+            footprints.as_ref(),
+            true,
+            true,
+            &mut u64_bound_clipped,
+        )?
+        .into_iter()
+        .map(|(ev, tag, _, st)| (ev, tag, st))
+        .collect::<Vec<_>>();
         for (event, outcome_tag, next_state) in transitions {
             edges_explored += 1;
             if let Some((cp_label, tag)) = outcome_tag {
@@ -566,6 +599,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                     dst_runs: 0,
                     dst_steps: 0,
                     truncated: false,
+                    u64_bound_clipped,
                 });
             }
 
@@ -592,6 +626,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
                     dst_runs: 0,
                     dst_steps: 0,
                     truncated: false,
+                    u64_bound_clipped,
                 });
             }
 
@@ -653,6 +688,7 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
         dst_runs,
         dst_steps,
         truncated,
+        u64_bound_clipped,
     })
 }
 
@@ -1114,6 +1150,7 @@ fn collect_expr_state_reads(
         | Expr::Str(_)
         | Expr::Unit
         | Expr::None
+        | Expr::Opaque(_)
         | Expr::EnumVariant { .. } => {}
         Expr::Ident(name) => {
             if state_fields.contains(name) {
@@ -1297,7 +1334,8 @@ pub(crate) fn next_transitions(
     state: &MachineState,
     cfg: &CheckConfig,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
-    Ok(next_transitions_inner(ir, state, cfg, None, true, true)?
+    let mut clipped = false;
+    Ok(next_transitions_inner(ir, state, cfg, None, true, true, &mut clipped)?
         .into_iter()
         .map(|(ev, tag, _, st)| (ev, tag, st))
         .collect())
@@ -1308,7 +1346,8 @@ pub(crate) fn next_transitions_classified(
     state: &MachineState,
     cfg: &CheckConfig,
 ) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
-    next_transitions_inner(ir, state, cfg, None, true, true)
+    let mut clipped = false;
+    next_transitions_inner(ir, state, cfg, None, true, true, &mut clipped)
 }
 
 pub(crate) fn next_transitions_with_por(
@@ -1317,8 +1356,9 @@ pub(crate) fn next_transitions_with_por(
     cfg: &CheckConfig,
     footprints: &ConcurrencyFootprints,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
+    let mut clipped = false;
     Ok(
-        next_transitions_inner(ir, state, cfg, Some(footprints), true, true)?
+        next_transitions_inner(ir, state, cfg, Some(footprints), true, true, &mut clipped)?
             .into_iter()
             .map(|(ev, tag, _, st)| (ev, tag, st))
             .collect(),
@@ -1331,7 +1371,8 @@ pub(crate) fn next_transitions_classified_with_por(
     cfg: &CheckConfig,
     footprints: &ConcurrencyFootprints,
 ) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
-    next_transitions_inner(ir, state, cfg, Some(footprints), true, true)
+    let mut clipped = false;
+    next_transitions_inner(ir, state, cfg, Some(footprints), true, true, &mut clipped)
 }
 
 /// Targeted concurrent interleaving transitions from a suspended state (`!state.is_idle()`):
@@ -1418,7 +1459,8 @@ pub(crate) fn step_active_frames_only(
     state: &MachineState,
     cfg: &CheckConfig,
 ) -> Result<Vec<TransitionStep>, Diagnostic> {
-    Ok(next_transitions_inner(ir, state, cfg, None, false, true)?
+    let mut clipped = false;
+    Ok(next_transitions_inner(ir, state, cfg, None, false, true, &mut clipped)?
         .into_iter()
         .map(|(ev, tag, _, st)| (ev, tag, st))
         .collect())
@@ -1429,7 +1471,8 @@ pub(crate) fn step_active_frames_only_classified(
     state: &MachineState,
     cfg: &CheckConfig,
 ) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
-    next_transitions_inner(ir, state, cfg, None, false, true)
+    let mut clipped = false;
+    next_transitions_inner(ir, state, cfg, None, false, true, &mut clipped)
 }
 
 fn next_transitions_inner(
@@ -1439,6 +1482,7 @@ fn next_transitions_inner(
     footprints: Option<&ConcurrencyFootprints>,
     allow_launch: bool,
     allow_step_frames: bool,
+    clipped: &mut bool,
 ) -> Result<Vec<ClassifiedTransitionStep>, Diagnostic> {
     let mut out = Vec::new();
     let max_c = cfg.max_concurrent_frames.max(1);
@@ -1515,6 +1559,7 @@ fn next_transitions_inner(
                     &mut locals,
                 )?;
                 if exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                    *clipped = true;
                     continue;
                 }
                 // Sound self-loop pruning: a concurrent call that neither suspends nor mutates state
@@ -1573,6 +1618,8 @@ fn next_transitions_inner(
                         applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                     },
                 ));
+            } else {
+                *clipped = true;
             }
         }
 
@@ -1585,7 +1632,7 @@ fn next_transitions_inner(
                     format!("checkpoint '@{}' missing quorum specification", cp.label),
                 ));
             };
-            step_quorum_frame(ir, state, frame, cp, qspec.required, &other_frames, cfg, &mut out)?;
+            step_quorum_frame(ir, state, frame, cp, qspec.required, &other_frames, cfg, &mut out, clipped)?;
             continue;
         }
 
@@ -1620,6 +1667,8 @@ fn next_transitions_inner(
                         applied_idempotent_ops: idemp,
                     },
                 ));
+            } else {
+                *clipped = true;
             }
         }
 
@@ -1646,6 +1695,8 @@ fn next_transitions_inner(
                             applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                         },
                     ));
+                } else {
+                    *clipped = true;
                 }
             }
         }
@@ -1684,6 +1735,8 @@ fn next_transitions_inner(
                             applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                         },
                     ));
+                } else {
+                    *clipped = true;
                 }
             }
         } else {
@@ -1707,6 +1760,8 @@ fn next_transitions_inner(
                         applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                     },
                 ));
+            } else {
+                *clipped = true;
             }
         }
 
@@ -1732,6 +1787,8 @@ fn next_transitions_inner(
                         applied_idempotent_ops: state.applied_idempotent_ops.clone(),
                     },
                 ));
+            } else {
+                *clipped = true;
             }
         }
 
@@ -1759,6 +1816,8 @@ fn next_transitions_inner(
                         applied_idempotent_ops: idemp,
                     },
                 ));
+            } else {
+                *clipped = true;
             }
         }
 
@@ -1767,19 +1826,21 @@ fn next_transitions_inner(
             let mut fields = state.fields.clone();
             let mut idemp = state.applied_idempotent_ops.clone();
             run_effect_apply_tracked(ir, eff, &frame.pending_args, &mut fields, &mut idemp)?;
-            if (fields != state.fields || idemp != state.applied_idempotent_ops)
-                && !exceeds_u64_bound(&fields, cfg.max_u64_bound)
-            {
-                out.push((
-                    format!("@{} {} -> Cancel(applied=true)", cp.label, eff.name),
-                    Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
-                    true,
-                    MachineState {
-                        fields,
-                        active_frames: canonical_frames(&other_frames, Some(frame.clone())),
-                        applied_idempotent_ops: idemp,
-                    },
-                ));
+            if fields != state.fields || idemp != state.applied_idempotent_ops {
+                if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                    out.push((
+                        format!("@{} {} -> Cancel(applied=true)", cp.label, eff.name),
+                        Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
+                        true,
+                        MachineState {
+                            fields,
+                            active_frames: canonical_frames(&other_frames, Some(frame.clone())),
+                            applied_idempotent_ops: idemp,
+                        },
+                    ));
+                } else {
+                    *clipped = true;
+                }
             }
         }
     }
@@ -1797,6 +1858,7 @@ fn step_quorum_frame(
     other_frames: &[ActiveFrame],
     cfg: &CheckConfig,
     out: &mut Vec<ClassifiedTransitionStep>,
+    clipped: &mut bool,
 ) -> Result<(), Diagnostic> {
     for (bi, branch) in frame.quorum_branches.iter().enumerate() {
         if branch.status != QuorumBranchStatus::Pending {
@@ -1860,6 +1922,8 @@ fn step_quorum_frame(
                             applied_idempotent_ops: idemp,
                         },
                     ));
+                } else {
+                    *clipped = true;
                 }
             } else if ok_cnt + pend_cnt < required {
                 let mut locals = frame.locals.clone();
@@ -1881,6 +1945,8 @@ fn step_quorum_frame(
                             applied_idempotent_ops: idemp,
                         },
                     ));
+                } else {
+                    *clipped = true;
                 }
             } else if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
                 let mut updated = frame.clone();
@@ -1895,6 +1961,8 @@ fn step_quorum_frame(
                         applied_idempotent_ops: idemp,
                     },
                 ));
+            } else {
+                *clipped = true;
             }
         }
 
@@ -1903,19 +1971,21 @@ fn step_quorum_frame(
             let mut fields = state.fields.clone();
             let mut idemp = state.applied_idempotent_ops.clone();
             run_effect_apply_tracked(ir, eff, &branch.args, &mut fields, &mut idemp)?;
-            if (fields != state.fields || idemp != state.applied_idempotent_ops)
-                && !exceeds_u64_bound(&fields, cfg.max_u64_bound)
-            {
-                out.push((
-                    format!("@{}[{bi}] {} -> Cancel(applied=true)", cp.label, eff.name),
-                    Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
-                    true,
-                    MachineState {
-                        fields,
-                        active_frames: canonical_frames(other_frames, Some(frame.clone())),
-                        applied_idempotent_ops: idemp,
-                    },
-                ));
+            if fields != state.fields || idemp != state.applied_idempotent_ops {
+                if !exceeds_u64_bound(&fields, cfg.max_u64_bound) {
+                    out.push((
+                        format!("@{}[{bi}] {} -> Cancel(applied=true)", cp.label, eff.name),
+                        Some((cp.label.clone(), "Cancel(applied=true)".to_string())),
+                        true,
+                        MachineState {
+                            fields,
+                            active_frames: canonical_frames(other_frames, Some(frame.clone())),
+                            applied_idempotent_ops: idemp,
+                        },
+                    ));
+                } else {
+                    *clipped = true;
+                }
             }
         }
     }
@@ -2361,8 +2431,10 @@ fn sample_effect_return(
                         variant: v.clone(),
                     })
                     .collect()
+            } else if ir.opaques.contains(ename) {
+                vec![Value::Opaque(ename.clone())]
             } else {
-                vec![Value::Unit]
+                vec![default_value_for_type(ir, &eff.ret)]
             }
         }
         TypeExpr::Option(_) => {
@@ -2405,6 +2477,8 @@ fn default_value_for_type(ir: &IrModule, ty: &TypeExpr) -> Value {
                     struct_name: name.clone(),
                     fields,
                 }
+            } else if ir.opaques.contains(name) {
+                Value::Opaque(name.clone())
             } else {
                 Value::Unit
             }
@@ -2455,6 +2529,8 @@ fn sample_stale_returns(
                                 variant: v.clone(),
                             })));
                         }
+                    } else if ir.opaques.contains(ename) {
+                        vals.push(Value::Some(Box::new(Value::Opaque(ename.clone()))));
                     }
                 }
                 _ => {}
@@ -2539,6 +2615,16 @@ pub fn eval_expr(
             Ok(Value::Secret(Box::new(eval_expr(
                 inner, ir, fields, locals, exp_inner,
             )?)))
+        }
+        Expr::Opaque(opt_name) => {
+            let name = match opt_name {
+                Some(n) => n.clone(),
+                None => match expected {
+                    Some(TypeExpr::Named(n)) if ir.opaques.contains(n) => n.clone(),
+                    _ => "Opaque".to_string(),
+                },
+            };
+            Ok(Value::Opaque(name))
         }
         Expr::SetLit(elems) => {
             if elems.is_empty() && matches!(expected, Some(TypeExpr::Map(_, _))) {
@@ -2845,6 +2931,7 @@ fn value_type(v: &Value) -> Option<TypeExpr> {
         Value::Unit => Some(TypeExpr::Unit),
         Value::Enum { enum_name, .. } => Some(TypeExpr::Named(enum_name.clone())),
         Value::Struct { struct_name, .. } => Some(TypeExpr::Named(struct_name.clone())),
+        Value::Opaque(name) => Some(TypeExpr::Named(name.clone())),
         Value::Secret(inner) => value_type(inner).map(|t| TypeExpr::Secret(Box::new(t))),
         _ => None,
     }

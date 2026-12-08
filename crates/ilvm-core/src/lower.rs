@@ -52,6 +52,7 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         version: module.version,
         enums: env.enums.clone(),
         structs: env.structs.clone(),
+        opaques: env.opaques.clone(),
         functions: env.functions.clone(),
         state_name: module.state.name.clone(),
         fields: module.state.fields.clone(),

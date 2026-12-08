@@ -9,6 +9,7 @@ use crate::ast::{
 pub struct TypeEnv {
     pub enums: BTreeMap<String, Vec<String>>,
     pub structs: BTreeMap<String, Vec<Param>>,
+    pub opaques: BTreeSet<String>,
     pub functions: BTreeMap<String, FnDecl>,
     /// Unique variant name -> enum type name (only when unambiguous).
     pub unique_variants: BTreeMap<String, String>,
@@ -20,6 +21,7 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut structs: BTreeMap<String, Vec<Param>> = BTreeMap::new();
+    let mut opaques: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeMap<String, FnDecl> = BTreeMap::new();
     let mut variant_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -85,10 +87,23 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         structs.insert(sd.name.clone(), sd.fields.clone());
     }
 
-    // Validate struct field types now that all enums & structs are registered
+    for od in &module.opaques {
+        if enums.contains_key(&od.name)
+            || structs.contains_key(&od.name)
+            || !opaques.insert(od.name.clone())
+        {
+            errors.push(Diagnostic::new(
+                Some(od.span),
+                "E_DUP_TYPE",
+                format!("duplicate type '{}'", od.name),
+            ));
+        }
+    }
+
+    // Validate struct field types now that all enums, structs & opaques are registered
     for sd in &module.structs {
         for f in &sd.fields {
-            check_type_exists(&f.ty, &enums, &structs, f.span, &mut errors);
+            check_type_exists(&f.ty, &enums, &structs, &opaques, f.span, &mut errors);
         }
     }
 
@@ -102,9 +117,9 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
             continue;
         }
         for p in &fd.params {
-            check_type_exists(&p.ty, &enums, &structs, p.span, &mut errors);
+            check_type_exists(&p.ty, &enums, &structs, &opaques, p.span, &mut errors);
         }
-        check_type_exists(&fd.ret, &enums, &structs, fd.span, &mut errors);
+        check_type_exists(&fd.ret, &enums, &structs, &opaques, fd.span, &mut errors);
         functions.insert(fd.name.clone(), fd.clone());
     }
 
@@ -117,7 +132,7 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
 
     let mut fields: BTreeMap<String, StateField> = BTreeMap::new();
     for field in &module.state.fields {
-        check_type_exists(&field.ty, &enums, &structs, field.span, &mut errors);
+        check_type_exists(&field.ty, &enums, &structs, &opaques, field.span, &mut errors);
         if field.monotonic && field.ty != TypeExpr::U64 {
             errors.push(Diagnostic::new(
                 Some(field.span),
@@ -180,7 +195,18 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                     ),
                 ));
             }
-            if !eff.params.iter().any(|p| &p.name == key_param) {
+            if let Some(kp) = eff.params.iter().find(|p| &p.name == key_param) {
+                if type_contains_opaque(&kp.ty, &structs, &opaques) {
+                    errors.push(Diagnostic::new(
+                        Some(eff.span),
+                        "E_OPAQUE_KEY",
+                        format!(
+                            "idempotency key '{key_param}' in effect '{}' cannot be an opaque type (must be discrete/comparable)",
+                            eff.name
+                        ),
+                    ));
+                }
+            } else {
                 errors.push(Diagnostic::new(
                     Some(eff.span),
                     "E_UNKNOWN_IDEMPOTENT_KEY",
@@ -192,11 +218,11 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
             }
         }
         for p in &eff.params {
-            check_type_exists(&p.ty, &enums, &structs, p.span, &mut errors);
+            check_type_exists(&p.ty, &enums, &structs, &opaques, p.span, &mut errors);
         }
-        check_type_exists(&eff.ret, &enums, &structs, eff.span, &mut errors);
+        check_type_exists(&eff.ret, &enums, &structs, &opaques, eff.span, &mut errors);
         if let Some(ref rej_ty) = eff.rejects {
-            check_type_exists(rej_ty, &enums, &structs, eff.span, &mut errors);
+            check_type_exists(rej_ty, &enums, &structs, &opaques, eff.span, &mut errors);
             let is_enum = matches!(rej_ty, TypeExpr::Named(n) if enums.contains_key(n));
             if !is_enum {
                 errors.push(Diagnostic::new(
@@ -223,6 +249,7 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     let env = TypeEnv {
         enums,
         structs,
+        opaques,
         functions,
         unique_variants,
         fields,
@@ -376,7 +403,14 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         }
         let mut locals = BTreeMap::new();
         for p in &flow.params {
-            check_type_exists(&p.ty, &env.enums, &env.structs, p.span, &mut errors);
+            check_type_exists(
+                &p.ty,
+                &env.enums,
+                &env.structs,
+                &env.opaques,
+                p.span,
+                &mut errors,
+            );
             locals.insert(p.name.clone(), p.ty.clone());
         }
         if let Some(req) = &flow.requires {
@@ -636,24 +670,69 @@ fn is_secret_leak(actual: &TypeExpr, expected: &TypeExpr) -> bool {
     matches!(actual, TypeExpr::Secret(_)) && !matches!(expected, TypeExpr::Secret(_))
 }
 
+fn type_contains_opaque(
+    ty: &TypeExpr,
+    structs: &BTreeMap<String, Vec<Param>>,
+    opaques: &BTreeSet<String>,
+) -> bool {
+    match ty {
+        TypeExpr::Bool | TypeExpr::U64 | TypeExpr::String | TypeExpr::Unit => false,
+        TypeExpr::Set(i) | TypeExpr::Option(i) | TypeExpr::Secret(i) => {
+            type_contains_opaque(i, structs, opaques)
+        }
+        TypeExpr::Map(k, v) => {
+            type_contains_opaque(k, structs, opaques) || type_contains_opaque(v, structs, opaques)
+        }
+        TypeExpr::Named(name) => {
+            if opaques.contains(name) {
+                true
+            } else if let Some(sfields) = structs.get(name) {
+                sfields
+                    .iter()
+                    .any(|f| type_contains_opaque(&f.ty, structs, opaques))
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn check_type_exists(
     ty: &TypeExpr,
     enums: &BTreeMap<String, Vec<String>>,
     structs: &BTreeMap<String, Vec<Param>>,
+    opaques: &BTreeSet<String>,
     span: Span,
     errors: &mut Vec<Diagnostic>,
 ) {
     match ty {
         TypeExpr::Bool | TypeExpr::U64 | TypeExpr::String | TypeExpr::Unit => {}
-        TypeExpr::Set(inner) | TypeExpr::Option(inner) | TypeExpr::Secret(inner) => {
-            check_type_exists(inner, enums, structs, span, errors);
+        TypeExpr::Set(inner) => {
+            check_type_exists(inner, enums, structs, opaques, span, errors);
+            if type_contains_opaque(inner, structs, opaques) {
+                errors.push(Diagnostic::new(
+                    Some(span),
+                    "E_OPAQUE_KEY",
+                    format!("set element type '{inner}' cannot contain an opaque type (data-independent control plane)"),
+                ));
+            }
+        }
+        TypeExpr::Option(inner) | TypeExpr::Secret(inner) => {
+            check_type_exists(inner, enums, structs, opaques, span, errors);
         }
         TypeExpr::Map(k, v) => {
-            check_type_exists(k, enums, structs, span, errors);
-            check_type_exists(v, enums, structs, span, errors);
+            check_type_exists(k, enums, structs, opaques, span, errors);
+            if type_contains_opaque(k, structs, opaques) {
+                errors.push(Diagnostic::new(
+                    Some(span),
+                    "E_OPAQUE_KEY",
+                    format!("map key type '{k}' cannot contain an opaque type (map values may be opaque)"),
+                ));
+            }
+            check_type_exists(v, enums, structs, opaques, span, errors);
         }
         TypeExpr::Named(name) => {
-            if !enums.contains_key(name) && !structs.contains_key(name) {
+            if !enums.contains_key(name) && !structs.contains_key(name) && !opaques.contains(name) {
                 errors.push(Diagnostic::new(
                     Some(span),
                     "E_UNKNOWN_TYPE",
@@ -1213,6 +1292,32 @@ pub fn infer_expr(
             let ty = infer_expr(inner, env, locals, exp_inner, span)?;
             Ok(TypeExpr::Secret(Box::new(ty)))
         }
+        Expr::Opaque(opt_name) => match opt_name {
+            Some(tname) => {
+                if env.opaques.contains(tname) {
+                    Ok(TypeExpr::Named(tname.clone()))
+                } else {
+                    Err(Diagnostic::new(
+                        Some(span),
+                        "E_UNKNOWN_OPAQUE",
+                        format!("unknown opaque type '{tname}' (declare `type {tname} = opaque`)"),
+                    ))
+                }
+            }
+            None => {
+                if let Some(TypeExpr::Named(tname)) = expected
+                    && env.opaques.contains(tname)
+                {
+                    Ok(TypeExpr::Named(tname.clone()))
+                } else {
+                    Err(Diagnostic::new(
+                        Some(span),
+                        "E_TYPE_INFER",
+                        "cannot infer opaque type for 'opaque()' without an expected opaque type context; write 'opaque(TypeName)'",
+                    ))
+                }
+            }
+        },
         Expr::SetLit(elems) => {
             if elems.is_empty() {
                 if let Some(TypeExpr::Set(inner)) = expected {
@@ -1548,6 +1653,23 @@ pub fn infer_expr(
                         format!("equality comparison type mismatch: '{lt}' vs '{rt}'"),
                     ));
                 }
+                // Wolper Data Independence: opaque payload values cannot be compared for value
+                // equality; only Option<Opaque> presence checks (`x == None` / `x != None`) are allowed.
+                let involves_opaque = type_contains_opaque(&lt, &env.structs, &env.opaques);
+                if involves_opaque {
+                    let is_none_presence_check = matches!(&lt, TypeExpr::Option(_))
+                        && (matches!(left.as_ref(), Expr::None)
+                            || matches!(right.as_ref(), Expr::None));
+                    if !is_none_presence_check {
+                        return Err(Diagnostic::new(
+                            Some(span),
+                            "E_OPAQUE_COMPARE",
+                            format!(
+                                "cannot compare opaque type '{lt}' for value equality (only `option<T> == None` / `!= None` presence checks are permitted for data independence)"
+                            ),
+                        ));
+                    }
+                }
                 Ok(TypeExpr::Bool)
             }
         },
@@ -1630,4 +1752,72 @@ pub fn infer_expr(
             }
         }
     }
+}
+
+/// Static Type-and-Effect Shadow Non-Interference Preset (`INV-ILVM-36`, 0 new core syntax).
+///
+/// Reuses existing `mutating` vs. `readonly` + `requires_cap(...)` to verify that shadowed
+/// flows cannot trigger non-shadow-safe mutating side effects (e.g., double-billing or
+/// double rate-limiting). A `mutating` effect is permitted on a shadow path ONLY if it is
+/// explicitly marked `idempotent(...)` AND guarded by a capability listed in `allowed_shadow_caps`.
+pub fn check_shadow_safety(
+    ir: &crate::ir::IrModule,
+    shadow_flows: &[String],
+    allowed_shadow_caps: &[String],
+) -> Vec<Diagnostic> {
+    let mut errors = Vec::new();
+    let allowed_caps: BTreeSet<&str> = allowed_shadow_caps.iter().map(String::as_str).collect();
+    let flow_filter: BTreeSet<&str> = shadow_flows.iter().map(String::as_str).collect();
+
+    if !flow_filter.is_empty() {
+        let known_flows: BTreeSet<&str> = ir.flows.iter().map(|f| f.name.as_str()).collect();
+        for sf in &flow_filter {
+            if !known_flows.contains(sf) {
+                errors.push(Diagnostic::new(
+                    None,
+                    "E_SHADOW_UNKNOWN_FLOW",
+                    format!(
+                        "shadow safety check references unknown flow '{sf}' on module '{}'",
+                        ir.name
+                    ),
+                ));
+            }
+        }
+    }
+
+    for flow in &ir.flows {
+        if !flow_filter.is_empty() && !flow_filter.contains(flow.name.as_str()) {
+            continue;
+        }
+        for cp in &flow.checkpoints {
+            let eff_names: Vec<&str> = if let Some(q) = &cp.quorum {
+                q.branches.iter().map(|b| b.effect.as_str()).collect()
+            } else {
+                vec![cp.effect.as_str()]
+            };
+            for ename in eff_names {
+                if let Some(eff) = ir.effects.get(ename)
+                    && eff.kind == EffectKind::Mutating
+                {
+                    let cap_allowed = eff
+                        .requires_cap
+                        .as_deref()
+                        .is_some_and(|c| allowed_caps.contains(c));
+                    let shadow_safe = eff.idempotent_key.is_some() && cap_allowed;
+                    if !shadow_safe {
+                        errors.push(Diagnostic::new(
+                            Some(eff.span),
+                            "E_SHADOW_MUTATING_EFFECT",
+                            format!(
+                                "shadow flow '{}' reaches mutating effect '{}' at '@{}' (only `readonly` effects or `idempotent` effects with an allowed shadow capability are permitted on shadow paths)",
+                                flow.name, eff.name, cp.label
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    errors
 }

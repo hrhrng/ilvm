@@ -4,11 +4,17 @@ pub mod go_parser;
 pub mod java_ast;
 pub mod java_parser;
 pub mod model;
+pub mod parity_replay;
+pub mod purity;
 pub mod py_ast;
+pub mod ranking;
 pub mod repro;
 pub mod rust_ast;
 pub mod scaffold;
+pub mod subtype;
 pub mod ts_ast;
+pub mod ts_closure;
+pub mod ts_pure_fsm;
 pub mod workspace;
 
 use crate::model::{AstScanReport, Language, ScanOptions};
@@ -71,8 +77,11 @@ pub fn detect_language(path: &str) -> Option<Language> {
     } else if path.ends_with(".ts")
         || path.ends_with(".tsx")
         || path.ends_with(".mts")
+        || path.ends_with(".cts")
         || path.ends_with(".js")
+        || path.ends_with(".jsx")
         || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
     {
         Some(Language::TypeScript)
     } else if path.ends_with(".py") {

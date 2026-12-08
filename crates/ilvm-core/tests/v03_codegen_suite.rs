@@ -29,7 +29,7 @@ fn test_v03_zero_alloc_hot_path_and_nostd_compilation() {
 
     // 1. Strict `#![no_std]` library compilation (0 `std`, 0 `alloc`, u64 bitmask sets, &'static str)
     let (_, nostd_rs) =
-        emit_rust_from_source(SANDBOX_V1_SRC, RustEmitOptions { no_std: true }).expect("emit no_std");
+        emit_rust_from_source(SANDBOX_V1_SRC, RustEmitOptions { no_std: true, ..RustEmitOptions::default() }).expect("emit no_std");
     assert!(nostd_rs.contains("#![no_std]"));
     assert!(nostd_rs.contains("pub struct NodeIdSet(u64);"));
     assert!(!nostd_rs.contains("BTreeSet"));
@@ -255,7 +255,7 @@ flow run() requires stage == Idle {
 
     // 6. Zero-alloc `#![no_std]` Rust codegen for `quorum(2 of 3)` + live `rustc` execution + TS check
     let (_, nostd_rs) =
-        emit_rust_from_source(QUORUM_EC_SRC, RustEmitOptions { no_std: true }).expect("emit no_std quorum");
+        emit_rust_from_source(QUORUM_EC_SRC, RustEmitOptions { no_std: true, ..RustEmitOptions::default() }).expect("emit no_std quorum");
     assert!(nostd_rs.contains("#![no_std]"));
     assert!(nostd_rs.contains("pub struct DiskSet(u64);"));
     assert!(nostd_rs.contains("quorum_ok_mask: u64"));

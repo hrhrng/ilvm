@@ -9,11 +9,11 @@
 
 | Document | Audience & Contents |
 | :--- | :--- |
-| **[`docs/cli-reference.md`](docs/cli-reference.md)** | Complete reference for all **20 CLI subcommands**, flags, exit codes, and CI gates |
+| **[`docs/cli-reference.md`](docs/cli-reference.md)** | Complete reference for the **6 canonical CLI verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`), v0.5 formal gates, and all **20 backward-compatible legacy aliases** |
 | **[`docs/code-first-and-cegar.md`](docs/code-first-and-cegar.md)** | Tiers 1 → 2 → 2.8 deep dive: AST+CFG radar, impure `.ilvm` extraction, implicit-state discovery, `--verify-repro` CEGAR, Zero-`Clone` Stateless Replay/DST, and honest comparison vs. TLA+/Stateright/CodeQL/Turmoil/Loom |
 | **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `--concurrency K` symmetry reduction, Tarjan SCC Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Phased architecture, 6 irreducible core primitives, self-verification ladder & v0.1–v1.0 milestones |
-| **[`spec/invariants.md`](spec/invariants.md)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..33`) + self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
+| **[`spec/invariants.md`](spec/invariants.md)** & **[`spec/ledger.ilvm`](spec/ledger.ilvm)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..38`), compiled `.ilvm` obligation ledger & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
 | **[`benchmarks/oss_eval/README.md`](benchmarks/oss_eval/README.md)** | 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days & [CodeQL 2.27.6 head-to-head + `fsm-check` benchmark](benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) |
 | **[`integrations/codeql/README.md`](integrations/codeql/README.md)** | Companion `ilvm-ql` CodeQL state-lifecycle query packs (26 queries across Rust / TS / Python / Go / Java) |
 
@@ -70,11 +70,15 @@ Every subcommand runs standalone from one zero-dependency Rust binary:
 cargo build --release -p ilvm-cli
 ILVM=target/release/ilvm
 
-# Tier 1: Self-dogfood ledger + pure-core AST/CFG gates
-$ILVM ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
-$ILVM fsm-scan crates/ilvm-core/src --purity-check
-$ILVM trace-check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
-$ILVM trace-coverage examples/sandbox_migrate_v1.ilvm \
+# Tier 1 & v0.5: Compiled ledger + tamper-resistant diff + zero-PII shadow RV + 6-verb CLI
+$ILVM check spec/ledger.ilvm --root .
+$ILVM check spec/invariants.md --root . --require-prefix INV-ILVM
+$ILVM check crates/ilvm-core/src --purity-check
+$ILVM diff path/to/service.rs --base origin/main --format seam
+$ILVM diff old.py:OldClient new.rs:NewClient --mode bisim --emit-parity-replay out/parity/
+$ILVM trace diff shadow_old.jsonl shadow_new.jsonl --export-cex out/work_orders.jsonl
+$ILVM trace check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
+$ILVM trace cov examples/sandbox_migrate_v1.ilvm \
   examples/runtime_trace_valid.jsonl examples/runtime_trace_ambiguous_abort.jsonl
 
 # Tier 2 & 2.8: Code-first extraction, BFS semantic lint, concurrency, CEGAR & stateless replay
@@ -119,7 +123,7 @@ $ILVM build examples/quorum_ec_write.ilvm --emit rust --no-std --out out/
 
 ## Workspace Structure (Dogfooding FVDD)
 
-- [`spec/invariants.md`](spec/invariants.md) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..33`)
+- [`spec/invariants.md`](spec/invariants.md) & [`spec/ledger.ilvm`](spec/ledger.ilvm) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..38`) + self-dogfooded compiled `.ilvm` obligation ledger
 - [`examples/minio_ec_quorum_heal.ilvm`](examples/minio_ec_quorum_heal.ilvm) & [`examples/ray_plasma_lifecycle.ilvm`](examples/ray_plasma_lifecycle.ilvm) & [`examples/distributed_leader_lease.ilvm`](examples/distributed_leader_lease.ilvm) — Authoritative v0.4 exit-criterion benchmarks (MinIO EC Quorum+Heal 100% mutation, Ray Plasma `#![no_std]` zero-alloc lifecycle, 3-node Raft §5.2 cluster symmetry)
 - [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) — **Pragmatic Self-Hosting**: formal spec for `ilvm-cli --verify-repro`'s CEGAR decision core, verified with 100% mutation score and compiled into `crates/ilvm-cli/src/cegar_verifier_v1/` (zero-drift CI gated)
 - [`examples/codex_agent_harness.ilvm`](examples/codex_agent_harness.ilvm) — End-to-end v0.3 TypeScript & Rust Agent Harness reference (`secret<T>`, `struct`, `map`, pure `fn`, `forall`, `requires_cap`, `idempotent`, `Rejected(code)`, `quorum(2 of 2)`, `on user_stop while @run_tools`)
@@ -127,7 +131,7 @@ $ILVM build examples/quorum_ec_write.ilvm --emit rust --no-std --out out/
 - `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, multi-frame BFS verifier, iterative Tarjan SCC liveness engine, seeded DST, state-graph linter, spec mutator, ledger checker, trace validator/coverage & L5 trace miner (`#![forbid(unsafe_code)]`)
 - `crates/ilvm-scan/` — Workspace multi-file AST + CFG radar, code-first `.ilvm` extractor, and Tier 2.8 concrete CEGAR / Zero-`Clone` Stateless Replay harness emitter for Rust (`syn`), TypeScript/JS (`oxc_parser`), Python (`rustpython-parser`), Go (`tree-sitter-go`), and Java (`tree-sitter-java`) (`#![forbid(unsafe_code)]`)
 - `integrations/codeql/` — Companion state-machine lifecycle CodeQL Query Packs (`ilvm-ql`) for Rust, TypeScript/JS, Python, Go, and Java (26 queries)
-- `crates/ilvm-cli/` — Thin CLI shell exposing all 20 subcommands (with self-hosted `cegar_verifier_v1` FVDD pure core)
+- `crates/ilvm-cli/` — Thin CLI shell exposing the **6 canonical verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`) + all 20 legacy aliases (with self-hosted `cegar_verifier_v1` FVDD pure core)
 - `examples/` — Runnable safety, anti-vacuity buggy, concurrency race, Tarjan SCC liveness, rolling-upgrade `.ilvm` specs, and runtime JSONL traces
 
 ## License

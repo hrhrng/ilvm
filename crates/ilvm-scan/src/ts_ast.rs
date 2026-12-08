@@ -13,6 +13,14 @@ use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
 };
+use crate::ts_closure::{
+    NonThrowingWorkspaceAcc, WorkspaceNonThrowingAsync, collect_result_discriminated_vars,
+    collect_ts_enums_from_program, collect_ts_non_throwing_signals, collect_unrefd_timer_vars,
+    expr_is_non_throwing_await_ts, is_direct_set_timeout_expr,
+    is_persistent_or_deferred_timer_call, is_unrefd_set_timeout_call,
+    parse_inline_string_union_from_str, resolve_ts_enum_type_name, scan_ts_closure_units,
+};
+use crate::ts_pure_fsm::scan_ts_pure_fsms;
 use crate::workspace::{
     MethodClearSummary, lookup_ts_stem, resolve_ts_relative_import, ts_file_stem,
 };
@@ -39,8 +47,11 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
         stem_to_file.insert(ts_file_stem(file), idx);
     }
 
-    // Pass 1: Lightweight AST index of class fields, relative imports, and raw `extends` edges
+    // Pass 1: Lightweight AST index of class fields, workspace enums, relative imports, and raw `extends` edges
     let mut class_own_fields: BTreeMap<TsClassKey, TsFieldMap> = BTreeMap::new();
+    let mut class_raw_prop_types: BTreeMap<TsClassKey, BTreeMap<String, String>> = BTreeMap::new();
+    let mut workspace_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut non_throwing_acc = NonThrowingWorkspaceAcc::default();
     let mut classes_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut default_export_class: BTreeMap<usize, String> = BTreeMap::new();
     let mut file_imports: Vec<BTreeMap<String, (usize, String)>> = vec![BTreeMap::new(); files.len()];
@@ -64,6 +75,11 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
             parse_failed[file_idx] = true;
             continue;
         }
+
+        for (ename, vars) in collect_ts_enums_from_program(&ret.program.body) {
+            workspace_enums.entry(ename).or_insert(vars);
+        }
+        collect_ts_non_throwing_signals(&ret.program.body, &mut non_throwing_acc);
 
         // Collect relative ES import bindings (`import { Base } from './base.js'`)
         for stmt in &ret.program.body {
@@ -111,10 +127,26 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 raw_supers.insert(ckey.clone(), sup_name);
             }
             classes_by_name.entry(cname).or_default().push(file_idx);
-            class_own_fields.insert(
-                ckey,
-                collect_ts_class_fields(src, class, options.heuristic_audit),
-            );
+            let (own_f, raw_props) =
+                collect_ts_class_fields_with_raw(src, class, options.heuristic_audit);
+            class_own_fields.insert(ckey.clone(), own_f);
+            class_raw_prop_types.insert(ckey, raw_props);
+        }
+    }
+
+    // Promote any class field whose type resolves to a workspace TS enum / const-object enum
+    if !workspace_enums.is_empty() {
+        for (ckey, raw_props) in &class_raw_prop_types {
+            let Some(fmap) = class_own_fields.get_mut(ckey) else {
+                continue;
+            };
+            for (pname, ty_str) in raw_props {
+                if !fmap.contains_key(pname)
+                    && resolve_ts_enum_type_name(ty_str, &workspace_enums).is_some()
+                {
+                    fmap.insert(pname.clone(), (ty_str.clone(), "enum"));
+                }
+            }
         }
     }
 
@@ -196,6 +228,8 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
         }
     }
 
+    let workspace_non_throwing = non_throwing_acc.finalize();
+
     // Pass 2: Full path-sensitive analysis per file using resolved workspace fields & ancestor clears
     for (file_idx, &(file, src)) in files.iter().enumerate() {
         if parse_failed[file_idx] {
@@ -227,10 +261,24 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 class,
                 field_defs,
                 &ancestor_clears,
+                &workspace_non_throwing,
                 options,
                 report,
             );
         }
+
+        // Also scan top-level closure factories, React Hooks, and Vue composables as first-class `StateUnit`s
+        scan_ts_closure_units(
+            file,
+            src,
+            &ret.program.body,
+            &workspace_enums,
+            &workspace_non_throwing,
+            options,
+            report,
+        );
+        // Also scan pure-function discriminated-union reducers for structural cross-variant spread leaks
+        scan_ts_pure_fsms(file, src, &ret.program.body, report);
     }
 }
 
@@ -265,7 +313,18 @@ fn collect_ts_class_method_clears(
             continue;
         };
         let empty_bool_true = BTreeSet::new();
-        let mut cfg = TsMethodCfg::new(known_fields, &empty_bool_true, lines, heuristic_audit);
+        let empty_aliases = BTreeMap::new();
+        let empty_set = BTreeSet::new();
+        let mut cfg = TsMethodCfg::new(
+            known_fields,
+            &empty_bool_true,
+            &empty_aliases,
+            lines,
+            &empty_set,
+            &empty_set,
+            &empty_set,
+            heuristic_audit,
+        );
         cfg.analyze_stmts(&body.statements, false);
         raw.insert(
             mname.clone(),
@@ -365,12 +424,13 @@ fn collect_classes<'a>(stmts: &'a [Statement<'a>], out: &mut Vec<&'a Class<'a>>)
     }
 }
 
-fn collect_ts_class_fields(
+fn collect_ts_class_fields_with_raw(
     src: &str,
     class: &Class<'_>,
     heuristic_audit: bool,
-) -> BTreeMap<String, (String, &'static str)> {
+) -> (TsFieldMap, BTreeMap<String, String>) {
     let mut field_defs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    let mut raw_props: BTreeMap<String, String> = BTreeMap::new();
     for elem in &class.body.body {
         if let ClassElement::PropertyDefinition(prop) = elem
             && let Some(prop_name) = property_key_name(&prop.key)
@@ -385,7 +445,10 @@ fn collect_ts_class_fields(
                         .map(infer_ts_expr_type)
                         .unwrap_or_else(|| "unknown".to_string())
                 });
-            if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
+            raw_props.insert(prop_name.clone(), ty_str.clone());
+            if parse_inline_string_union_from_str(&ty_str).is_some() {
+                field_defs.insert(prop_name, (ty_str, "enum"));
+            } else if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
                 field_defs.insert(prop_name, (ty_str, kind));
             }
         }
@@ -398,7 +461,7 @@ fn collect_ts_class_fields(
             collect_ctor_this_fields(&body.statements, &mut field_defs, heuristic_audit);
         }
     }
-    field_defs
+    (field_defs, raw_props)
 }
 
 fn resolve_ts_inherited_fields(
@@ -435,6 +498,7 @@ fn analyze_ts_class(
     class: &Class<'_>,
     field_defs: TsFieldMap,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
+    non_throwing: &WorkspaceNonThrowingAsync,
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
@@ -477,6 +541,39 @@ fn analyze_ts_class(
             && matches!(pd.value, Some(Expression::BooleanLiteral(ref b)) if b.value)
         {
             bool_initial_true.insert(name);
+        }
+    }
+
+    // Trivial getter/setter property aliases (`get state() { return this._state; }`, `set state(v) { this._state = v; }`)
+    let mut prop_aliases: BTreeMap<String, String> = BTreeMap::new();
+    for elem in &class.body.body {
+        let ClassElement::MethodDefinition(md) = elem else {
+            continue;
+        };
+        let Some(mname) = property_key_name(&md.key) else {
+            continue;
+        };
+        let Some(body) = &md.value.body else {
+            continue;
+        };
+        if md.kind == MethodDefinitionKind::Get
+            && body.statements.len() == 1
+            && let Statement::ReturnStatement(ret) = &body.statements[0]
+            && let Some(arg) = &ret.argument
+            && let Some(backing) = extract_this_prop(arg)
+            && known_fields.contains_key(&backing)
+            && !known_fields.contains_key(&mname)
+        {
+            prop_aliases.insert(mname, backing);
+        } else if md.kind == MethodDefinitionKind::Set
+            && body.statements.len() == 1
+            && let Statement::ExpressionStatement(es) = &body.statements[0]
+            && let Expression::AssignmentExpression(ae) = &es.expression
+            && let Some(backing) = extract_this_assign_prop(&ae.left)
+            && known_fields.contains_key(&backing)
+            && !known_fields.contains_key(&mname)
+        {
+            prop_aliases.insert(mname, backing);
         }
     }
 
@@ -528,10 +625,16 @@ fn analyze_ts_class(
             }
         }
 
+        let disc_vars = collect_result_discriminated_vars(&body.statements);
+        let unrefd_vars = collect_unrefd_timer_vars(&body.statements);
         let mut cfg = TsMethodCfg::new(
             &known_fields,
             &bool_initial_true,
+            &prop_aliases,
             lines,
+            &non_throwing.total_fns,
+            &disc_vars,
+            &unrefd_vars,
             options.heuristic_audit,
         );
         cfg.analyze_stmts(&body.statements, false);
@@ -900,6 +1003,14 @@ fn analyze_ts_class(
             .collect();
 
         if !tracked_resources.is_empty() {
+            let cleared_tracked_count = cleared_in_teardown
+                .iter()
+                .filter(|name| {
+                    field_tracks.get(*name).is_some_and(|sf| {
+                        matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                    })
+                })
+                .count();
             let uncleaned: Vec<String> = tracked_resources
                 .into_iter()
                 .filter(|name| !cleared_in_teardown.contains(name))
@@ -909,10 +1020,14 @@ fn analyze_ts_class(
                     .iter()
                     .map(|m| m.method_name.as_str())
                     .collect();
+                let mut patterns = Vec::new();
+                if cleared_tracked_count >= 2 && uncleaned.len() <= 2 {
+                    patterns.push("sibling_teardown_omission".to_string());
+                }
                 report.findings.push(AstFinding {
                     severity: Severity::High,
                     kind: FindingKind::AsymmetricCleanup,
-                    patterns: Vec::new(),
+                    patterns,
                     language: Language::TypeScript,
                     file: file.to_string(),
                     line: class_line,
@@ -979,6 +1094,19 @@ fn analyze_ts_class(
             });
         }
     }
+
+    // Pass E: Synchronous Re-entrant State Tear Before Resource Arming (`sync_reentrant_arm_after_stop`)
+    // Zero-wordlist, callback-aware intra-class call graph check (e.g. `this.sampleRecording()`
+    // triggering `onStateChange -> stopRecordingActivity()` before unconditional `this.meteringTimer = setInterval(...)`).
+    detect_ts_sync_reentrant_arm_after_stop(
+        file,
+        &class_name,
+        lines,
+        class,
+        &known_fields,
+        &prop_aliases,
+        report,
+    );
 }
 
 fn collect_ctor_this_fields(
@@ -1087,7 +1215,12 @@ fn stmt_definitely_diverges(stmt: &Statement<'_>) -> bool {
 struct TsMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     bool_initial_true: &'a BTreeSet<String>,
+    prop_aliases: &'a BTreeMap<String, String>,
     lines: &'a LineIndex,
+    workspace_total_fns: &'a BTreeSet<String>,
+    result_discrim_vars: &'a BTreeSet<String>,
+    unrefd_timer_vars: &'a BTreeSet<String>,
+    suppress_await_throw: bool,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
     populates: BTreeSet<String>,
@@ -1119,16 +1252,26 @@ struct TsMethodCfg<'a> {
 }
 
 impl<'a> TsMethodCfg<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         known_fields: &'a BTreeMap<String, &'static str>,
         bool_initial_true: &'a BTreeSet<String>,
+        prop_aliases: &'a BTreeMap<String, String>,
         lines: &'a LineIndex,
+        workspace_total_fns: &'a BTreeSet<String>,
+        result_discrim_vars: &'a BTreeSet<String>,
+        unrefd_timer_vars: &'a BTreeSet<String>,
         audit: bool,
     ) -> Self {
         Self {
             known_fields,
             bool_initial_true,
+            prop_aliases,
             lines,
+            workspace_total_fns,
+            result_discrim_vars,
+            unrefd_timer_vars,
+            suppress_await_throw: false,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -1172,6 +1315,8 @@ impl<'a> TsMethodCfg<'a> {
             Statement::VariableDeclaration(vd) => {
                 for decl in &vd.declarations {
                     if let Some(init) = &decl.init {
+                        let mut skip_unrefd_timeout = false;
+                        let mut suppress_res_await = false;
                         if let oxc_ast::ast::BindingPattern::BindingIdentifier(bi) = &decl.id {
                             let vname = bi.name.as_str().to_string();
                             if let Some(prop) = extract_this_prop(init) {
@@ -1180,10 +1325,25 @@ impl<'a> TsMethodCfg<'a> {
                             if let Some(col) = extract_ts_col_get(init)
                                 && self.known_fields.get(&col) == Some(&"collection")
                             {
-                                self.fetched_col_vars.insert(vname, col);
+                                self.fetched_col_vars.insert(vname.clone(), col);
+                            }
+                            if self.result_discrim_vars.contains(&vname) {
+                                suppress_res_await = true;
+                            }
+                            if self.unrefd_timer_vars.contains(&vname)
+                                && is_direct_set_timeout_expr(init)
+                            {
+                                skip_unrefd_timeout = true;
                             }
                         }
-                        self.analyze_expr(init, in_try_finally);
+                        if !skip_unrefd_timeout {
+                            let prev_sup = self.suppress_await_throw;
+                            if suppress_res_await {
+                                self.suppress_await_throw = true;
+                            }
+                            self.analyze_expr(init, in_try_finally);
+                            self.suppress_await_throw = prev_sup;
+                        }
                     }
                 }
             }
@@ -1241,13 +1401,16 @@ impl<'a> TsMethodCfg<'a> {
                 let has_catch = ts.handler.is_some();
                 let mut catch_clears = BTreeSet::new();
                 if let Some(handler) = &ts.handler {
-                    let mut sub =
-                        TsMethodCfg::new(
-                            self.known_fields,
-                            self.bool_initial_true,
-                            self.lines,
-                            self.audit,
-                        );
+                    let mut sub = TsMethodCfg::new(
+                        self.known_fields,
+                        self.bool_initial_true,
+                        self.prop_aliases,
+                        self.lines,
+                        self.workspace_total_fns,
+                        self.result_discrim_vars,
+                        self.unrefd_timer_vars,
+                        self.audit,
+                    );
                     sub.analyze_stmts(&handler.body.body, true);
                     catch_clears = sub.clears;
                 }
@@ -1331,7 +1494,17 @@ impl<'a> TsMethodCfg<'a> {
     fn analyze_expr(&mut self, expr: &Expression<'_>, in_try_finally: bool) {
         match expr {
             Expression::AssignmentExpression(ae) => {
+                let suppress_res_await = matches!(
+                    &ae.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if self.result_discrim_vars.contains(id.name.as_str())
+                );
+                let prev_sup = self.suppress_await_throw;
+                if suppress_res_await {
+                    self.suppress_await_throw = true;
+                }
                 self.analyze_expr(&ae.right, in_try_finally);
+                self.suppress_await_throw = prev_sup;
                 if let Some(prop) = extract_this_assign_prop(&ae.left) {
                     let line = self.lines.line_of(ae.span.start);
                     let is_clear = match &ae.right {
@@ -1370,7 +1543,18 @@ impl<'a> TsMethodCfg<'a> {
                 }
             }
             Expression::AwaitExpression(aw) => {
+                let empty_locals = BTreeSet::new();
+                let suppress_this = self.suppress_await_throw
+                    || expr_is_swallowed_promise_chain(&aw.argument)
+                    || expr_is_non_throwing_await_ts(
+                        &aw.argument,
+                        &empty_locals,
+                        self.workspace_total_fns,
+                    );
+                let prev_sup = self.suppress_await_throw;
+                self.suppress_await_throw = false;
                 self.analyze_expr(&aw.argument, in_try_finally);
+                self.suppress_await_throw = prev_sup;
                 self.await_points += 1;
                 let line = self.lines.line_of(aw.span.start);
                 // `await this.handlePromise` joins/drains a tracked Promise handle (analogous to Rust `handle.await`).
@@ -1380,11 +1564,8 @@ impl<'a> TsMethodCfg<'a> {
                     self.record_clear(&prop, line, in_try_finally, true, false);
                 }
                 // In JS/TS, `await` cannot be silently drop-cancelled mid-flight like Rust `select!`;
-                // a `.catch(...)`-swallowed promise cannot reject and skip cleanup immediately after it.
-                if !in_try_finally
-                    && !expr_is_swallowed_promise_chain(&aw.argument)
-                    && !self.currently_mutated.is_empty()
-                {
+                // a `.catch(...)`-swallowed promise or Result/Exit wrapper cannot reject and skip cleanup.
+                if !in_try_finally && !suppress_this && !self.currently_mutated.is_empty() {
                     for f in &self.currently_mutated {
                         self.mutated_before_await.insert(f.clone());
                     }
@@ -1394,13 +1575,17 @@ impl<'a> TsMethodCfg<'a> {
                 }
             }
             Expression::CallExpression(call) => {
+                // Node.js `setTimeout(fn, delay).unref()` — non-ref'd one-shot timer
+                if is_unrefd_set_timeout_call(&call.callee) {
+                    return;
+                }
                 // JS runtime timer builtins
                 if let Expression::Identifier(id) = &call.callee {
                     let name = id.name.as_str();
                     let line = self.lines.line_of(call.span.start);
-                    if matches!(name, "setInterval" | "setTimeout") {
+                    if is_persistent_or_deferred_timer_call(name, call) {
                         self.armed_timer = true;
-                    } else if matches!(name, "clearInterval" | "clearTimeout") {
+                    } else if matches!(name, "clearInterval" | "clearTimeout" | "cancelAnimationFrame") {
                         self.cleared_timer = true;
                         for arg in &call.arguments {
                             if let Some(expr_arg) = arg.as_expression() {
@@ -1474,6 +1659,9 @@ impl<'a> TsMethodCfg<'a> {
             }
             Expression::ChainExpression(ch) => {
                 if let oxc_ast::ast::ChainElement::CallExpression(call) = &ch.expression {
+                    if is_unrefd_set_timeout_call(&call.callee) {
+                        return;
+                    }
                     let line = self.lines.line_of(call.span.start);
                     if let Some((obj, method)) = extract_member_call(&call.callee) {
                         if matches!(obj, Expression::ThisExpression(_)) {
@@ -1568,10 +1756,18 @@ impl<'a> TsMethodCfg<'a> {
         }
     }
 
+    fn resolve_prop<'b>(&'b self, field: &'b str) -> &'b str {
+        self.prop_aliases
+            .get(field)
+            .map(String::as_str)
+            .unwrap_or(field)
+    }
+
     fn record_populate(&mut self, field: &str) {
-        if self.known_fields.contains_key(field) {
-            self.populates.insert(field.to_string());
-            self.currently_mutated.insert(field.to_string());
+        let field = self.resolve_prop(field).to_string();
+        if self.known_fields.contains_key(&field) {
+            self.populates.insert(field.clone());
+            self.currently_mutated.insert(field);
         }
     }
 
@@ -1583,17 +1779,18 @@ impl<'a> TsMethodCfg<'a> {
         is_whole_release: bool,
         is_bulk_release: bool,
     ) {
-        if self.known_fields.contains_key(field) {
-            self.clears.insert(field.to_string());
+        let field = self.resolve_prop(field).to_string();
+        if self.known_fields.contains_key(&field) {
+            self.clears.insert(field.clone());
             if is_whole_release {
-                self.whole_clears.insert(field.to_string());
+                self.whole_clears.insert(field.clone());
             }
             if is_bulk_release {
-                self.bulk_clears.insert(field.to_string());
+                self.bulk_clears.insert(field.clone());
             }
-            self.currently_mutated.remove(field);
-            if !in_try_finally && self.mutated_before_await.contains(field) {
-                self.await_cancel_torn_fields.insert(field.to_string());
+            self.currently_mutated.remove(&field);
+            if !in_try_finally && self.mutated_before_await.contains(&field) {
+                self.await_cancel_torn_fields.insert(field);
                 if self.first_await_hazard_line.is_none() {
                     self.first_await_hazard_line = Some(line);
                 }
@@ -1602,10 +1799,11 @@ impl<'a> TsMethodCfg<'a> {
     }
 
     fn record_read(&mut self, field: &str) {
-        if self.known_fields.contains_key(field) {
-            self.reads.insert(field.to_string());
+        let field = self.resolve_prop(field).to_string();
+        if self.known_fields.contains_key(&field) {
+            self.reads.insert(field.clone());
             if self.in_guard {
-                self.guards.insert(field.to_string());
+                self.guards.insert(field);
             }
         }
     }
@@ -2275,4 +2473,914 @@ fn classify_ts_type_with_audit(ty: &str, audit: bool) -> Option<&'static str> {
         return Some("option");
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Pass E: Synchronous Re-entrant State Tear Before Resource Arming
+// (`sync_reentrant_arm_after_stop`) — 100% zero-wordlist & alpha-invariant
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct TsMethodReentrantInfo {
+    direct_this_calls: BTreeSet<String>,
+    conditional_this_calls: BTreeSet<String>,
+    prop_calls: BTreeSet<String>,
+    direct_resource_clears: BTreeSet<String>,
+}
+
+fn detect_ts_sync_reentrant_arm_after_stop(
+    file: &str,
+    class_name: &str,
+    lines: &LineIndex,
+    class: &Class<'_>,
+    known_fields: &BTreeMap<String, &'static str>,
+    prop_aliases: &BTreeMap<String, String>,
+    report: &mut AstScanReport,
+) {
+    let mut wired_callbacks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut method_infos: BTreeMap<String, TsMethodReentrantInfo> = BTreeMap::new();
+
+    for elem in &class.body.body {
+        match elem {
+            ClassElement::PropertyDefinition(pd) => {
+                if let Some(prop_name) = property_key_name(&pd.key)
+                    && let Some(val) = &pd.value
+                {
+                    let mut cbs = BTreeSet::new();
+                    collect_ts_nested_this_calls_in_expr(val, false, &mut cbs);
+                    if !cbs.is_empty() {
+                        wired_callbacks.entry(prop_name).or_default().extend(cbs);
+                    }
+                }
+            }
+            ClassElement::MethodDefinition(md) => {
+                let Some(body) = &md.value.body else {
+                    continue;
+                };
+                collect_ts_wired_callbacks_stmts(&body.statements, &mut wired_callbacks);
+                if md.kind == MethodDefinitionKind::Constructor {
+                    continue;
+                }
+                let Some(mname) = property_key_name(&md.key) else {
+                    continue;
+                };
+                let mut info = TsMethodReentrantInfo::default();
+                collect_ts_reentrant_info_stmts(
+                    &body.statements,
+                    false,
+                    known_fields,
+                    prop_aliases,
+                    &mut info,
+                );
+                method_infos.insert(mname, info);
+            }
+            _ => {}
+        }
+    }
+
+    // Compute per-method re-entrant resource clears via callback or conditional branch edges.
+    // Unconditional direct cleanup helpers (e.g. `this.cancel()` directly clearing `this._handle`)
+    // are intentionally excluded so benign `this.cancel(); this._handle = setInterval(...)` stays silent.
+    let mut reentrant_method_clears: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (mname, start_info) in &method_infos {
+        let mut reachable_clears = BTreeSet::new();
+        let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<(String, bool)> = std::collections::VecDeque::new();
+        queue.push_back((mname.clone(), false));
+        visited.insert((mname.clone(), false));
+
+        while let Some((cur, crossed_reentrant)) = queue.pop_front() {
+            let Some(info) = method_infos.get(&cur) else {
+                continue;
+            };
+            if crossed_reentrant {
+                for f in &info.direct_resource_clears {
+                    if !start_info.direct_resource_clears.contains(f) {
+                        reachable_clears.insert(f.clone());
+                    }
+                }
+                for callee in &info.direct_this_calls {
+                    if visited.insert((callee.clone(), true)) {
+                        queue.push_back((callee.clone(), true));
+                    }
+                }
+            }
+            // Callback edge: `this.<prop>.<any>()` invokes callbacks wired onto `this.<prop>`
+            for prop in &info.prop_calls {
+                if let Some(cbs) = wired_callbacks.get(prop) {
+                    for cb in cbs {
+                        if visited.insert((cb.clone(), true)) {
+                            queue.push_back((cb.clone(), true));
+                        }
+                    }
+                }
+            }
+            // Conditional intra-class teardown call edge: `if (...) { this.stop(); }`
+            for callee in &info.conditional_this_calls {
+                if callee != &cur && visited.insert((callee.clone(), true)) {
+                    queue.push_back((callee.clone(), true));
+                }
+            }
+        }
+        if !reachable_clears.is_empty() {
+            reentrant_method_clears.insert(mname.clone(), reachable_clears);
+        }
+    }
+
+    // Also compute direct `this.<prop>.<any>()` callback clears
+    let mut reentrant_prop_clears: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (prop, cbs) in &wired_callbacks {
+        let mut reachable_clears = BTreeSet::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for cb in cbs {
+            if visited.insert(cb.clone()) {
+                queue.push_back(cb.clone());
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            let Some(info) = method_infos.get(&cur) else {
+                continue;
+            };
+            reachable_clears.extend(info.direct_resource_clears.iter().cloned());
+            for callee in &info.direct_this_calls {
+                if visited.insert(callee.clone()) {
+                    queue.push_back(callee.clone());
+                }
+            }
+            for callee in &info.conditional_this_calls {
+                if visited.insert(callee.clone()) {
+                    queue.push_back(callee.clone());
+                }
+            }
+        }
+        if !reachable_clears.is_empty() {
+            reentrant_prop_clears.insert(prop.clone(), reachable_clears);
+        }
+    }
+
+    if reentrant_method_clears.is_empty() && reentrant_prop_clears.is_empty() {
+        return;
+    }
+
+    for elem in &class.body.body {
+        let ClassElement::MethodDefinition(md) = elem else {
+            continue;
+        };
+        if md.kind == MethodDefinitionKind::Constructor {
+            continue;
+        }
+        let Some(mname) = property_key_name(&md.key) else {
+            continue;
+        };
+        let Some(body) = &md.value.body else {
+            continue;
+        };
+        let is_private_method = mname.starts_with('#')
+            || matches!(
+                md.accessibility,
+                Some(oxc_ast::ast::TSAccessibility::Private | oxc_ast::ast::TSAccessibility::Protected)
+            );
+        let method_scope = if is_private_method {
+            "internal_only"
+        } else {
+            "public"
+        };
+        let mut emitted: BTreeSet<(usize, String)> = BTreeSet::new();
+        scan_ts_block_reentrant_arm(
+            &body.statements,
+            file,
+            class_name,
+            &mname,
+            method_scope,
+            lines,
+            prop_aliases,
+            &reentrant_method_clears,
+            &reentrant_prop_clears,
+            &mut emitted,
+            report,
+        );
+    }
+}
+
+fn collect_ts_wired_callbacks_stmts(
+    stmts: &[Statement<'_>],
+    wired: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::BlockStatement(b) => collect_ts_wired_callbacks_stmts(&b.body, wired),
+            Statement::ExpressionStatement(es) => {
+                collect_ts_wired_callbacks_expr(&es.expression, wired)
+            }
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let Some(init) = &d.init {
+                        collect_ts_wired_callbacks_expr(init, wired);
+                    }
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    collect_ts_wired_callbacks_expr(arg, wired);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                collect_ts_wired_callbacks_stmts(std::slice::from_ref(&ifs.consequent), wired);
+                if let Some(alt) = &ifs.alternate {
+                    collect_ts_wired_callbacks_stmts(std::slice::from_ref(alt), wired);
+                }
+            }
+            Statement::TryStatement(ts) => {
+                collect_ts_wired_callbacks_stmts(&ts.block.body, wired);
+                if let Some(h) = &ts.handler {
+                    collect_ts_wired_callbacks_stmts(&h.body.body, wired);
+                }
+                if let Some(f) = &ts.finalizer {
+                    collect_ts_wired_callbacks_stmts(&f.body, wired);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_ts_wired_callbacks_expr(
+    expr: &Expression<'_>,
+    wired: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    match expr {
+        Expression::AssignmentExpression(ae) => {
+            if let Some(prop) = extract_this_assign_prop(&ae.left) {
+                let mut cbs = BTreeSet::new();
+                collect_ts_nested_this_calls_in_expr(&ae.right, false, &mut cbs);
+                if !cbs.is_empty() {
+                    wired.entry(prop).or_default().extend(cbs);
+                }
+            }
+            collect_ts_wired_callbacks_expr(&ae.right, wired);
+        }
+        Expression::CallExpression(call) => {
+            if let Some((obj, _)) = extract_member_call(&call.callee)
+                && let Some(prop) = extract_this_prop(obj)
+            {
+                let mut cbs = BTreeSet::new();
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        collect_ts_nested_this_calls_in_expr(e, false, &mut cbs);
+                    }
+                }
+                if !cbs.is_empty() {
+                    wired.entry(prop).or_default().extend(cbs);
+                }
+            }
+        }
+        Expression::ParenthesizedExpression(p) => {
+            collect_ts_wired_callbacks_expr(&p.expression, wired)
+        }
+        Expression::UnaryExpression(u) => collect_ts_wired_callbacks_expr(&u.argument, wired),
+        Expression::AwaitExpression(a) => collect_ts_wired_callbacks_expr(&a.argument, wired),
+        _ => {}
+    }
+}
+
+fn collect_ts_nested_this_calls_in_expr(
+    expr: &Expression<'_>,
+    in_closure: bool,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expression::ArrowFunctionExpression(af) => match &af.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(fb) => {
+                collect_ts_nested_this_calls_stmts(&fb.statements, out);
+            }
+            other => {
+                if let Some(e) = other.as_expression() {
+                    collect_ts_nested_this_calls_in_expr(e, true, out);
+                }
+            }
+        },
+        Expression::FunctionExpression(fe) => {
+            if let Some(b) = &fe.body {
+                collect_ts_nested_this_calls_stmts(&b.statements, out);
+            }
+        }
+        Expression::CallExpression(call) => {
+            if in_closure
+                && let Some((obj, method)) = extract_member_call(&call.callee)
+                && matches!(obj, Expression::ThisExpression(_))
+            {
+                out.insert(method);
+            }
+            collect_ts_nested_this_calls_in_expr(&call.callee, in_closure, out);
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_ts_nested_this_calls_in_expr(e, in_closure, out);
+                }
+            }
+        }
+        Expression::ChainExpression(ch) => {
+            if let oxc_ast::ast::ChainElement::CallExpression(call) = &ch.expression {
+                if in_closure
+                    && let Some((obj, method)) = extract_member_call(&call.callee)
+                    && matches!(obj, Expression::ThisExpression(_))
+                {
+                    out.insert(method);
+                }
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        collect_ts_nested_this_calls_in_expr(e, in_closure, out);
+                    }
+                }
+            }
+        }
+        Expression::NewExpression(ne) => {
+            for arg in &ne.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_ts_nested_this_calls_in_expr(e, in_closure, out);
+                }
+            }
+        }
+        Expression::ObjectExpression(oe) => {
+            for prop in &oe.properties {
+                if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) = prop {
+                    collect_ts_nested_this_calls_in_expr(&op.value, in_closure, out);
+                }
+            }
+        }
+        Expression::ArrayExpression(ae) => {
+            for elem in &ae.elements {
+                if let Some(e) = elem.as_expression() {
+                    collect_ts_nested_this_calls_in_expr(e, in_closure, out);
+                }
+            }
+        }
+        Expression::ParenthesizedExpression(p) => {
+            collect_ts_nested_this_calls_in_expr(&p.expression, in_closure, out)
+        }
+        Expression::UnaryExpression(u) => {
+            collect_ts_nested_this_calls_in_expr(&u.argument, in_closure, out)
+        }
+        Expression::AwaitExpression(a) => {
+            collect_ts_nested_this_calls_in_expr(&a.argument, in_closure, out)
+        }
+        Expression::ConditionalExpression(c) => {
+            collect_ts_nested_this_calls_in_expr(&c.consequent, in_closure, out);
+            collect_ts_nested_this_calls_in_expr(&c.alternate, in_closure, out);
+        }
+        Expression::LogicalExpression(l) => {
+            collect_ts_nested_this_calls_in_expr(&l.left, in_closure, out);
+            collect_ts_nested_this_calls_in_expr(&l.right, in_closure, out);
+        }
+        Expression::TSAsExpression(a) => {
+            collect_ts_nested_this_calls_in_expr(&a.expression, in_closure, out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_ts_nested_this_calls_stmts(stmts: &[Statement<'_>], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::BlockStatement(b) => collect_ts_nested_this_calls_stmts(&b.body, out),
+            Statement::ExpressionStatement(es) => {
+                collect_ts_nested_this_calls_in_expr(&es.expression, true, out)
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    collect_ts_nested_this_calls_in_expr(arg, true, out);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                collect_ts_nested_this_calls_stmts(std::slice::from_ref(&ifs.consequent), out);
+                if let Some(alt) = &ifs.alternate {
+                    collect_ts_nested_this_calls_stmts(std::slice::from_ref(alt), out);
+                }
+            }
+            Statement::TryStatement(ts) => {
+                collect_ts_nested_this_calls_stmts(&ts.block.body, out);
+                if let Some(h) = &ts.handler {
+                    collect_ts_nested_this_calls_stmts(&h.body.body, out);
+                }
+                if let Some(f) = &ts.finalizer {
+                    collect_ts_nested_this_calls_stmts(&f.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_ts_reentrant_info_stmts(
+    stmts: &[Statement<'_>],
+    in_cond: bool,
+    known_fields: &BTreeMap<String, &'static str>,
+    prop_aliases: &BTreeMap<String, String>,
+    info: &mut TsMethodReentrantInfo,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::BlockStatement(b) => {
+                collect_ts_reentrant_info_stmts(&b.body, in_cond, known_fields, prop_aliases, info)
+            }
+            Statement::ExpressionStatement(es) => collect_ts_reentrant_info_expr(
+                &es.expression,
+                in_cond,
+                known_fields,
+                prop_aliases,
+                info,
+            ),
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if let Some(init) = &d.init {
+                        collect_ts_reentrant_info_expr(
+                            init,
+                            in_cond,
+                            known_fields,
+                            prop_aliases,
+                            info,
+                        );
+                    }
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    collect_ts_reentrant_info_expr(arg, in_cond, known_fields, prop_aliases, info);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                collect_ts_reentrant_info_stmts(
+                    std::slice::from_ref(&ifs.consequent),
+                    true,
+                    known_fields,
+                    prop_aliases,
+                    info,
+                );
+                if let Some(alt) = &ifs.alternate {
+                    collect_ts_reentrant_info_stmts(
+                        std::slice::from_ref(alt),
+                        true,
+                        known_fields,
+                        prop_aliases,
+                        info,
+                    );
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    collect_ts_reentrant_info_stmts(
+                        &c.consequent,
+                        true,
+                        known_fields,
+                        prop_aliases,
+                        info,
+                    );
+                }
+            }
+            Statement::TryStatement(ts) => {
+                collect_ts_reentrant_info_stmts(
+                    &ts.block.body,
+                    in_cond,
+                    known_fields,
+                    prop_aliases,
+                    info,
+                );
+                if let Some(h) = &ts.handler {
+                    collect_ts_reentrant_info_stmts(
+                        &h.body.body,
+                        true,
+                        known_fields,
+                        prop_aliases,
+                        info,
+                    );
+                }
+                if let Some(f) = &ts.finalizer {
+                    collect_ts_reentrant_info_stmts(
+                        &f.body,
+                        in_cond,
+                        known_fields,
+                        prop_aliases,
+                        info,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_resource_field_kind(kind: &str) -> bool {
+    matches!(kind, "timer" | "handle" | "collection" | "option")
+}
+
+fn collect_ts_reentrant_info_expr(
+    expr: &Expression<'_>,
+    in_cond: bool,
+    known_fields: &BTreeMap<String, &'static str>,
+    prop_aliases: &BTreeMap<String, String>,
+    info: &mut TsMethodReentrantInfo,
+) {
+    match expr {
+        Expression::AssignmentExpression(ae) => {
+            if let Some(raw_prop) = extract_this_assign_prop(&ae.left) {
+                let prop = prop_aliases
+                    .get(&raw_prop)
+                    .cloned()
+                    .unwrap_or(raw_prop);
+                if expr_is_ts_clear(&ae.right)
+                    && known_fields
+                        .get(&prop)
+                        .is_some_and(|k| is_resource_field_kind(k))
+                {
+                    info.direct_resource_clears.insert(prop);
+                }
+            }
+            collect_ts_reentrant_info_expr(&ae.right, in_cond, known_fields, prop_aliases, info);
+        }
+        Expression::CallExpression(call) => {
+            if let Expression::Identifier(id) = &call.callee
+                && matches!(
+                    id.name.as_str(),
+                    "clearInterval" | "clearTimeout" | "cancelAnimationFrame"
+                )
+            {
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression()
+                        && let Some(raw_prop) = extract_this_prop(e)
+                    {
+                        let prop = prop_aliases
+                            .get(&raw_prop)
+                            .cloned()
+                            .unwrap_or(raw_prop);
+                        info.direct_resource_clears.insert(prop);
+                    }
+                }
+            }
+            if let Some((obj, method)) = extract_member_call(&call.callee) {
+                if matches!(obj, Expression::ThisExpression(_)) {
+                    if in_cond {
+                        info.conditional_this_calls.insert(method);
+                    } else {
+                        info.direct_this_calls.insert(method);
+                    }
+                } else if let Some(raw_prop) = extract_this_prop(obj) {
+                    let prop = prop_aliases
+                        .get(&raw_prop)
+                        .cloned()
+                        .unwrap_or(raw_prop);
+                    if matches!(method.as_str(), "clear" | "abort" | "close" | "cancel" | "dispose")
+                    {
+                        info.direct_resource_clears.insert(prop.clone());
+                    }
+                    info.prop_calls.insert(prop);
+                }
+            }
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_ts_reentrant_info_expr(e, in_cond, known_fields, prop_aliases, info);
+                }
+            }
+        }
+        Expression::ChainExpression(ch) => {
+            if let oxc_ast::ast::ChainElement::CallExpression(call) = &ch.expression
+                && let Some((obj, method)) = extract_member_call(&call.callee)
+            {
+                if matches!(obj, Expression::ThisExpression(_)) {
+                    if in_cond {
+                        info.conditional_this_calls.insert(method);
+                    } else {
+                        info.direct_this_calls.insert(method);
+                    }
+                } else if let Some(raw_prop) = extract_this_prop(obj) {
+                    let prop = prop_aliases
+                        .get(&raw_prop)
+                        .cloned()
+                        .unwrap_or(raw_prop);
+                    if matches!(method.as_str(), "clear" | "abort" | "close" | "cancel" | "dispose")
+                    {
+                        info.direct_resource_clears.insert(prop.clone());
+                    }
+                    info.prop_calls.insert(prop);
+                }
+            }
+        }
+        Expression::UnaryExpression(u) => {
+            collect_ts_reentrant_info_expr(&u.argument, in_cond, known_fields, prop_aliases, info)
+        }
+        Expression::AwaitExpression(a) => {
+            collect_ts_reentrant_info_expr(&a.argument, in_cond, known_fields, prop_aliases, info)
+        }
+        Expression::ParenthesizedExpression(p) => {
+            collect_ts_reentrant_info_expr(&p.expression, in_cond, known_fields, prop_aliases, info)
+        }
+        Expression::ConditionalExpression(c) => {
+            collect_ts_reentrant_info_expr(&c.consequent, true, known_fields, prop_aliases, info);
+            collect_ts_reentrant_info_expr(&c.alternate, true, known_fields, prop_aliases, info);
+        }
+        Expression::LogicalExpression(l) => {
+            collect_ts_reentrant_info_expr(&l.left, in_cond, known_fields, prop_aliases, info);
+            collect_ts_reentrant_info_expr(&l.right, true, known_fields, prop_aliases, info);
+        }
+        _ => {}
+    }
+}
+
+fn is_ts_resource_arm_expr(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(p) => is_ts_resource_arm_expr(&p.expression),
+        Expression::TSAsExpression(a) => is_ts_resource_arm_expr(&a.expression),
+        Expression::CallExpression(call) => match &call.callee {
+            Expression::Identifier(id) => {
+                is_persistent_or_deferred_timer_call(id.name.as_str(), call)
+                    || id.name == "requestAnimationFrame"
+            }
+            Expression::StaticMemberExpression(sm) => {
+                is_persistent_or_deferred_timer_call(sm.property.name.as_str(), call)
+                    || matches!(sm.property.name.as_str(), "subscribe" | "addEventListener")
+            }
+            _ => false,
+        },
+        Expression::NewExpression(ne) => matches!(
+            &ne.callee,
+            Expression::Identifier(id)
+                if matches!(
+                    id.name.as_str(),
+                    "WebSocket" | "EventSource" | "AbortController" | "Worker"
+                )
+        ),
+        _ => false,
+    }
+}
+
+fn extract_ts_stmt_arm_assignment(
+    stmt: &Statement<'_>,
+    prop_aliases: &BTreeMap<String, String>,
+) -> Option<(String, u32)> {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(ae) = &es.expression else {
+        return None;
+    };
+    let raw_prop = extract_this_assign_prop(&ae.left)?;
+    if !is_ts_resource_arm_expr(&ae.right) {
+        return None;
+    }
+    let prop = prop_aliases
+        .get(&raw_prop)
+        .cloned()
+        .unwrap_or(raw_prop);
+    Some((prop, ae.span.start))
+}
+
+fn collect_ts_stmt_reentrant_triggers(
+    stmt: &Statement<'_>,
+    prop_aliases: &BTreeMap<String, String>,
+    reentrant_method_clears: &BTreeMap<String, BTreeSet<String>>,
+    reentrant_prop_clears: &BTreeMap<String, BTreeSet<String>>,
+    out: &mut Vec<(String, String)>,
+) {
+    fn walk_expr(
+        expr: &Expression<'_>,
+        prop_aliases: &BTreeMap<String, String>,
+        reentrant_method_clears: &BTreeMap<String, BTreeSet<String>>,
+        reentrant_prop_clears: &BTreeMap<String, BTreeSet<String>>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        match expr {
+            Expression::CallExpression(call) => {
+                if let Some((obj, method)) = extract_member_call(&call.callee) {
+                    if matches!(obj, Expression::ThisExpression(_))
+                        && let Some(clears) = reentrant_method_clears.get(&method)
+                    {
+                        for f in clears {
+                            out.push((f.clone(), format!("this.{method}()")));
+                        }
+                    } else if let Some(raw_prop) = extract_this_prop(obj) {
+                        let prop = prop_aliases
+                            .get(&raw_prop)
+                            .cloned()
+                            .unwrap_or(raw_prop);
+                        if let Some(clears) = reentrant_prop_clears.get(&prop) {
+                            for f in clears {
+                                out.push((f.clone(), format!("this.{prop}.{method}()")));
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::ChainExpression(ch) => {
+                if let oxc_ast::ast::ChainElement::CallExpression(call) = &ch.expression
+                    && let Some((obj, method)) = extract_member_call(&call.callee)
+                {
+                    if matches!(obj, Expression::ThisExpression(_))
+                        && let Some(clears) = reentrant_method_clears.get(&method)
+                    {
+                        for f in clears {
+                            out.push((f.clone(), format!("this.{method}()")));
+                        }
+                    } else if let Some(raw_prop) = extract_this_prop(obj) {
+                        let prop = prop_aliases
+                            .get(&raw_prop)
+                            .cloned()
+                            .unwrap_or(raw_prop);
+                        if let Some(clears) = reentrant_prop_clears.get(&prop) {
+                            for f in clears {
+                                out.push((f.clone(), format!("this.{prop}?.{method}()")));
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::UnaryExpression(u) => walk_expr(
+                &u.argument,
+                prop_aliases,
+                reentrant_method_clears,
+                reentrant_prop_clears,
+                out,
+            ),
+            Expression::AwaitExpression(a) => walk_expr(
+                &a.argument,
+                prop_aliases,
+                reentrant_method_clears,
+                reentrant_prop_clears,
+                out,
+            ),
+            Expression::ParenthesizedExpression(p) => walk_expr(
+                &p.expression,
+                prop_aliases,
+                reentrant_method_clears,
+                reentrant_prop_clears,
+                out,
+            ),
+            _ => {}
+        }
+    }
+
+    match stmt {
+        Statement::ExpressionStatement(es) => walk_expr(
+            &es.expression,
+            prop_aliases,
+            reentrant_method_clears,
+            reentrant_prop_clears,
+            out,
+        ),
+        Statement::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                if let Some(init) = &d.init {
+                    walk_expr(
+                        init,
+                        prop_aliases,
+                        reentrant_method_clears,
+                        reentrant_prop_clears,
+                        out,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_ts_block_reentrant_arm(
+    stmts: &[Statement<'_>],
+    file: &str,
+    class_name: &str,
+    method_name: &str,
+    method_scope: &str,
+    lines: &LineIndex,
+    prop_aliases: &BTreeMap<String, String>,
+    reentrant_method_clears: &BTreeMap<String, BTreeSet<String>>,
+    reentrant_prop_clears: &BTreeMap<String, BTreeSet<String>>,
+    emitted: &mut BTreeSet<(usize, String)>,
+    report: &mut AstScanReport,
+) {
+    let mut pending_clears: BTreeMap<String, String> = BTreeMap::new();
+    for stmt in stmts {
+        match stmt {
+            Statement::IfStatement(ifs) => {
+                // Any intervening conditional guard re-checks state before subsequent arming
+                pending_clears.clear();
+                scan_ts_block_reentrant_arm(
+                    std::slice::from_ref(&ifs.consequent),
+                    file,
+                    class_name,
+                    method_name,
+                    method_scope,
+                    lines,
+                    prop_aliases,
+                    reentrant_method_clears,
+                    reentrant_prop_clears,
+                    emitted,
+                    report,
+                );
+                if let Some(alt) = &ifs.alternate {
+                    scan_ts_block_reentrant_arm(
+                        std::slice::from_ref(alt),
+                        file,
+                        class_name,
+                        method_name,
+                        method_scope,
+                        lines,
+                        prop_aliases,
+                        reentrant_method_clears,
+                        reentrant_prop_clears,
+                        emitted,
+                        report,
+                    );
+                }
+                continue;
+            }
+            Statement::SwitchStatement(sw) => {
+                pending_clears.clear();
+                for c in &sw.cases {
+                    scan_ts_block_reentrant_arm(
+                        &c.consequent,
+                        file,
+                        class_name,
+                        method_name,
+                        method_scope,
+                        lines,
+                        prop_aliases,
+                        reentrant_method_clears,
+                        reentrant_prop_clears,
+                        emitted,
+                        report,
+                    );
+                }
+                continue;
+            }
+            Statement::BlockStatement(b) => {
+                scan_ts_block_reentrant_arm(
+                    &b.body,
+                    file,
+                    class_name,
+                    method_name,
+                    method_scope,
+                    lines,
+                    prop_aliases,
+                    reentrant_method_clears,
+                    reentrant_prop_clears,
+                    emitted,
+                    report,
+                );
+                continue;
+            }
+            Statement::TryStatement(ts) => {
+                scan_ts_block_reentrant_arm(
+                    &ts.block.body,
+                    file,
+                    class_name,
+                    method_name,
+                    method_scope,
+                    lines,
+                    prop_aliases,
+                    reentrant_method_clears,
+                    reentrant_prop_clears,
+                    emitted,
+                    report,
+                );
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some((armed_field, offset)) = extract_ts_stmt_arm_assignment(stmt, prop_aliases) {
+            if let Some(trigger) = pending_clears.remove(&armed_field) {
+                let line = lines.line_of(offset);
+                if emitted.insert((line, armed_field.clone())) {
+                    report.findings.push(AstFinding {
+                        severity: Severity::High,
+                        kind: FindingKind::AsymmetricCleanup,
+                        patterns: vec!["sync_reentrant_arm_after_stop".to_string()],
+                        language: Language::TypeScript,
+                        file: file.to_string(),
+                        line,
+                        type_name: class_name.to_string(),
+                        method_name: Some(method_name.to_string()),
+                        caller_scope: Some(method_scope.to_string()),
+                        fields: vec![armed_field.clone()],
+                        summary: format!(
+                            "`{class_name}.{method_name}()` invokes `{trigger}` (which can synchronously trigger teardown of `{armed_field}`) and then unconditionally arms `{armed_field}` without re-checking state — leaked timer/resource if teardown ran synchronously"
+                        ),
+                        fix_hint: "Arm the timer/resource before calling the re-entrant helper, or re-check the active lifecycle state guard immediately before assigning it.".to_string(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let mut triggers = Vec::new();
+        collect_ts_stmt_reentrant_triggers(
+            stmt,
+            prop_aliases,
+            reentrant_method_clears,
+            reentrant_prop_clears,
+            &mut triggers,
+        );
+        for (field, trigger) in triggers {
+            pending_clears.entry(field).or_insert(trigger);
+        }
+    }
 }

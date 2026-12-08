@@ -320,3 +320,61 @@ class WorkerSession:
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v04_cli_ts_opaque_build_adapters_and_live_harness() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ilvm_cli_ts_adapters_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let spec = repo_root().join("examples/frontend_checkout_flow.ilvm");
+    let build_dir = tmp.join("build");
+    let build_out = Command::new(ilvm_bin())
+        .args([
+            "build",
+            spec.to_str().unwrap(),
+            "--emit",
+            "ts",
+            "--adapter",
+            "react,effect",
+            "--out",
+            build_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ilvm build --emit ts --adapter react,effect");
+    assert!(
+        build_out.status.success(),
+        "ilvm build --adapter react,effect failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    assert!(build_dir.join("frontend_checkout_flow_v1.ts").exists());
+    assert!(build_dir.join("frontend_checkout_flow_v1_react.ts").exists());
+    assert!(build_dir.join("frontend_checkout_flow_v1_effect.ts").exists());
+
+    if Command::new("node").arg("--version").output().is_ok() {
+        let harness_dir = tmp.join("harness");
+        let harness_out = Command::new(ilvm_bin())
+            .args([
+                "test-harness",
+                spec.to_str().unwrap(),
+                "--lang",
+                "ts",
+                "--out",
+                harness_dir.to_str().unwrap(),
+                "--run",
+            ])
+            .output()
+            .expect("run ilvm test-harness --lang ts --run");
+        assert!(
+            harness_out.status.success(),
+            "live TS harness failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&harness_out.stdout),
+            String::from_utf8_lossy(&harness_out.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
