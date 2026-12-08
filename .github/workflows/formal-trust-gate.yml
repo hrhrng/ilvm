@@ -65,7 +65,7 @@ jobs:
           name: ilvm-release-linux
       - run: chmod +x target/release/ilvm && sha256sum -c ilvm_binary.sha256
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -116,7 +116,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - uses: actions/setup-java@v4
+          cache: false
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -162,7 +163,7 @@ jobs:
           name: ilvm-release-linux
       - run: chmod +x target/release/ilvm && sha256sum -c ilvm_binary.sha256
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -185,9 +186,9 @@ jobs:
             --ilvm-bin ./target/release/ilvm \
             --lean-bin "$HOME/.elan/bin/lean" \
             --skip-p12 --count 0 --cluster-count 0 --closure-count 0 \
-            --run-lean --lean-per-family 6 \
+            --run-lean --lean-per-family 6 --lean-timeout 480 \
             --run-third-party --third-party-langs none \
-            --workers 4 \
+            --workers 2 \
             --out-json ci-artifacts/lean4_unbounded_pillars_6_7_report.json
 
       - uses: actions/upload-artifact@v4

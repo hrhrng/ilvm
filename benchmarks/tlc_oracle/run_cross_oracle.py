@@ -2371,6 +2371,7 @@ def run_pillar6_unbounded_lean4(
     workers: int,
     seed: int = 20261207,
     lean_cluster_count: int = 40,
+    lean_timeout_s: int = 480,
 ) -> dict:
     """
     Independently verify unbounded safety + unbounded CALM monotonicity via the official Lean 4 kernel,
@@ -2596,14 +2597,16 @@ def run_pillar6_unbounded_lean4(
                 else:
                     cl_neg_items.append((f"{csp.case_id} ({csp.subfamily} N={csp.nodes} {gt_tag})", csp.src, l_extra))
 
+    t_std = max(120, lean_timeout_s // 2)
+    t_mf = max(180, lean_timeout_s // 2)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 6)) as ex:
-        repo_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, 180, 1), repo_items))
-        rand_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, 60, 1), rand_ok_items))
-        neg_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, 60, 1), neg_items))
-        mf_ok_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, 90, it[2]), mf_ok_items))
-        mf_neg_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, 60, it[2]), mf_neg_items))
-        cl_ok_res = list(ex.map(lambda it: verify_cluster_one(it[0], it[1], it[2], 60), cl_ok_items))
-        cl_neg_res = list(ex.map(lambda it: verify_cluster_one(it[0], it[1], it[2], 60), cl_neg_items))
+        repo_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, lean_timeout_s, 1), repo_items))
+        rand_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, t_std, 1), rand_ok_items))
+        neg_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, t_std, 1), neg_items))
+        mf_ok_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, t_mf, it[2]), mf_ok_items))
+        mf_neg_res = list(ex.map(lambda it: verify_one(it[0], it[1], 2, t_std, it[2]), mf_neg_items))
+        cl_ok_res = list(ex.map(lambda it: verify_cluster_one(it[0], it[1], it[2], t_std), cl_ok_items))
+        cl_neg_res = list(ex.map(lambda it: verify_cluster_one(it[0], it[1], it[2], t_std), cl_neg_items))
 
     return {
         "lean_version": lean_version,
@@ -2651,6 +2654,7 @@ def run_pillar7_third_party_tlaplus_examples(
     lean_bin: str | None,
     closure_langs: list[str],
     workers: int,
+    lean_timeout_s: int = 480,
 ) -> dict:
     """
     4-Way Third-Party Benchmark Suite against UNMODIFIED official `github.com/tlaplus/Examples`
@@ -2771,16 +2775,20 @@ def run_pillar7_third_party_tlaplus_examples(
                     ns = m_ns.group(1) if m_ns else ""
                     lf.write_text(lsrc + f"\n#print axioms {ns}.unbounded_safety\n")
                     t0 = time.perf_counter()
-                    rl = subprocess.run([lean_bin, str(lf)], capture_output=True, text=True, timeout=180)
-                    lean_s = round(time.perf_counter() - t0, 2)
-                    lout = rl.stdout + "\n" + rl.stderr
-                    has_sorry = ("sorryAx" in lout) or ("declaration uses 'sorry'" in lout)
-                    ax_blks = re.findall(r"depends on axioms:\s*\[([^\]]*)\]", lout, re.S)
-                    no_ax = [ln for ln in lout.splitlines() if "does not depend on any axioms" in ln]
-                    lean_axioms = [f"[{', '.join(a.strip() for a in b.split(',') if a.strip())}]" for b in ax_blks] + no_ax
-                    allowed = {"propext", "Classical.choice", "Quot.sound"}
-                    bad_ax = any(not all(a.strip() in allowed for a in b.split(",") if a.strip()) for b in ax_blks)
-                    lean_proved = (rl.returncode == 0) and (not has_sorry) and (not bad_ax) and (len(lean_axioms) >= 1)
+                    try:
+                        rl = subprocess.run([lean_bin, str(lf)], capture_output=True, text=True, timeout=lean_timeout_s)
+                        lean_s = round(time.perf_counter() - t0, 2)
+                        lout = rl.stdout + "\n" + rl.stderr
+                        has_sorry = ("sorryAx" in lout) or ("declaration uses 'sorry'" in lout)
+                        ax_blks = re.findall(r"depends on axioms:\s*\[([^\]]*)\]", lout, re.S)
+                        no_ax = [ln for ln in lout.splitlines() if "does not depend on any axioms" in ln]
+                        lean_axioms = [f"[{', '.join(a.strip() for a in b.split(',') if a.strip())}]" for b in ax_blks] + no_ax
+                        allowed = {"propext", "Classical.choice", "Quot.sound"}
+                        bad_ax = any(not all(a.strip() in allowed for a in b.split(",") if a.strip()) for b in ax_blks)
+                        lean_proved = (rl.returncode == 0) and (not has_sorry) and (not bad_ax) and (len(lean_axioms) >= 1)
+                    except subprocess.TimeoutExpired:
+                        lean_s = round(time.perf_counter() - t0, 2)
+                        lean_proved = False
                 else:
                     lean_proved = False
 
@@ -2863,6 +2871,7 @@ def main() -> int:
     ap.add_argument("--run-third-party", action="store_true", help="Run Pillar 7 (Verbatim official tlaplus/Examples 4-way benchmark)")
     ap.add_argument("--third-party-langs", type=str, default="rust,ts,go,java", help="Languages for Pillar 7 4-lang TCK closure (or 'none')")
     ap.add_argument("--lean-per-family", type=int, default=6, help="Random passing specs per family for Pillar 6 Lean 4")
+    ap.add_argument("--lean-timeout", type=int, default=480, help="Per-proof timeout in seconds for heavy Lean 4 proofs")
     ap.add_argument("--lean-bin", type=str, default=None)
     ap.add_argument("--skip-p12", action="store_true", help="Skip Pillar 1 & 2 (for targeted holdout/wild runs)")
     ap.add_argument("--workers", type=int, default=6, help="Parallel TLC worker processes")
@@ -3140,17 +3149,23 @@ def main() -> int:
         print(f"=== PILLAR 6: Unbounded Official Lean 4 Zero-Sorry Proof Closure ({lean_bin}) ===")
         lean_corpus = corpus if corpus else generate_fuzz_corpus(args.seed, 300)
         p6 = run_pillar6_unbounded_lean4(
-            ilvm_bin, lean_bin, lean_corpus, args.lean_per_family, args.workers, seed=args.seed
+            ilvm_bin, lean_bin, lean_corpus, args.lean_per_family, args.workers,
+            seed=args.seed, lean_timeout_s=args.lean_timeout,
         )
         print(f"  Lean Version              : {p6['lean_version']}")
         print(
             f"  6a Repo Single-Frame      : {p6['repo_proved']}/{p6['repo_total']} ZERO-SORRY PASS "
             f"(+{p6['repo_calm_theorems']} CALM theorems)"
         )
+        for r in p6["repo_results"]:
+            if not r["proved"]:
+                print(f"    [FAIL] 6a-repo {r['label']} ({r['seconds']}s): {r.get('err', '')}")
         print(
             f"  6a Random F1-F6           : {p6['random_proved']}/{p6['random_total']} ZERO-SORRY PASS "
             f"(+{p6['random_calm_theorems']} CALM theorems)"
         )
+        for r in p6["random_failures"]:
+            print(f"    [FAIL] 6a-rand {r['label']} ({r['seconds']}s): {r.get('err', '')}")
         print(
             f"  6a Anti-Vacuity Negs      : {p6['negatives_rejected']}/{p6['negatives_total']} REJECTED BY KERNEL "
             f"(incl. sandbox_migrate_v1_buggy & WILD-0005)"
@@ -3160,11 +3175,15 @@ def main() -> int:
             f"(+{p6['multiframe_calm_theorems']} CALM), "
             f"Negatives {p6['multiframe_negatives_rejected']}/{p6['multiframe_negatives_total']} REJECTED"
         )
+        for r in p6["multiframe_failures"]:
+            print(f"    [FAIL] 6b-mf {r['label']} ({r['seconds']}s): {r.get('err', '')}")
         print(
             f"  6c Distributed Cluster    : {p6['cluster_proved']}/{p6['cluster_total']} ZERO-SORRY PASS "
             f"(+{p6['cluster_calm_theorems']} CALM), "
             f"Negatives {p6['cluster_negatives_rejected']}/{p6['cluster_negatives_total']} REJECTED"
         )
+        for r in p6["cluster_failures"]:
+            print(f"    [FAIL] 6c-cl {r['label']} ({r['seconds']}s): {r.get('err', '')}")
         print()
 
     # Pillar 7: Official `tlaplus/Examples` Third-Party Verbatim Benchmark Corpus (4-Way)
@@ -3176,7 +3195,8 @@ def main() -> int:
         ]
         print(f"=== PILLAR 7: Official `tlaplus/Examples` Third-Party Benchmark Corpus (4-Way) ===")
         p7 = run_pillar7_third_party_tlaplus_examples(
-            ilvm_bin, java_bin, tlc_jar, lean_bin_p7, tp_langs, args.workers
+            ilvm_bin, java_bin, tlc_jar, lean_bin_p7, tp_langs, args.workers,
+            lean_timeout_s=args.lean_timeout,
         )
         print(
             f"  Upstream Pin              : {p7['upstream_repo']} @ {p7['upstream_commit_sha'][:12]} "
