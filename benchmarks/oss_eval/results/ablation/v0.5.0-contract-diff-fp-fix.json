@@ -1,0 +1,845 @@
+{
+  "version": "0.5.0-post-contract-diff-fix",
+  "base_snapshot": "benchmarks/oss_eval/results/ablation/v0.5.0-baseline.json",
+  "parent_commit": "157a8e7",
+  "summary": "Fix 3 contract_diff.rs false-positive bugs on zero-annotation brownfield PRs (synthetic INV_TEARDOWN_CLEAN entailment weakening on field additions, TRACKED_FIELD_DROPPED on uncontracted fields, and EXACT_TO_SYMBOLIC_PRECISION_LOSS on non-contract heuristic lints). Eliminates all +5 Suite 1 zero-spec FPs (Dev 2->0, Val-1 2->0, Blind Hold-Out-2 2->1) and all +4 Dev+Val-1 Auto-Lock FPs (4->0, restoring 100.0% Specificity and 100.0% Precision) while preserving 100% of explicit-contract anti-weakening/anti-gaming red-team tests.",
+  "delta_vs_v050_baseline": {
+    "suite1_dev_k2_fp": "2 -> 0 (-2, Spec 89.5% -> 100.0%)",
+    "suite1_val1_k2_fp": "2 -> 0 (-2, Spec 84.6% -> 100.0%, Prec 60.0% -> 100.0%, BalAcc 53.8% -> 61.5%)",
+    "suite1_holdout2_blind_k2_fp": "2 -> 1 (-1, Spec 83.3% -> 91.7%)",
+    "suite1_dev_val1_autolock_k2_fp": "4 -> 0 (-4, Spec 87.1% -> 100.0%, Prec 60.0% -> 100.0%, BalAcc 53.2% -> 56.5%)",
+    "suite2_tier_c": "18/20 Rec (90.0%), 0/20 FP (100.0% Spec, 100.0% Prec) \u2014 zero drift"
+  },
+  "workspace_gates": {
+    "clippy_all_targets_deny_warnings": "pass (0 warnings)",
+    "release_build_seconds": 24.25,
+    "workspace_tests_status": "pass (0 failed)",
+    "ledger_check_invariants": 42,
+    "ledger_check_paths": 101,
+    "compiled_ledger_obligations": 6,
+    "purity_check_files": 44,
+    "purity_check_violations": 0,
+    "release_binary_bytes": 18400528
+  },
+  "monolith_loc_baseline": {
+    "crates/ilvm-scan/src/extract.rs": 12009,
+    "crates/ilvm-cli/src/main.rs": 5833
+  },
+  "agent_loop_eval": {
+    "wall_seconds": 90.88,
+    "suite1_historical_prs": {
+      "splits": {
+        "dev": {
+          "total_prs": 25,
+          "extractable": 19,
+          "zero_spec_k1": {
+            "tp": 0,
+            "fp": 0,
+            "total_pos": 19,
+            "total_neg": 19,
+            "recall_pct": 0.0,
+            "specificity_pct": 100.0,
+            "precision_pct": 100.0,
+            "balanced_accuracy_pct": 50.0,
+            "fault_broken_tp": 0,
+            "fault_broken_fp": 0,
+            "details": []
+          },
+          "zero_spec_k2": {
+            "tp": 0,
+            "fp": 0,
+            "total_pos": 19,
+            "total_neg": 19,
+            "recall_pct": 0.0,
+            "specificity_pct": 100.0,
+            "precision_pct": 100.0,
+            "balanced_accuracy_pct": 50.0,
+            "fault_broken_tp": 0,
+            "fault_broken_fp": 0,
+            "details": []
+          }
+        },
+        "val1": {
+          "total_prs": 14,
+          "extractable": 13,
+          "zero_spec_k1": {
+            "tp": 2,
+            "fp": 0,
+            "total_pos": 13,
+            "total_neg": 13,
+            "recall_pct": 15.4,
+            "specificity_pct": 100.0,
+            "precision_pct": 100.0,
+            "balanced_accuracy_pct": 57.7,
+            "fault_broken_tp": 1,
+            "fault_broken_fp": 0,
+            "details": [
+              {
+                "dir": "TP",
+                "id": "mcp-py-3395",
+                "type": "StreamableHTTPServerTransport",
+                "violations": [
+                  [
+                    "TERMINAL_RESURRECTION",
+                    "TERMINAL_RESURRECTION",
+                    "EXACT"
+                  ],
+                  [
+                    "FAULT_BROKEN_INVARIANT",
+                    "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                    "EXACT"
+                  ],
+                  [
+                    "FAULT_BROKEN_INVARIANT",
+                    "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                    "EXACT"
+                  ],
+                  [
+                    "FAULT_BROKEN_INVARIANT",
+                    "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                    "EXACT"
+                  ]
+                ]
+              },
+              {
+                "dir": "TP",
+                "id": "aiohttp-14492",
+                "type": "StreamWriter",
+                "violations": [
+                  [
+                    "TERMINAL_RESURRECTION",
+                    "TERMINAL_RESURRECTION",
+                    "EXACT"
+                  ]
+                ]
+              }
+            ]
+          },
+          "zero_spec_k2": {
+            "tp": 3,
+            "fp": 0,
+            "total_pos": 13,
+            "total_neg": 13,
+            "recall_pct": 23.1,
+            "specificity_pct": 100.0,
+            "precision_pct": 100.0,
+            "balanced_accuracy_pct": 61.5,
+            "fault_broken_tp": 1,
+            "fault_broken_fp": 0,
+            "details": [
+              {
+                "dir": "TP",
+                "id": "mcp-py-3395",
+                "type": "StreamableHTTPServerTransport",
+                "violations": [
+                  [
+                    "TERMINAL_RESURRECTION",
+                    "TERMINAL_RESURRECTION",
+                    "EXACT"
+                  ],
+                  [
+                    "FAULT_BROKEN_INVARIANT",
+                    "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                    "EXACT"
+                  ],
+                  [
+                    "FAULT_BROKEN_INVARIANT",
+                    "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                    "EXACT"
+                  ],
+                  [
+                    "FAULT_BROKEN_INVARIANT",
+                    "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                    "EXACT"
+                  ]
+                ]
+              },
+              {
+                "dir": "TP",
+                "id": "aiohttp-14492",
+                "type": "StreamWriter",
+                "violations": [
+                  [
+                    "TERMINAL_RESURRECTION",
+                    "TERMINAL_RESURRECTION",
+                    "EXACT"
+                  ]
+                ]
+              },
+              {
+                "dir": "TP",
+                "id": "aiohttp-14519",
+                "type": "StreamWriter",
+                "violations": [
+                  [
+                    "TERMINAL_RESURRECTION",
+                    "CONCURRENT_TERMINAL_RESURRECTION",
+                    "SYMBOLIC"
+                  ]
+                ]
+              }
+            ]
+          }
+        },
+        "holdout2_blind": {
+          "total_prs": 15,
+          "extractable": 12,
+          "zero_spec_k1": {
+            "tp": 0,
+            "fp": 1,
+            "total_pos": 12,
+            "total_neg": 12,
+            "recall_pct": 0.0,
+            "specificity_pct": 91.7,
+            "precision_pct": 0.0,
+            "balanced_accuracy_pct": 45.8,
+            "fault_broken_tp": 0,
+            "fault_broken_fp": 0,
+            "details": []
+          },
+          "zero_spec_k2": {
+            "tp": 0,
+            "fp": 1,
+            "total_pos": 12,
+            "total_neg": 12,
+            "recall_pct": 0.0,
+            "specificity_pct": 91.7,
+            "precision_pct": 0.0,
+            "balanced_accuracy_pct": 45.8,
+            "fault_broken_tp": 0,
+            "fault_broken_fp": 0,
+            "details": []
+          }
+        }
+      },
+      "agent_loop_dev_val1": {
+        "extractable_dev_val1": 31,
+        "annotated_classes": 16,
+        "avg_lines_per_annotated_class": 2.19,
+        "wall_seconds": 23.66,
+        "tp": 4,
+        "fp": 0,
+        "total_pos": 31,
+        "total_neg": 31,
+        "recall_pct": 12.9,
+        "specificity_pct": 100.0,
+        "precision_pct": 100.0,
+        "balanced_accuracy_pct": 56.5,
+        "details": [
+          {
+            "dir": "TP",
+            "split": "val1",
+            "id": "mcp-py-3395",
+            "type": "StreamableHTTPServerTransport",
+            "locks": [
+              "# @ilvm-invariant: has_read_stream => has_write_stream",
+              "# @ilvm-invariant: has_read_stream => has_write_stream_reader"
+            ],
+            "violations": [
+              [
+                "TERMINAL_RESURRECTION",
+                "TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "FAULT_BROKEN_INVARIANT",
+                "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                "EXACT"
+              ],
+              [
+                "FAULT_BROKEN_INVARIANT",
+                "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                "EXACT"
+              ],
+              [
+                "FAULT_BROKEN_INVARIANT",
+                "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                "EXACT"
+              ]
+            ]
+          },
+          {
+            "dir": "TP",
+            "split": "val1",
+            "id": "aiohttp-14492",
+            "type": "StreamWriter",
+            "locks": [
+              "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf",
+              "# @ilvm-invariant: headers_written => !has_headers_buf",
+              "# @ilvm-eventually: headers_written ~> !headers_written"
+            ],
+            "violations": [
+              [
+                "TERMINAL_RESURRECTION",
+                "TERMINAL_RESURRECTION",
+                "EXACT"
+              ]
+            ]
+          },
+          {
+            "dir": "TP",
+            "split": "val1",
+            "id": "aiohttp-14519",
+            "type": "StreamWriter",
+            "locks": [
+              "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf",
+              "# @ilvm-invariant: headers_written => !has_headers_buf",
+              "# @ilvm-eventually: headers_written ~> !headers_written"
+            ],
+            "violations": [
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "SYMBOLIC"
+              ]
+            ]
+          },
+          {
+            "dir": "TP",
+            "split": "val1",
+            "id": "aiohttp-14552",
+            "type": "StreamWriter",
+            "locks": [
+              "# @ilvm-eventually: chunked ~> !chunked",
+              "# @ilvm-eventually: has_compress ~> !has_compress",
+              "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf"
+            ],
+            "violations": [
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_2",
+                "SYMBOLIC"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    "suite2_agent_coding_loop": {
+      "total_scenarios": 20,
+      "negative_controls": 20,
+      "tier_a_zero_spec_k1_pre_fb": {
+        "tp": 4,
+        "fp": 0,
+        "total_pos": 20,
+        "total_neg": 20,
+        "recall_pct": 20.0,
+        "specificity_pct": 100.0,
+        "precision_pct": 100.0,
+        "balanced_accuracy_pct": 60.0,
+        "avg_ms": 64.0
+      },
+      "tier_b1_zero_spec_k1_with_fb": {
+        "tp": 7,
+        "fp": 0,
+        "total_pos": 20,
+        "total_neg": 20,
+        "recall_pct": 35.0,
+        "specificity_pct": 100.0,
+        "precision_pct": 100.0,
+        "balanced_accuracy_pct": 67.5,
+        "avg_ms": 64.0
+      },
+      "tier_b2_zero_spec_k2_with_fb": {
+        "tp": 11,
+        "fp": 0,
+        "total_pos": 20,
+        "total_neg": 20,
+        "recall_pct": 55.0,
+        "specificity_pct": 100.0,
+        "precision_pct": 100.0,
+        "balanced_accuracy_pct": 77.5,
+        "avg_ms": 379.3
+      },
+      "tier_c_agent_closed_loop": {
+        "tp": 18,
+        "fp": 0,
+        "total_pos": 20,
+        "total_neg": 20,
+        "recall_pct": 90.0,
+        "specificity_pct": 100.0,
+        "precision_pct": 100.0,
+        "balanced_accuracy_pct": 95.0,
+        "auto_mined_count": 17,
+        "agent_guided_count": 3,
+        "avg_annotation_lines": 1.0,
+        "avg_ms": 355.8
+      },
+      "cases": [
+        {
+          "id": "S2-01-quinn-timer-deadline",
+          "source": "quinn-rs/quinn::State",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-invariant: has_timer_deadline => has_timer",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 20.4
+        },
+        {
+          "id": "S2-02-quinn-handshake-err",
+          "source": "quinn-rs/quinn::State",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-invariant: has_on_handshake_data => !has_error",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ]
+          ],
+          "ms": 21.4
+        },
+        {
+          "id": "S2-03-rustls-close-notify",
+          "source": "rustls/rustls::CommonState",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-invariant: has_received_close_notify => may_receive_application_data",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 150.8
+        },
+        {
+          "id": "S2-04-rustls-key-update-drain",
+          "source": "rustls/rustls::CommonState",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-eventually: has_queued_key_update_message ~> !has_queued_key_update_message",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "LIVENESS_VIOLATION",
+              "LIVE_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 144.7
+        },
+        {
+          "id": "S2-05-libp2p-fanout-ts",
+          "source": "libp2p/rust-libp2p::Behaviour",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-invariant: fanout_nonempty => fanout_last_pub_nonempty",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 81.5
+        },
+        {
+          "id": "S2-06-codex-jwt-adoption",
+          "source": "openai/codex::JwtGrant::Cache",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-eventually: has_pending ~> !has_pending",
+          "origin": "AGENT_GUIDED",
+          "tier_a_k1_pre_fb": true,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_CANCEL_SAFE_HAS_PENDING",
+              "SYMBOLIC"
+            ],
+            [
+              "DEADLOCK",
+              "DEADLOCK",
+              "SYMBOLIC"
+            ],
+            [
+              "LIVENESS_VIOLATION",
+              "LIVE_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 4.6
+        },
+        {
+          "id": "S2-07-rust-post-await-race",
+          "source": "AsyncSession (Rust k=2 race)",
+          "lang": "rust",
+          "lock_annotation": "// @ilvm-invariant: closed => !has_handle",
+          "origin": "AGENT_GUIDED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "CONCURRENT_INV_TEARDOWN_CLEAN",
+              "EXACT"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "CONCURRENT_INV_USER_1",
+              "EXACT"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "INV_TEARDOWN_CLEAN",
+              "EXACT"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ],
+            [
+              "TERMINAL_RESURRECTION",
+              "CONCURRENT_TERMINAL_RESURRECTION",
+              "EXACT"
+            ],
+            [
+              "TERMINAL_RESURRECTION",
+              "TERMINAL_RESURRECTION",
+              "EXACT"
+            ]
+          ],
+          "ms": 4.6
+        },
+        {
+          "id": "S2-08-redis-shutdown-ready",
+          "source": "redis/node-redis::RedisClusterSlots",
+          "lang": "typescript",
+          "lock_annotation": "// @ilvm-invariant: shutdown => !isready",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "CONCURRENT_INV_USER_1",
+              "SYMBOLIC"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ]
+          ],
+          "ms": 177.2
+        },
+        {
+          "id": "S2-09-redis-connect-toctou",
+          "source": "redis/node-redis::RedisClusterSlots",
+          "lang": "typescript",
+          "lock_annotation": "// @ilvm-invariant: isready => isopen",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "CONCURRENT_INV_USER_1",
+              "EXACT"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ],
+            [
+              "TERMINAL_RESURRECTION",
+              "CONCURRENT_TERMINAL_RESURRECTION",
+              "EXACT"
+            ],
+            [
+              "FAULT_BROKEN_INVARIANT",
+              "CONCURRENT_FAULT_BROKEN(shutdown => !isready)",
+              "EXACT"
+            ]
+          ],
+          "ms": 241.6
+        },
+        {
+          "id": "S2-10-redis-shutdown-open",
+          "source": "redis/node-redis::RedisClusterSlots",
+          "lang": "typescript",
+          "lock_annotation": "// @ilvm-invariant: shutdown => !isopen",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "CONCURRENT_INV_USER_1",
+              "EXACT"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ],
+            [
+              "TERMINAL_RESURRECTION",
+              "CONCURRENT_TERMINAL_RESURRECTION",
+              "EXACT"
+            ]
+          ],
+          "ms": 233.4
+        },
+        {
+          "id": "S2-11-playwright-watcher-ready",
+          "source": "microsoft/playwright::ServerRegistry",
+          "lang": "typescript",
+          "lock_annotation": "// @ilvm-invariant: has_ready => has_watcher",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": false,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [],
+          "ms": 8.9
+        },
+        {
+          "id": "S2-12-aiohttp-headers-buf",
+          "source": "aio-libs/aiohttp::StreamWriter",
+          "lang": "python",
+          "lock_annotation": "# @ilvm-invariant: headers_written => !has_headers_buf",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": true,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "SYMBOLIC"
+            ],
+            [
+              "TERMINAL_RESURRECTION",
+              "TERMINAL_RESURRECTION",
+              "EXACT"
+            ]
+          ],
+          "ms": 751.9
+        },
+        {
+          "id": "S2-13-aiohttp-14552-reset",
+          "source": "aio-libs/aiohttp::StreamWriter (#14552)",
+          "lang": "python",
+          "lock_annotation": "# @ilvm-eventually: has_compress ~> !has_compress",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "LIVENESS_VIOLATION",
+              "LIVE_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 689.7
+        },
+        {
+          "id": "S2-14-aiohttp-ws-prepare-tear",
+          "source": "aio-libs/aiohttp::WebSocketResponse",
+          "lang": "python",
+          "lock_annotation": "# @ilvm-invariant: has_loop => has_reader",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 3052.2
+        },
+        {
+          "id": "S2-15-mcp-py-client-aenter-tear",
+          "source": "mcp/python-sdk::Client",
+          "lang": "python",
+          "lock_annotation": "# @ilvm-invariant: entered => has_exit_stack",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": false,
+          "tier_c_agent_loop": false,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [],
+          "ms": 231.1
+        },
+        {
+          "id": "S2-16-mcp-py-client-session-leak",
+          "source": "mcp/python-sdk::Client",
+          "lang": "python",
+          "lock_annotation": "# @ilvm-eventually: has_session ~> !has_session",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": true,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "LIVELOCK_TRAP",
+              "LIVELOCK_TRAP",
+              "SYMBOLIC"
+            ],
+            [
+              "LIVENESS_VIOLATION",
+              "LIVE_USER_1",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 196.3
+        },
+        {
+          "id": "S2-17-aiohttp-14519-write-eof",
+          "source": "aio-libs/aiohttp::StreamWriter (#14519)",
+          "lang": "python",
+          "lock_annotation": "# @ilvm-invariant: headers_written => !has_headers_buf",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": false,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "TERMINAL_RESURRECTION",
+              "CONCURRENT_TERMINAL_RESURRECTION",
+              "SYMBOLIC"
+            ]
+          ],
+          "ms": 1086.4
+        },
+        {
+          "id": "S2-18-k8s-eviction-manager",
+          "source": "kubernetes/kubelet::EvictionManager",
+          "lang": "go",
+          "lock_annotation": "// @ilvm-invariant: has_dedicatedimagefs => signaltorankfunc_nonempty",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ]
+          ],
+          "ms": 5.6
+        },
+        {
+          "id": "S2-19-k8s-scheduler-snapshot",
+          "source": "kubernetes/scheduler::Snapshot",
+          "lang": "go",
+          "lock_annotation": "// @ilvm-invariant: usedpvcrefcounts_nonempty => assumedpodstates_nonempty",
+          "origin": "AUTO_MINED",
+          "tier_a_k1_pre_fb": false,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ]
+          ],
+          "ms": 9.1
+        },
+        {
+          "id": "S2-20-java-pool-close-leak",
+          "source": "ConnectionPool (Java)",
+          "lang": "java",
+          "lock_annotation": "// @ilvm-invariant: closed => !pending_nonempty",
+          "origin": "AGENT_GUIDED",
+          "tier_a_k1_pre_fb": true,
+          "tier_b1_k1_fb": true,
+          "tier_b2_k2_fb": true,
+          "tier_c_agent_loop": true,
+          "tier_c_fp_clean": false,
+          "tier_c_violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_TEARDOWN_CLEAN",
+              "EXACT"
+            ],
+            [
+              "INVARIANT_VIOLATION",
+              "INV_USER_1",
+              "EXACT"
+            ]
+          ],
+          "ms": 5.4
+        }
+      ]
+    }
+  }
+}

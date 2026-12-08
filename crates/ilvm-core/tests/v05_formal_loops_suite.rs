@@ -676,3 +676,264 @@ flow close() { closed = true; }
         "fp:Conn::CONTRACT_WEAKENED::INV_1"
     );
 }
+
+#[test]
+fn test_v05_contract_diff_no_false_positives_on_synthetic_auto_invariants_and_heuristics() {
+    let lcfg = GraphLintConfig::default();
+
+    // 1. Adding a new state field that extends synthetic `INV_TEARDOWN_CLEAN` must NOT report
+    //    `CONTRACT_WEAKENED`, and dropping an uncontracted field referenced only by synthetic
+    //    `INV_TEARDOWN_CLEAN` must NOT report `TRACKED_FIELD_DROPPED`.
+    let base_synth = r#"
+module disp version 1
+state Dispatcher {
+  torn_down: bool = false,
+  has_body: bool = true,
+  has_legacy: bool = false,
+}
+invariant INV_TEARDOWN_CLEAN "Teardown must release handles" {
+  torn_down => (!has_body && !has_legacy)
+}
+flow teardown_close() {
+  torn_down = true;
+}
+"#;
+    let head_synth = r#"
+module disp version 1
+state Dispatcher {
+  torn_down: bool = false,
+  has_body: bool = true,
+  has_new_timer: bool = false,
+}
+invariant INV_TEARDOWN_CLEAN "Teardown must release handles" {
+  torn_down => (!has_body && !has_new_timer)
+}
+flow teardown_close() {
+  torn_down = true;
+}
+"#;
+    let base_ir = compile_source(base_synth).expect("compile base_synth");
+    let head_ir = compile_source(head_synth).expect("compile head_synth");
+    let base_an = analyze_state_graph(&base_ir, &lcfg).expect("analyze base_synth");
+    let head_an = analyze_state_graph(&head_ir, &lcfg).expect("analyze head_synth");
+
+    let rep_fwd = analyze_contract_diff(
+        "Dispatcher",
+        &base_ir,
+        &head_ir,
+        &base_an,
+        &head_an,
+        &ContractDiffConfig::default(),
+    )
+    .expect("diff fwd");
+    assert!(
+        !rep_fwd.has_blocking_regressions(),
+        "synthetic INV_TEARDOWN_CLEAN field additions/refactors must not produce blocking guard regressions: {:?}",
+        rep_fwd.regressions
+    );
+    assert_eq!(rep_fwd.contract_strength, ContractStrengthDelta::Unchanged);
+
+    // Reverse direction must also stay clean
+    let rep_rev = analyze_contract_diff(
+        "Dispatcher",
+        &head_ir,
+        &base_ir,
+        &head_an,
+        &base_an,
+        &ContractDiffConfig::default(),
+    )
+    .expect("diff rev");
+    assert!(
+        !rep_rev.has_blocking_regressions(),
+        "reverse synthetic field refactor must not produce blocking guard regressions: {:?}",
+        rep_rev.regressions
+    );
+
+    // 2. Dropping a field referenced by an EXPLICIT user contract must STILL block with
+    //    `TRACKED_FIELD_DROPPED` and `CONTRACT_WEAKENED`.
+    let base_explicit = r#"
+module sess version 1
+state Sess {
+  closed: bool = false,
+  has_job: bool = false,
+}
+invariant INV_USER_CLEAN "explicit contract" {
+  closed => !has_job
+}
+flow close() {
+  closed = true;
+  has_job = false;
+}
+"#;
+    let head_dropped = r#"
+module sess version 1
+state Sess {
+  closed: bool = false,
+}
+flow close() {
+  closed = true;
+}
+"#;
+    let be_ir = compile_source(base_explicit).expect("compile base_explicit");
+    let hd_ir = compile_source(head_dropped).expect("compile head_dropped");
+    let be_an = analyze_state_graph(&be_ir, &lcfg).expect("analyze base_explicit");
+    let hd_an = analyze_state_graph(&hd_ir, &lcfg).expect("analyze head_dropped");
+    let rep_drop = analyze_contract_diff(
+        "Sess",
+        &be_ir,
+        &hd_ir,
+        &be_an,
+        &hd_an,
+        &ContractDiffConfig::default(),
+    )
+    .expect("diff explicit drop");
+    assert!(
+        rep_drop
+            .regressions
+            .iter()
+            .any(|r| r.kind == GuardRegressionKind::TrackedFieldDropped && r.subject == "has_job"),
+        "dropping a field referenced by an explicit contract must still report TRACKED_FIELD_DROPPED: {:?}",
+        rep_drop.regressions
+    );
+
+    // 3. Heuristic `TERMINAL_RESURRECTION` flipping `EXACT -> SYMBOLIC` due to a new branch param
+    //    must NOT trigger `EXACT_TO_SYMBOLIC_PRECISION_LOSS`, whereas an explicit invariant
+    //    (`INV_USER_CLEAN`) flipping `EXACT -> SYMBOLIC` MUST still block!
+    let base_resurrect = r#"
+module stream version 1
+state Stream {
+  torn_down: bool = false,
+  active: bool = false,
+}
+flow teardown_close() {
+  torn_down = true;
+  active = false;
+}
+flow connect() {
+  active = true;
+}
+"#;
+    let head_resurrect_branched = r#"
+module stream version 1
+state Stream {
+  torn_down: bool = false,
+  active: bool = false,
+}
+flow teardown_close() {
+  torn_down = true;
+  active = false;
+}
+flow connect(cond_timeout: bool) {
+  if cond_timeout {
+    active = true;
+  } else {
+    active = true;
+  }
+}
+"#;
+    let br_ir = compile_source(base_resurrect).expect("compile base_resurrect");
+    let hr_ir = compile_source(head_resurrect_branched).expect("compile head_resurrect_branched");
+    let br_an = analyze_state_graph(&br_ir, &lcfg).expect("analyze base_resurrect");
+    let hr_an = analyze_state_graph(&hr_ir, &lcfg).expect("analyze head_resurrect_branched");
+    assert!(
+        br_an.violations.iter().any(|v| {
+            v.kind == ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
+                && v.confidence == ilvm_core::graph_lint::TraceConfidence::Exact
+        }),
+        "non-vacuity check: base must have EXACT TERMINAL_RESURRECTION"
+    );
+    assert!(
+        hr_an.violations.iter().any(|v| {
+            v.kind == ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
+                && v.confidence == ilvm_core::graph_lint::TraceConfidence::Symbolic
+        }),
+        "non-vacuity check: head must have SYMBOLIC TERMINAL_RESURRECTION"
+    );
+    let rep_heur = analyze_contract_diff(
+        "Stream",
+        &br_ir,
+        &hr_ir,
+        &br_an,
+        &hr_an,
+        &ContractDiffConfig::default(),
+    )
+    .expect("diff heuristic exact->symbolic");
+    assert!(
+        !rep_heur
+            .regressions
+            .iter()
+            .any(|r| r.kind == GuardRegressionKind::ExactToSymbolicPrecisionLoss),
+        "heuristic TERMINAL_RESURRECTION branch-param change must not block as EXACT_TO_SYMBOLIC_PRECISION_LOSS: {:?}",
+        rep_heur.regressions
+    );
+
+    let base_explicit_viol = r#"
+module stream version 1
+state Stream {
+  closed: bool = false,
+  active: bool = false,
+}
+invariant INV_USER_CLEAN "closed clears active" {
+  closed => !active
+}
+flow open() {
+  active = true;
+}
+flow close() {
+  closed = true;
+}
+"#;
+    let head_explicit_evade = r#"
+module stream version 1
+state Stream {
+  closed: bool = false,
+  active: bool = false,
+}
+invariant INV_USER_CLEAN "closed clears active" {
+  closed => !active
+}
+flow open(cond_opaque_gate: bool) {
+  if cond_opaque_gate {
+    active = true;
+  }
+}
+flow close() {
+  closed = true;
+}
+"#;
+    let bev_ir = compile_source(base_explicit_viol).expect("compile base_explicit_viol");
+    let hev_ir = compile_source(head_explicit_evade).expect("compile head_explicit_evade");
+    let bev_an = analyze_state_graph(&bev_ir, &lcfg).expect("analyze base_explicit_viol");
+    let hev_an = analyze_state_graph(&hev_ir, &lcfg).expect("analyze head_explicit_evade");
+    assert!(
+        bev_an.violations.iter().any(|v| {
+            v.id == "INV_USER_CLEAN"
+                && v.confidence == ilvm_core::graph_lint::TraceConfidence::Exact
+        }),
+        "non-vacuity check: base must have EXACT INV_USER_CLEAN"
+    );
+    assert!(
+        hev_an.violations.iter().any(|v| {
+            v.id == "INV_USER_CLEAN"
+                && v.confidence == ilvm_core::graph_lint::TraceConfidence::Symbolic
+        }),
+        "non-vacuity check: head must have SYMBOLIC INV_USER_CLEAN"
+    );
+    let rep_evade = analyze_contract_diff(
+        "Stream",
+        &bev_ir,
+        &hev_ir,
+        &bev_an,
+        &hev_an,
+        &ContractDiffConfig::default(),
+    )
+    .expect("diff explicit evade");
+    assert!(
+        rep_evade
+            .regressions
+            .iter()
+            .any(|r| r.kind == GuardRegressionKind::ExactToSymbolicPrecisionLoss),
+        "explicit invariant EXACT -> SYMBOLIC evasion must STILL block with EXACT_TO_SYMBOLIC_PRECISION_LOSS: {:?}",
+        rep_evade.regressions
+    );
+}

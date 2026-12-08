@@ -251,14 +251,19 @@ pub fn analyze_contract_diff(
     check_liveness_monotonicity(type_name, base_ir, head_ir, cfg, &mut regressions);
 
     // 4. Mutant Kill-Set Monotonicity (anti-vacuity).
-    // Only compare mutation kill-sets when `base` itself satisfies its invariants; otherwise
-    // mutants on a broken `base` die vacuously from the pre-existing violation.
+    // Only compare mutation kill-sets when `base` has explicit (non-synthetic) contracts and
+    // satisfies its invariants; otherwise mutants on a broken `base` die vacuously and
+    // zero-annotation brownfield structs only have auto-synthesized `INV_TEARDOWN_CLEAN`.
+    let base_has_explicit_inv = base_ir
+        .invariants
+        .iter()
+        .any(|inv| !is_synthetic_auto_invariant(&inv.id));
     let base_has_inv_violation = base_analysis
         .violations
         .iter()
         .any(|v| v.kind == GraphLintKind::InvariantViolation);
     let mutation_delta = if cfg.check_mutation
-        && !base_ir.invariants.is_empty()
+        && base_has_explicit_inv
         && !base_has_inv_violation
     {
         let mut_cfg = CheckConfig {
@@ -311,64 +316,67 @@ pub fn analyze_contract_diff(
         None
     };
 
-    // 5. Abstraction-Precision Monotonicity: `EXACT -> SYMBOLIC` is precision loss, NEVER `FIXED`.
+    // 5. Abstraction-Precision Monotonicity: on explicit contracts (`@ilvm-invariant` /
+    // `@ilvm-eventually` / `.ilvm` invariants & liveness), `EXACT -> SYMBOLIC` is precision loss,
+    // NEVER `FIXED`. Zero-spec heuristic lints (`TERMINAL_RESURRECTION`, `FAULT_BROKEN_INVARIANT`,
+    // `INV_TEARDOWN_CLEAN`) are excluded here because adding ordinary control-flow branches or
+    // error-handling paths legitimately introduces boolean branch parameters in extracted models.
     let base_vmap = index_violations(base_analysis);
     let head_vmap = index_violations(head_analysis);
-    let mut cleared_violation_ids: Vec<String> = Vec::new();
     for (key, bv) in &base_vmap {
-        match head_vmap.get(key) {
-            Some(hv)
-                if bv.confidence == TraceConfidence::Exact
-                    && hv.confidence == TraceConfidence::Symbolic =>
-            {
-                let subject = format!("{}:{}", key.0.as_str(), key.1);
-                let fp =
-                    canonical_fingerprint(type_name, "EXACT_TO_SYMBOLIC_PRECISION_LOSS", &subject);
-                let exempted_by = cfg.exemptions.get(&fp).cloned();
-                regressions.push(GuardRegression {
-                    kind: GuardRegressionKind::ExactToSymbolicPrecisionLoss,
-                    fingerprint: fp,
-                    type_name: type_name.to_string(),
-                    subject,
-                    message: format!(
-                        "violation `{}` downgraded from EXACT to SYMBOLIC (abstraction precision loss, not a verified fix)",
-                        key.1
-                    ),
-                    witness_state: None,
-                    exempted_by,
-                });
-            }
-            None => {
-                cleared_violation_ids.push(key.1.clone());
-            }
-            _ => {}
+        if !is_explicit_contract_violation(key.0, &key.1) {
+            continue;
+        }
+        if let Some(hv) = head_vmap.get(key)
+            && bv.confidence == TraceConfidence::Exact
+            && hv.confidence == TraceConfidence::Symbolic
+        {
+            let subject = format!("{}:{}", key.0.as_str(), key.1);
+            let fp =
+                canonical_fingerprint(type_name, "EXACT_TO_SYMBOLIC_PRECISION_LOSS", &subject);
+            let exempted_by = cfg.exemptions.get(&fp).cloned();
+            regressions.push(GuardRegression {
+                kind: GuardRegressionKind::ExactToSymbolicPrecisionLoss,
+                fingerprint: fp,
+                type_name: type_name.to_string(),
+                subject,
+                message: format!(
+                    "violation `{}` downgraded from EXACT to SYMBOLIC (abstraction precision loss, not a verified fix)",
+                    key.1
+                ),
+                witness_state: None,
+                exempted_by,
+            });
         }
     }
 
-    // 6. Tracked State Variable Drops (when invariants or cleared violations depended on dropped fields)
+    // 6. Tracked State Variable Drops (only when explicit user/spec contracts depended on the dropped field)
     if !dropped_fields.is_empty() {
-        let mut inv_referenced = BTreeSet::new();
+        let mut contract_referenced = BTreeSet::new();
         for inv in &base_ir.invariants {
-            collect_expr_idents(&inv.expr, &mut inv_referenced);
+            if !is_synthetic_auto_invariant(&inv.id) {
+                collect_expr_idents(&inv.expr, &mut contract_referenced);
+            }
+        }
+        for live in &base_ir.liveness {
+            if !is_synthetic_auto_liveness(&live.id) {
+                if let Some(trig) = &live.trigger {
+                    collect_expr_idents(trig, &mut contract_referenced);
+                }
+                collect_expr_idents(&live.goal, &mut contract_referenced);
+            }
         }
         for df in &dropped_fields {
-            let referenced_by_inv = inv_referenced.contains(df);
-            let cleared_related_viol = !cleared_violation_ids.is_empty();
-            if referenced_by_inv || cleared_related_viol {
+            if contract_referenced.contains(df) {
                 let fp = canonical_fingerprint(type_name, "TRACKED_FIELD_DROPPED", df);
                 let exempted_by = cfg.exemptions.get(&fp).cloned();
-                let reason = if referenced_by_inv {
-                    "referenced by a base invariant"
-                } else {
-                    "dropped while base violations vanished without a refinement proof"
-                };
                 regressions.push(GuardRegression {
                     kind: GuardRegressionKind::TrackedFieldDropped,
                     fingerprint: fp,
                     type_name: type_name.to_string(),
                     subject: df.clone(),
                     message: format!(
-                        "tracked state field `{df}` disappeared in head ({reason}); verify via `ilvm diff --mode refine` if this is an intentional ADT refactor"
+                        "tracked state field `{df}` disappeared in head (referenced by an explicit base contract); verify via `ilvm diff --mode refine` if this is an intentional ADT refactor"
                     ),
                     witness_state: None,
                     exempted_by,
@@ -424,12 +432,26 @@ fn check_semantic_entailment(
     cfg: &ContractDiffConfig,
     regressions: &mut Vec<GuardRegression>,
 ) -> Result<(ContractStrengthDelta, usize, bool), Diagnostic> {
-    if base_ir.invariants.is_empty() && head_ir.invariants.is_empty() {
+    // Only compare explicit/user-authored invariants (`@ilvm-invariant` or `.ilvm` `invariant`).
+    // Auto-synthesized invariants (`INV_TEARDOWN_CLEAN`, `INV_CANCEL_SAFE_*`) are deterministically
+    // regenerated over each version's extracted field set; comparing them across field additions
+    // falsely drops `head`'s stronger formula from `common_fields` and misreports weakening.
+    let base_explicit_invs: Vec<_> = base_ir
+        .invariants
+        .iter()
+        .filter(|inv| !is_synthetic_auto_invariant(&inv.id))
+        .collect();
+    let head_explicit_invs: Vec<_> = head_ir
+        .invariants
+        .iter()
+        .filter(|inv| !is_synthetic_auto_invariant(&inv.id))
+        .collect();
+    if base_explicit_invs.is_empty() && head_explicit_invs.is_empty() {
         return Ok((ContractStrengthDelta::Unchanged, 0, false));
     }
 
-    // Partition base invariants into those evaluable on common compatible fields vs. un-evaluable
-    // (e.g., referencing a field removed or incompatibly retyped in head).
+    // Partition explicit base invariants into those evaluable on common compatible fields vs.
+    // un-evaluable (e.g., referencing a field removed or incompatibly retyped in head).
     let head_field_types: BTreeMap<&str, &TypeExpr> = head_ir
         .fields
         .iter()
@@ -452,7 +474,7 @@ fn check_semantic_entailment(
 
     let mut evaluable_base_invs = Vec::new();
     let mut dropped_non_auto_base_invs = Vec::new();
-    for inv in &base_ir.invariants {
+    for inv in &base_explicit_invs {
         let mut idents = BTreeSet::new();
         collect_expr_idents(&inv.expr, &mut idents);
         let state_refs: Vec<String> = idents
@@ -460,9 +482,9 @@ fn check_semantic_entailment(
             .filter(|id| base_field_types.contains_key(id.as_str()))
             .collect();
         if state_refs.iter().all(|f| common_fields.contains(f)) {
-            evaluable_base_invs.push(inv);
-        } else if !is_synthetic_auto_invariant(&inv.id) {
-            dropped_non_auto_base_invs.push(inv);
+            evaluable_base_invs.push(*inv);
+        } else {
+            dropped_non_auto_base_invs.push(*inv);
         }
     }
 
@@ -487,7 +509,7 @@ fn check_semantic_entailment(
 
     // Collect relevant fields referenced by either evaluable base invariants or evaluable head invariants.
     let mut evaluable_head_invs = Vec::new();
-    for inv in &head_ir.invariants {
+    for inv in &head_explicit_invs {
         let mut idents = BTreeSet::new();
         collect_expr_idents(&inv.expr, &mut idents);
         let state_refs: Vec<String> = idents
@@ -495,7 +517,7 @@ fn check_semantic_entailment(
             .filter(|id| head_field_types.contains_key(id.as_str()))
             .collect();
         if state_refs.iter().all(|f| common_fields.contains(f)) {
-            evaluable_head_invs.push(inv);
+            evaluable_head_invs.push(*inv);
         }
     }
 
@@ -614,7 +636,7 @@ fn check_semantic_entailment(
 
     let delta = if weakened_any {
         ContractStrengthDelta::Weakened
-    } else if strengthened_witness || head_ir.invariants.len() > base_ir.invariants.len() {
+    } else if strengthened_witness || head_explicit_invs.len() > base_explicit_invs.len() {
         ContractStrengthDelta::Strengthened
     } else {
         ContractStrengthDelta::Unchanged
@@ -639,7 +661,7 @@ fn check_liveness_monotonicity(
     for bl in &base_ir.liveness {
         // Auto-synthesized cancel recovery obligations are tied to specific async cancel checkpoints
         // and are re-synthesized per code structure; explicit/user liveness obligations must never weaken.
-        if bl.id.starts_with("LIVE_CANCEL_RECOVERY_") {
+        if is_synthetic_auto_liveness(&bl.id) {
             continue;
         }
         let matched = head_by_id.get(bl.id.as_str()).copied().or_else(|| {
@@ -795,7 +817,20 @@ fn collect_observable_effect_sites(ir: &IrModule) -> BTreeSet<String> {
 }
 
 fn is_synthetic_auto_invariant(id: &str) -> bool {
-    id == "INV_TEARDOWN_CLEAN" || id.starts_with("INV_CANCEL_SAFE_")
+    let base_id = id.strip_prefix("CONCURRENT_").unwrap_or(id);
+    base_id == "INV_TEARDOWN_CLEAN" || base_id.starts_with("INV_CANCEL_SAFE_")
+}
+
+fn is_synthetic_auto_liveness(id: &str) -> bool {
+    id.starts_with("LIVE_CANCEL_RECOVERY_")
+}
+
+fn is_explicit_contract_violation(kind: GraphLintKind, id: &str) -> bool {
+    match kind {
+        GraphLintKind::InvariantViolation => !is_synthetic_auto_invariant(id),
+        GraphLintKind::LivenessViolation => !is_synthetic_auto_liveness(id),
+        _ => false,
+    }
 }
 
 fn index_violations(
