@@ -2858,6 +2858,410 @@ def run_pillar7_third_party_tlaplus_examples(
     }
 
 
+# =============================================================================
+# Pillar 8: Formal-Verification Theoretical Ceilings (Official Lean 4.36.0)
+#   8a. Parameterized ∀ N : Nat Distributed Cluster & Multi-Term Raft Majority Quorum
+#   8b. Unbounded Infinite-Trace WF/SF Temporal Liveness & Unbounded Nat Countdown
+#   8c. CompCert-Style BitVec 64 Codegen Refinement & Strong Bisimulation
+# =============================================================================
+
+def run_pillar8_theoretical_ceilings(
+    ilvm_bin: Path,
+    lean_bin: str,
+    workers: int = 4,
+    lean_timeout_s: int = 240,
+) -> dict:
+    """
+    Independently verify all 3 formal-verification theoretical ceilings using the
+    real `ilvm` CLI emitters + official Lean 4 kernel (`#print axioms`, ZERO `sorryAx`,
+    ZERO Mathlib, ZERO `Lean.ofReduceBool`), together with adversarial anti-vacuity
+    negative cases that the Lean 4 kernel MUST reject.
+    """
+    ver_p = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, timeout=15)
+    lean_version = ver_p.stdout.strip().splitlines()[0] if ver_p.stdout.strip() else "unknown"
+
+    allowed_axioms = {"propext", "Classical.choice", "Quot.sound"}
+
+    def verify_lean_theorems(
+        label: str,
+        subpillar: str,
+        lean_src: str,
+        required_theorems: list[str],
+        expect_proved: bool,
+    ) -> dict:
+        m = re.search(r"namespace (\S+)", lean_src)
+        ns = m.group(1) if m else ""
+        extra = ""
+        if expect_proved:
+            for thm in required_theorems:
+                extra += f"\n#print axioms {ns}.{thm}\n"
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "proof.lean"
+            lf.write_text(lean_src + extra)
+            t0 = time.perf_counter()
+            try:
+                lp = subprocess.run([lean_bin, str(lf)], capture_output=True, text=True, timeout=lean_timeout_s)
+            except subprocess.TimeoutExpired:
+                return {
+                    "label": label,
+                    "subpillar": subpillar,
+                    "expect_proved": expect_proved,
+                    "proved": False,
+                    "passed": False,
+                    "seconds": round(time.perf_counter() - t0, 2),
+                    "theorems": required_theorems,
+                    "axioms": [],
+                    "err": "TIMEOUT",
+                }
+            dt = round(time.perf_counter() - t0, 2)
+            out = (lp.stdout + "\n" + lp.stderr).strip()
+            has_sorry = ("sorryAx" in out) or ("declaration uses 'sorry'" in out)
+            axiom_blocks = re.findall(r"depends on axioms:\s*\[([^\]]*)\]", out, re.S)
+            no_axiom_lines = [ln for ln in out.splitlines() if "does not depend on any axioms" in ln]
+            axiom_lines = [
+                f"depends on axioms: [{', '.join(a.strip() for a in blk.split(',') if a.strip())}]"
+                for blk in axiom_blocks
+            ] + no_axiom_lines
+            bad_axiom = any(
+                not all(ax.strip() in allowed_axioms for ax in blk.split(",") if ax.strip())
+                for blk in axiom_blocks
+            )
+            proved = (
+                lp.returncode == 0
+                and (not has_sorry)
+                and (not bad_axiom)
+                and ((not expect_proved) or len(axiom_lines) >= len(required_theorems))
+            )
+            passed = proved if expect_proved else (lp.returncode != 0)
+            rec = {
+                "label": label,
+                "subpillar": subpillar,
+                "expect_proved": expect_proved,
+                "proved": proved,
+                "passed": passed,
+                "seconds": dt,
+                "theorems": required_theorems,
+                "axioms": axiom_lines,
+            }
+            if not passed:
+                errs = [ln for ln in out.splitlines() if "error:" in ln]
+                rec["err"] = errs[0][:240] if errs else out[:240]
+            return rec
+
+    def emit_cli_lean(subcmd: str, spec_src: str, extra_args: list[str], emit_flag: str) -> dict[str, str]:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            sp = tdp / "spec.ilvm"
+            sp.write_text(spec_src)
+            cmd = [str(ilvm_bin), subcmd, str(sp)] + list(extra_args) + [emit_flag, str(tdp)]
+            subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            return {p.name: p.read_text() for p in sorted(tdp.glob("*.lean"))}
+
+    # --- Prepare all Pillar 8 specs ---
+    raft_src = (REPO_ROOT / "examples" / "distributed_leader_lease.ilvm").read_text()
+    raft_buggy_src = raft_src.replace(
+        "durable term, voted_in_term;",
+        "durable term;",
+    )
+    assert raft_buggy_src != raft_src, "expected Raft durable voted_in_term mutation to apply"
+
+    param_unrestricted_bcast_src = """
+module param_quorum_bcast version 1
+type Mode = enum { Init, Prepared, Acked }
+state Peer {
+  mode: Mode = Init,
+  monotonic epoch: u64 = 0,
+}
+effects {
+  mutating send_prep(ep: u64) -> ();
+}
+invariant INV_ACK_EPOCH "Acked implies positive epoch" {
+  mode == Acked => epoch >= 1
+}
+flow propose() requires mode == Init && epoch == 0 {
+  epoch = epoch + 1;
+  mode = Prepared;
+  @bcast
+  perform send_prep(epoch) on {
+    Rejected | Ambiguous => { return Err("retry"); }
+  };
+  return Ok();
+}
+flow on_prep(ep: u64) requires ep >= 1 && ep <= 1 && mode == Init {
+  epoch = ep;
+  mode = Acked;
+  return Ok();
+}
+cluster 3 {
+  route broadcast send_prep -> on_prep;
+  durable epoch;
+  all_nodes INV_ALL_BOUNDED "Every node keeps valid mode" {
+    mode == Acked => epoch >= 1
+  }
+  quorum_support(2) INV_ACK_HAS_PROPOSER "Any Acked node is backed by >= 2 nodes with epoch >= 1" {
+    mode == Acked => epoch >= 1
+  }
+}
+"""
+
+    liveness_retry_src = (REPO_ROOT / "examples" / "liveness_retry_ok.ilvm").read_text()
+    liveness_livelock_src = (REPO_ROOT / "examples" / "liveness_livelock_buggy.ilvm").read_text()
+
+    unbounded_retry_counter_src = """
+module unbounded_retry_counter version 1
+type Phase = enum { Idle, Working, Done }
+state Job {
+  phase: Phase = Idle,
+  monotonic retries: u64 = 0,
+}
+effects {
+  mutating step_io() -> ();
+}
+eventually LIVE_FINISH "Even with unbounded retries:u64 growing on every fault, Working ~> Done under SF" {
+  phase == Working ~> phase == Done
+}
+flow run() requires phase == Idle || phase == Working {
+  phase = Working;
+  @do_io
+  perform step_io() on {
+    Rejected  => { retries = retries + 1; return Err("retry"); }
+    Ambiguous => { retries = retries + 1; return Err("amb_retry"); }
+  };
+  phase = Done;
+}
+"""
+
+    unbounded_countdown_src = """
+module unbounded_nat_countdown version 1
+type Phase = enum { Idle, Running, Done }
+state Counter {
+  phase: Phase = Idle,
+  remaining: u64 = 0,
+}
+effects { readonly noop() -> (); }
+eventually LIVE_DONE "For ANY unbounded starting remaining:Nat, Running ~> Done under WF" {
+  phase == Running ~> phase == Done
+}
+flow start(n: u64) requires phase == Idle {
+  remaining = n;
+  phase = Running;
+}
+flow tick() requires phase == Running && remaining > 0 {
+  remaining = remaining - 1;
+}
+flow finish() requires phase == Running && remaining == 0 {
+  phase = Done;
+}
+"""
+
+    # Emit Lean files via real CLI (fast, <1s total)
+    raft_param_files = emit_cli_lean("cluster-check", raft_src, ["--max-states", "1000"], "--emit-lean-param")
+    raft_buggy_param_files = emit_cli_lean("cluster-check", raft_buggy_src, ["--max-states", "1000"], "--emit-lean-param")
+    bcast_param_files = emit_cli_lean("cluster-check", param_unrestricted_bcast_src, ["--max-states", "1000"], "--emit-lean-param")
+
+    raft_param_general = next(v for k, v in raft_param_files.items() if k.endswith("_param.lean"))
+    raft_param_quorum = next(v for k, v in raft_param_files.items() if k.endswith("_param_quorum.lean"))
+    raft_buggy_param_general = next(v for k, v in raft_buggy_param_files.items() if k.endswith("_param.lean"))
+    raft_buggy_param_quorum = next(v for k, v in raft_buggy_param_files.items() if k.endswith("_param_quorum.lean"))
+    raft_weak_quorum_mut = raft_param_quorum.replace("2 * countFin", "2 * countFin").replace(" > N", " >= N")
+    assert raft_weak_quorum_mut != raft_param_quorum, "expected weak quorum mutation (> N -> >= N) to apply"
+    bcast_param_general = next(v for k, v in bcast_param_files.items() if k.endswith("_param.lean"))
+
+    live_retry_lean = next(iter(emit_cli_lean("check", liveness_retry_src, ["--fairness", "strong"], "--emit-lean-liveness").values()))
+    live_unbounded_retry_lean = next(iter(emit_cli_lean("check", unbounded_retry_counter_src, ["--fairness", "strong"], "--emit-lean-liveness").values()))
+    live_countdown_lean = next(iter(emit_cli_lean("check", unbounded_countdown_src, ["--fairness", "weak"], "--emit-lean-liveness").values()))
+    live_livelock_lean = next(iter(emit_cli_lean("check", liveness_livelock_src, ["--fairness", "strong"], "--emit-lean-liveness").values()))
+    live_retry_wf_only_lean = next(iter(emit_cli_lean("check", liveness_retry_src, ["--fairness", "weak"], "--emit-lean-liveness").values()))
+
+    ref_specs = [
+        ("8c-1 sandbox_migrate_v1 (BitVec64 BitmaskSet + 4 CPs)", "examples/sandbox_migrate_v1.ilvm"),
+        ("8c-2 quorum_ec_write (BitVec64 3-variant Disk + quorum)", "examples/quorum_ec_write.ilvm"),
+        ("8c-3 codex_agent_harness (quorum + Secret + Map)", "examples/codex_agent_harness.ilvm"),
+        ("8c-4 frontend_checkout_flow (opaque Wolper + Option)", "examples/frontend_checkout_flow.ilvm"),
+    ]
+    ref_emitted: dict[str, str] = {}
+    for lbl, rel in ref_specs:
+        src_txt = (REPO_ROOT / rel).read_text()
+        ref_emitted[lbl] = next(iter(emit_cli_lean("check", src_txt, [], "--emit-lean-refinement").values()))
+
+    sb_ref = ref_emitted[ref_specs[0][0]]
+    sb_ref_bad_bitmask = sb_ref.replace(
+        "⟨s.bits &&& ~~~((1#64) <<< BitmaskSet_NodeId.tag e)⟩",
+        "⟨s.bits ||| ((1#64) <<< BitmaskSet_NodeId.tag e)⟩",
+    )
+    assert sb_ref_bad_bitmask != sb_ref, "expected BitmaskSet_NodeId.remove mutation to apply"
+    sb_ref_bad_guard = re.sub(
+        r"(        if )([^\n]+)( then StepResult\.Ok )",
+        r"\1True\3",
+        sb_ref,
+        count=1,
+    )
+    assert sb_ref_bad_guard != sb_ref, "expected execStep guard mutation to apply"
+    # 3rd compiler bug: missing transition arm (breaks execStep_complete)
+    last_ok_idx = sb_ref.rfind("StepResult.Ok { state :=")
+    assert last_ok_idx > 0, "expected StepResult.Ok arm in execStep"
+    # Replace just the `StepResult.Ok { ... }` expression up to ` else` or end-of-line
+    else_idx = sb_ref.find(" else StepResult.Rejected", last_ok_idx)
+    eol = sb_ref.find("\n", last_ok_idx)
+    cut_end = else_idx if (else_idx != -1 and else_idx < eol) else eol
+    sb_ref_bad_arm = sb_ref[:last_ok_idx] + 'StepResult.Rejected "dropped_arm"' + sb_ref[cut_end:]
+
+    jobs: list[tuple[str, str, str, list[str], bool]] = [
+        # 8a: Parameterized ∀ N Cluster Proofs
+        (
+            "8a-1 Raft cluster parameterized (∀ N ≤ 3 Fin N + ALL 5 FAULTS)",
+            "8a_param_cluster",
+            raft_param_general,
+            ["unbounded_param_cluster_safety", "unbounded_param_calm_monotonic_term"],
+            True,
+        ),
+        (
+            "8a-2 Raft Majority-Quorum (∀ N : Nat, ∀ term : Nat, ALL 5 FAULTS)",
+            "8a_param_cluster",
+            raft_param_quorum,
+            [
+                "quorum_intersection",
+                "unbounded_param_raft_election_safety",
+                "unbounded_param_raft_quorum_support",
+                "unbounded_param_calm_monotonic_term",
+            ],
+            True,
+        ),
+        (
+            "8a-3 Unrestricted ∀ N : Nat Broadcast quorum_support(2) + CALM",
+            "8a_param_cluster",
+            bcast_param_general,
+            ["unbounded_param_cluster_safety", "unbounded_param_calm_monotonic_epoch"],
+            True,
+        ),
+        (
+            "8a-NEG1 Buggy Raft §5.2 volatile vote (param general)",
+            "8a_param_cluster",
+            raft_buggy_param_general,
+            ["unbounded_param_cluster_safety"],
+            False,
+        ),
+        (
+            "8a-NEG2 Buggy Raft §5.2 volatile vote (∀ N majority quorum)",
+            "8a_param_cluster",
+            raft_buggy_param_quorum,
+            ["unbounded_param_raft_election_safety"],
+            False,
+        ),
+        (
+            "8a-NEG3 Weak quorum 2*v >= N (even-N split-brain)",
+            "8a_param_cluster",
+            raft_weak_quorum_mut,
+            ["quorum_intersection"],
+            False,
+        ),
+        # 8b: Unbounded Infinite-Trace WF/SF Liveness Proofs
+        (
+            "8b-1 examples/liveness_retry_ok.ilvm (SF1 infinite trace)",
+            "8b_unbounded_liveness",
+            live_retry_lean,
+            ["unbounded_safety", "unbounded_liveness_LIVE_FINISH"],
+            True,
+        ),
+        (
+            "8b-2 Unbounded growing retries : Nat retry loop (SF1)",
+            "8b_unbounded_liveness",
+            live_unbounded_retry_lean,
+            ["unbounded_safety", "unbounded_liveness_LIVE_FINISH"],
+            True,
+        ),
+        (
+            "8b-3 Unbounded arbitrary n : Nat countdown (WF + rank_leads_to)",
+            "8b_unbounded_liveness",
+            live_countdown_lean,
+            ["unbounded_liveness_LIVE_DONE"],
+            True,
+        ),
+        (
+            "8b-NEG1 examples/liveness_livelock_buggy.ilvm (livelock)",
+            "8b_unbounded_liveness",
+            live_livelock_lean,
+            ["unbounded_liveness_LIVE_FINISH"],
+            False,
+        ),
+        (
+            "8b-NEG2 liveness_retry_ok under WF-only (insufficient fairness)",
+            "8b_unbounded_liveness",
+            live_retry_wf_only_lean,
+            ["unbounded_liveness_LIVE_FINISH"],
+            False,
+        ),
+        # 8c: CompCert-Style Codegen Refinement & Strong Bisimulation
+        *[
+            (
+                lbl,
+                "8c_codegen_refinement",
+                ref_emitted[lbl],
+                ["init_refines", "execStep_sound", "execStep_complete", "compiled_exec_safety"],
+                True,
+            )
+            for lbl, _ in ref_specs
+        ],
+        (
+            "8c-NEG1 Compiler bug: WrongBitmaskRemove (||| instead of &&& ~~~)",
+            "8c_codegen_refinement",
+            sb_ref_bad_bitmask,
+            ["execStep_sound"],
+            False,
+        ),
+        (
+            "8c-NEG2 Compiler bug: Dropped precondition guard in execStep",
+            "8c_codegen_refinement",
+            sb_ref_bad_guard,
+            ["execStep_sound"],
+            False,
+        ),
+        (
+            "8c-NEG3 Compiler bug: Dropped transition arm (breaks completeness)",
+            "8c_codegen_refinement",
+            sb_ref_bad_arm,
+            ["execStep_complete"],
+            False,
+        ),
+    ]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 4)) as ex:
+        results = list(
+            ex.map(lambda j: verify_lean_theorems(j[0], j[1], j[2], j[3], j[4]), jobs)
+        )
+
+    def summarize(sp: str) -> dict:
+        sub = [r for r in results if r["subpillar"] == sp]
+        pos = [r for r in sub if r["expect_proved"]]
+        neg = [r for r in sub if not r["expect_proved"]]
+        return {
+            "proved": sum(1 for r in pos if r["passed"]),
+            "total": len(pos),
+            "theorems_verified": sum(len(r["theorems"]) for r in pos if r["passed"]),
+            "negatives_rejected": sum(1 for r in neg if r["passed"]),
+            "negatives_total": len(neg),
+        }
+
+    s8a = summarize("8a_param_cluster")
+    s8b = summarize("8b_unbounded_liveness")
+    s8c = summarize("8c_codegen_refinement")
+    pos_all = [r for r in results if r["expect_proved"]]
+    neg_all = [r for r in results if not r["expect_proved"]]
+    return {
+        "lean_version": lean_version,
+        "param_cluster": s8a,
+        "unbounded_liveness": s8b,
+        "codegen_refinement": s8c,
+        "proved": sum(1 for r in pos_all if r["passed"]),
+        "total": len(pos_all),
+        "theorems_verified": sum(len(r["theorems"]) for r in pos_all if r["passed"]),
+        "negatives_rejected": sum(1 for r in neg_all if r["passed"]),
+        "negatives_total": len(neg_all),
+        "cases": results,
+        "failures": [r for r in results if not r["passed"]],
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ILVM vs Official TLC Cross-Oracle Suite & Random Differential Fuzzer")
     ap.add_argument("--seed", type=int, default=20261207, help="Deterministic PRNG seed")
@@ -2869,6 +3273,7 @@ def main() -> int:
     ap.add_argument("--run-advanced", action="store_true", help="Run Pillar 5 (compose/hyper-check/diff TLC cross-oracles)")
     ap.add_argument("--run-lean", action="store_true", help="Run Pillar 6 (Unbounded Lean 4 zero-sorry proof closure)")
     ap.add_argument("--run-third-party", action="store_true", help="Run Pillar 7 (Verbatim official tlaplus/Examples 4-way benchmark)")
+    ap.add_argument("--run-ceilings", action="store_true", help="Run Pillar 8 (Lean 4 Theoretical Ceilings: ∀N param cluster, unbounded WF/SF liveness, CompCert BitVec64 refinement)")
     ap.add_argument("--third-party-langs", type=str, default="rust,ts,go,java", help="Languages for Pillar 7 4-lang TCK closure (or 'none')")
     ap.add_argument("--lean-per-family", type=int, default=6, help="Random passing specs per family for Pillar 6 Lean 4")
     ap.add_argument("--lean-timeout", type=int, default=480, help="Per-proof timeout in seconds for heavy Lean 4 proofs")
@@ -3221,6 +3626,43 @@ def main() -> int:
             print(f"  Pillar 7 4-Lang TCK       : {t4['tck_matched']}/{t4['tck_total']} PASS ({lstr})")
         print()
 
+    # Pillar 8: Formal-Verification Theoretical Ceilings (Official Lean 4.36.0)
+    p8: dict | None = None
+    if args.run_ceilings:
+        lean_bin_p8 = resolve_lean_bin(args.lean_bin)
+        if not lean_bin_p8:
+            raise SystemExit("error: --run-ceilings requested but `lean` binary not found")
+        print(f"=== PILLAR 8: Theoretical Ceilings (∀N Cluster, Unbounded WF/SF Liveness, CompCert BitVec64 Refinement) ===")
+        p8 = run_pillar8_theoretical_ceilings(
+            ilvm_bin, lean_bin_p8, workers=args.workers, lean_timeout_s=args.lean_timeout
+        )
+        print(f"  Lean Version              : {p8['lean_version']}")
+        for r in p8["cases"]:
+            tag = "PASS" if r["passed"] else "FAIL!"
+            kind = "PROVED" if r["expect_proved"] else "REJECT"
+            print(
+                f"  [{tag:5s}] ({kind:6s}) {r['label']:64s} | {r['seconds']:5.2f}s"
+            )
+            if not r["passed"]:
+                print(f"           ERR: {r.get('err', '')}")
+        s8a, s8b, s8c = p8["param_cluster"], p8["unbounded_liveness"], p8["codegen_refinement"]
+        print(
+            f"  8a ∀N Param Cluster       : {s8a['proved']}/{s8a['total']} ZERO-SORRY ({s8a['theorems_verified']} thms), "
+            f"Neg {s8a['negatives_rejected']}/{s8a['negatives_total']} REJECTED"
+        )
+        print(
+            f"  8b Unbounded Liveness     : {s8b['proved']}/{s8b['total']} ZERO-SORRY ({s8b['theorems_verified']} thms), "
+            f"Neg {s8b['negatives_rejected']}/{s8b['negatives_total']} REJECTED"
+        )
+        print(
+            f"  8c CompCert Refinement    : {s8c['proved']}/{s8c['total']} ZERO-SORRY ({s8c['theorems_verified']} thms), "
+            f"Neg {s8c['negatives_rejected']}/{s8c['negatives_total']} REJECTED"
+        )
+        print(
+            f"  Pillar 8 Total            : {p8['proved']}/{p8['total']} ZERO-SORRY ({p8['theorems_verified']} thms), "
+            f"Neg {p8['negatives_rejected']}/{p8['negatives_total']} REJECTED\n"
+        )
+
     p7_states_verified = (
         sum(max(0, r["tlc_states"]) for r in p7["cases"] if r["match"] and r["tlc_states"] > 0)
         if p7 is not None
@@ -3325,11 +3767,27 @@ def main() -> int:
             if p7 is not None
             else None
         ),
+        "pillar8_ceilings_summary": (
+            {
+                "lean_version": p8["lean_version"],
+                "param_cluster": p8["param_cluster"],
+                "unbounded_liveness": p8["unbounded_liveness"],
+                "codegen_refinement": p8["codegen_refinement"],
+                "proved": p8["proved"],
+                "total": p8["total"],
+                "theorems_verified": p8["theorems_verified"],
+                "negatives_rejected": p8["negatives_rejected"],
+                "negatives_total": p8["negatives_total"],
+            }
+            if p8 is not None
+            else None
+        ),
         "pillar1": p1,
         "pillar2": p2,
         "pillar5": p5,
         "pillar6": p6,
         "pillar7": p7,
+        "pillar8": p8,
         "discrepancies_p3a": diffs,
         "discrepancies_p3b_cluster": cl_diffs,
         "discrepancies_p4_tck": p4["tck_failures"] if p4 is not None else [],
@@ -3358,6 +3816,10 @@ def main() -> int:
             or p7["tck_4lang"]["tck_matched"] == p7["tck_4lang"]["tck_total"]
         )
     )
+    p8_ok = True if p8 is None else (
+        p8["proved"] == p8["total"]
+        and p8["negatives_rejected"] == p8["negatives_total"]
+    )
     all_ok = (
         p1_ok == len(p1)
         and p2_ok == len(p2)
@@ -3367,6 +3829,7 @@ def main() -> int:
         and p5_ok == len(p5)
         and p6_ok
         and p7_ok
+        and p8_ok
     )
     return 0 if all_ok else 1
 

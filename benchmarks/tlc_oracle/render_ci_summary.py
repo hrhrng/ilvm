@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Render a tamper-evident Markdown audit summary & SHA256SUMS manifest from
-the ILVM 7-Pillar Formal Trust CI JSON artifacts.
+the ILVM 8-Pillar Formal Trust CI JSON artifacts.
 
 Exits non-zero if ANY pillar reports a discrepancy, missing SHA-256 verification,
 or Lean 4 `sorryAx` / proof failure.
@@ -147,8 +147,26 @@ def main() -> int:
                 f"{'PASS' if ok else 'FAIL'} |"
             )
 
+        p8 = data.get("pillar8_ceilings_summary")
+        if p8:
+            ok = (
+                p8["proved"] == p8["total"]
+                and p8["negatives_rejected"] == p8["negatives_total"]
+            )
+            all_ok &= ok
+            s8a, s8b, s8c = p8["param_cluster"], p8["unbounded_liveness"], p8["codegen_refinement"]
+            lver = p8.get("lean_version", "").split(",")[0].replace("Lean (version ", "v")
+            rows.append(
+                f"| Pillar 8 · Theoretical Ceilings Lean 4 (`{lver}`) | "
+                f"8a ∀N Cluster {s8a['proved']}/{s8a['total']} (neg {s8a['negatives_rejected']}/{s8a['negatives_total']}); "
+                f"8b Unbounded WF/SF Liveness {s8b['proved']}/{s8b['total']} (neg {s8b['negatives_rejected']}/{s8b['negatives_total']}); "
+                f"8c CompCert BitVec64 Refinement {s8c['proved']}/{s8c['total']} (neg {s8c['negatives_rejected']}/{s8c['negatives_total']}); "
+                f"**{p8['theorems_verified']} theorems ZERO-`sorryAx`** | "
+                f"{'PASS' if ok else 'FAIL'} |"
+            )
+
     md = [
-        "# ILVM 7-Pillar Formal Trust Gate — Auditable CI Summary",
+        "# ILVM 8-Pillar Formal Trust Gate — Auditable CI Summary",
         "",
         f"**Overall Verdict**: {'**ALL GATES PASSED (100%)**' if all_ok else '**FAILED**'}",
         "",

@@ -1,0 +1,395 @@
+{
+  "seed": 20261207,
+  "count": 0,
+  "wild_count": 0,
+  "cluster_count": 0,
+  "closure_count": 0,
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "wall_seconds": 18.9,
+  "pillar1_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar2_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar3a_summary": {
+    "matched": 0,
+    "total": 0,
+    "verdict_matched": 0,
+    "state_matched": 0,
+    "por_matched": 0,
+    "por_total": 0,
+    "distribution": {
+      "OK": 0,
+      "SAFETY_FAIL": 0,
+      "LIVENESS_FAIL": 0,
+      "OTHER": 0
+    },
+    "by_family": {},
+    "avg_ilvm_ms": 0.0,
+    "avg_tlc_ms": 0.0,
+    "speedup_x": 0.0,
+    "total_tlc_states_verified": 0
+  },
+  "pillar3b_cluster_summary": {
+    "matched": 0,
+    "total": 0,
+    "sym_matched": 0,
+    "state_matched": 0,
+    "by_subfamily": {},
+    "total_tlc_states_verified": 0
+  },
+  "pillar4_closure_summary": null,
+  "pillar5_advanced_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar6_lean4_summary": null,
+  "pillar7_third_party_summary": null,
+  "pillar8_ceilings_summary": {
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "param_cluster": {
+      "proved": 3,
+      "total": 3,
+      "theorems_verified": 8,
+      "negatives_rejected": 3,
+      "negatives_total": 3
+    },
+    "unbounded_liveness": {
+      "proved": 3,
+      "total": 3,
+      "theorems_verified": 5,
+      "negatives_rejected": 2,
+      "negatives_total": 2
+    },
+    "codegen_refinement": {
+      "proved": 4,
+      "total": 4,
+      "theorems_verified": 16,
+      "negatives_rejected": 3,
+      "negatives_total": 3
+    },
+    "proved": 10,
+    "total": 10,
+    "theorems_verified": 29,
+    "negatives_rejected": 8,
+    "negatives_total": 8
+  },
+  "pillar1": [],
+  "pillar2": [],
+  "pillar5": [],
+  "pillar6": null,
+  "pillar7": null,
+  "pillar8": {
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "param_cluster": {
+      "proved": 3,
+      "total": 3,
+      "theorems_verified": 8,
+      "negatives_rejected": 3,
+      "negatives_total": 3
+    },
+    "unbounded_liveness": {
+      "proved": 3,
+      "total": 3,
+      "theorems_verified": 5,
+      "negatives_rejected": 2,
+      "negatives_total": 2
+    },
+    "codegen_refinement": {
+      "proved": 4,
+      "total": 4,
+      "theorems_verified": 16,
+      "negatives_rejected": 3,
+      "negatives_total": 3
+    },
+    "proved": 10,
+    "total": 10,
+    "theorems_verified": 29,
+    "negatives_rejected": 8,
+    "negatives_total": 8,
+    "cases": [
+      {
+        "label": "8a-1 Raft cluster parameterized (\u2200 N \u2264 3 Fin N + ALL 5 FAULTS)",
+        "subpillar": "8a_param_cluster",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 4.39,
+        "theorems": [
+          "unbounded_param_cluster_safety",
+          "unbounded_param_calm_monotonic_term"
+        ],
+        "axioms": [
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8a-2 Raft Majority-Quorum (\u2200 N : Nat, \u2200 term : Nat, ALL 5 FAULTS)",
+        "subpillar": "8a_param_cluster",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 3.75,
+        "theorems": [
+          "quorum_intersection",
+          "unbounded_param_raft_election_safety",
+          "unbounded_param_raft_quorum_support",
+          "unbounded_param_calm_monotonic_term"
+        ],
+        "axioms": [
+          "depends on axioms: [propext, Quot.sound]",
+          "depends on axioms: [propext, Quot.sound]",
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8a-3 Unrestricted \u2200 N : Nat Broadcast quorum_support(2) + CALM",
+        "subpillar": "8a_param_cluster",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 3.85,
+        "theorems": [
+          "unbounded_param_cluster_safety",
+          "unbounded_param_calm_monotonic_epoch"
+        ],
+        "axioms": [
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8a-NEG1 Buggy Raft \u00a75.2 volatile vote (param general)",
+        "subpillar": "8a_param_cluster",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 4.01,
+        "theorems": [
+          "unbounded_param_cluster_safety"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8a-NEG2 Buggy Raft \u00a75.2 volatile vote (\u2200 N majority quorum)",
+        "subpillar": "8a_param_cluster",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 2.01,
+        "theorems": [
+          "unbounded_param_raft_election_safety"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8a-NEG3 Weak quorum 2*v >= N (even-N split-brain)",
+        "subpillar": "8a_param_cluster",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 1.9,
+        "theorems": [
+          "quorum_intersection"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8b-1 examples/liveness_retry_ok.ilvm (SF1 infinite trace)",
+        "subpillar": "8b_unbounded_liveness",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 1.82,
+        "theorems": [
+          "unbounded_safety",
+          "unbounded_liveness_LIVE_FINISH"
+        ],
+        "axioms": [
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8b-2 Unbounded growing retries : Nat retry loop (SF1)",
+        "subpillar": "8b_unbounded_liveness",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 1.77,
+        "theorems": [
+          "unbounded_safety",
+          "unbounded_liveness_LIVE_FINISH"
+        ],
+        "axioms": [
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8b-3 Unbounded arbitrary n : Nat countdown (WF + rank_leads_to)",
+        "subpillar": "8b_unbounded_liveness",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 1.82,
+        "theorems": [
+          "unbounded_liveness_LIVE_DONE"
+        ],
+        "axioms": [
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8b-NEG1 examples/liveness_livelock_buggy.ilvm (livelock)",
+        "subpillar": "8b_unbounded_liveness",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 1.1,
+        "theorems": [
+          "unbounded_liveness_LIVE_FINISH"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8b-NEG2 liveness_retry_ok under WF-only (insufficient fairness)",
+        "subpillar": "8b_unbounded_liveness",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 1.82,
+        "theorems": [
+          "unbounded_liveness_LIVE_FINISH"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8c-1 sandbox_migrate_v1 (BitVec64 BitmaskSet + 4 CPs)",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 2.06,
+        "theorems": [
+          "init_refines",
+          "execStep_sound",
+          "execStep_complete",
+          "compiled_exec_safety"
+        ],
+        "axioms": [
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8c-2 quorum_ec_write (BitVec64 3-variant Disk + quorum)",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 10.13,
+        "theorems": [
+          "init_refines",
+          "execStep_sound",
+          "execStep_complete",
+          "compiled_exec_safety"
+        ],
+        "axioms": [
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8c-3 codex_agent_harness (quorum + Secret + Map)",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 4.48,
+        "theorems": [
+          "init_refines",
+          "execStep_sound",
+          "execStep_complete",
+          "compiled_exec_safety"
+        ],
+        "axioms": [
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext]"
+        ]
+      },
+      {
+        "label": "8c-4 frontend_checkout_flow (opaque Wolper + Option)",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": true,
+        "proved": true,
+        "passed": true,
+        "seconds": 2.33,
+        "theorems": [
+          "init_refines",
+          "execStep_sound",
+          "execStep_complete",
+          "compiled_exec_safety"
+        ],
+        "axioms": [
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext]",
+          "depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "8c-NEG1 Compiler bug: WrongBitmaskRemove (||| instead of &&& ~~~)",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 2.98,
+        "theorems": [
+          "execStep_sound"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8c-NEG2 Compiler bug: Dropped precondition guard in execStep",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 2.4,
+        "theorems": [
+          "execStep_sound"
+        ],
+        "axioms": []
+      },
+      {
+        "label": "8c-NEG3 Compiler bug: Dropped transition arm (breaks completeness)",
+        "subpillar": "8c_codegen_refinement",
+        "expect_proved": false,
+        "proved": false,
+        "passed": true,
+        "seconds": 2.43,
+        "theorems": [
+          "execStep_complete"
+        ],
+        "axioms": []
+      }
+    ],
+    "failures": []
+  },
+  "discrepancies_p3a": [],
+  "discrepancies_p3b_cluster": [],
+  "discrepancies_p4_tck": [],
+  "discrepancies_p4_cex": []
+}

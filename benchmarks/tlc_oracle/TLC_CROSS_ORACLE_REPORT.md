@@ -48,6 +48,12 @@ python3 benchmarks/tlc_oracle/run_cross_oracle.py \
   --skip-p12 --count 0 --cluster-count 0 --closure-count 0 \
   --run-third-party --third-party-langs rust,ts,go,java --workers 6 \
   --out-json benchmarks/tlc_oracle/results/third_party_tlaplus_examples_report.json
+
+# 8. Reproduce Pillar 8 Formal-Verification Theoretical Ceilings (∀N Param Cluster + Unbounded WF/SF Liveness + CompCert BitVec64 Refinement)
+python3 benchmarks/tlc_oracle/run_cross_oracle.py \
+  --skip-p12 --count 0 --cluster-count 0 --closure-count 0 \
+  --run-ceilings --workers 4 \
+  --out-json benchmarks/tlc_oracle/results/lean4_theoretical_ceilings_report.json
 ```
 
 Raw machine-readable JSON artifacts:
@@ -57,11 +63,12 @@ Raw machine-readable JSON artifacts:
 - 4-Language Pillar 4 + Pillar 5 (`compose`/`hyper`/`diff`) + Pillar 6a: [`results/tlc_pillars456_lean4_report.json`](results/tlc_pillars456_lean4_report.json)
 - Pillar 6 v4 Full Unbounded Lean 4.36.0 Closure (`6a` + `6b` + `6c`): [`results/lean4_unbounded_v4_report.json`](results/lean4_unbounded_v4_report.json)
 - Pillar 7 Official `tlaplus/Examples` Third-Party Corpus (4-Way): [`results/third_party_tlaplus_examples_report.json`](results/third_party_tlaplus_examples_report.json) + pinned SHA-256 manifest [`third_party_tlaplus_examples/UPSTREAM_MANIFEST.json`](third_party_tlaplus_examples/UPSTREAM_MANIFEST.json)
+- Pillar 8 Formal-Verification Theoretical Ceilings (`8a` + `8b` + `8c`): [`results/lean4_theoretical_ceilings_report.json`](results/lean4_theoretical_ceilings_report.json)
 - Public Auditable CI Pipeline: [`.github/workflows/formal-trust-gate.yml`](../../.github/workflows/formal-trust-gate.yml) + [`render_ci_summary.py`](render_ci_summary.py)
 
 ---
 
-## 2. Executive Summary (6-Pillar Trust Matrix — **100.0% Across All Oracles**)
+## 2. Executive Summary (8-Pillar Trust Matrix — **100.0% Across All Oracles**)
 
 | Verification Pillar | Cases | Result | Exact Soundness / Reduction Check | Independent Authority |
 | :--- | ---: | ---: | :--- | :--- |
@@ -77,6 +84,10 @@ Raw machine-readable JSON artifacts:
 | **Pillar 6c · Unbounded Lean 4.36.0 — Distributed Cluster (`cluster N`, ALL 5 FAULTS + unbounded soup)** | 27 safe + 16 anti-vacuity *(43)* | **27/27 safe · 16/16 negatives rejected** | **+22** cluster CALM theorems; **3-Node Raft (ALL 5 FAULTS)** + `quorum_support(2)` PROVED; §5.2 volatile-vote REJECTED + `F7` `25/25` safe & `15/15` buggy | **Official Lean 4.36.0 Kernel** (`#print axioms`) |
 | **Total Official Lean 4.36.0 Unbounded Proofs (`Pillar 6a + 6b + 6c`)** | **119** *(90 safe + 29 anti-vacuity)* | **90/90 ZERO-`sorryAx` · 29/29 negatives REJECTED (100%)** | **+42** unbounded CALM monotonicity theorems; **0 false positives** | **Official Lean 4.36.0 Kernel** (`#print axioms`) |
 | **Pillar 7 · Official `tlaplus/Examples` Third-Party Corpus** *(verbatim `.tla` @ `efba04f0a2b0`, 23 files SHA-256 verified)* | 12 *(7 safe + 5 CEX/mutants)* | **12/12 MATCH · 7/7 Exact States · 7/7 Lean 4 ZERO-`sorryAx` · 5/5 Negs Rejected · 28/28 4-Lang TCK** | `TCommit (34==34)`, `TwoPhase (288==288)`, `Lock (12==12)`, `Peterson (42==42)`, `CigaretteSmokers (6==6)`, `DieHard (16==16)`, `EWD840 (110==110)` + CEX & mutants | **Verbatim `tlaplus/Examples` + TLC 2.19 + Lean 4.36.0 + 4-Lang** |
+| **Pillar 8a · Parameterized `∀ N : Nat` Distributed Cluster & Raft Majority-Quorum** *(`--emit-lean-param`, zero Mathlib)* | 6 *(3 safe + 3 anti-vacuity)* | **3/3 ZERO-`sorryAx` (8 thms) · 3/3 Negs Rejected** | **`∀ N : Nat, ∀ term : Nat` Raft Election Safety** (ALL 5 FAULTS, constructive `[propext, Quot.sound]`) + unrestricted `∀ N : Nat` broadcast `quorum_support(2)` + CALM; volatile vote & `2*v ≥ N` REJECTED | **Official Lean 4.36.0 Kernel** (`#print axioms`) |
+| **Pillar 8b · Unbounded Infinite-Trace Fair Temporal Liveness (`WF`/`SF`)** *(`--emit-lean-liveness`, zero Mathlib)* | 5 *(3 safe + 2 anti-vacuity)* | **3/3 ZERO-`sorryAx` (5 thms) · 2/2 Negs Rejected** | Infinite-trace `τ : Nat → Machine` `SF1`/`WF1` retry loop (incl. unbounded growing `retries : Nat`) + arbitrary `n : Nat` countdown via `rank_leads_to`; livelock & `WF`-only retry REJECTED | **Official Lean 4.36.0 Kernel** (`#print axioms`) |
+| **Pillar 8c · CompCert-Style `BitVec 64` Codegen Refinement & Strong Bisimulation** *(`--emit-lean-refinement`, zero Mathlib)* | 7 *(4 safe + 3 compiler-bug negs)* | **4/4 ZERO-`sorryAx` (16 thms) · 3/3 Compiler Bugs Rejected** | `init_refines`, `execStep_sound`, `execStep_complete`, `compiled_exec_safety` (`∀ inputs : List ExecInput`) on `sandbox_migrate_v1`, `quorum_ec_write`, `codex_agent_harness`, `frontend_checkout_flow`; bitmask/guard/arm bugs REJECTED | **Official Lean 4.36.0 Kernel** (`#print axioms`) |
+| **Total Official Lean 4.36.0 Proofs (`Pillars 6 + 7 + 8`)** | **149** *(107 safe + 42 anti-vacuity)* | **107/107 ZERO-`sorryAx` · 42/42 Negatives REJECTED (100%)** | Zero Mathlib, zero `sorryAx`, zero `Lean.ofReduceBool`, **0 false positives** | **Official Lean 4.36.0 Kernel** (`#print axioms`) |
 
 ---
 
@@ -198,19 +209,37 @@ To eliminate self-authored specification bias, all 23 upstream `.tla`/`.cfg` fil
 
 ---
 
-## 8. Public Auditable CI Pipeline (`.github/workflows/formal-trust-gate.yml`)
+## 8. Pillar 8 — Formal-Verification Theoretical Ceilings (`crates/ilvm-core/src/emit/lean_{cluster_param,liveness,refinement}.rs`)
+
+All three theoretical ceiling emitters are strictly pure (`crates/ilvm-core`, `#![forbid(unsafe_code)]`, zero I/O, zero external deps), emit zero-Mathlib / zero-`Lean.ofReduceBool` standalone Lean 4 files, and are gated in both `cargo test --workspace` and public GitHub Actions CI (`18 / 18` in `18.9s`):
+
+1. **Pillar 8a · Parameterized `∀ N : Nat` Distributed Cluster & Multi-Term Raft Majority-Quorum (`ilvm cluster-check --emit-lean-param <dir>`)**:
+   - Symbolic `Fin N` cluster parameterization (`NodeState N`, `ClusterState N`, unbounded per-route message soup, ALL 5 adversarial faults) with automatic unrestricted `∀ (N : Nat)` proofs for `AllNodes` / `LocalInv` / `QuorumSupport` / `Agreement` / `CALM` and tight `N ≤ 2` / `N ≤ 3` pigeonhole bounds for 1-peer-vote `AtMostOne`.
+   - For majority-quorum election specs (e.g., `examples/distributed_leader_lease.ilvm`), emits a constructive zero-Mathlib `countFin` + `quorum_intersection` proof establishing **`∀ (N : Nat) (term : Nat)` Raft Election Safety, Quorum Support, and Term Monotonicity** under ALL 5 adversarial faults using **ONLY `[propext, Quot.sound]`** (`3.75s`).
+   - **Anti-Vacuity (`3 / 3` REJECTED)**: Volatile `voted_in_term` Raft §5.2 (`param` + `param_quorum`) and weak even-$N$ quorum (`2 * votes >= N`) are all REJECTED by Lean 4.36.0.
+2. **Pillar 8b · Unbounded Infinite-Trace Fair Temporal Liveness (`ilvm check --emit-lean-liveness <dir>`)**:
+   - Proves true infinite-trace (`τ : Nat → Machine`) Lamport `WF` / `SF` leads-to (`P ~> Q`) properties via zero-Mathlib meta-theorems (`unfair1_progress`, `wf1_progress`, `sf1_progress`, `rank_leads_to`), supporting BOTH stratified `WF1`/`SF1` synthesis over unbounded `IndInv` buckets (e.g., `examples/liveness_retry_ok.ilvm` & unbounded growing `retries : Nat` retry loop) AND automatic **unbounded `Nat` countdown ranking** (`rank m = m.state.<field> + 1` for arbitrary starting `n : Nat` under `WF`).
+   - **Anti-Vacuity (`2 / 2` REJECTED)**: `examples/liveness_livelock_buggy.ilvm` and `liveness_retry_ok.ilvm` under insufficient `--fairness weak` are REJECTED by Lean 4.36.0.
+3. **Pillar 8c · CompCert-Style `BitVec 64` Codegen Refinement & Strong Bisimulation (`ilvm check --emit-lean-refinement <dir>`)**:
+   - Models the compiled `BitVec 64` bitmask representation (`BitmaskSet_<Enum>`, mirroring `emit/rust.rs`'s `struct <Enum>Set(u64)`) with pure zero-import `BitVec.getLsbD` commutation lemmas, plus the total deterministic fail-closed runtime `execStep` / `runExec`.
+   - Proves all 4 refinement & strong-bisimulation theorems (**`init_refines`, `execStep_sound`, `execStep_complete`, `compiled_exec_safety`** transferring `SafetyInv` to every arbitrary `inputs : List ExecInput`) on `sandbox_migrate_v1`, `quorum_ec_write`, `codex_agent_harness`, and `frontend_checkout_flow` (`16 / 16` theorems ZERO-`sorryAx`).
+   - **Anti-Vacuity (`3 / 3` REJECTED)**: Deliberate compiler bugs (`WrongBitmaskRemove` `|||` instead of `&&& ~~~`, dropped precondition guard in `execStep`, dropped transition arm breaking completeness) are all REJECTED by Lean 4.36.0.
+
+---
+
+## 9. Public Auditable CI Pipeline (`.github/workflows/formal-trust-gate.yml`)
 
 Every push, pull request, manual dispatch, and weekly schedule (`Monday 04:00 UTC`) runs 5 independent jobs on clean GitHub-hosted `ubuntu-latest` runners:
 1. **`workspace-gates`**: builds `target/release/ilvm`, runs `cargo test --workspace` (incl. `INV-ILVM-24` zero drift), `ilvm ledger-check`, `ilvm fsm-scan --purity-check`, and SHA-256 hashes the exact release binary shared across all downstream jobs.
 2. **`tlc-cross-oracle`**: downloads official TLA+ v1.7.4 `tla2tools.jar`, enforces SHA-256 `936a262061c91469...`, and executes Pillars 1, 2, 3a, 3b, 5, 7 + 200-spec blind holdout (`seed=99991207`).
 3. **`four-language-execution`**: installs native `rustc`, `node 24`, `go`, and `JDK 21`, executing Pillar 4 (`160/160` live runs + CEGIS `trace-check`) and Pillar 7 (`28/28` live runs on third-party official protocols).
-4. **`lean4-unbounded-proofs`**: installs official `leanprover/lean4:v4.36.0` via `elan`, verifying ALL Pillar 6 (`6a/6b/6c`) + Pillar 7 unbounded proofs with `#print axioms` asserting ZERO `sorryAx` and 100% anti-vacuity rejection.
+4. **`lean4-unbounded-proofs`**: installs official `leanprover/lean4:v4.36.0` via `elan`, verifying ALL Pillar 6 (`6a/6b/6c`) + Pillar 7 + **Pillar 8 (`8a/8b/8c`)** unbounded proofs with `#print axioms` asserting ZERO `sorryAx` and 100% anti-vacuity rejection.
 5. **`audit-bundle-and-summary`**: runs [`render_ci_summary.py`](render_ci_summary.py) to compute `SHA256SUMS.txt` over all artifacts + `UPSTREAM_MANIFEST.json`, appends the machine-generated scorecard to `$GITHUB_STEP_SUMMARY`, and archives a 90-day auditable artifact bundle.
 
 ---
 
-## 9. Honest Remaining Scope Boundaries
+## 10. Honest Remaining Scope Boundaries
 
-1. **Unbounded Temporal Liveness (`WF`/`SF` `eventually` / `~>`)**: Lean 4.36.0 (`Pillar 6a/6b/6c`) now proves unbounded **Safety + CALM Monotonicity** across single-frame, multi-frame `--concurrency k`, and distributed multi-node `cluster N` protocols (including 3-node Raft under ALL 5 adversarial faults + infinite message soup, eliminating the earlier `max_states=25,000` cluster truncation boundary). Fair temporal liveness (`WF`/`SF` `eventually` / `~>`) continues to be verified via Tarjan SCC model checking cross-checked 100% against Official TLC 2.19 (`1,262 / 1,262`), rather than unbounded Lean 4 ranking-function proofs.
-2. **Fixed-$N$ vs. Parameterized-$N$ Distributed Clusters**: `emit/lean_cluster.rs` proves safety for unbounded message soups and unbounded `Nat` fields on any fixed cluster size `N` (with automatic pigeonhole/quorum discharge for `N = 2, 3`); parameterized all-$N$ consensus proofs (for arbitrary symbolic `N : Nat` with general `Fin N` majority cardinality lemmas) remain future work.
-3. **Bounded BFS Warning Discipline**: Whenever running bounded `ilvm check` or `ilvm cluster-check` without `--emit-lean`, always treat `truncated == true` or `u64_bound_clipped == true` as inconclusive and discharge via `--emit-lean` + official `lean`.
+1. **Mechanized Target-Compiler TCB (Rust / TS / Go / Java ASTs)**: Pillar 8c formally proves a CompCert-style `BitVec 64` data-refinement & strong-bisimulation theorem (`init_refines`, `execStep_sound`, `execStep_complete`, `compiled_exec_safety`) for the compiled deterministic runtime model mirroring `emit/rust.rs`, while Pillar 4 + Pillar 7 live-execute generated Rust / Node 24 TS / Go / Java code (`188 / 188` TCK runs). Mechanizing the full semantics of `rustc` / V8 / `gc` / JVM themselves remains outside scope (as in CompCert vs. full-stack LLVM/rustc verification).
+2. **Arbitrary Non-Linear Liveness Ranking Functions**: Pillar 8b automatically synthesizes zero-`sorryAx` infinite-trace Lean 4 proofs for both unbounded `IndInv`-stratified `WF1`/`SF1` progress (including unbounded growing counters) and arbitrary `Nat` countdowns (`rank_leads_to`). Arbitrary user-authored non-linear or lexicographic multi-counter termination proofs may still require custom ranking hints, with Tarjan SCC cross-checked 100% against Official TLC 2.19 (`1,262 / 1,262`) as fallback.
+3. **Bounded BFS Warning Discipline**: Whenever running bounded `ilvm check` or `ilvm cluster-check` without `--emit-lean*`, always treat `truncated == true` or `u64_bound_clipped == true` as inconclusive and discharge via `--emit-lean`, `--emit-lean-param`, `--emit-lean-liveness`, or `--emit-lean-refinement` + official `lean`.
