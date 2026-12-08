@@ -1,7 +1,27 @@
 # ILVM — Intent-Level Virtual Machine
 
-> **Zero-TLA+, zero-JVM formal state-machine verification — from zero-intrusion code linting to concrete CEGAR replay and verifiable intent compilation.**  
-> Drop a single native Rust binary into an existing **Rust, TypeScript/JS, Python, Go, or Java** repository today with zero rewrite (`fsm-scan`, `fsm-extract`, `fsm-check --concurrency 2 --verify-repro --emit-replay`, `ledger-check`, `trace-check`), then progressively adopt `.ilvm` specs (`check` with multi-frame concurrency, Tarjan SCC `eventually` Liveness & seeded DST, `mutate`, `diff`, `build`) for critical P0 cores.
+[![8-Pillar Formal Trust Gate](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml/badge.svg)](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+![Rust: forbid(unsafe_code)](https://img.shields.io/badge/rust-forbid%28unsafe__code%29-orange.svg)
+
+> **Zero-TLA+, zero-JVM formal state-machine verification & verifiable intent compilation — from zero-intrusion code linting and concrete CEGAR replay to unbounded zero-`sorryAx` Lean 4 proofs.**  
+> Drop a single native Rust binary into an existing **Rust, TypeScript/JS, Python, Go, or Java** repository today with zero rewrite (`ilvm check`, `ilvm diff --base --format seam`, `ilvm diff --mode bisim`, `ilvm trace diff`, `fsm-check --concurrency 2 --verify-repro --emit-replay`), then progressively adopt `.ilvm` specs for critical P0 cores — with multi-frame & distributed `S_N`-symmetric BFS, Emerson-Lei `WF`/`SF` liveness, fail-closed Rust/TS/Go/Java codegen, and standalone **Official Lean 4.36.0** unbounded proofs (`∀N` Raft, infinite-trace liveness, CompCert-style `BitVec 64` refinement).
+
+---
+
+## Independent Verification & 8-Pillar Formal Trust Gate
+
+Every push, PR, and weekly schedule runs a public 5-job GitHub Actions gate ([`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml)) pinning Official TLA+ v1.7.4 (`TLC 2.19`, SHA-256 verified), Official Lean `v4.36.0` (`#print axioms` asserting zero `sorryAx`, zero Mathlib, zero `Lean.ofReduceBool`), and native Rust / Node 24 / Go / OpenJDK toolchains:
+
+| Verification Pillar | Scope & Cases | Result | Independent Authority |
+| :--- | :--- | :---: | :--- |
+| **Pillars 1–3b & 5 · TLC Cross-Oracle** | Repo specs (`17`), hand-written native TLA+ anchors (`10`), balanced/wild/holdout fuzzers `F1–F6` (`1,120`), distributed cluster `F7` + `S_N` sym (`100`), `compose`/`hyper-check`/`diff --bidirectional` (`15`) | **1,262 / 1,262** (`91,520` states; `68×–166×` faster; 13 real bugs `D1–D13` fixed) | Official TLC 2.19 |
+| **Pillar 4 · 4-Language Live Execution** | 40 specs compiled & executed live across Rust, Node 24 TS, Go, Java + CEGIS `trace-check` | **160 / 160 PASS** + **48 / 48** CEGIS | `rustc`, `node 24`, `go`, `OpenJDK` |
+| **Pillar 6 (`6a`/`6b`/`6c`) · Unbounded Lean 4** | Single-frame full language (curing bounded `WILD-0005`), multi-frame `--concurrency k` (`k=2,3`), distributed cluster (3-node Raft under **ALL 5 faults** + unbounded message soup) | **90 / 90** zero-`sorryAx` + **29 / 29** negs rejected (+42 CALM thms) | Official Lean 4.36.0 Kernel |
+| **Pillar 7 · Official `tlaplus/Examples` Corpus** | 23 verbatim SHA-256 pinned upstream files (`efba04f0a2b0`: `TCommit`, `TwoPhase`, `Lock`, `Peterson`, `CigaretteSmokers`, `DieHard`, `EWD840`, `MissionariesAndCannibals`) | **12 / 12** TLC match (`7/7` exact states) · **7/7** Lean 4 · **5/5** negs · **28/28** 4-lang TCK | Verbatim `tlaplus/Examples` + TLC + Lean 4 + 4-Lang |
+| **Pillar 8 (`8a`/`8b`/`8c`) · Theoretical Ceilings** | **8a**: `∀N, ∀term` parameterized Raft majority-quorum (`[propext, Quot.sound]`); **8b**: infinite-trace `WF1`/`SF1`/`rank_leads_to` liveness; **8c**: CompCert-style `BitVec 64` codegen refinement & strong bisimulation | **10 / 10** zero-`sorryAx` (`29` thms) + **8 / 8** negs & compiler bugs rejected | Official Lean 4.36.0 Kernel |
+
+Full reproducible methodology, discrepancy ledger (`D1–D13`), honest scope boundaries, and one-command scripts: **[`benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md)**.
 
 ---
 
@@ -9,9 +29,10 @@
 
 | Document | Audience & Contents |
 | :--- | :--- |
-| **[`docs/cli-reference.md`](docs/cli-reference.md)** | Complete reference for the **6 canonical CLI verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`), v0.5 formal gates, and all **20 backward-compatible legacy aliases** |
+| **[`benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md)** | 8-Pillar Formal Trust Report: Official TLC 2.19 cross-oracle, 4-lang live TCK, Official Lean 4.36.0 unbounded proofs, verbatim `tlaplus/Examples` corpus, Pillar 8 theoretical ceilings & discrepancy ledger (`D1–D13`) |
+| **[`docs/cli-reference.md`](docs/cli-reference.md)** | Complete reference for the **6 canonical CLI verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`), v0.5 formal gates, `--emit-lean*`/`--emit-tla` proof exporters, and all **20 backward-compatible legacy aliases** |
 | **[`docs/code-first-and-cegar.md`](docs/code-first-and-cegar.md)** | Tiers 1 → 2 → 2.8 deep dive: AST+CFG radar, impure `.ilvm` extraction, implicit-state discovery, `--verify-repro` CEGAR, Zero-`Clone` Stateless Replay/DST, and honest comparison vs. TLA+/Stateright/CodeQL/Turmoil/Loom |
-| **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `--concurrency K` symmetry reduction, Tarjan SCC Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
+| **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `opaque` Wolper types, `--concurrency K` symmetry reduction, Emerson-Lei `WF`/`SF` Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Phased architecture, 6 irreducible core primitives, self-verification ladder & v0.1–v1.0 milestones |
 | **[`spec/invariants.md`](spec/invariants.md)** & **[`spec/ledger.ilvm`](spec/ledger.ilvm)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..38`), compiled `.ilvm` obligation ledger & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
 | **[`benchmarks/oss_eval/README.md`](benchmarks/oss_eval/README.md)** | 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days & [CodeQL 2.27.6 head-to-head + `fsm-check` benchmark](benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) |
@@ -21,23 +42,24 @@
 
 ## Adoption Ladder: Zero-Intrusion 4-Tier Verification
 
-Every subcommand runs standalone from one zero-dependency Rust binary:
+Every workflow is unified under **6 canonical CLI verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`) from one zero-dependency Rust binary, with all **20 legacy subcommands** preserved as 100% compatible aliases:
 
-### Tier 1 — Zero-Build Structural Radar & FVDD Small Tools
+### Tier 1 — Zero-Build Structural Radar, Compiled Ledgers, Contract Diffs & Shadow RV
 
-| Tool | What It Solves Immediately | Code Intrusion |
+| Tool (Canonical / Alias) | What It Solves Immediately | Code Intrusion |
 | :--- | :--- | :--- |
-| **`ilvm fsm-scan --ast`** | **Workspace Multi-File AST + Path-Sensitive CFG radar** (`syn`, `oxc_parser`, `rustpython-parser`, `tree-sitter-go`, `tree-sitter-java`; zero wordlists, alpha-invariant): resolves split-file Rust `impl`/`Drop`/`Arc<Mutex<Inner>>`, Go split-file methods/embedded structs/`defer`, and cross-file TS/Python/Java inheritance & `super.*`; catches implicit multi-flag FSMs, asymmetric/missing cleanups, `?`/`throw`/`raise`/`error`-return tears, async `.await` / Python `CancelledError` / Go `select`/`ctx.Done()` / Java `InterruptedException` leaks, enforces `--purity-check` | **Zero** |
+| **`ilvm check <path> --fast`** (`fsm-scan --ast`) | **Workspace Multi-File AST + Path-Sensitive CFG radar** (`syn`, `oxc_parser`, `rustpython-parser`, `tree-sitter-go`, `tree-sitter-java`; zero wordlists, alpha-invariant): resolves split-file Rust `impl`/`Drop`/`Arc<Mutex<Inner>>`, Go split-file methods/embedded structs/`defer`, and cross-file TS/Python/Java inheritance & `super.*`; catches implicit multi-flag FSMs, asymmetric/missing cleanups, `?`/`throw`/`raise`/`error`-return tears, async cancellation leaks, and enforces `--purity-check` | **Zero** |
+| **`ilvm check <ledger.ilvm \| invariants.md> --root .`** (`ledger-check`) | Verifies **compiled `.ilvm` obligation ledgers** + 5-language **Liskov-Wing behavioral subtyping** (Fail-Closed `E_VACUOUS_CONTRACT_SCOPE` on 0 matched implementations), and audits Markdown ledgers for duplicate IDs, required prefixes, missing anti-vacuity tests, and broken file links | **Zero** |
+| **`ilvm diff <path> --base <ref>`** & **`--mode bisim\|refine`** | **Tamper-resistant PR gate**: checks logical contract entailment ($\Phi_{\text{head}} \models \Phi_{\text{base}}$ with concrete witness $s^*$), liveness/mutation/coverage monotonicity (`EXACT -> SYMBOLIC` blocked), `--format seam` review cards; plus **stutter-invariant same/cross-language parity** via typed `EquivLens`, `--emit-parity-replay`, and `--parity-manifest` | **Zero** |
+| **`ilvm trace check \| cov \| mine \| diff`** | Replays runtime JSONL logs against `.ilvm` specs, gates fault/cancel branch coverage, mines observed Mermaid graphs + candidate `monotonic` fields, and runs **zero-PII shadow `trace diff`** with equivalence-class quotienting, causal prefix-masking order, feature-stratified A/B clearance, and `--export-cex` | **Zero (log-only)** |
 | **`ilvm-ql` (`integrations/codeql/`)** | Companion **CodeQL state-lifecycle packs** (26 compiled queries across Rust, TS/JS, Python, Go, Java) for compiler-backed whole-program CI alongside `ilvm-scan` (`413×` faster local radar) | **Zero (CI)** |
-| **`ilvm ledger-check`** | Audits Markdown invariant ledgers (`formal/invariants.md`, `spec/invariants.md`) for duplicate IDs, required prefixes, missing anti-vacuity tests, and broken file links | **Zero** |
-| **`ilvm trace-check` / `trace-coverage` / `trace-mine`** | Replays runtime JSONL logs (`start`, `effect_ok/rejected/ambiguous/cancel`) against `.ilvm` specs, gates fault/cancel branch coverage, and mines observed Mermaid graphs + candidate `monotonic` fields | **Zero (log-only)** |
 
 ### Tier 2 — Zero-TLA+ Code-First Semantic Model Checking (Pure & Impure Code)
 
-| Tool | What It Solves Immediately | Code Intrusion |
+| Tool (Canonical / Alias) | What It Solves Immediately | Code Intrusion |
 | :--- | :--- | :--- |
-| **`ilvm fsm-extract`** | Projects existing **pure-core or impure I/O** Rust / TS / Python / Go / Java structs & classes directly into valid `.ilvm` (lowers `?`/`throw`/`raise`/`error`-return/`.await`/`select`/`InterruptedException` into `@io_* perform` checkpoints) | **Zero** |
-| **`ilvm fsm-check`** | Runs native pure-Rust BFS + Tarjan SCC in milliseconds: discovers **hidden reachable implicit states**, **mutually exclusive flag cliques (`enum` folding)**, **`STATE_SPACE_EXPLOSION` / `GHOST_STATE_RATIO`**, **deadlocks**, **multi-state `LIVELOCK_TRAP` SCCs**, **terminal resurrections**, **concurrent `.await` close races (`--concurrency 2`)**, **dual-class composition (`--pair TypeA,TypeB`)**, **Daikon-on-BFS Invariant Gap Radar (`--suggest-invariants`)**, and **Code ⇄ `.ilvm` contract sync (`--sync`)** | **Zero** |
+| **`ilvm extract`** (`fsm-extract`) | Projects existing **pure-core or impure I/O** Rust / TS / Python / Go / Java structs & classes directly into valid `.ilvm` (lowers `?`/`throw`/`raise`/`error`-return/`.await`/`select`/`InterruptedException` into `@io_* perform` checkpoints) | **Zero** |
+| **`ilvm check <path>`** (`fsm-check`) | Runs native pure-Rust BFS + Tarjan SCC in milliseconds: discovers **hidden reachable implicit states**, **mutually exclusive flag cliques (`enum` folding)**, **`STATE_SPACE_EXPLOSION` / `GHOST_STATE_RATIO`**, **deadlocks**, **multi-state `LIVELOCK_TRAP` SCCs**, **terminal resurrections**, **concurrent `.await` close races (`--concurrency 2`)**, **dual-class composition (`--pair TypeA,TypeB`)**, **Daikon-on-BFS Invariant Gap Radar + Algebraic ADT Folding (`--suggest-invariants`)**, and **Code ⇄ `.ilvm` contract sync (`--sync`)** | **Zero** |
 
 ### Tier 2.8 — Zero-Production-Intrusion Concrete Verification Layer
 
@@ -46,20 +68,17 @@ Every subcommand runs standalone from one zero-dependency Rust binary:
 | **`ilvm fsm-check --emit-repro` / `--verify-repro`** | Concretizes BFS counterexamples into directly runnable Rust (`rustc`), Node (`.mjs`), Python (`asyncio`), Go (`go test`), and Java (`javac`/`java`) tests — `--verify-repro` executes them live for one-command **`CONFIRMED_REAL_BUG` vs. `[CEGAR-REFUTED]`** verdicts (eliminating `SYMBOLIC` false alarms with 0 abstraction loss) | **Zero (tests-only)** |
 | **`ilvm fsm-check --emit-replay`** | Emits **Zero-`Clone`, Zero-`Hash` Coverage-Guided Stateless Replay + SplitMix64 Seeded DST** explorers across Rust, TS/JS, Python, Go, and Java — catches pure data-plane arithmetic/assertion bugs without forcing `Clone + Hash + Eq` or `impl Model/Actor` on production types | **Zero (tests-only)** |
 
-### Tier 3 — Spec-First `.ilvm` Sanctuary, Concurrency, Liveness & Codegen
+### Tier 3 — Spec-First `.ilvm` Sanctuary, Distributed Checking, Unbounded Lean 4 Proofs & Codegen
 
 | Tool | Role in FVDD |
 | :--- | :--- |
-| **`ilvm validate`** | Fast `<1ms` static check (syntax, types, `secret<T>` non-leakage, `requires_cap`, Fail-Closed `Ambiguous`, CALM `monotonic`, TrueTime `lease`) |
-| **`ilvm check`** | Multi-shot BFS (`Ok`, `StaleRead`, typed `Rejected(code)`, `idempotent(key)`, `Ambiguous(applied=false\|true)`, `Cancel`, TrueTime `@clock` drift, `on <sig> while @cp` interrupts), **`quorum(k of n)`**, **`struct`/`map`/`secret<T>`/pure `fn`/`forall`/`exists`**, **multi-frame concurrency (`--concurrency K --por`)**, **Emerson-Lei `WF`/`SF`/`None` Liveness (`--fairness`)**, **Swarm Testing DST (`--seed N --swarm`)**, **`--suggest-invariants`**, and `<1ms` CEGIS bank |
-| **`ilvm cluster-check`** | Multi-node distributed `cluster` verifier over adversarial network (drop, duplicate, reorder, partition, crash-restart) with exact $S_N$ node symmetry reduction, cluster `WF`/`SF` liveness, and Swarm DST |
-| **`ilvm compose`** | Cross-service Assume-Guarantee compositional verifier (`--link`, `--joint-invariant`, `--strict-ag`) |
-| **`ilvm hyper-check`** | Dual-trace hyperproperties: Multi-Tenant Non-Interference, Crash/Sleep Transparency, and Reference-vs-Optimized Core Equivalence |
-| **`ilvm mutate`** | Anti-vacuity spec mutation testing on `FlowIR` proving declared invariants catch real protocol faults |
-| **`ilvm diff`** | Rolling-upgrade & **bidirectional canary rollback (`--bidirectional` `v1 ↔ v2`)** lens verifier across all reachable states |
-| **`ilvm test-harness`** | Generates & optionally `--run`s standalone Rust (`#[test]`), TypeScript (`node`), Go (`go test`), or Java (`javac`/`java`) Differential TCK + Outbox Crash-Point Simulator + Counterexample regression tests |
-| **`ilvm graph` / `traces` / `inspect` / `grammar`** | Mermaid visualization with red counterexample highlighting, language-agnostic JSON DRT vectors, IR inspection, and `<400`-token LLM grammar card |
-| **`ilvm build`** | Fail-closed zero-alloc codegen into **Rust** (`u64` bitmask sets, `step_into`/`step_batch`, Linux `rv`-style `observe()` monitor, thin `Port`/`InMemoryPort` TCK, `--layout fvdd` 5-file emission, `--no-std`), **TypeScript**, **Go** (zero-dependency Go 1.21+ package), **Java** (zero-dependency Java 11+/17+/21+ class), **Quint**, **TLA+ (`.tla` + `.cfg`)**, **Lean 4**, and **Mermaid** |
+| **`ilvm check --static`** (`validate`) & **`--shadow-safe`** | Fast `<1ms` static check (syntax, `struct`/`map`/`secret<T>`/`opaque`/pure `fn`/`forall`/`exists`, `requires_cap`, Fail-Closed `Ambiguous`, CALM `monotonic`, TrueTime `lease`, and static type-and-effect shadow write non-interference) |
+| **`ilvm check`** | Multi-shot BFS (`Ok`, `StaleRead`, typed `Rejected(code)`, `idempotent(key)`, `Ambiguous(applied=false\|true)`, `Cancel`, TrueTime `@clock` drift, `on <sig> while @cp` interrupts), **`quorum(k of n)`**, **multi-frame concurrency (`--concurrency K --por`)**, **Emerson-Lei `WF`/`SF`/`None` Liveness (`--fairness`)**, **Swarm DST (`--seed N --swarm`)**, **`u64_bound_clipped` anti-masking guard**, `--suggest-invariants`, `<1ms` CEGIS bank, plus **Official TLA+ (`--emit-tla`)** and **unbounded zero-`sorryAx` Lean 4 proof export**: **`--emit-lean`** (safety + CALM, single & `--concurrency K`), **`--emit-lean-liveness`** (infinite-trace `WF1`/`SF1`/`rank_leads_to`), and **`--emit-lean-refinement`** (CompCert-style `BitVec 64` strong bisimulation) |
+| **`ilvm check <cluster.ilvm>`** (`cluster-check`) | Multi-node distributed `cluster` verifier over adversarial network (drop, duplicate, reorder, partition, crash-restart) with exact $S_N$ node symmetry reduction, two-phase cluster `WF`/`SF` liveness, Swarm DST, **`--emit-tla`**, **`--emit-lean`** (unbounded fixed-$N$ cluster + unbounded message soup), and **`--emit-lean-param`** (`∀N : Nat` parameterized cluster & `∀N, ∀term` Raft majority-quorum election safety) |
+| **`ilvm check --compose` / `--hyper` / `--mutate`** | Cross-service Assume-Guarantee composition (`--link`, `--joint-invariant`, `--strict-ag`), dual-trace hyperproperties (Multi-Tenant Non-Interference, Crash/Sleep Transparency, Reference-vs-Optimized Equivalence), and anti-vacuity `FlowIR` spec mutation testing |
+| **`ilvm diff <v1.ilvm> <v2.ilvm>`** | Rolling-upgrade & **bidirectional canary rollback (`--bidirectional` `v1 ↔ v2`)** lens verifier across all reachable states |
+| **`ilvm build`** (`test-harness`, `graph`, `traces`) | Fail-closed zero-alloc codegen into **Rust** (`u64` bitmask sets, `step_into`/`step_batch`, Linux `rv`-style `observe()` monitor, `--shadow-probe`, thin `Port`/`InMemoryPort` TCK, `--layout fvdd` 5-file emission, `--no-std`), **TypeScript**, **Go** (zero-dependency Go 1.21+), **Java** (zero-dependency Java 11+/17+/21+), **Quint**, **TLA+ (`.tla` + `.cfg`)**, **Lean 4**, **Mermaid**, Differential TCK harnesses (`--emit harness` / `test-harness --run`), and JSON DRT trace vectors |
+| **`ilvm inspect`** (`grammar`) | Read-only `FlowIR` / compiled-ledger inspection and `<400`-token LLM grammar card (`--grammar`) |
 
 ---
 
@@ -82,25 +101,30 @@ $ILVM trace cov examples/sandbox_migrate_v1.ilvm \
   examples/runtime_trace_valid.jsonl examples/runtime_trace_ambiguous_abort.jsonl
 
 # Tier 2 & 2.8: Code-first extraction, BFS semantic lint, concurrency, CEGAR & stateless replay
-$ILVM fsm-extract path/to/service.rs --type MySession --out contracts/my_session.ilvm
+$ILVM extract path/to/service.rs --type MySession --out contracts/my_session.ilvm
 $ILVM fsm-check path/to/service.rs --type MySession --concurrency 2 --sync contracts/my_session.ilvm
 $ILVM fsm-check path/to/service.rs --type MySession --verify-repro --emit-replay tests/replay/
 
-# Tier 3: Safety, quorum(k of n), StaleRead, Agent Harness, concurrency, Tarjan SCC Liveness, TCK & self-hosting
-$ILVM validate examples/codex_agent_harness.ilvm
+# Tier 3: Safety, quorum(k of n), StaleRead, Agent/Frontend Harness, Cluster, Liveness & Codegen
 $ILVM check examples/codex_agent_harness.ilvm
-$ILVM test-harness examples/codex_agent_harness.ilvm --lang ts --out out/harness_ts --run
-$ILVM test-harness examples/sandbox_migrate_v1.ilvm --lang rust --out out/harness_rs --run
-$ILVM check examples/quorum_ec_write.ilvm && $ILVM mutate examples/quorum_ec_write.ilvm --min-score 100
-$ILVM check examples/stale_read_buggy.ilvm
+$ILVM check examples/frontend_checkout_flow.ilvm
+$ILVM check examples/distributed_leader_lease.ilvm
+$ILVM check examples/quorum_ec_write.ilvm && $ILVM check examples/quorum_ec_write.ilvm --mutate --min-score 100
 $ILVM check examples/async_close_race.ilvm --concurrency 2
 $ILVM check examples/liveness_retry_ok.ilvm
-$ILVM check examples/liveness_livelock_buggy.ilvm
-$ILVM check spec/cegar_verifier.ilvm && $ILVM mutate spec/cegar_verifier.ilvm --min-score 100
-$ILVM diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm
+$ILVM check spec/cegar_verifier.ilvm && $ILVM check spec/cegar_verifier.ilvm --mutate --min-score 100
+$ILVM diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm --bidirectional
+$ILVM test-harness examples/codex_agent_harness.ilvm --lang ts --out out/harness_ts --run
 $ILVM build examples/sandbox_migrate_v1.ilvm --emit rust,ts,go,java --out out/
 $ILVM build examples/sandbox_migrate_v1.ilvm --emit rust --layout fvdd --out out/
 $ILVM build examples/quorum_ec_write.ilvm --emit rust --no-std --out out/
+
+# Tier 3+ (Unbounded Official Lean 4.36.0 & Pillar 8 Theoretical Ceiling Proofs — zero Mathlib, zero sorryAx)
+$ILVM check examples/minio_ec_quorum_heal.ilvm --emit-lean out/lean_safety/
+$ILVM check examples/distributed_leader_lease.ilvm --emit-lean-param out/lean_raft_forall_n/
+$ILVM check examples/liveness_retry_ok.ilvm --emit-lean-liveness out/lean_liveness/
+$ILVM check examples/codex_agent_harness.ilvm --emit-lean-refinement out/lean_refinement/
+# Verify any emitted .lean proof directly with official Lean 4 (`lean out/lean_raft_forall_n/*.lean`)
 ```
 
 ---
@@ -109,30 +133,33 @@ $ILVM build examples/quorum_ec_write.ilvm --emit rust --no-std --out out/
 
 ```text
   Existing Rust / TS / Python / Go / Java Code              Hand-Written .ilvm Spec
-             │  Tier 1: fsm-scan --ast (Workspace AST+CFG)             │
-             │  Tier 2: fsm-extract / fsm-check (SLAM Projection)      │
+             │  Tier 1: check --fast / diff --base / trace diff        │
+             │  Tier 2: extract / fsm-check (SLAM Projection)          │
              └──────────────────────────┬──────────────────────────────┘
                                         ▼
                             FlowIR (Zero-I/O Pure Core)
         ┌───────────────────┬───────────┴───────────┬──────────────────┐
         ▼                   ▼                       ▼                  ▼
-  Multi-Shot BFS       Tarjan SCC Liveness    Tier 2.8 Concrete    v1 -> v2 Lens
-  + --concurrency K    + eventually (P ~> Q)  CEGAR & Zero-Clone   + Multi-Target
-  + --seed DST         + LIVELOCK_TRAP SCC    Stateless Replay     Rust/TS/Go/Java/TLA/Lean
+  Bounded Model Check  Unbounded Formal Proofs  Tier 2.8 & v0.5    Fail-Closed Codegen
+  Multi-Shot BFS       Official Lean 4.36.0     Concrete CEGAR     Rust (#![no_std],
+  --concurrency K/POR  Safety + ∀N Raft +       Zero-Clone Replay  fvdd, shadow-probe)
+  Cluster S_N Sym      WF/SF Liveness +         EquivLens Bisim    TS / Go / Java /
+  WF/SF & Swarm DST    BitVec64 Refinement      & Zero-PII RV      Quint / TLA+ / Mermaid
 ```
 
 ## Workspace Structure (Dogfooding FVDD)
 
+- [`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml) — Public 5-job **8-Pillar Formal Trust Gate** (workspace gates, SHA-256 pinned TLC 2.19, 4-lang live execution, Official Lean 4.36.0 unbounded proofs, 90-day SHA-256 audit bundle)
+- [`benchmarks/tlc_oracle/`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md) — Reproducible 8-pillar verification harness (`run_cross_oracle.py`, `render_ci_summary.py`), hand-written native TLA+ anchors, verbatim SHA-256 pinned `tlaplus/Examples` corpus, and raw JSON reports
+- [`benchmarks/oss_eval/`](benchmarks/oss_eval/README.md) — 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days, and CodeQL 2.27.6 head-to-head evaluation
 - [`spec/invariants.md`](spec/invariants.md) & [`spec/ledger.ilvm`](spec/ledger.ilvm) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..38`) + self-dogfooded compiled `.ilvm` obligation ledger
-- [`examples/minio_ec_quorum_heal.ilvm`](examples/minio_ec_quorum_heal.ilvm) & [`examples/ray_plasma_lifecycle.ilvm`](examples/ray_plasma_lifecycle.ilvm) & [`examples/distributed_leader_lease.ilvm`](examples/distributed_leader_lease.ilvm) — Authoritative v0.4 exit-criterion benchmarks (MinIO EC Quorum+Heal 100% mutation, Ray Plasma `#![no_std]` zero-alloc lifecycle, 3-node Raft §5.2 cluster symmetry)
-- [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) — **Pragmatic Self-Hosting**: formal spec for `ilvm-cli --verify-repro`'s CEGAR decision core, verified with 100% mutation score and compiled into `crates/ilvm-cli/src/cegar_verifier_v1/` (zero-drift CI gated)
-- [`examples/codex_agent_harness.ilvm`](examples/codex_agent_harness.ilvm) — End-to-end v0.3 TypeScript & Rust Agent Harness reference (`secret<T>`, `struct`, `map`, pure `fn`, `forall`, `requires_cap`, `idempotent`, `Rejected(code)`, `quorum(2 of 2)`, `on user_stop while @run_tools`)
+- [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) — **Pragmatic Self-Hosting**: formal spec for `ilvm-cli --verify-repro`'s CEGAR decision core, verified with 100% mutation score and compiled into `crates/ilvm-cli/src/cegar_verifier_v1/` (zero-drift CI gated via `INV-ILVM-24`)
+- [`examples/`](examples/) — Runnable specs covering MinIO EC Quorum+Heal (`minio_ec_quorum_heal.ilvm`), Ray Plasma `#![no_std]` (`ray_plasma_lifecycle.ilvm`), 3-node Raft §5.2 (`distributed_leader_lease.ilvm`), Agent Harness (`codex_agent_harness.ilvm`), Frontend Checkout with `opaque` Wolper types (`frontend_checkout_flow.ilvm`), concurrency races, `WF`/`SF` liveness, rolling upgrades, and runtime JSONL traces
 - [`docs/`](docs/roadmap.md) — [`roadmap.md`](docs/roadmap.md), [`cli-reference.md`](docs/cli-reference.md), [`language-guide.md`](docs/language-guide.md), [`code-first-and-cegar.md`](docs/code-first-and-cegar.md)
-- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, multi-frame BFS verifier, iterative Tarjan SCC liveness engine, seeded DST, state-graph linter, spec mutator, ledger checker, trace validator/coverage & L5 trace miner (`#![forbid(unsafe_code)]`)
-- `crates/ilvm-scan/` — Workspace multi-file AST + CFG radar, code-first `.ilvm` extractor, and Tier 2.8 concrete CEGAR / Zero-`Clone` Stateless Replay harness emitter for Rust (`syn`), TypeScript/JS (`oxc_parser`), Python (`rustpython-parser`), Go (`tree-sitter-go`), and Java (`tree-sitter-java`) (`#![forbid(unsafe_code)]`)
+- `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, multi-frame & distributed `S_N` BFS verifier, Emerson-Lei/Tarjan `WF`/`SF` liveness engine, Swarm DST, contract diff, shadow RV, compiled ledger, multi-target codegen, cluster TLA+ emitter, and unbounded Lean 4 proof emitters (`lean.rs`, `lean_cluster.rs`, `lean_cluster_param.rs`, `lean_liveness.rs`, `lean_refinement.rs`) (`#![forbid(unsafe_code)]`)
+- `crates/ilvm-scan/` — Workspace multi-file AST + CFG radar, code-first `.ilvm` extractor, Liskov-Wing subtyping resolver, and Tier 2.8 concrete CEGAR / Zero-`Clone` Stateless Replay / Parity Replay harness emitter for Rust (`syn`), TypeScript/JS (`oxc_parser`), Python (`rustpython-parser`), Go (`tree-sitter-go`), and Java (`tree-sitter-java`) (`#![forbid(unsafe_code)]`)
 - `integrations/codeql/` — Companion state-machine lifecycle CodeQL Query Packs (`ilvm-ql`) for Rust, TypeScript/JS, Python, Go, and Java (26 queries)
 - `crates/ilvm-cli/` — Thin CLI shell exposing the **6 canonical verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`) + all 20 legacy aliases (with self-hosted `cegar_verifier_v1` FVDD pure core)
-- `examples/` — Runnable safety, anti-vacuity buggy, concurrency race, Tarjan SCC liveness, rolling-upgrade `.ilvm` specs, and runtime JSONL traces
 
 ## License
 

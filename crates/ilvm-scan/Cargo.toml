@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Real AST + path-sensitive CFG + pure data-flow implicit state-machine radar for Rust (syn), TypeScript/JS (oxc_parser), Python (rustpython-parser), Go (tree-sitter-go), and Java (tree-sitter-java)."
+description = "Multi-file AST + path-sensitive CFG radar, code-first .ilvm extractor, Liskov-Wing subtyping resolver, and concrete CEGAR / stateless-replay / parity-replay harness emitter for Rust, TS/JS, Python, Go, and Java."
 
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }

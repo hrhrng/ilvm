@@ -234,20 +234,26 @@ Emits a runnable Rust (`rustc` / `#[test]`), TypeScript (`node` / Vitest), Go (`
 
 ```bash
 ilvm check <file.ilvm> \
-  [--max-states N] \
+  [--max-states N] [--max-u64 N] \
   [--concurrency K] [--por] \
   [--fairness none|weak|strong] \
   [--seed N] [--swarm] [--dst-trials M] [--dst-steps S] \
   [--suggest-invariants] \
+  [--emit-tla <dir>] [--emit-lean <dir>] \
+  [--emit-lean-liveness <dir>] [--emit-lean-refinement <dir>] \
   [--format text|json] \
   [--counterexamples-dir <dir>]
 ```
 
-- `--max-states N` *(default `50000`)*: Bounded BFS exploration cap.
+- `--max-states N` *(default `50000`)* / `--max-u64 N`: Bounded BFS exploration cap and `u64` counter ceiling. If any transition is clipped by `--max-u64`, reports emit `"u64_bound_clipped": true` (JSON) and a warning note directing you to verify unboundedly via `--emit-lean`.
 - `--concurrency K` *(default `1`)* + `--por`: Concurrent active frames with canonical task-ID symmetry reduction and optional sound conflict-based Partial-Order Reduction.
 - `--fairness none|weak|strong` *(default `strong`)*: Controls Emerson-Lei / Tarjan SCC liveness checking for `eventually` properties (`none` = unfair scheduling, `weak` = Weak Fairness `WF`, `strong` = Strong Fairness `SF` / Anvil ESR; can also be set per-property via `eventually weak_fair|strong_fair|unfair`).
 - `--seed N` + `--swarm` + `--dst-trials M` + `--dst-steps S`: Deterministic SplitMix64 native DST with optional Groce-style per-trial Swarm Testing fault/flow diversity.
 - `--suggest-invariants`: Runs the Daikon-on-BFS Invariant Gap Radar & Algebraic ADT Folding Engine (identifying `FAULT_BROKEN_CANDIDATE`, mutant-killing safety & SF liveness `@ilvm-eventually` `LOCK_CANDIDATE`s, `LOW_MUTATION_KILL_SCORE` gaps, and ghost-state-eliminating `ADT_BUNDLE` / `ADT_NEST` / `ADT_MUTEX_ENUM` / `ADT_LIFECYCLE_ENUM` refactorings with target-language skeletons; also available on `ilvm fsm-check <path> --suggest-invariants`).
+- `--emit-tla <dir>`: Emits a runnable TLA+ model (`.tla` + `.cfg`) configured for Official TLC cross-checking.
+- `--emit-lean <dir>`: Emits a standalone, zero-Mathlib Official Lean 4 unbounded safety & CALM monotonicity proof (supports single-frame and `--concurrency K`, verified with `#print axioms` asserting zero `sorryAx`).
+- `--emit-lean-liveness <dir>`: Emits a standalone, zero-Mathlib Official Lean 4 infinite-trace (`τ : Nat → Machine`) `WF1`/`SF1`/`rank_leads_to` fair temporal liveness proof.
+- `--emit-lean-refinement <dir>`: Emits a standalone, zero-Mathlib CompCert-style `BitVec 64` codegen refinement & strong bisimulation proof (`init_refines`, `execStep_sound`, `execStep_complete`, `compiled_exec_safety`).
 - `--counterexamples-dir <dir>`: CEGIS regression bank — replays saved `.jsonl` counterexamples in `<1ms` before BFS, and saves any new violation automatically.
 
 ### `ilvm cluster-check`
@@ -255,11 +261,16 @@ ilvm check <file.ilvm> \
 ```bash
 ilvm cluster-check <file.ilvm> \
   [--nodes N] [--no-drop] [--no-dup] [--no-reorder] [--no-partition] [--no-crash] \
-  [--no-symmetry] [--fairness none|weak|strong] [--max-states N] \
+  [--no-symmetry] [--fairness none|weak|strong] \
+  [--max-states N] [--max-u64 N] [--max-in-flight N] [--max-dup N] \
+  [--emit-tla <dir>] [--emit-lean <dir>] [--emit-lean-param <dir>] \
   [--seed N] [--swarm] [--dst-trials M] [--dst-steps S] [--format text|json]
 ```
 
-Verifies multi-node distributed `cluster N { ... }` protocols over an adversarial network with `broadcast` / `unicast` / `reply` message routes, durable WAL preservation across crash-restart, exact $S_N$ node-ID & bipartition-polarity symmetry reduction, cluster invariants (`at_most_one`, `agreement`, `quorum_support`, `all_nodes`), cluster `WF`/`SF` liveness, and Swarm DST.
+Verifies multi-node distributed `cluster N { ... }` protocols over an adversarial network with `broadcast` / `unicast` / `reply` message routes, durable WAL preservation across crash-restart, exact $S_N$ node-ID & bipartition-polarity symmetry reduction, two-phase cluster `WF`/`SF` liveness, and Swarm DST.
+- `--emit-tla <dir>`: Emits a distributed multi-node TLA+ specification (`.tla` + `.cfg`) with $S_N$ symmetry and quorum support for Official TLC cross-checking.
+- `--emit-lean <dir>`: Emits a standalone, zero-Mathlib Lean 4 unbounded fixed-$N$ distributed cluster proof over an unbounded per-route message soup under all 5 adversarial faults.
+- `--emit-lean-param <dir>`: Emits a parameterized `∀ (N : Nat)` distributed cluster proof over `Fin N` (and, for majority-quorum election specs such as `examples/distributed_leader_lease.ilvm`, a constructive `∀ N, ∀ term` Raft majority-quorum election safety proof using only `[propext, Quot.sound]`).
 
 ### `ilvm compose`
 

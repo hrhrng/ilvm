@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pure, zero-I/O Intent-Level Virtual Machine compiler core: parser, validator, CPS lowerer, multi-shot BFS model checker, upgrade verifier, and multi-target emitters."
+description = "Pure, zero-I/O Intent-Level Virtual Machine compiler & verifier core: parser, validator, CPS lowerer, multi-shot/distributed BFS, WF/SF liveness, contract diff, shadow RV, multi-target codegen, and unbounded Lean 4 proof emitters."
 
 [lints]
 workspace = true

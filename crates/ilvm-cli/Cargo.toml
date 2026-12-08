@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "CLI frontend for ILVM (Intent-Level Virtual Machine): check, diff, inspect, and build."
+description = "Single-binary CLI for ILVM (Intent-Level Virtual Machine): 6 canonical verbs (check, diff, trace, extract, build, inspect) + 20 legacy aliases for zero-intrusion code-first verification, distributed model checking, and unbounded Lean 4 proof export."
 
 [[bin]]
 name = "ilvm"
