@@ -1,0 +1,230 @@
+name: ILVM 7-Pillar Formal Trust Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly independent re-verification (Monday 04:00 UTC)
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TLA2TOOLS_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+  TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+  LEAN4_TOOLCHAIN: leanprover/lean4:v4.36.0
+
+jobs:
+  workspace-gates:
+    name: "1. Workspace Gates (cargo test, ledger-check, purity-check, INV-ILVM-24)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build release ilvm binary
+        run: cargo build --release -p ilvm-cli
+
+      - name: Run full workspace test suite (incl. INV-ILVM-24 zero drift)
+        run: cargo test --workspace
+
+      - name: Run invariant ledger check (INV-ILVM)
+        run: ./target/release/ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+
+      - name: Run pure-core purity gate (ilvm-core)
+        run: ./target/release/ilvm fsm-scan crates/ilvm-core/src --purity-check
+
+      - name: Record ilvm binary SHA-256
+        run: sha256sum target/release/ilvm | tee ilvm_binary.sha256
+
+      - name: Upload compiled release binary for downstream verification jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ilvm-release-linux
+          path: |
+            target/release/ilvm
+            ilvm_binary.sha256
+          retention-days: 7
+
+  tlc-cross-oracle:
+    name: "2. Official TLC 2.19 Cross-Oracle (Pillars 1, 2, 3a, 3b, 5, 7)"
+    needs: workspace-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ilvm-release-linux
+      - run: chmod +x target/release/ilvm && sha256sum -c ilvm_binary.sha256
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Fetch and SHA-256 verify Official TLA+ v1.7.4 (TLC 2.19)
+        run: |
+          mkdir -p benchmarks/tlc_oracle/.tools ci-artifacts
+          curl -fsSL -o benchmarks/tlc_oracle/.tools/tla2tools.jar "$TLA2TOOLS_URL"
+          echo "$TLA2TOOLS_SHA256  benchmarks/tlc_oracle/.tools/tla2tools.jar" | sha256sum -c -
+
+      - name: Run Pillars 1, 2, 3a (300 F1-F6), 3b (50 F7 Cluster), 5 (Advanced), 7 (tlaplus/Examples)
+        run: |
+          python3 benchmarks/tlc_oracle/run_cross_oracle.py \
+            --ilvm-bin ./target/release/ilvm \
+            --seed 20261207 --count 300 --cluster-count 50 --closure-count 0 \
+            --run-advanced --run-third-party --third-party-langs none --workers 4 \
+            --out-json ci-artifacts/tlc_pillars_12357_report.json
+
+      - name: Run blind holdout seed (200 F1-F6 + 25 F7 Cluster)
+        run: |
+          python3 benchmarks/tlc_oracle/run_cross_oracle.py \
+            --ilvm-bin ./target/release/ilvm \
+            --seed 99991207 --count 200 --cluster-count 25 --closure-count 0 \
+            --skip-p12 --workers 4 \
+            --out-json ci-artifacts/tlc_holdout_report.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-tlc-reports
+          path: ci-artifacts/*.json
+          retention-days: 30
+
+  four-language-execution:
+    name: "3. 4-Language Live Execution Closure (Rust, Node 24 TS, Go, Java — Pillars 4 & 7)"
+    needs: workspace-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ilvm-release-linux
+      - run: chmod +x target/release/ilvm && sha256sum -c ilvm_binary.sha256
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Print native toolchain versions
+        run: |
+          rustc --version
+          node --version
+          go version
+          javac -version
+          java -version
+
+      - name: Fetch and SHA-256 verify Official TLA+ v1.7.4
+        run: |
+          mkdir -p benchmarks/tlc_oracle/.tools ci-artifacts
+          curl -fsSL -o benchmarks/tlc_oracle/.tools/tla2tools.jar "$TLA2TOOLS_URL"
+          echo "$TLA2TOOLS_SHA256  benchmarks/tlc_oracle/.tools/tla2tools.jar" | sha256sum -c -
+
+      - name: Run Pillar 4 (40 specs x 4 langs = 160 runs + CEGIS trace-check) & Pillar 7 (7 third-party x 4 langs = 28 runs)
+        run: |
+          python3 benchmarks/tlc_oracle/run_cross_oracle.py \
+            --ilvm-bin ./target/release/ilvm \
+            --seed 20260402 --count 120 --cluster-count 0 \
+            --closure-count 30 --closure-langs rust,ts,go,java \
+            --run-third-party --third-party-langs rust,ts,go,java \
+            --skip-p12 --workers 4 \
+            --out-json ci-artifacts/four_lang_pillars_4_7_report.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-4lang-reports
+          path: ci-artifacts/*.json
+          retention-days: 30
+
+  lean4-unbounded-proofs:
+    name: "4. Official Lean 4.36.0 Unbounded Zero-sorryAx Proofs (Pillars 6a/6b/6c & 7)"
+    needs: workspace-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ilvm-release-linux
+      - run: chmod +x target/release/ilvm && sha256sum -c ilvm_binary.sha256
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Official Lean 4 (${{ env.LEAN4_TOOLCHAIN }}) via elan
+        run: |
+          curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain "$LEAN4_TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Fetch and SHA-256 verify Official TLA+ v1.7.4
+        run: |
+          mkdir -p benchmarks/tlc_oracle/.tools ci-artifacts
+          curl -fsSL -o benchmarks/tlc_oracle/.tools/tla2tools.jar "$TLA2TOOLS_URL"
+          echo "$TLA2TOOLS_SHA256  benchmarks/tlc_oracle/.tools/tla2tools.jar" | sha256sum -c -
+
+      - name: Run Pillar 6 (Single-Frame 6a + Multi-Frame 6b + Distributed Cluster 6c) & Pillar 7 (tlaplus/Examples Lean 4)
+        run: |
+          python3 benchmarks/tlc_oracle/run_cross_oracle.py \
+            --ilvm-bin ./target/release/ilvm \
+            --lean-bin "$HOME/.elan/bin/lean" \
+            --skip-p12 --count 0 --cluster-count 0 --closure-count 0 \
+            --run-lean --lean-per-family 6 \
+            --run-third-party --third-party-langs none \
+            --workers 4 \
+            --out-json ci-artifacts/lean4_unbounded_pillars_6_7_report.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-lean4-reports
+          path: ci-artifacts/*.json
+          retention-days: 30
+
+  audit-bundle-and-summary:
+    name: "5. SHA-256 Audit Bundle & GitHub Step Summary"
+    needs: [workspace-gates, tlc-cross-oracle, four-language-execution, lean4-unbounded-proofs]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-ci-artifacts
+
+      - name: Generate auditable SHA256SUMS & Markdown scorecard
+        run: |
+          python3 benchmarks/tlc_oracle/render_ci_summary.py \
+            --artifacts-dir all-ci-artifacts \
+            --out-summary audit-bundle/SUMMARY.md \
+            --out-sha256 audit-bundle/SHA256SUMS.txt
+          cp benchmarks/tlc_oracle/third_party_tlaplus_examples/UPSTREAM_MANIFEST.json audit-bundle/
+          if [ -f all-ci-artifacts/ilvm-release-linux/ilvm_binary.sha256 ]; then
+            cp all-ci-artifacts/ilvm-release-linux/ilvm_binary.sha256 audit-bundle/
+          fi
+          cat audit-bundle/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload 90-day auditable formal verification bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ilvm-formal-trust-audit-bundle
+          path: |
+            audit-bundle/
+            all-ci-artifacts/ci-tlc-reports/
+            all-ci-artifacts/ci-4lang-reports/
+            all-ci-artifacts/ci-lean4-reports/
+          retention-days: 90
