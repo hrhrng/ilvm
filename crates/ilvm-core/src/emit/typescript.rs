@@ -576,10 +576,18 @@ pub fn emit_typescript(ir: &IrModule) -> String {
             for (n, _) in &cp.live_locals {
                 let _ = writeln!(out, "          const {n} = frame.{n};");
             }
+            let _ = writeln!(
+                out,
+                "          if (!Number.isInteger(input.branch) || input.branch < 0 || input.branch >= {total}) return {{ ok: false, code: \"MISMATCHED_OUTCOME\", message: \"quorum branch index out of bounds\" }};"
+            );
             let _ = writeln!(out, "          let quorumOkMask = frame.quorumOkMask;");
             let _ = writeln!(out, "          let quorumRejMask = frame.quorumRejMask;");
             let _ = writeln!(out, "          let quorumAmbMask = frame.quorumAmbMask;");
             let _ = writeln!(out, "          const bit = 1 << input.branch;");
+            let _ = writeln!(
+                out,
+                "          if (((quorumOkMask | quorumRejMask | quorumAmbMask) & bit) !== 0) return {{ ok: false, code: \"MISMATCHED_OUTCOME\", message: \"duplicate quorum branch outcome\" }};"
+            );
             let _ = writeln!(
                 out,
                 "          if (input.outcome.kind === \"Rejected\" || input.outcome.kind.endsWith(\"Rejected\")) quorumRejMask |= bit;"

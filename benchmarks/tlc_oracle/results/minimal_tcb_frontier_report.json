@@ -1,0 +1,792 @@
+{
+  "seed": 20261207,
+  "count": 0,
+  "wild_count": 0,
+  "cluster_count": 0,
+  "closure_count": 0,
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "wall_seconds": 73.35,
+  "pillar1_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar2_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar3a_summary": {
+    "matched": 0,
+    "total": 0,
+    "verdict_matched": 0,
+    "state_matched": 0,
+    "por_matched": 0,
+    "por_total": 0,
+    "distribution": {
+      "OK": 0,
+      "SAFETY_FAIL": 0,
+      "LIVENESS_FAIL": 0,
+      "OTHER": 0
+    },
+    "by_family": {},
+    "avg_ilvm_ms": 0.0,
+    "avg_tlc_ms": 0.0,
+    "speedup_x": 0.0,
+    "total_tlc_states_verified": 0
+  },
+  "pillar3b_cluster_summary": {
+    "matched": 0,
+    "total": 0,
+    "sym_matched": 0,
+    "state_matched": 0,
+    "by_subfamily": {},
+    "total_tlc_states_verified": 0
+  },
+  "pillar4_closure_summary": null,
+  "pillar5_advanced_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar6_lean4_summary": null,
+  "pillar7_third_party_summary": null,
+  "pillar8_ceilings_summary": null,
+  "pillar9_minimal_tcb_summary": {
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "real_source_tv": {
+      "proved": 16,
+      "total": 16,
+      "theorems_verified": 80,
+      "negatives_rejected": 6,
+      "negatives_total": 6
+    },
+    "certified_lowering": {
+      "proved": 5,
+      "total": 5,
+      "theorems_verified": 20,
+      "negatives_rejected": 3,
+      "negatives_total": 3
+    },
+    "multi_kernel_attestation": {
+      "proved": 5,
+      "total": 5,
+      "theorems_verified": 12,
+      "negatives_rejected": 2,
+      "negatives_total": 2,
+      "kernels_per_proof": 6,
+      "kernels": [
+        "Lean paranoid",
+        "lean4lean",
+        "nanoda",
+        "con-leche",
+        "con-ron",
+        "Lean default"
+      ]
+    },
+    "proved": 26,
+    "total": 26,
+    "theorems_verified": 112,
+    "negatives_rejected": 11,
+    "negatives_total": 11
+  },
+  "pillar1": [],
+  "pillar2": [],
+  "pillar5": [],
+  "pillar6": null,
+  "pillar7": null,
+  "pillar8": null,
+  "pillar9": {
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "real_source_tv": {
+      "proved": 16,
+      "total": 16,
+      "theorems_verified": 80,
+      "negatives_rejected": 6,
+      "negatives_total": 6
+    },
+    "certified_lowering": {
+      "proved": 5,
+      "total": 5,
+      "theorems_verified": 20,
+      "negatives_rejected": 3,
+      "negatives_total": 3
+    },
+    "multi_kernel_attestation": {
+      "proved": 5,
+      "total": 5,
+      "theorems_verified": 12,
+      "negatives_rejected": 2,
+      "negatives_total": 2,
+      "kernels_per_proof": 6,
+      "kernels": [
+        "Lean paranoid",
+        "lean4lean",
+        "nanoda",
+        "con-leche",
+        "con-ron",
+        "Lean default"
+      ]
+    },
+    "proved": 26,
+    "total": 26,
+    "theorems_verified": 112,
+    "negatives_rejected": 11,
+    "negatives_total": 11,
+    "cases": [
+      {
+        "label": "9a sandbox_migrate_v1.rs (RUST real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.26,
+        "err": ""
+      },
+      {
+        "label": "9a sandbox_migrate_v1.ts (TS real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.59,
+        "err": ""
+      },
+      {
+        "label": "9a sandbox_migrate_v1.go (GO real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.23,
+        "err": ""
+      },
+      {
+        "label": "9a sandbox_migrate_v1.java (JAVA real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.22,
+        "err": ""
+      },
+      {
+        "label": "9a quorum_ec_write.rs (RUST real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 15.19,
+        "err": ""
+      },
+      {
+        "label": "9a quorum_ec_write.ts (TS real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 15.07,
+        "err": ""
+      },
+      {
+        "label": "9a quorum_ec_write.go (GO real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 15.05,
+        "err": ""
+      },
+      {
+        "label": "9a quorum_ec_write.java (JAVA real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 15.43,
+        "err": ""
+      },
+      {
+        "label": "9a codex_agent_harness.rs (RUST real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 3.93,
+        "err": ""
+      },
+      {
+        "label": "9a codex_agent_harness.ts (TS real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 3.9,
+        "err": ""
+      },
+      {
+        "label": "9a codex_agent_harness.go (GO real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 4.11,
+        "err": ""
+      },
+      {
+        "label": "9a codex_agent_harness.java (JAVA real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 3.9,
+        "err": ""
+      },
+      {
+        "label": "9a frontend_checkout_flow.rs (RUST real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.23,
+        "err": ""
+      },
+      {
+        "label": "9a frontend_checkout_flow.ts (TS real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.2,
+        "err": ""
+      },
+      {
+        "label": "9a frontend_checkout_flow.go (GO real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.25,
+        "err": ""
+      },
+      {
+        "label": "9a frontend_checkout_flow.java (JAVA real-AST TV)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.01,
+        "err": ""
+      },
+      {
+        "label": "9a-NEG1 Rust bitmask remove corrupted (`&= !mask` -> `|= mask`)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.62,
+        "err": ""
+      },
+      {
+        "label": "9a-NEG2 Rust flow guard weakened (`(target != self.state.owner)` -> `true`)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.32,
+        "err": ""
+      },
+      {
+        "label": "9a-NEG3 Rust InMemoryPort::execute effect-apply corrupted",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.38,
+        "err": ""
+      },
+      {
+        "label": "9a-NEG4 TypeScript quorum duplicate-branch guard deleted",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 7.33,
+        "err": ""
+      },
+      {
+        "label": "9a-NEG5 Go state phase assignment corrupted",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 2.46,
+        "err": ""
+      },
+      {
+        "label": "9a-NEG6 Java quorum threshold weakened (`okCnt >= 2` -> `okCnt >= 1`)",
+        "subpillar": "9a_real_source_tv",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "tv_init_refines",
+          "tv_invariants_exact",
+          "tv_execStep_sound",
+          "tv_execStep_complete",
+          "tv_compiled_exec_safety"
+        ],
+        "seconds": 12.59,
+        "err": ""
+      },
+      {
+        "label": "9b sandbox_migrate_v1 (Event-Labeled Certified CPS Lowering)",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 2.38,
+        "err": ""
+      },
+      {
+        "label": "9b quorum_ec_write (Event-Labeled Certified CPS Lowering)",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 9.26,
+        "err": ""
+      },
+      {
+        "label": "9b codex_agent_harness (Event-Labeled Certified CPS Lowering)",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 4.28,
+        "err": ""
+      },
+      {
+        "label": "9b frontend_checkout_flow (Event-Labeled Certified CPS Lowering)",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 2.39,
+        "err": ""
+      },
+      {
+        "label": "9b liveness_retry_ok (Event-Labeled Certified CPS Lowering)",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 2.07,
+        "err": ""
+      },
+      {
+        "label": "9b-NEG1 Lowering fault: Drop tail continuation after @bump checkpoint",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 2.4,
+        "err": ""
+      },
+      {
+        "label": "9b-NEG2 Lowering fault: Swap Rejected vs Ambiguous handler on @bump",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 2.54,
+        "err": ""
+      },
+      {
+        "label": "9b-NEG3 Lowering fault: Drop flow precondition guard in lowered IR",
+        "subpillar": "9b_certified_lowering",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "lowering_init_sim",
+          "lowering_forward_sim",
+          "lowering_backward_sim",
+          "ast_unbounded_safety"
+        ],
+        "seconds": 2.65,
+        "err": ""
+      },
+      {
+        "label": "9c-1 Single-Frame Unbounded Safety (6-Kernel Paranoid)",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "SandboxMigrateV1.unbounded_safety"
+        ],
+        "kernels_count": 6,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "nanoda",
+          "con-leche",
+          "con-ron",
+          "Lean default"
+        ],
+        "axioms": [
+          "propext",
+          "Quot.sound"
+        ],
+        "forbidden_axioms": [],
+        "export_bytes": 5158518,
+        "seconds": 9.17,
+        "err": ""
+      },
+      {
+        "label": "9c-2 \u2200N Majority-Quorum Raft Election Safety (6-Kernel Paranoid)",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "DistributedLeaderLeaseV1Param.param_raft_election_safety"
+        ],
+        "kernels_count": 6,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "nanoda",
+          "con-leche",
+          "con-ron",
+          "Lean default"
+        ],
+        "axioms": [],
+        "forbidden_axioms": [],
+        "export_bytes": 173,
+        "seconds": 7.09,
+        "err": ""
+      },
+      {
+        "label": "9c-3 Unbounded WF/SF Liveness Ranking Proof (6-Kernel Paranoid)",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "LivenessRetryOkV1.unbounded_liveness_live_eventually_done"
+        ],
+        "kernels_count": 6,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "nanoda",
+          "con-leche",
+          "con-ron",
+          "Lean default"
+        ],
+        "axioms": [],
+        "forbidden_axioms": [],
+        "export_bytes": 173,
+        "seconds": 6.3,
+        "err": ""
+      },
+      {
+        "label": "9c-4 Pillar 9a Real-Source Rust TV Bisimulation (6-Kernel Paranoid)",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "SandboxMigrateV1.tv_init_refines",
+          "SandboxMigrateV1.tv_invariants_exact",
+          "SandboxMigrateV1.tv_execStep_sound",
+          "SandboxMigrateV1.tv_execStep_complete",
+          "SandboxMigrateV1.tv_compiled_exec_safety"
+        ],
+        "kernels_count": 6,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "nanoda",
+          "con-leche",
+          "con-ron",
+          "Lean default"
+        ],
+        "axioms": [
+          "propext",
+          "Quot.sound",
+          "Classical.choice"
+        ],
+        "forbidden_axioms": [],
+        "export_bytes": 15384639,
+        "seconds": 14.54,
+        "err": ""
+      },
+      {
+        "label": "9c-5 Pillar 9b Event-Labeled Certified CPS Lowering (6-Kernel Paranoid)",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": true,
+        "passed": true,
+        "proved": true,
+        "theorems": [
+          "SandboxMigrateV1.lowering_init_sim",
+          "SandboxMigrateV1.lowering_forward_sim",
+          "SandboxMigrateV1.lowering_backward_sim",
+          "SandboxMigrateV1.ast_unbounded_safety"
+        ],
+        "kernels_count": 6,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "nanoda",
+          "con-leche",
+          "con-ron",
+          "Lean default"
+        ],
+        "axioms": [
+          "propext",
+          "Quot.sound"
+        ],
+        "forbidden_axioms": [],
+        "export_bytes": 6416927,
+        "seconds": 9.35,
+        "err": ""
+      },
+      {
+        "label": "9c-NEG1 Tampered `sorry` proof rejected by 6-Kernel Attestation",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "BadSorry.fake_safety"
+        ],
+        "kernels_count": 3,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "Lean default"
+        ],
+        "axioms": [],
+        "forbidden_axioms": [],
+        "export_bytes": 597807,
+        "seconds": 7.1,
+        "err": ""
+      },
+      {
+        "label": "9c-NEG2 Forged custom `axiom` rejected by 6-Kernel Attestation",
+        "subpillar": "9c_6kernel_attestation",
+        "expect_proved": false,
+        "passed": true,
+        "proved": false,
+        "theorems": [
+          "BadAx.fake_safety"
+        ],
+        "kernels_count": 3,
+        "kernels_accepted": [
+          "Lean paranoid",
+          "lean4lean",
+          "Lean default"
+        ],
+        "axioms": [],
+        "forbidden_axioms": [],
+        "export_bytes": 10629,
+        "seconds": 6.54,
+        "err": ""
+      }
+    ],
+    "failures": []
+  },
+  "discrepancies_p3a": [],
+  "discrepancies_p3b_cluster": [],
+  "discrepancies_p4_tck": [],
+  "discrepancies_p4_cex": []
+}

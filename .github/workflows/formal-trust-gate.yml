@@ -1,4 +1,4 @@
-name: ILVM 8-Pillar Formal Trust Gate
+name: ILVM 9-Pillar Minimal-TCB Formal Trust Gate
 
 on:
   push:
@@ -153,7 +153,7 @@ jobs:
           retention-days: 30
 
   lean4-unbounded-proofs:
-    name: "4. Official Lean 4.36.0 Unbounded Zero-sorryAx Proofs (Pillars 6a/6b/6c, 7 & 8a/8b/8c)"
+    name: "4. Official Lean 4.36.0 + 6-Kernel Minimal-TCB Proofs (Pillars 6, 7, 8 & 9)"
     needs: workspace-gates
     runs-on: ubuntu-latest
     steps:
@@ -180,7 +180,7 @@ jobs:
           curl -fsSL -o benchmarks/tlc_oracle/.tools/tla2tools.jar "$TLA2TOOLS_URL"
           echo "$TLA2TOOLS_SHA256  benchmarks/tlc_oracle/.tools/tla2tools.jar" | sha256sum -c -
 
-      - name: Run Pillar 6 (6a/6b/6c), Pillar 7 (tlaplus/Examples Lean 4) & Pillar 8 (∀N Cluster + Unbounded Liveness + CompCert Refinement)
+      - name: Run Pillars 6 (6a/6b/6c), 7 (tlaplus/Examples Lean 4), 8 (Ceilings) & 9 (4-Lang TV + Certified Lowering + 6-Kernel Paranoid Attestation)
         run: |
           python3 benchmarks/tlc_oracle/run_cross_oracle.py \
             --ilvm-bin ./target/release/ilvm \
@@ -189,8 +189,9 @@ jobs:
             --run-lean --lean-per-family 6 --lean-timeout 480 \
             --run-third-party --third-party-langs none \
             --run-ceilings \
+            --run-minimal-tcb \
             --workers 2 \
-            --out-json ci-artifacts/lean4_unbounded_pillars_6_7_8_report.json
+            --out-json ci-artifacts/lean4_unbounded_pillars_6_7_8_9_report.json
 
       - uses: actions/upload-artifact@v4
         with:

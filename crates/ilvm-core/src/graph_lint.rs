@@ -67,6 +67,105 @@ impl GraphLintKind {
     }
 }
 
+/// Predicate refinement constraint lifted from a concretely refuted `SYMBOLIC` counterexample
+/// during iterative CEGAR (`--verify-repro`, Clarke et al. CAV 2000 / Trace Abstraction `M × A_{¬Π}`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CegarRefinementRule {
+    /// Violation ID whose spurious counterexample trace was concretely refuted.
+    pub violation_id: String,
+    /// Exact sequence of non-`Init` transition events `[e_1, ..., e_k]` proved concretely
+    /// infeasible; subtracted from the abstract transition system so deeper real bugs are never masked.
+    pub blocked_event_prefix: Vec<String>,
+}
+
+/// Lift a sound Trace-Abstraction CEGAR blocking predicate from a concretely refuted `SYMBOLIC`
+/// violation. Never refutes an `EXACT` violation (`INV_CEGAR_EXACT_NEVER_REFUTED`).
+pub fn lift_cegar_refinement_rule(violation: &GraphLintViolation) -> Option<CegarRefinementRule> {
+    if violation.confidence != TraceConfidence::Symbolic {
+        return None;
+    }
+    let events: Vec<String> = violation
+        .trace
+        .iter()
+        .filter(|s| s.event != "Init" && !s.event.starts_with("[CYCLE] "))
+        .map(|s| s.event.clone())
+        .collect();
+    if events.is_empty() {
+        return None;
+    }
+    Some(CegarRefinementRule {
+        violation_id: violation.id.clone(),
+        blocked_event_prefix: events,
+    })
+}
+
+type CegarPrefixState = Vec<(usize, usize)>;
+type ProdKey = (MachineState, CegarPrefixState);
+
+fn initial_cegar_prefix(rules: &[CegarRefinementRule]) -> CegarPrefixState {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.blocked_event_prefix.is_empty())
+        .map(|(idx, _)| (idx, 0usize))
+        .collect()
+}
+
+/// Advance the stutter-invariant trace-subtraction automaton `A_{¬Π}` on transition `event`.
+/// Returns `None` iff `event` completes a concretely refuted trace prefix (pruning ONLY that trace).
+/// Preserves prefix cursors across no-op self-loops (`next_state == cur_state`) and re-anchors
+/// on cycles returning to `init`, preventing stuttering/cycle pumping during multi-iteration CEGAR.
+fn step_cegar_prefix(
+    active: &[(usize, usize)],
+    event: &str,
+    cur_state: &MachineState,
+    next_state: &MachineState,
+    init_state: &MachineState,
+    rules: &[CegarRefinementRule],
+) -> Option<CegarPrefixState> {
+    if rules.is_empty() {
+        return Some(Vec::new());
+    }
+    if next_state == cur_state {
+        return Some(active.to_vec());
+    }
+    let mut next = Vec::new();
+    for &(rule_idx, pos) in active {
+        let prefix = &rules[rule_idx].blocked_event_prefix;
+        if prefix.get(pos).map(String::as_str) == Some(event) {
+            if pos + 1 == prefix.len() {
+                return None;
+            }
+            next.push((rule_idx, pos + 1));
+        }
+    }
+    if next_state == init_state {
+        return Some(initial_cegar_prefix(rules));
+    }
+    Some(next)
+}
+
+fn reconstruct_prod_trace(
+    parents: &BTreeMap<ProdKey, (Option<ProdKey>, String)>,
+    target: &ProdKey,
+) -> Vec<TraceStep> {
+    let mut rev = Vec::new();
+    let mut cur = Some(target.clone());
+    while let Some(key) = cur {
+        if let Some((parent, ev)) = parents.get(&key) {
+            rev.push(TraceStep {
+                event: ev.clone(),
+                state_summary: key.0.format_summary(),
+            });
+            cur = parent.clone();
+        } else {
+            break;
+        }
+    }
+    rev.reverse();
+    rev
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphLintConfig {
     pub max_states: usize,
@@ -79,6 +178,8 @@ pub struct GraphLintConfig {
     /// Minimum ghost-state ratio `(cartesian - reachable) / cartesian` (for `cartesian >= 16`)
     /// before raising `GHOST_STATE_RATIO`.
     pub max_ghost_ratio: f64,
+    /// Concretely refuted `SYMBOLIC` trace prefixes subtracted via Trace-Abstraction CEGAR (`M × A_{¬Π}`).
+    pub cegar_refinements: Vec<CegarRefinementRule>,
 }
 
 impl Default for GraphLintConfig {
@@ -89,6 +190,7 @@ impl Default for GraphLintConfig {
             max_concurrent_frames: 1,
             max_reachable_states: 256,
             max_ghost_ratio: 0.90,
+            cegar_refinements: Vec::new(),
         }
     }
 }
@@ -193,12 +295,14 @@ pub fn analyze_state_graph(
     };
     let init = build_initial_state(ir)?;
 
-    let mut visited: BTreeSet<MachineState> = BTreeSet::new();
+    let mut visited: BTreeSet<ProdKey> = BTreeSet::new();
     let mut parents: BTreeMap<MachineState, (Option<MachineState>, String)> = BTreeMap::new();
-    let mut state_index: BTreeMap<MachineState, usize> = BTreeMap::new();
+    let mut prod_parents: BTreeMap<ProdKey, (Option<ProdKey>, String)> = BTreeMap::new();
+    let mut state_index: BTreeMap<ProdKey, usize> = BTreeMap::new();
     let mut indexed_states: Vec<MachineState> = Vec::new();
+    let mut indexed_keys: Vec<ProdKey> = Vec::new();
     let mut adj: Vec<Vec<(String, usize)>> = Vec::new();
-    let mut queue: VecDeque<MachineState> = VecDeque::new();
+    let mut queue: VecDeque<ProdKey> = VecDeque::new();
     let mut reachable_checkpoints: BTreeSet<String> = BTreeSet::new();
     let mut called_flows: BTreeSet<String> = BTreeSet::new();
     let mut edges_explored = 0usize;
@@ -235,18 +339,22 @@ pub fn analyze_state_graph(
         });
     }
 
-    visited.insert(init.clone());
+    let init_key: ProdKey = (init.clone(), initial_cegar_prefix(&cfg.cegar_refinements));
+    visited.insert(init_key.clone());
     parents.insert(init.clone(), (None, "Init".to_string()));
-    state_index.insert(init.clone(), 0);
+    prod_parents.insert(init_key.clone(), (None, "Init".to_string()));
+    state_index.insert(init_key.clone(), 0);
     indexed_states.push(init.clone());
+    indexed_keys.push(init_key.clone());
     adj.push(Vec::new());
     idle_first_state.insert(init.fields.clone(), init.clone());
-    queue.push_back(init.clone());
+    queue.push_back(init_key);
 
     // Phase 1: Complete sequential skeleton BFS (`k = 1`).
     // Discovers every reachable `@checkpoint` and sequential violation cleanly before concurrent fan-out.
-    while let Some(state) = queue.pop_front() {
-        let u_idx = state_index[&state];
+    while let Some(cur_key) = queue.pop_front() {
+        let u_idx = state_index[&cur_key];
+        let (ref state, ref cur_prefix) = cur_key;
         if state.is_idle() {
             idle_first_state
                 .entry(state.fields.clone())
@@ -263,14 +371,24 @@ pub fn analyze_state_graph(
             break;
         }
 
-        let transitions = next_transitions(ir, &state, &seq_cfg)?;
+        let transitions = next_transitions(ir, state, &seq_cfg)?;
         let prev_torn_down = is_torn_down_state(&state.fields);
         let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
 
         for (event, _outcome_tag, next_state) in transitions {
+            let Some(next_prefix) = step_cegar_prefix(
+                cur_prefix,
+                &event,
+                state,
+                &next_state,
+                &init,
+                &cfg.cegar_refinements,
+            ) else {
+                continue;
+            };
             edges_explored += 1;
             record_idle_flow_bookkeeping(
-                &state,
+                state,
                 &event,
                 &next_state,
                 &mut called_flows,
@@ -280,27 +398,32 @@ pub fn analyze_state_graph(
             );
             check_transition_violations(
                 ir,
-                &state,
+                &cur_key,
                 &event,
                 &next_state,
                 prev_torn_down,
                 &prev_non_ghost,
                 &non_ghost_fields,
-                &parents,
+                &prod_parents,
                 &mut seen_violations,
                 &mut violations,
             )?;
 
-            let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+            let next_key: ProdKey = (next_state.clone(), next_prefix);
+            let v_idx_opt = if let Some(&existing) = state_index.get(&next_key) {
                 Some(existing)
             } else if visited.len() < cfg.max_states {
                 let new_idx = indexed_states.len();
-                visited.insert(next_state.clone());
-                parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
-                state_index.insert(next_state.clone(), new_idx);
-                indexed_states.push(next_state.clone());
+                visited.insert(next_key.clone());
+                parents
+                    .entry(next_state.clone())
+                    .or_insert_with(|| (Some(state.clone()), event.clone()));
+                prod_parents.insert(next_key.clone(), (Some(cur_key.clone()), event.clone()));
+                state_index.insert(next_key.clone(), new_idx);
+                indexed_states.push(next_state);
+                indexed_keys.push(next_key.clone());
                 adj.push(Vec::new());
-                queue.push_back(next_state);
+                queue.push_back(next_key);
                 Some(new_idx)
             } else {
                 seq_truncated = true;
@@ -332,25 +455,36 @@ pub fn analyze_state_graph(
     // - Phase 3: General conflict-POR `k >= 2` BFS over the remaining budget.
     if cfg.max_concurrent_frames >= 2 && !seq_truncated {
         let footprints = ConcurrencyFootprints::compute(ir);
-        let suspended_seeds: Vec<MachineState> = indexed_states
+        let suspended_seeds: Vec<ProdKey> = indexed_keys
             .iter()
-            .filter(|st| !st.is_idle())
+            .filter(|(st, _)| !st.is_idle())
             .cloned()
             .collect();
-        let mut probe_queue: VecDeque<MachineState> = VecDeque::new();
-        let mut general_queue: VecDeque<MachineState> = VecDeque::new();
+        let mut probe_queue: VecDeque<ProdKey> = VecDeque::new();
+        let mut general_queue: VecDeque<ProdKey> = VecDeque::new();
 
         // Phase 2a: inject teardown & conflicting mutators into every suspended checkpoint
-        for seed in &suspended_seeds {
+        for seed_key in &suspended_seeds {
             if visited.len() >= cfg.max_states {
                 truncated = true;
                 break;
             }
-            let u_idx = state_index[seed];
+            let u_idx = state_index[seed_key];
+            let (ref seed, ref seed_prefix) = *seed_key;
             let prev_torn_down = is_torn_down_state(&seed.fields);
             let prev_non_ghost = project_non_ghost(&seed.fields, &non_ghost_fields);
             let spawns = targeted_concurrent_spawns(ir, seed, &conc_cfg, &footprints)?;
             for (event, _outcome_tag, next_state) in spawns {
+                let Some(next_prefix) = step_cegar_prefix(
+                    seed_prefix,
+                    &event,
+                    seed,
+                    &next_state,
+                    &init,
+                    &cfg.cegar_refinements,
+                ) else {
+                    continue;
+                };
                 edges_explored += 1;
                 record_idle_flow_bookkeeping(
                     seed,
@@ -363,24 +497,29 @@ pub fn analyze_state_graph(
                 );
                 check_transition_violations(
                     ir,
-                    seed,
+                    seed_key,
                     &event,
                     &next_state,
                     prev_torn_down,
                     &prev_non_ghost,
                     &non_ghost_fields,
-                    &parents,
+                    &prod_parents,
                     &mut seen_violations,
                     &mut violations,
                 )?;
-                let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                let next_key: ProdKey = (next_state.clone(), next_prefix);
+                let v_idx_opt = if let Some(&existing) = state_index.get(&next_key) {
                     Some(existing)
                 } else if visited.len() < cfg.max_states {
                     let new_idx = indexed_states.len();
-                    visited.insert(next_state.clone());
-                    parents.insert(next_state.clone(), (Some(seed.clone()), event.clone()));
-                    state_index.insert(next_state.clone(), new_idx);
+                    visited.insert(next_key.clone());
+                    parents
+                        .entry(next_state.clone())
+                        .or_insert_with(|| (Some(seed.clone()), event.clone()));
+                    prod_parents.insert(next_key.clone(), (Some(seed_key.clone()), event.clone()));
+                    state_index.insert(next_key.clone(), new_idx);
                     indexed_states.push(next_state.clone());
+                    indexed_keys.push(next_key.clone());
                     adj.push(Vec::new());
                     if next_state.is_idle() {
                         idle_first_state
@@ -390,9 +529,9 @@ pub fn analyze_state_graph(
                         for frame in &next_state.active_frames {
                             reachable_checkpoints.insert(frame.checkpoint.clone());
                         }
-                        probe_queue.push_back(next_state.clone());
+                        probe_queue.push_back(next_key.clone());
                     }
-                    general_queue.push_back(next_state);
+                    general_queue.push_back(next_key);
                     Some(new_idx)
                 } else {
                     truncated = true;
@@ -406,21 +545,32 @@ pub fn analyze_state_graph(
 
         // Phase 2b: resume parked frames right after concurrent teardown/mutation (no extra spawning)
         let probe_limit = visited.len().saturating_add((cfg.max_states / 2).max(256)).min(cfg.max_states);
-        while let Some(state) = probe_queue.pop_front() {
+        while let Some(cur_key) = probe_queue.pop_front() {
             if visited.len() >= probe_limit {
                 if visited.len() >= cfg.max_states {
                     truncated = true;
                 }
                 break;
             }
-            let u_idx = state_index[&state];
+            let u_idx = state_index[&cur_key];
+            let (ref state, ref cur_prefix) = cur_key;
             let prev_torn_down = is_torn_down_state(&state.fields);
             let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
-            let steps = step_active_frames_only(ir, &state, &conc_cfg)?;
+            let steps = step_active_frames_only(ir, state, &conc_cfg)?;
             for (event, _outcome_tag, next_state) in steps {
+                let Some(next_prefix) = step_cegar_prefix(
+                    cur_prefix,
+                    &event,
+                    state,
+                    &next_state,
+                    &init,
+                    &cfg.cegar_refinements,
+                ) else {
+                    continue;
+                };
                 edges_explored += 1;
                 record_idle_flow_bookkeeping(
-                    &state,
+                    state,
                     &event,
                     &next_state,
                     &mut called_flows,
@@ -430,24 +580,29 @@ pub fn analyze_state_graph(
                 );
                 check_transition_violations(
                     ir,
-                    &state,
+                    &cur_key,
                     &event,
                     &next_state,
                     prev_torn_down,
                     &prev_non_ghost,
                     &non_ghost_fields,
-                    &parents,
+                    &prod_parents,
                     &mut seen_violations,
                     &mut violations,
                 )?;
-                let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                let next_key: ProdKey = (next_state.clone(), next_prefix);
+                let v_idx_opt = if let Some(&existing) = state_index.get(&next_key) {
                     Some(existing)
                 } else if visited.len() < probe_limit {
                     let new_idx = indexed_states.len();
-                    visited.insert(next_state.clone());
-                    parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
-                    state_index.insert(next_state.clone(), new_idx);
+                    visited.insert(next_key.clone());
+                    parents
+                        .entry(next_state.clone())
+                        .or_insert_with(|| (Some(state.clone()), event.clone()));
+                    prod_parents.insert(next_key.clone(), (Some(cur_key.clone()), event.clone()));
+                    state_index.insert(next_key.clone(), new_idx);
                     indexed_states.push(next_state.clone());
+                    indexed_keys.push(next_key.clone());
                     adj.push(Vec::new());
                     if next_state.is_idle() {
                         idle_first_state
@@ -457,9 +612,9 @@ pub fn analyze_state_graph(
                         for frame in &next_state.active_frames {
                             reachable_checkpoints.insert(frame.checkpoint.clone());
                         }
-                        probe_queue.push_back(next_state.clone());
+                        probe_queue.push_back(next_key.clone());
                     }
-                    general_queue.push_back(next_state);
+                    general_queue.push_back(next_key);
                     Some(new_idx)
                 } else {
                     if visited.len() >= cfg.max_states {
@@ -477,16 +632,17 @@ pub fn analyze_state_graph(
         for seed in suspended_seeds {
             general_queue.push_back(seed);
         }
-        let mut expanded_por: BTreeSet<MachineState> = BTreeSet::new();
-        while let Some(state) = general_queue.pop_front() {
-            if !expanded_por.insert(state.clone()) {
+        let mut expanded_por: BTreeSet<ProdKey> = BTreeSet::new();
+        while let Some(cur_key) = general_queue.pop_front() {
+            if !expanded_por.insert(cur_key.clone()) {
                 continue;
             }
             if visited.len() >= cfg.max_states {
                 truncated = true;
                 break;
             }
-            let u_idx = state_index[&state];
+            let u_idx = state_index[&cur_key];
+            let (ref state, ref cur_prefix) = cur_key;
             if state.is_idle() {
                 idle_first_state
                     .entry(state.fields.clone())
@@ -498,11 +654,21 @@ pub fn analyze_state_graph(
             }
             let prev_torn_down = is_torn_down_state(&state.fields);
             let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
-            let transitions = next_transitions_with_por(ir, &state, &conc_cfg, &footprints)?;
+            let transitions = next_transitions_with_por(ir, state, &conc_cfg, &footprints)?;
             for (event, _outcome_tag, next_state) in transitions {
+                let Some(next_prefix) = step_cegar_prefix(
+                    cur_prefix,
+                    &event,
+                    state,
+                    &next_state,
+                    &init,
+                    &cfg.cegar_refinements,
+                ) else {
+                    continue;
+                };
                 edges_explored += 1;
                 record_idle_flow_bookkeeping(
-                    &state,
+                    state,
                     &event,
                     &next_state,
                     &mut called_flows,
@@ -512,26 +678,31 @@ pub fn analyze_state_graph(
                 );
                 check_transition_violations(
                     ir,
-                    &state,
+                    &cur_key,
                     &event,
                     &next_state,
                     prev_torn_down,
                     &prev_non_ghost,
                     &non_ghost_fields,
-                    &parents,
+                    &prod_parents,
                     &mut seen_violations,
                     &mut violations,
                 )?;
-                let v_idx_opt = if let Some(&existing) = state_index.get(&next_state) {
+                let next_key: ProdKey = (next_state.clone(), next_prefix);
+                let v_idx_opt = if let Some(&existing) = state_index.get(&next_key) {
                     Some(existing)
                 } else if visited.len() < cfg.max_states {
                     let new_idx = indexed_states.len();
-                    visited.insert(next_state.clone());
-                    parents.insert(next_state.clone(), (Some(state.clone()), event.clone()));
-                    state_index.insert(next_state.clone(), new_idx);
-                    indexed_states.push(next_state.clone());
+                    visited.insert(next_key.clone());
+                    parents
+                        .entry(next_state.clone())
+                        .or_insert_with(|| (Some(state.clone()), event.clone()));
+                    prod_parents.insert(next_key.clone(), (Some(cur_key.clone()), event.clone()));
+                    state_index.insert(next_key.clone(), new_idx);
+                    indexed_states.push(next_state);
+                    indexed_keys.push(next_key.clone());
                     adj.push(Vec::new());
-                    general_queue.push_back(next_state);
+                    general_queue.push_back(next_key);
                     Some(new_idx)
                 } else {
                     truncated = true;
@@ -1312,21 +1483,22 @@ fn record_idle_flow_bookkeeping(
 #[allow(clippy::too_many_arguments)]
 fn check_transition_violations(
     ir: &IrModule,
-    state: &MachineState,
+    cur_key: &ProdKey,
     event: &str,
     next_state: &MachineState,
     prev_torn_down: bool,
     prev_non_ghost: &BTreeMap<String, Value>,
     non_ghost_fields: &[&crate::ast::StateField],
-    parents: &BTreeMap<MachineState, (Option<MachineState>, String)>,
+    prod_parents: &BTreeMap<ProdKey, (Option<ProdKey>, String)>,
     seen_violations: &mut BTreeSet<String>,
     violations: &mut Vec<GraphLintViolation>,
 ) -> Result<(), Diagnostic> {
+    let state = &cur_key.0;
     // 1. Monotonicity check
     if let Some(mono_msg) = check_monotonicity(ir, state, next_state)
         && seen_violations.insert("CALM_MONOTONIC".to_string())
     {
-        let mut trace = reconstruct_trace(parents, state);
+        let mut trace = reconstruct_prod_trace(prod_parents, cur_key);
         trace.push(TraceStep {
             event: event.to_string(),
             state_summary: next_state.format_summary(),
@@ -1372,7 +1544,7 @@ fn check_transition_violations(
             || desc.starts_with("Mined source assertion");
         let is_inflight_class_contract = is_idle_boundary_contract && !next_state.is_idle();
         if !is_seq_post_teardown_resurrection && !is_inflight_class_contract {
-            let mut trace = reconstruct_trace(parents, state);
+            let mut trace = reconstruct_prod_trace(prod_parents, cur_key);
             trace.push(TraceStep {
                 event: event.to_string(),
                 state_summary: next_state.format_summary(),
@@ -1428,7 +1600,7 @@ fn check_transition_violations(
         && !is_teardown_flow_event(event)
         && project_non_ghost(&next_state.fields, non_ghost_fields) != *prev_non_ghost
     {
-        let mut trace = reconstruct_trace(parents, state);
+        let mut trace = reconstruct_prod_trace(prod_parents, cur_key);
         trace.push(TraceStep {
             event: event.to_string(),
             state_summary: next_state.format_summary(),

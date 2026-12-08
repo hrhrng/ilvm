@@ -878,7 +878,7 @@ impl LensEquivalenceReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MacroOutcomeClass {
+pub(crate) enum MacroOutcomeClass {
     Happy,
     Fault,
 }
@@ -1404,7 +1404,7 @@ fn normalize_value_for_lens(v: &Value, variant_map: &BTreeMap<String, String>) -
     }
 }
 
-fn project_left_obs(
+pub(crate) fn project_left_obs(
     state: &MachineState,
     obs_keys: &[String],
     variant_map: &BTreeMap<String, String>,
@@ -1418,7 +1418,7 @@ fn project_left_obs(
     out
 }
 
-fn project_right_obs(
+pub(crate) fn project_right_obs(
     right_ir: &IrModule,
     state: &MachineState,
     obs_keys: &[String],
@@ -1492,7 +1492,7 @@ fn is_fault_outcome_tag(tag: &Option<(String, String)>) -> bool {
 /// Compute observable Idle-to-Idle moves from an `Idle` state `s0`.
 /// When `stutter_invariant == true`, collapses internal `@checkpoint` sequences via bounded
 /// τ-closure into `(canonical_call_event, Happy | Fault) -> Vec<IdleState>`.
-fn compute_lens_moves(
+pub(crate) fn compute_lens_moves(
     ir: &IrModule,
     s0: &MachineState,
     cfg: &CheckConfig,

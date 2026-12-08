@@ -22,9 +22,9 @@
 //!     2. **Unbounded `Nat` countdown ranking functions** (`rank m = M * m.state.<field> + sub`)
 //!        discharged via `rank_leads_to` for arbitrary unbounded initial `Nat` values!
 //! - Anti-vacuity guarantee:
-//!     Livelocks (`liveness_livelock_buggy.ilvm`), deadlocks, adversarial-only stalls, and
-//!     retry loops checked under insufficient `WF`-only fairness cannot synthesize a sound rank
-//!     and emit a non-`sorry` proof attempt that the official Lean 4 kernel **rejects**.
+//!   Livelocks (`liveness_livelock_buggy.ilvm`), deadlocks, adversarial-only stalls, and
+//!   retry loops checked under insufficient `WF`-only fairness cannot synthesize a sound rank
+//!   and emit a non-`sorry` proof attempt that the official Lean 4 kernel **rejects**.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;

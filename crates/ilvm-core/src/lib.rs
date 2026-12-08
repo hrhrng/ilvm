@@ -5,9 +5,12 @@
 //!   -> `check_module` (Multi-shot BFS) / `verify_upgrade` (v1->v2 lens) / `emit_target`
 
 pub mod ast;
+pub mod cert;
 pub mod checker;
 pub mod compose;
+pub mod consistency;
 pub mod contract_diff;
+pub mod cutoff;
 pub mod distributed;
 pub mod emit;
 pub mod fsm_scan;
@@ -20,12 +23,14 @@ pub mod ledger_ilvm;
 pub mod lexer;
 pub mod liveness;
 pub mod lower;
+pub mod middleware;
 pub mod mutate;
 pub mod parser;
 pub mod trace_check;
 pub mod trace_diff;
 pub mod trace_mine;
 pub mod traces;
+pub mod tv;
 pub mod upgrade;
 pub mod validate;
 

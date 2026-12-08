@@ -334,7 +334,7 @@ pub(crate) fn find_fair_liveness_counterexample(
     None
 }
 
-fn compute_subgraph_sccs(nodes: &[usize], adj: &[Vec<(String, usize)>]) -> Vec<Vec<usize>> {
+pub(crate) fn compute_subgraph_sccs(nodes: &[usize], adj: &[Vec<(String, usize)>]) -> Vec<Vec<usize>> {
     let mut to_local: BTreeMap<usize, usize> = BTreeMap::new();
     for (loc, &orig) in nodes.iter().enumerate() {
         to_local.insert(orig, loc);
@@ -359,7 +359,7 @@ fn compute_subgraph_sccs(nodes: &[usize], adj: &[Vec<(String, usize)>]) -> Vec<V
         .collect()
 }
 
-fn collect_taken_fair_actions(
+pub(crate) fn collect_taken_fair_actions(
     comp: &[usize],
     comp_set: &BTreeSet<usize>,
     adj: &[Vec<(String, usize)>],

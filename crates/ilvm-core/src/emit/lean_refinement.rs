@@ -415,26 +415,6 @@ fn emit_bitmask_set_refinement(
     );
 
     // 3. abs_injective under `wf` (true isomorphism!)
-    let mut inj_body = String::new();
-    for vi in 0..k {
-        let _ = writeln!(
-            inj_body,
-            "    · by_cases h_{vi} : j = {vi}"
-        );
-        let _ = writeln!(
-            inj_body,
-            "      · subst h_{vi}"
-        );
-        let v = &variants[vi];
-        let _ = writeln!(
-            inj_body,
-            "        have hc : s1.contains {ename}.{v} = s2.contains {ename}.{v} := congrArg {abs_ty}.has_{v} habs"
-        );
-        let _ = writeln!(
-            inj_body,
-            "        simp only [{bm}.contains, {bm}.tag, bv64_test_bit _ {vi} (by omega)] at hc; exact hc"
-        );
-    }
     let _ = writeln!(
         out,
         "theorem {bm}.abs_injective (s1 s2 : {bm}) (h1 : s1.wf) (h2 : s2.wf)\n\
@@ -445,20 +425,16 @@ fn emit_bitmask_set_refinement(
          \x20 intro j hj\n\
          \x20 by_cases hlt : j < {k}"
     );
-    let mut case_chain = String::new();
-    for (vi, v) in variants.iter().enumerate() {
+    if !variants.is_empty() {
         let _ = writeln!(
-            case_chain,
+            out,
             "  · have hcases : {} := by omega",
             (0..k)
                 .map(|idx| format!("j = {idx}"))
                 .collect::<Vec<_>>()
                 .join(" ∨ ")
         );
-        let _ = (vi, v);
-        break;
     }
-    let _ = out.push_str(&case_chain);
     let _ = writeln!(out, "    repeat (any_goals rcases hcases with rfl | hcases)");
     for (vi, v) in variants.iter().enumerate() {
         let _ = writeln!(
@@ -492,7 +468,6 @@ fn emit_bitmask_set_refinement(
         (0..k).map(|i| format!("b_{i}")).collect::<Vec<_>>().join(", "),
         (0..k).map(|i| format!("cases b_{i} <;>")).collect::<Vec<_>>().join(" ")
     );
-    let _ = inj_body;
 }
 
 fn rewrite_expr_to_concrete(expr: &str, bitmask_enums: &BTreeSet<String>) -> String {

@@ -1329,16 +1329,16 @@ fn run_monotonic_hint_bfs(
 
         // 2. Monotonic network delivery (sent set never shrinks!)
         for msg in &st.sent {
-            if !st.crashed[msg.to] && st.nodes[msg.to].is_idle() {
-                if let Ok(Some(updated_node)) =
+            if !st.crashed[msg.to]
+                && st.nodes[msg.to].is_idle()
+                && let Ok(Some(updated_node)) =
                     invoke_flow_with_args(ir, &st.nodes[msg.to], &msg.flow, &msg.args, hint_max_u64)
-                {
-                    let mut nxt = st.clone();
-                    let parked = !updated_node.is_idle();
-                    nxt.nodes[msg.to] = updated_node;
-                    nxt.reply_to[msg.to] = if parked { Some(msg.from) } else { None };
-                    nexts.push(nxt);
-                }
+            {
+                let mut nxt = st.clone();
+                let parked = !updated_node.is_idle();
+                nxt.nodes[msg.to] = updated_node;
+                nxt.reply_to[msg.to] = if parked { Some(msg.from) } else { None };
+                nexts.push(nxt);
             }
         }
 
@@ -2361,12 +2361,10 @@ fn actions_may_assign_val(actions: &[IrAction], field: &str, val: &Value) -> boo
                 then_actions,
                 else_actions,
                 ..
-            } => {
-                if actions_may_assign_val(then_actions, field, val)
-                    || actions_may_assign_val(else_actions, field, val)
-                {
-                    return true;
-                }
+            } if actions_may_assign_val(then_actions, field, val)
+                || actions_may_assign_val(else_actions, field, val) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -2704,11 +2702,7 @@ fn build_cluster_step_ctors(
         for (pi, path) in paths.into_iter().enumerate() {
             let (dst_frame, next_frame_expr) = render_next_frame(ir.version, &path.parked);
             let next_state_expr = render_state_update(ir, "(c.nodes __n).state", &path.fields);
-            let reply_expr = if path.parked.is_none() {
-                Some("none")
-            } else {
-                Some("none")
-            };
+            let reply_expr = Some("none");
             let next_node = build_node_update("__n", &next_state_expr, &next_frame_expr, reply_expr);
             let mut prems = Vec::new();
             if has_crash {
@@ -3192,8 +3186,8 @@ fn build_cluster_step_ctors(
             }
 
             // Rejected + Ambiguous(applied=false) + optional Ambiguous(applied=true)
-            let mut other_outcomes: Vec<(&str, &Vec<IrAction>, bool, Option<(String, String)>)> =
-                Vec::new();
+            type ClusterOutcomeSpec<'a> = (&'a str, &'a Vec<IrAction>, bool, Option<(String, String)>);
+            let mut other_outcomes: Vec<ClusterOutcomeSpec<'_>> = Vec::new();
             let rej_extra = cp
                 .rejected_bind
                 .as_ref()
@@ -3342,11 +3336,8 @@ fn emit_init_ind_proof(
                 }
                 let _ = writeln!(out, "{bul}dsimp only [{def_name}]");
                 let _ = writeln!(out, "{pad}intro {vars} hm");
-                if is_empty {
-                    let _ = writeln!(out, "{pad}simp [initialCluster] at hm");
-                } else {
-                    let _ = writeln!(out, "{pad}simp [initialCluster] at hm");
-                }
+                let _ = is_empty;
+                let _ = writeln!(out, "{pad}simp [initialCluster] at hm");
             }
             IndConjunct::SenderUnique {
                 route_idx,
@@ -3418,11 +3409,8 @@ fn emit_expand_hn_and_solve(
     if !clear_hyps.is_empty() {
         let _ = writeln!(out, "{pad}clear {}", clear_hyps.join(" "));
     }
-    if unfold_goal {
-        let _ = writeln!(out, "{pad}try dsimp only [NodeInv, initialState] at {hn_var} ⊢");
-    } else {
-        let _ = writeln!(out, "{pad}try dsimp only [NodeInv, initialState] at {hn_var} ⊢");
-    }
+    let _ = unfold_goal;
+    let _ = writeln!(out, "{pad}try dsimp only [NodeInv, initialState] at {hn_var} ⊢");
     if has_cps {
         if has_hframe {
             let _ = writeln!(out, "{pad}all_goals (rw [hframe] at {hn_var})");

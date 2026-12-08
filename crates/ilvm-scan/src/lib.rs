@@ -15,6 +15,7 @@ pub mod subtype;
 pub mod ts_ast;
 pub mod ts_closure;
 pub mod ts_pure_fsm;
+pub mod tv_extract;
 pub mod workspace;
 
 use crate::model::{AstScanReport, Language, ScanOptions};

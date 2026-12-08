@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 Render a tamper-evident Markdown audit summary & SHA256SUMS manifest from
-the ILVM 8-Pillar Formal Trust CI JSON artifacts.
+the ILVM 9-Pillar Minimal-TCB Formal Trust CI JSON artifacts.
 
 Exits non-zero if ANY pillar reports a discrepancy, missing SHA-256 verification,
-or Lean 4 `sorryAx` / proof failure.
+or Lean 4 `sorryAx` / proof / 6-kernel attestation failure.
 """
 from __future__ import annotations
 
@@ -165,8 +165,28 @@ def main() -> int:
                 f"{'PASS' if ok else 'FAIL'} |"
             )
 
+        p9 = data.get("pillar9_minimal_tcb_summary")
+        if p9:
+            ok = (
+                p9["proved"] == p9["total"]
+                and p9["negatives_rejected"] == p9["negatives_total"]
+            )
+            all_ok &= ok
+            s9a = p9["real_source_tv"]
+            s9b = p9["certified_lowering"]
+            s9c = p9["multi_kernel_attestation"]
+            lver = p9.get("lean_version", "").split(",")[0].replace("Lean (version ", "v")
+            rows.append(
+                f"| Pillar 9 · Minimal-TCB Frontier (`{lver}` + 6 Kernels) | "
+                f"9a 4-Lang Real-Source TV {s9a['proved']}/{s9a['total']} (neg {s9a['negatives_rejected']}/{s9a['negatives_total']}); "
+                f"9b Certified CPS Lowering {s9b['proved']}/{s9b['total']} (neg {s9b['negatives_rejected']}/{s9b['negatives_total']}); "
+                f"9c 6-Kernel Attestation {s9c['proved']}/{s9c['total']}×6 (neg {s9c['negatives_rejected']}/{s9c['negatives_total']}); "
+                f"**{p9['theorems_verified']} theorems ZERO-`sorryAx`** | "
+                f"{'PASS' if ok else 'FAIL'} |"
+            )
+
     md = [
-        "# ILVM 8-Pillar Formal Trust Gate — Auditable CI Summary",
+        "# ILVM 9-Pillar Minimal-TCB Formal Trust Gate — Auditable CI Summary",
         "",
         f"**Overall Verdict**: {'**ALL GATES PASSED (100%)**' if all_ok else '**FAILED**'}",
         "",

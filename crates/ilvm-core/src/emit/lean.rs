@@ -3390,8 +3390,6 @@ fn lean_default_val(ty: &TypeExpr, ir: &IrModule) -> String {
                 && let Some(v0) = vs.first()
             {
                 format!("{n}.{v0}")
-            } else if ir.opaques.contains(n) {
-                "()".to_string()
             } else {
                 "()".to_string()
             }

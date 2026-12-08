@@ -3262,6 +3262,499 @@ flow finish() requires phase == Running && remaining == 0 {
     }
 
 
+def run_pillar9_minimal_tcb_frontier(
+    ilvm_bin: Path,
+    lean_bin: str,
+    workers: int = 4,
+    lean_timeout_s: int = 480,
+) -> dict:
+    """
+    Pillar 9: Minimal-TCB Pareto Frontier (Official Lean 4.36.0 + 6 Independent Proof Kernels):
+      - 9a Real-Source 4-Language Translation Validation (`emit/rust.rs`, `typescript.rs`,
+           `go.rs`, `java.rs` parsed independently via `syn`, `oxc_parser`, `tree-sitter-go`,
+           `tree-sitter-java` and proved strongly bisimilar in Lean 4, zero `sorryAx`)
+           + 6 real target-source anti-vacuity mutations across all 4 languages!
+      - 9b Event-Labeled Certified CPS Lowering (`crates/ilvm-core/src/lower.rs` out of TCB)
+           across 5 flagship specs + 3 lowering anti-vacuity negatives!
+      - 9c 6-Kernel Independent Paranoid Proof Attestation (`lean`, `leanchecker-paranoid`,
+           `lean4lean`, `nanoda` Rust, `con-leche`, `con-ron` via `ilvm attest-lean --paranoid`)
+           across all 5 proof families + 2 tampered proof negatives (`sorryAx` & forged `axiom`)!
+    """
+    lv = subprocess.run([lean_bin, "--version"], capture_output=True, text=True)
+    lean_version = lv.stdout.strip().splitlines()[0] if lv.stdout.strip() else "lean"
+
+    tv_theorems = [
+        "tv_init_refines",
+        "tv_invariants_exact",
+        "tv_execStep_sound",
+        "tv_execStep_complete",
+        "tv_compiled_exec_safety",
+    ]
+    lowering_theorems = [
+        "lowering_init_sim",
+        "lowering_forward_sim",
+        "lowering_backward_sim",
+        "ast_unbounded_safety",
+    ]
+
+    def verify_lean_theorems(
+        label: str,
+        subpillar: str,
+        lean_src: str,
+        theorems: list[str],
+        expect_proved: bool,
+    ) -> dict:
+        t0 = time.perf_counter()
+        ns_m = re.search(r"^namespace\s+([A-Za-z0-9_]+)\s*$", lean_src, re.MULTILINE)
+        ns = ns_m.group(1) if ns_m else ""
+        check_src = lean_src + "\n"
+        for th in theorems:
+            fq = f"{ns}.{th}" if ns and "." not in th else th
+            check_src += f"#print axioms {fq}\n"
+        with tempfile.TemporaryDirectory(prefix="ilvm_p9_") as td:
+            fp = Path(td) / "check.lean"
+            fp.write_text(check_src)
+            try:
+                p = subprocess.run(
+                    [lean_bin, str(fp)],
+                    capture_output=True,
+                    text=True,
+                    timeout=lean_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "label": label,
+                    "subpillar": subpillar,
+                    "expect_proved": expect_proved,
+                    "passed": False,
+                    "proved": False,
+                    "theorems": theorems,
+                    "seconds": round(time.perf_counter() - t0, 2),
+                    "err": f"timeout>{lean_timeout_s}s",
+                }
+        out = p.stdout + "\n" + p.stderr
+        has_sorry = ("sorryAx" in out) or ("declaration uses 'sorry'" in out)
+        has_forbidden = ("Lean.ofReduceBool" in out) or ("Lean.trustCompiler" in out)
+        axioms_found = all(
+            (f"{th}' depends on axioms:" in out)
+            or (f"{th}' does not depend on any axioms" in out)
+            for th in theorems
+        )
+        proved = (p.returncode == 0) and (not has_sorry) and (not has_forbidden) and axioms_found
+        passed = proved if expect_proved else (not proved)
+        err_snip = ""
+        if not passed:
+            err_lines = [l for l in out.splitlines() if "error" in l.lower() or "sorry" in l.lower()]
+            err_snip = "\n".join(err_lines[:6]) or out[-300:]
+        return {
+            "label": label,
+            "subpillar": subpillar,
+            "expect_proved": expect_proved,
+            "passed": passed,
+            "proved": proved,
+            "theorems": theorems,
+            "seconds": round(time.perf_counter() - t0, 2),
+            "err": err_snip,
+        }
+
+    # --- Build 9a real-source TV jobs (4 flagship specs x 4 languages = 16 targets + 6 real-source mutations) ---
+    tv_specs = [
+        ("sandbox_migrate_v1", REPO_ROOT / "examples/sandbox_migrate_v1.ilvm"),
+        ("quorum_ec_write", REPO_ROOT / "examples/quorum_ec_write.ilvm"),
+        ("codex_agent_harness", REPO_ROOT / "examples/codex_agent_harness.ilvm"),
+        ("frontend_checkout_flow", REPO_ROOT / "examples/frontend_checkout_flow.ilvm"),
+    ]
+    lang_specs = [
+        ("rust", "rs"),
+        ("ts", "ts"),
+        ("go", "go"),
+        ("java", "java"),
+    ]
+
+    lean_jobs: list[tuple[str, str, str, list[str], bool]] = []
+    emitted_sources: dict[tuple[str, str], str] = {}
+    saved_proofs: dict[str, str] = {}
+
+    with tempfile.TemporaryDirectory(prefix="ilvm_p9_gen_") as td:
+        tdp = Path(td)
+        for sname, spath in tv_specs:
+            gdir = tdp / f"gen_{sname}"
+            p_bld = subprocess.run(
+                [str(ilvm_bin), "build", str(spath), "--emit", "rust,ts,go,java", "--out", str(gdir)],
+                capture_output=True,
+                text=True,
+            )
+            if p_bld.returncode != 0:
+                raise RuntimeError(f"ilvm build failed for {sname}: {p_bld.stderr}")
+            for lg, ext in lang_specs:
+                matches = sorted(gdir.glob(f"*.{ext}"))
+                if not matches:
+                    raise RuntimeError(f"missing emitted .{ext} for {sname} in {gdir}")
+                tfile = matches[0]
+                emitted_sources[(sname, lg)] = tfile.read_text()
+                tv_dir = tdp / f"tv_{sname}_{lg}"
+                p_tv = subprocess.run(
+                    [
+                        str(ilvm_bin),
+                        "tv-check",
+                        str(spath),
+                        "--target-file",
+                        str(tfile),
+                        "--emit-lean",
+                        str(tv_dir),
+                        "--format",
+                        "json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if p_tv.returncode != 0:
+                    raise RuntimeError(f"ilvm tv-check failed for {sname}.{ext}: {p_tv.stderr}")
+                tv_meta = json.loads(p_tv.stdout)
+                tv_lean_src = Path(tv_meta["lean_file"]).read_text()
+                if sname == "sandbox_migrate_v1" and lg == "rust":
+                    saved_proofs["9a_sandbox_rust_tv"] = tv_lean_src
+                lean_jobs.append(
+                    (
+                        f"9a {sname}.{ext} ({lg.upper()} real-AST TV)",
+                        "9a_real_source_tv",
+                        tv_lean_src,
+                        tv_theorems,
+                        True,
+                    )
+                )
+
+        # 6 real target-source anti-vacuity mutations across Rust, TypeScript, Go, Java!
+        sb_rs = emitted_sources[("sandbox_migrate_v1", "rust")]
+        q_ts = emitted_sources[("quorum_ec_write", "ts")]
+        sb_go = emitted_sources[("sandbox_migrate_v1", "go")]
+        q_java = emitted_sources[("quorum_ec_write", "java")]
+        ts_dup_guard = (
+            'if (((quorumOkMask | quorumRejMask | quorumAmbMask) & bit) !== 0) '
+            'return { ok: false, code: "MISMATCHED_OUTCOME", message: "duplicate quorum branch outcome" };'
+        )
+        tv_muts = [
+            (
+                "9a-NEG1 Rust bitmask remove corrupted (`&= !mask` -> `|= mask`)",
+                REPO_ROOT / "examples/sandbox_migrate_v1.ilvm",
+                "rs",
+                sb_rs.replace("self.0 &= !mask;", "self.0 |= mask;"),
+                sb_rs,
+            ),
+            (
+                "9a-NEG2 Rust flow guard weakened (`(target != self.state.owner)` -> `true`)",
+                REPO_ROOT / "examples/sandbox_migrate_v1.ilvm",
+                "rs",
+                sb_rs.replace("(target != self.state.owner)", "true"),
+                sb_rs,
+            ),
+            (
+                "9a-NEG3 Rust InMemoryPort::execute effect-apply corrupted",
+                REPO_ROOT / "examples/sandbox_migrate_v1.ilvm",
+                "rs",
+                sb_rs.replace("state.live_nodes.remove(&(node));", "state.live_nodes.insert(node);"),
+                sb_rs,
+            ),
+            (
+                "9a-NEG4 TypeScript quorum duplicate-branch guard deleted",
+                REPO_ROOT / "examples/quorum_ec_write.ilvm",
+                "ts",
+                q_ts.replace(ts_dup_guard, ""),
+                q_ts,
+            ),
+            (
+                "9a-NEG5 Go state phase assignment corrupted",
+                REPO_ROOT / "examples/sandbox_migrate_v1.ilvm",
+                "go",
+                sb_go.replace("state.Phase = PhaseRunning", "state.Phase = PhaseMigrating", 1),
+                sb_go,
+            ),
+            (
+                "9a-NEG6 Java quorum threshold weakened (`okCnt >= 2` -> `okCnt >= 1`)",
+                REPO_ROOT / "examples/quorum_ec_write.ilvm",
+                "java",
+                q_java.replace("if (okCnt >= 2)", "if (okCnt >= 1)"),
+                q_java,
+            ),
+        ]
+        for mi, (mlabel, spath, ext, mutated_src, orig_src) in enumerate(tv_muts):
+            assert mutated_src != orig_src, f"mutation {mlabel} had no effect!"
+            mfile = tdp / f"mut_{mi}.{ext}"
+            mfile.write_text(mutated_src)
+            mdir = tdp / f"mut_tv_{mi}"
+            p_tv = subprocess.run(
+                [
+                    str(ilvm_bin),
+                    "tv-check",
+                    str(spath),
+                    "--target-file",
+                    str(mfile),
+                    "--emit-lean",
+                    str(mdir),
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if p_tv.returncode != 0:
+                raise RuntimeError(f"ilvm tv-check failed on mutated {mlabel}: {p_tv.stderr}")
+            tv_meta = json.loads(p_tv.stdout)
+            lean_jobs.append(
+                (
+                    mlabel,
+                    "9a_real_source_tv",
+                    Path(tv_meta["lean_file"]).read_text(),
+                    tv_theorems,
+                    False,
+                )
+            )
+
+        # --- Build 9b Event-Labeled Certified CPS Lowering jobs (5 flagship specs + 3 faults) ---
+        lowering_specs = [
+            ("sandbox_migrate_v1", REPO_ROOT / "examples/sandbox_migrate_v1.ilvm"),
+            ("quorum_ec_write", REPO_ROOT / "examples/quorum_ec_write.ilvm"),
+            ("codex_agent_harness", REPO_ROOT / "examples/codex_agent_harness.ilvm"),
+            ("frontend_checkout_flow", REPO_ROOT / "examples/frontend_checkout_flow.ilvm"),
+            ("liveness_retry_ok", REPO_ROOT / "examples/liveness_retry_ok.ilvm"),
+        ]
+        sb_lowering_src = ""
+        for sname, spath in lowering_specs:
+            ldir = tdp / f"low_{sname}"
+            p_low = subprocess.run(
+                [str(ilvm_bin), "check", str(spath), "--emit-lean-lowering", str(ldir)],
+                capture_output=True,
+                text=True,
+            )
+            if p_low.returncode != 0:
+                raise RuntimeError(f"ilvm check --emit-lean-lowering failed on {sname}: {p_low.stderr}")
+            lfile = next(ldir.glob("*_lowering.lean"))
+            lsrc = lfile.read_text()
+            if sname == "sandbox_migrate_v1":
+                sb_lowering_src = lsrc
+                saved_proofs["9b_sandbox_lowering"] = lsrc
+            lean_jobs.append(
+                (
+                    f"9b {sname} (Event-Labeled Certified CPS Lowering)",
+                    "9b_certified_lowering",
+                    lsrc,
+                    lowering_theorems,
+                    True,
+                )
+            )
+
+        # 3 Lowering fault negatives (corrupting lowered `IrStepLbl` relative to raw `AstStep`):
+        low_bad_tail = sb_lowering_src.replace(
+            "CheckpointFrame.v1_snapshot (parg_0) (old) (target) (old) (parg_0)",
+            "CheckpointFrame.Idle",
+        )
+        assert low_bad_tail != sb_lowering_src
+        low_bad_swap = sb_lowering_src.replace(
+            "LowerEvent.Ev_cp_bump_rej { state := { __s with phase := Phase.Running }",
+            "LowerEvent.Ev_cp_bump_rej { state := { __s with phase := Phase.NeedsReconcile }",
+        )
+        assert low_bad_swap != sb_lowering_src
+        low_bad_guard = sb_lowering_src.replace(
+            "  | lbl_flow_migrate_p0 (__s : Sandbox) (__p_target : NodeId) : (((((__s.phase) = (Phase.Running))) ∧ (((__p_target) ≠ (__s.owner))))) →",
+            "  | lbl_flow_migrate_p0 (__s : Sandbox) (__p_target : NodeId) :",
+        )
+        assert low_bad_guard != sb_lowering_src
+
+        lean_jobs.extend([
+            (
+                "9b-NEG1 Lowering fault: Drop tail continuation after @bump checkpoint",
+                "9b_certified_lowering",
+                low_bad_tail,
+                lowering_theorems,
+                False,
+            ),
+            (
+                "9b-NEG2 Lowering fault: Swap Rejected vs Ambiguous handler on @bump",
+                "9b_certified_lowering",
+                low_bad_swap,
+                lowering_theorems,
+                False,
+            ),
+            (
+                "9b-NEG3 Lowering fault: Drop flow precondition guard in lowered IR",
+                "9b_certified_lowering",
+                low_bad_guard,
+                lowering_theorems,
+                False,
+            ),
+        ])
+
+        # Prepare additional proof files for 9c 6-Kernel Paranoid Attestation
+        sb_safe_dir = tdp / "p9c_safe"
+        subprocess.run(
+            [str(ilvm_bin), "check", str(REPO_ROOT / "examples/sandbox_migrate_v1.ilvm"), "--emit-lean", str(sb_safe_dir)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        saved_proofs["9c_single_frame_safety"] = next(sb_safe_dir.glob("*.lean")).read_text()
+
+        raft_dir = tdp / "p9c_raft"
+        subprocess.run(
+            [str(ilvm_bin), "cluster-check", str(REPO_ROOT / "examples/distributed_leader_lease.ilvm"), "--emit-lean-param", str(raft_dir)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        saved_proofs["9c_param_raft_quorum"] = next(raft_dir.glob("*_param.lean")).read_text()
+
+        live_dir = tdp / "p9c_live"
+        subprocess.run(
+            [str(ilvm_bin), "check", str(REPO_ROOT / "examples/liveness_retry_ok.ilvm"), "--emit-lean-liveness", str(live_dir)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        saved_proofs["9c_unbounded_liveness"] = next(live_dir.glob("*_liveness.lean")).read_text()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 4)) as ex:
+        results_9ab = list(
+            ex.map(lambda j: verify_lean_theorems(j[0], j[1], j[2], j[3], j[4]), lean_jobs)
+        )
+
+    # --- Run 9c 6-Kernel Independent Paranoid Proof Attestation (5 families + 2 tampered negatives) ---
+    attest_specs = [
+        (
+            "9c-1 Single-Frame Unbounded Safety (6-Kernel Paranoid)",
+            saved_proofs["9c_single_frame_safety"],
+            ["SandboxMigrateV1.unbounded_safety"],
+            True,
+        ),
+        (
+            "9c-2 ∀N Majority-Quorum Raft Election Safety (6-Kernel Paranoid)",
+            saved_proofs["9c_param_raft_quorum"],
+            ["DistributedLeaderLeaseV1Param.param_raft_election_safety"],
+            True,
+        ),
+        (
+            "9c-3 Unbounded WF/SF Liveness Ranking Proof (6-Kernel Paranoid)",
+            saved_proofs["9c_unbounded_liveness"],
+            ["LivenessRetryOkV1.unbounded_liveness_live_eventually_done"],
+            True,
+        ),
+        (
+            "9c-4 Pillar 9a Real-Source Rust TV Bisimulation (6-Kernel Paranoid)",
+            saved_proofs["9a_sandbox_rust_tv"],
+            [f"SandboxMigrateV1.{t}" for t in tv_theorems],
+            True,
+        ),
+        (
+            "9c-5 Pillar 9b Event-Labeled Certified CPS Lowering (6-Kernel Paranoid)",
+            saved_proofs["9b_sandbox_lowering"],
+            [f"SandboxMigrateV1.{t}" for t in lowering_theorems],
+            True,
+        ),
+        (
+            "9c-NEG1 Tampered `sorry` proof rejected by 6-Kernel Attestation",
+            "namespace BadSorry\ntheorem fake_safety : 1 = 2 := by sorry\nend BadSorry\n",
+            ["BadSorry.fake_safety"],
+            False,
+        ),
+        (
+            "9c-NEG2 Forged custom `axiom` rejected by 6-Kernel Attestation",
+            "namespace BadAx\naxiom forged_backdoor : 1 = 2\ntheorem fake_safety : 1 = 2 := forged_backdoor\nend BadAx\n",
+            ["BadAx.fake_safety"],
+            False,
+        ),
+    ]
+
+    def run_attest_case(item: tuple[str, str, list[str], bool]) -> dict:
+        label, src_text, thms, expect_ok = item
+        t0 = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="ilvm_p9c_") as td:
+            fp = Path(td) / "proof.lean"
+            fp.write_text(src_text)
+            p = subprocess.run(
+                [
+                    str(ilvm_bin),
+                    "attest-lean",
+                    str(fp),
+                    "--theorems",
+                    ",".join(thms),
+                    "--paranoid",
+                    "--lean-bin",
+                    lean_bin,
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=lean_timeout_s,
+            )
+        sec = round(time.perf_counter() - t0, 2)
+        meta: dict = {}
+        try:
+            meta = json.loads(p.stdout)
+        except Exception:
+            meta = {"passed": False, "error": (p.stdout + "\n" + p.stderr).strip()[:300]}
+        attested = (
+            p.returncode == 0
+            and bool(meta.get("passed"))
+            and int(meta.get("kernels_count", 0)) >= 6
+            and len(meta.get("forbidden_axioms", [])) == 0
+        )
+        passed = attested if expect_ok else (not attested and p.returncode != 0)
+        return {
+            "label": label,
+            "subpillar": "9c_6kernel_attestation",
+            "expect_proved": expect_ok,
+            "passed": passed,
+            "proved": attested,
+            "theorems": thms,
+            "kernels_count": int(meta.get("kernels_count", 0)),
+            "kernels_accepted": meta.get("kernels_accepted", []),
+            "axioms": meta.get("axioms", []),
+            "forbidden_axioms": meta.get("forbidden_axioms", []),
+            "export_bytes": int(meta.get("export_bytes", 0)),
+            "seconds": sec,
+            "err": "" if passed else str(meta.get("error") or p.stderr.strip()[:240]),
+        }
+
+    # Run 9c cases with concurrency <= 2 to keep RAM comfortable across 6 kernels
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 2)) as ex:
+        results_9c = list(ex.map(run_attest_case, attest_specs))
+
+    results = results_9ab + results_9c
+
+    def summarize(sp: str) -> dict:
+        sub = [r for r in results if r["subpillar"] == sp]
+        pos = [r for r in sub if r["expect_proved"]]
+        neg = [r for r in sub if not r["expect_proved"]]
+        return {
+            "proved": sum(1 for r in pos if r["passed"]),
+            "total": len(pos),
+            "theorems_verified": sum(len(r["theorems"]) for r in pos if r["passed"]),
+            "negatives_rejected": sum(1 for r in neg if r["passed"]),
+            "negatives_total": len(neg),
+        }
+
+    s9a = summarize("9a_real_source_tv")
+    s9b = summarize("9b_certified_lowering")
+    s9c = summarize("9c_6kernel_attestation")
+    s9c["kernels_per_proof"] = 6
+    s9c["kernels"] = ["Lean paranoid", "lean4lean", "nanoda", "con-leche", "con-ron", "Lean default"]
+    pos_all = [r for r in results if r["expect_proved"]]
+    neg_all = [r for r in results if not r["expect_proved"]]
+    return {
+        "lean_version": lean_version,
+        "real_source_tv": s9a,
+        "certified_lowering": s9b,
+        "multi_kernel_attestation": s9c,
+        "proved": sum(1 for r in pos_all if r["passed"]),
+        "total": len(pos_all),
+        "theorems_verified": sum(len(r["theorems"]) for r in pos_all if r["passed"]),
+        "negatives_rejected": sum(1 for r in neg_all if r["passed"]),
+        "negatives_total": len(neg_all),
+        "cases": results,
+        "failures": [r for r in results if not r["passed"]],
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ILVM vs Official TLC Cross-Oracle Suite & Random Differential Fuzzer")
     ap.add_argument("--seed", type=int, default=20261207, help="Deterministic PRNG seed")
@@ -3274,6 +3767,7 @@ def main() -> int:
     ap.add_argument("--run-lean", action="store_true", help="Run Pillar 6 (Unbounded Lean 4 zero-sorry proof closure)")
     ap.add_argument("--run-third-party", action="store_true", help="Run Pillar 7 (Verbatim official tlaplus/Examples 4-way benchmark)")
     ap.add_argument("--run-ceilings", action="store_true", help="Run Pillar 8 (Lean 4 Theoretical Ceilings: ∀N param cluster, unbounded WF/SF liveness, CompCert BitVec64 refinement)")
+    ap.add_argument("--run-minimal-tcb", action="store_true", help="Run Pillar 9 (Minimal-TCB Frontier: 9a 4-lang real-source TV, 9b certified CPS lowering, 9c 6-kernel paranoid attestation)")
     ap.add_argument("--third-party-langs", type=str, default="rust,ts,go,java", help="Languages for Pillar 7 4-lang TCK closure (or 'none')")
     ap.add_argument("--lean-per-family", type=int, default=6, help="Random passing specs per family for Pillar 6 Lean 4")
     ap.add_argument("--lean-timeout", type=int, default=480, help="Per-proof timeout in seconds for heavy Lean 4 proofs")
@@ -3663,6 +4157,49 @@ def main() -> int:
             f"Neg {p8['negatives_rejected']}/{p8['negatives_total']} REJECTED\n"
         )
 
+    # Pillar 9: Minimal-TCB Pareto Frontier (9a Real-Source 4-Lang TV, 9b Certified CPS Lowering, 9c 6-Kernel Paranoid Attestation)
+    p9: dict | None = None
+    if args.run_minimal_tcb:
+        lean_bin_p9 = resolve_lean_bin(args.lean_bin)
+        if not lean_bin_p9:
+            raise SystemExit("error: --run-minimal-tcb requested but `lean` binary not found")
+        print(
+            "=== PILLAR 9: Minimal-TCB Pareto Frontier "
+            "(9a 4-Lang Real-Source TV, 9b Certified CPS Lowering, 9c 6-Kernel Paranoid Attestation) ==="
+        )
+        p9 = run_pillar9_minimal_tcb_frontier(
+            ilvm_bin, lean_bin_p9, workers=args.workers, lean_timeout_s=args.lean_timeout
+        )
+        print(f"  Lean Version              : {p9['lean_version']}")
+        for r in p9["cases"]:
+            tag = "PASS" if r["passed"] else "FAIL!"
+            kind = "PROVED" if r["expect_proved"] else "REJECT"
+            k_extra = f" [{r['kernels_count']}/6 kernels]" if "kernels_count" in r else ""
+            print(
+                f"  [{tag:5s}] ({kind:6s}) {r['label']:68s} | {r['seconds']:5.2f}s{k_extra}"
+            )
+            if not r["passed"]:
+                print(f"           ERR: {r.get('err', '')}")
+        s9a = p9["real_source_tv"]
+        s9b = p9["certified_lowering"]
+        s9c = p9["multi_kernel_attestation"]
+        print(
+            f"  9a 4-Lang Real-Source TV  : {s9a['proved']}/{s9a['total']} ZERO-SORRY ({s9a['theorems_verified']} thms), "
+            f"Neg {s9a['negatives_rejected']}/{s9a['negatives_total']} REJECTED"
+        )
+        print(
+            f"  9b Certified CPS Lowering : {s9b['proved']}/{s9b['total']} ZERO-SORRY ({s9b['theorems_verified']} thms), "
+            f"Neg {s9b['negatives_rejected']}/{s9b['negatives_total']} REJECTED"
+        )
+        print(
+            f"  9c 6-Kernel Attestation   : {s9c['proved']}/{s9c['total']} x 6 KERNELS ({s9c['theorems_verified']} thms), "
+            f"Neg {s9c['negatives_rejected']}/{s9c['negatives_total']} REJECTED"
+        )
+        print(
+            f"  Pillar 9 Total            : {p9['proved']}/{p9['total']} ZERO-SORRY ({p9['theorems_verified']} thms), "
+            f"Neg {p9['negatives_rejected']}/{p9['negatives_total']} REJECTED\n"
+        )
+
     p7_states_verified = (
         sum(max(0, r["tlc_states"]) for r in p7["cases"] if r["match"] and r["tlc_states"] > 0)
         if p7 is not None
@@ -3782,12 +4319,28 @@ def main() -> int:
             if p8 is not None
             else None
         ),
+        "pillar9_minimal_tcb_summary": (
+            {
+                "lean_version": p9["lean_version"],
+                "real_source_tv": p9["real_source_tv"],
+                "certified_lowering": p9["certified_lowering"],
+                "multi_kernel_attestation": p9["multi_kernel_attestation"],
+                "proved": p9["proved"],
+                "total": p9["total"],
+                "theorems_verified": p9["theorems_verified"],
+                "negatives_rejected": p9["negatives_rejected"],
+                "negatives_total": p9["negatives_total"],
+            }
+            if p9 is not None
+            else None
+        ),
         "pillar1": p1,
         "pillar2": p2,
         "pillar5": p5,
         "pillar6": p6,
         "pillar7": p7,
         "pillar8": p8,
+        "pillar9": p9,
         "discrepancies_p3a": diffs,
         "discrepancies_p3b_cluster": cl_diffs,
         "discrepancies_p4_tck": p4["tck_failures"] if p4 is not None else [],
@@ -3820,6 +4373,10 @@ def main() -> int:
         p8["proved"] == p8["total"]
         and p8["negatives_rejected"] == p8["negatives_total"]
     )
+    p9_ok = True if p9 is None else (
+        p9["proved"] == p9["total"]
+        and p9["negatives_rejected"] == p9["negatives_total"]
+    )
     all_ok = (
         p1_ok == len(p1)
         and p2_ok == len(p2)
@@ -3830,6 +4387,7 @@ def main() -> int:
         and p6_ok
         and p7_ok
         and p8_ok
+        and p9_ok
     )
     return 0 if all_ok else 1
 

@@ -10,7 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ilvm_core::cert::{
+    format_bisim_certificate_json, format_cert_verification_json, generate_bisim_certificate,
+    parse_bisim_certificate_json, verify_bisim_certificate,
+};
 use ilvm_core::checker::CheckConfig;
+use ilvm_core::consistency::{
+    ConsistencyModel, check_consistency, format_consistency_report_json, format_cycle,
+    parse_history_jsonl,
+};
 use ilvm_core::contract_diff::canonical_fingerprint;
 use ilvm_core::hyper::{
     EquivLens, EquivalenceMode, HyperConfig, check_equivalence_with_lens,
@@ -19,6 +27,9 @@ use ilvm_core::hyper::{
 use ilvm_core::ledger_ilvm::{
     ContractBindTarget, check_behavioral_subtyping, format_ledger_json, is_ledger_ilvm_source,
     parse_and_validate_ledger, render_ledger_markdown,
+};
+use ilvm_core::middleware::{
+    MiddlewarePreset, emit_middleware_port_rust, emit_middleware_preset_ilvm,
 };
 use ilvm_core::mutate::mutate_module;
 use ilvm_core::trace_diff::{
@@ -60,6 +71,10 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
+
+    if target == "--middleware" {
+        return cmd_check_middleware_preset(&args[1..]);
+    }
 
     if target.ends_with(".md") {
         return cmd_ledger_check(args);
@@ -255,10 +270,11 @@ pub(crate) fn cmd_unified_trace(args: &[String]) -> ExitCode {
         "cov" | "coverage" => cmd_trace_coverage(&args[1..]),
         "mine" => cmd_trace_mine(&args[1..]),
         "diff" => cmd_trace_diff(&args[1..]),
+        "consistency" | "check-consistency" => cmd_trace_consistency(&args[1..]),
         "export" => cmd_traces(&args[1..]),
         other => {
             eprintln!(
-                "error: unknown `ilvm trace` subcommand '{other}' (expected check | cov | mine | diff | export)"
+                "error: unknown `ilvm trace` subcommand '{other}' (expected check | cov | mine | diff | consistency | export)"
             );
             ExitCode::FAILURE
         }
@@ -329,6 +345,28 @@ pub(crate) fn cmd_unified_build(args: &[String]) -> ExitCode {
             }
             return cmd_traces(&forwarded);
         }
+        if val == "middleware-port" {
+            let out_dir = args
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|p| args.get(p + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            if let Err(e) = fs::create_dir_all(&out_dir) {
+                eprintln!("error: cannot create '{}': {e}", out_dir.display());
+                return ExitCode::FAILURE;
+            }
+            let dest = out_dir.join("ilvm_middleware_ports.rs");
+            if let Err(e) = fs::write(&dest, emit_middleware_port_rust()) {
+                eprintln!("error: cannot write '{}': {e}", dest.display());
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "OK emitted consistency-typed middleware ports & conformance TCK -> {}",
+                dest.display()
+            );
+            return ExitCode::SUCCESS;
+        }
         if val == "harness" {
             let mut forwarded = vec![target.clone()];
             let mut i = 1;
@@ -348,6 +386,11 @@ pub(crate) fn cmd_unified_build(args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn cmd_unified_inspect(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("--lsp")
+        || args.first().map(String::as_str) == Some("lsp")
+    {
+        return crate::lsp::cmd_lsp();
+    }
     if args.first().map(String::as_str) == Some("--grammar")
         || args.first().map(String::as_str) == Some("grammar")
     {
@@ -556,6 +599,8 @@ pub(crate) fn cmd_parity_diff(args: &[String]) -> ExitCode {
     let mut lens = EquivLens::default();
     let mut hcfg = HyperConfig::default();
     let mut emit_replay_dir: Option<PathBuf> = None;
+    let mut emit_cert_path: Option<PathBuf> = None;
+    let mut verify_cert_path: Option<PathBuf> = None;
     let mut replay_seed: u64 = 0x517c_c1b7_2722_0a95;
     let mut json_output = false;
 
@@ -663,6 +708,22 @@ pub(crate) fn cmd_parity_diff(args: &[String]) -> ExitCode {
                 emit_replay_dir = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--emit-cert" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --emit-cert requires an output .json path");
+                    return ExitCode::FAILURE;
+                };
+                emit_cert_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--verify-cert" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --verify-cert requires a certificate .json path");
+                    return ExitCode::FAILURE;
+                };
+                verify_cert_path = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--replay-seed" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
                     replay_seed = v;
@@ -733,6 +794,79 @@ pub(crate) fn cmd_parity_diff(args: &[String]) -> ExitCode {
                 "error: --emit-parity-replay requires two concrete source code targets (not .ilvm)"
             );
             return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(cert_path) = &verify_cert_path {
+        let cert_json = match fs::read_to_string(cert_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "error: cannot read bisimulation certificate '{}': {e}",
+                    cert_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let cert = match parse_bisim_certificate_json(&cert_json) {
+            Ok(c) => c,
+            Err(d) => {
+                eprintln!("{d}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match verify_bisim_certificate(&left_ir, &right_ir, &cert) {
+            Err(d) => {
+                eprintln!("{d}");
+                ExitCode::FAILURE
+            }
+            Ok(rep) => {
+                if json_output {
+                    print!("{}", format_cert_verification_json(&rep));
+                } else if rep.is_ok() {
+                    println!(
+                        "CERTIFIED OK (De Bruijn Bisim Kernel): `{}` <-> `{}` — {} pairs, {} transitions verified (digest={}).",
+                        left_ir.name,
+                        right_ir.name,
+                        rep.states_checked,
+                        rep.transitions_checked,
+                        cert.digest
+                    );
+                } else {
+                    eprintln!(
+                        "CERTIFIED FAIL (De Bruijn Bisim Kernel rejected `{}` <-> `{}`):",
+                        left_ir.name, right_ir.name
+                    );
+                    for err in &rep.errors {
+                        eprintln!("  - {err}");
+                    }
+                }
+                if rep.is_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+        };
+    }
+
+    if let Some(cert_path) = &emit_cert_path {
+        match generate_bisim_certificate(&left_ir, &right_ir, &lens, &hcfg) {
+            Ok(cert) => {
+                if let Some(parent) = cert_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = fs::write(cert_path, format_bisim_certificate_json(&cert)) {
+                    eprintln!("error: failed to write '{}': {e}", cert_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(d) => {
+                eprintln!("FAIL cannot emit bisimulation certificate: {d}");
+                return ExitCode::FAILURE;
+            }
         }
     }
 
@@ -1424,4 +1558,150 @@ fn cmd_build_ledger_markdown(path: &str, src: &str, rest: &[String]) -> ExitCode
         None => print!("{md}"),
     }
     ExitCode::SUCCESS
+}
+
+fn cmd_check_middleware_preset(args: &[String]) -> ExitCode {
+    let Some(preset_name) = args.first() else {
+        eprintln!(
+            "usage: ilvm check --middleware <preset> [--format text|json]\n\
+             presets: storage:rc, storage:si-lost-update, storage:si, storage:ser, storage:eventual, storage:linearizable, cache:lookaside, cache:lookaside-fenced, queue:at-least-once, queue:at-least-once-idempotent, queue:partition-fifo"
+        );
+        return ExitCode::FAILURE;
+    };
+    let Some(preset) = MiddlewarePreset::parse(preset_name) else {
+        eprintln!(
+            "error: unknown middleware preset '{preset_name}' (try storage:rc, storage:si, storage:ser, storage:eventual, storage:linearizable, cache:lookaside, cache:lookaside-fenced, queue:at-least-once, queue:at-least-once-idempotent, queue:partition-fifo)"
+        );
+        return ExitCode::FAILURE;
+    };
+    let json_output = args
+        .windows(2)
+        .any(|w| w[0] == "--format" && w[1] == "json");
+    let src = emit_middleware_preset_ilvm(preset);
+    match check_source(src, &CheckConfig::default()) {
+        Err(diags) => {
+            for d in diags {
+                eprintln!("{d}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok((ir, report)) => {
+            if json_output {
+                print!(
+                    "{}",
+                    ilvm_core::checker::format_check_report_json(&ir, &report)
+                );
+            } else if report.is_ok() {
+                println!(
+                    "OK middleware preset `{}` (consistency={}): {} states, {} edges verified.",
+                    preset.as_str(),
+                    preset.required_consistency().as_str(),
+                    report.states_explored,
+                    report.edges_explored
+                );
+            } else if let Some(ref cex) = report.violation {
+                eprintln!(
+                    "FAIL middleware preset `{}` [{}] — {}",
+                    preset.as_str(),
+                    cex.invariant_id,
+                    cex.business_description
+                );
+                for (idx, step) in cex.trace.iter().enumerate() {
+                    eprintln!("  {idx}. {}  ==>  {}", step.event, step.state_summary);
+                }
+            }
+            if report.is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn cmd_trace_consistency(args: &[String]) -> ExitCode {
+    let Some(hist_path) = args.first() else {
+        eprintln!(
+            "usage: ilvm trace consistency <history.jsonl> --model <ryw|mr|mw|wfr|causal|sequential|linearizable|ru|rc|si|ser> [--format text|json]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut model = ConsistencyModel::Serializable;
+    let mut json_output = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --model requires a consistency model name");
+                    return ExitCode::FAILURE;
+                };
+                match ConsistencyModel::parse(v) {
+                    Some(m) => model = m,
+                    None => {
+                        eprintln!(
+                            "error: unknown consistency model '{v}' (expected ryw|mr|mw|wfr|causal|sequential|linearizable|ru|rc|si|ser)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--format" => {
+                if let Some(v) = args.get(i + 1) {
+                    json_output = v == "json";
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other => {
+                eprintln!("error: unknown `ilvm trace consistency` option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Ok(raw) = read_src(hist_path) else {
+        return ExitCode::FAILURE;
+    };
+    let hist = match parse_history_jsonl(&raw) {
+        Ok(h) => h,
+        Err(d) => {
+            eprintln!("{d}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rep = check_consistency(&hist, model);
+    if json_output {
+        print!("{}", format_consistency_report_json(&rep));
+    } else if rep.ok {
+        println!(
+            "OK consistency `{}`: {} ops, {} tx(s), {} DSG edges — 0 anomalies.",
+            rep.model.as_str(),
+            rep.operations_checked,
+            rep.transactions_checked,
+            rep.dsg_edges
+        );
+        if let Some(ref w) = rep.witness_order {
+            println!("   witness_order: {}", w.join(" -> "));
+        }
+    } else {
+        eprintln!(
+            "FAIL consistency `{}`: {} anomaly(s) detected:",
+            rep.model.as_str(),
+            rep.violations.len()
+        );
+        for v in &rep.violations {
+            eprintln!("  - [{}] {}", v.anomaly, v.description);
+            if !v.cycle.is_empty() {
+                eprintln!("      cycle: {}", format_cycle(&v.cycle));
+            }
+        }
+    }
+    if rep.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

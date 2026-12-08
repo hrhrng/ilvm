@@ -1,4 +1,6 @@
 mod cegar_verifier_v1;
+mod lsp;
+mod pillar9_cli;
 mod repro_runner;
 mod v05_cli;
 
@@ -9,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ilvm_core::ast::FairnessMode;
+use ilvm_core::cert::{
+    format_cert_verification_json, format_model_certificate_json, generate_model_check_certificate,
+    parse_model_certificate_json, verify_model_check_certificate,
+};
 use ilvm_core::checker::{
     CheckConfig, counterexample_to_jsonl, format_check_report_json,
 };
@@ -20,6 +26,7 @@ use ilvm_core::contract_diff::{
     ContractDiffConfig, ContractDiffReport, analyze_contract_diff, canonical_fingerprint,
     format_contract_diff_json, format_seam_review_card,
 };
+use ilvm_core::cutoff::{analyze_cluster_cutoff, format_cutoff_json};
 use ilvm_core::distributed::{ClusterCheckConfig, format_cluster_report_json};
 use ilvm_core::emit::lean::{emit_lean_concurrent_with_hints, emit_lean_with_config, emit_lean_with_hints};
 use ilvm_core::emit::lean_cluster::emit_lean_cluster;
@@ -27,9 +34,12 @@ use ilvm_core::emit::lean_cluster_param::{
     emit_lean_cluster_parameterized, emit_lean_param_raft_quorum, is_raft_majority_quorum_eligible,
 };
 use ilvm_core::emit::lean_liveness::emit_lean_liveness;
+use ilvm_core::emit::lean_lowering::emit_lean_certified_lowering;
 use ilvm_core::emit::lean_refinement::emit_lean_refinement;
+use ilvm_core::parser::parse_module;
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
+use ilvm_core::emit::smt::{SmtEmitOptions, SmtQueryMode, emit_smt_with_options};
 use ilvm_core::emit::test_harness::HarnessLang;
 use ilvm_core::emit::tla::{emit_tla_cfg, emit_tla_cfg_with_config, emit_tla_with_config};
 use ilvm_core::emit::tla_cluster::emit_tla_cluster;
@@ -82,6 +92,9 @@ fn main() -> ExitCode {
         "extract" => v05_cli::cmd_unified_extract(&args[1..]),
         "build" => v05_cli::cmd_unified_build(&args[1..]),
         "inspect" => v05_cli::cmd_unified_inspect(&args[1..]),
+        "tv-check" => pillar9_cli::cmd_tv_check(&args[1..]),
+        "attest-lean" => pillar9_cli::cmd_attest_lean(&args[1..]),
+        "lsp" => lsp::cmd_lsp(),
         // 100% Backward-Compatible Legacy Subcommand Aliases
         "validate" => cmd_validate(&args[1..]),
         "cluster-check" => cmd_cluster_check(&args[1..]),
@@ -405,6 +418,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut emit_lean_dir: Option<PathBuf> = None;
     let mut emit_lean_liveness_dir: Option<PathBuf> = None;
     let mut emit_lean_refinement_dir: Option<PathBuf> = None;
+    let mut emit_lean_lowering_dir: Option<PathBuf> = None;
+    let mut emit_smt_path: Option<PathBuf> = None;
+    let mut smt_mode = SmtQueryMode::default();
+    let mut smt_k: usize = 2;
+    let mut emit_cert_path: Option<PathBuf> = None;
+    let mut verify_cert_path: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -561,6 +580,78 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --emit-lean-refinement requires an output directory path");
                 return ExitCode::FAILURE;
             }
+            "--emit-lean-lowering" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_lean_lowering_dir = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-lean-lowering requires an output directory path");
+                return ExitCode::FAILURE;
+            }
+            "--emit-smt" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_smt_path = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-smt requires an output .smt2 file path");
+                return ExitCode::FAILURE;
+            }
+            "--smt-mode" => {
+                if let Some(m) = args.get(i + 1) {
+                    match m.as_str() {
+                        "bmc" => smt_mode = SmtQueryMode::Bmc { depth: smt_k },
+                        "k-induction" | "kind" => smt_mode = SmtQueryMode::KInduction { k: smt_k },
+                        "calm" => smt_mode = SmtQueryMode::CalmInductive,
+                        other => {
+                            eprintln!(
+                                "error: unknown --smt-mode '{other}' (expected bmc | k-induction | calm)"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --smt-mode requires bmc | k-induction | calm");
+                return ExitCode::FAILURE;
+            }
+            "--smt-k" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(k) = v.parse::<usize>()
+                    && k >= 1
+                {
+                    smt_k = k;
+                    smt_mode = match smt_mode {
+                        SmtQueryMode::Bmc { .. } => SmtQueryMode::Bmc { depth: k },
+                        SmtQueryMode::KInduction { .. } => SmtQueryMode::KInduction { k },
+                        SmtQueryMode::CalmInductive => SmtQueryMode::CalmInductive,
+                    };
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --smt-k requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--emit-cert" => {
+                if let Some(p) = args.get(i + 1) {
+                    emit_cert_path = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-cert requires an output certificate .json path");
+                return ExitCode::FAILURE;
+            }
+            "--verify-cert" => {
+                if let Some(p) = args.get(i + 1) {
+                    verify_cert_path = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --verify-cert requires a certificate .json path");
+                return ExitCode::FAILURE;
+            }
             other => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -571,6 +662,72 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
+
+    // Standalone De Bruijn Trusted Kernel verification mode (`--verify-cert <cert.json>`):
+    // Does NOT run untrusted BFS — directly checks the certificate against the compiled IR!
+    if let Some(ref cert_path) = verify_cert_path {
+        let cert_json = match fs::read_to_string(cert_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "error: cannot read certificate '{}': {e}",
+                    cert_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let ir = match compile_source(&src) {
+            Ok(m) => m,
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{d}");
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        let cert = match parse_model_certificate_json(&cert_json) {
+            Ok(c) => c,
+            Err(d) => {
+                eprintln!("{d}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match verify_model_check_certificate(&ir, &cert) {
+            Err(d) => {
+                eprintln!("{d}");
+                ExitCode::FAILURE
+            }
+            Ok(rep) => {
+                if json_output {
+                    print!("{}", format_cert_verification_json(&rep));
+                } else if rep.is_ok() {
+                    println!(
+                        "CERTIFIED OK (De Bruijn Kernel): `{}` v{} — {} states, {} transitions, {} invariant checks, {} liveness witnesses verified (digest={}).",
+                        ir.name,
+                        ir.version,
+                        rep.states_checked,
+                        rep.transitions_checked,
+                        rep.invariants_checked,
+                        rep.liveness_checked,
+                        cert.digest
+                    );
+                } else {
+                    eprintln!(
+                        "CERTIFIED FAIL (De Bruijn Kernel rejected certificate for `{}` v{}):",
+                        ir.name, ir.version
+                    );
+                    for err in &rep.errors {
+                        eprintln!("  - {err}");
+                    }
+                }
+                if rep.is_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+        };
+    }
 
     if suggest_invariants {
         let gap_cfg = InvariantGapConfig {
@@ -669,6 +826,38 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            if let Some(smt_path) = &emit_smt_path {
+                if let Some(parent) = smt_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let smt_src = emit_smt_with_options(&ir, &SmtEmitOptions { query: smt_mode });
+                if let Err(e) = fs::write(smt_path, smt_src) {
+                    eprintln!("error: cannot write `{}`: {e}", smt_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(cert_path) = &emit_cert_path {
+                match generate_model_check_certificate(&ir, &cfg) {
+                    Ok(cert) => {
+                        if let Some(parent) = cert_path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let cert_json = format_model_certificate_json(&cert);
+                        if let Err(e) = fs::write(cert_path, cert_json) {
+                            eprintln!("error: cannot write `{}`: {e}", cert_path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(d) => {
+                        eprintln!("FAIL cannot emit proof certificate: {d}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if let Some(dir) = &emit_lean_liveness_dir {
                 if let Err(e) = fs::create_dir_all(dir) {
                     eprintln!("error: cannot create Lean liveness output dir `{}`: {e}", dir.display());
@@ -682,6 +871,38 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            if let Some(smt_path) = &emit_smt_path {
+                if let Some(parent) = smt_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let smt_src = emit_smt_with_options(&ir, &SmtEmitOptions { query: smt_mode });
+                if let Err(e) = fs::write(smt_path, smt_src) {
+                    eprintln!("error: cannot write `{}`: {e}", smt_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(cert_path) = &emit_cert_path {
+                match generate_model_check_certificate(&ir, &cfg) {
+                    Ok(cert) => {
+                        if let Some(parent) = cert_path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let cert_json = format_model_certificate_json(&cert);
+                        if let Err(e) = fs::write(cert_path, cert_json) {
+                            eprintln!("error: cannot write `{}`: {e}", cert_path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(d) => {
+                        eprintln!("FAIL cannot emit proof certificate: {d}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if let Some(dir) = &emit_lean_refinement_dir {
                 if let Err(e) = fs::create_dir_all(dir) {
                     eprintln!("error: cannot create Lean refinement output dir `{}`: {e}", dir.display());
@@ -693,6 +914,58 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 if let Err(e) = fs::write(&lean_path, lean_src) {
                     eprintln!("error: cannot write `{}`: {e}", lean_path.display());
                     return ExitCode::FAILURE;
+                }
+            }
+            if let Some(dir) = &emit_lean_lowering_dir {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create Lean lowering output dir `{}`: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                let raw_ast = match parse_module(&src) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("error: cannot parse raw AST for certified lowering: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let stem = format!("{}_v{}_lowering", ir.name, ir.version);
+                let lean_path = dir.join(format!("{stem}.lean"));
+                let lean_src = emit_lean_certified_lowering(&raw_ast, &ir, &cfg);
+                if let Err(e) = fs::write(&lean_path, lean_src) {
+                    eprintln!("error: cannot write `{}`: {e}", lean_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(smt_path) = &emit_smt_path {
+                if let Some(parent) = smt_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let smt_src = emit_smt_with_options(&ir, &SmtEmitOptions { query: smt_mode });
+                if let Err(e) = fs::write(smt_path, smt_src) {
+                    eprintln!("error: cannot write `{}`: {e}", smt_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(cert_path) = &emit_cert_path {
+                match generate_model_check_certificate(&ir, &cfg) {
+                    Ok(cert) => {
+                        if let Some(parent) = cert_path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let cert_json = format_model_certificate_json(&cert);
+                        if let Err(e) = fs::write(cert_path, cert_json) {
+                            eprintln!("error: cannot write `{}`: {e}", cert_path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(d) => {
+                        eprintln!("FAIL cannot emit proof certificate: {d}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
             if let Some(cex) = &report.violation
@@ -2474,6 +2747,7 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut emit_repro_dir: Option<PathBuf> = None;
     let mut emit_replay_dir: Option<PathBuf> = None;
     let mut verify_repro = false;
+    let mut cegar_max_iters: usize = 5;
     let mut audit_locate = false;
     let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
@@ -2565,6 +2839,18 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             "--verify-repro" => {
                 verify_repro = true;
                 i += 1;
+            }
+            "--cegar-max-iters" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<usize>()
+                    && n >= 1
+                {
+                    cegar_max_iters = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --cegar-max-iters requires an integer >= 1");
+                return ExitCode::FAILURE;
             }
             "--runner" => {
                 if let Some(v) = args.get(i + 1)
@@ -2824,7 +3110,7 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
         }
 
-        let (_, mut analysis) = match lint_graph_source(&fsm.ilvm_source, &cfg) {
+        let (ir, mut analysis) = match lint_graph_source(&fsm.ilvm_source, &cfg) {
             Ok(r) => r,
             Err(diags) => {
                 let joined = diags
@@ -2847,21 +3133,21 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
         };
 
-        for drift in sync_drifts {
+        for drift in &sync_drifts {
             analysis
                 .violations
                 .push(ilvm_core::graph_lint::GraphLintViolation {
                     kind: ilvm_core::graph_lint::GraphLintKind::ContractDrift,
                     id: "CONTRACT_DRIFT".to_string(),
                     confidence: ilvm_core::graph_lint::TraceConfidence::Exact,
-                    message: drift,
+                    message: drift.clone(),
                     fix_hint: "Re-sync contract with `ilvm fsm-check ... --sync <file> --update-sync` after reviewing intentional state transitions."
                         .to_string(),
                     trace: Vec::new(),
                 });
         }
 
-        // Optional Tier 2.8 concrete repro, live CEGAR verification (`--verify-repro`),
+        // Optional Tier 2.8 concrete repro, True Iterative CEGAR Refinement Loop (`--verify-repro`),
         // and stateless-replay harness emission
         let mut cegar_refuted_notes: Vec<String> = Vec::new();
         let mut cegar_inconclusive_notes: Vec<String> = Vec::new();
@@ -2890,7 +3176,6 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
             );
             repro_runner::apply_resolved_runner(&mut per_type_opts, &resolved_runner);
 
-            let mut emitted_repro_path: Option<(PathBuf, bool)> = None;
             if emit_repro_dir.is_some() || verify_repro {
                 let (dir, is_temp) = if let Some(ref d) = emit_repro_dir {
                     (d.clone(), false)
@@ -2908,113 +3193,211 @@ fn cmd_fsm_check(args: &[String]) -> ExitCode {
                     eprintln!("error: cannot create repro dir '{}': {e}", dir.display());
                     return ExitCode::FAILURE;
                 }
-                let plans: Vec<ReproViolationPlan> = analysis
-                    .violations
-                    .iter()
-                    .map(|v| ReproViolationPlan {
-                        kind: v.kind.as_str().to_string(),
-                        id: v.id.clone(),
-                        confidence: v.confidence.as_str().to_string(),
-                        message: v.message.clone(),
-                        trace: v
-                            .trace
+
+                let mut cegar_cfg = cfg.clone();
+                let max_iters = if verify_repro { cegar_max_iters } else { 1 };
+                let mut confirmed_by_id: std::collections::BTreeMap<
+                    String,
+                    ilvm_core::graph_lint::GraphLintViolation,
+                > = std::collections::BTreeMap::new();
+                let mut last_repro_file: Option<PathBuf> = None;
+
+                for cegar_iter in 1..=max_iters {
+                    let pending_violations: Vec<ilvm_core::graph_lint::GraphLintViolation> =
+                        analysis
+                            .violations
                             .iter()
-                            .map(|st| ReproTraceInputStep {
-                                event: st.event.clone(),
-                                state_summary: st.state_summary.clone(),
-                            })
-                            .collect(),
-                    })
-                    .collect();
-                let harness = emit_repro_harness(fsm, &plans, &per_type_opts);
-                let dest = dir.join(&harness.file_name);
-                if let Err(e) = fs::write(&dest, &harness.content) {
-                    eprintln!("error: failed to write '{}': {e}", dest.display());
-                    return ExitCode::FAILURE;
+                            .filter(|v| !confirmed_by_id.contains_key(&v.id))
+                            .cloned()
+                            .collect();
+
+                    if verify_repro && pending_violations.is_empty() && cegar_iter > 1 {
+                        break;
+                    }
+
+                    let plans: Vec<ReproViolationPlan> = pending_violations
+                        .iter()
+                        .map(|v| ReproViolationPlan {
+                            kind: v.kind.as_str().to_string(),
+                            id: v.id.clone(),
+                            confidence: v.confidence.as_str().to_string(),
+                            message: v.message.clone(),
+                            trace: v
+                                .trace
+                                .iter()
+                                .map(|st| ReproTraceInputStep {
+                                    event: st.event.clone(),
+                                    state_summary: st.state_summary.clone(),
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    let harness = emit_repro_harness(fsm, &plans, &per_type_opts);
+                    let dest = dir.join(&harness.file_name);
+                    if let Err(e) = fs::write(&dest, &harness.content) {
+                        eprintln!("error: failed to write '{}': {e}", dest.display());
+                        return ExitCode::FAILURE;
+                    }
+                    last_repro_file = Some(dest.clone());
+
+                    if !verify_repro {
+                        if !is_temp && !json_output {
+                            println!(
+                                "  emitted_concrete_repro: {} (runner={})",
+                                dest.display(),
+                                resolved_runner.display_name
+                            );
+                        }
+                        break;
+                    }
+
+                    let run_res = repro_runner::run_repo_native_cegar_harness(
+                        fsm.language,
+                        &resolved_runner,
+                        &dest,
+                        &resolved_file,
+                        &source_text,
+                    )
+                    .unwrap_or_else(|| {
+                        run_live_cegar_harness(fsm.language, &dest, &resolved_file)
+                    });
+                    let harness_prepared = dest.exists();
+                    let mut retained: Vec<ilvm_core::graph_lint::GraphLintViolation> =
+                        confirmed_by_id.values().cloned().collect();
+                    let mut lifted_rules: Vec<ilvm_core::graph_lint::CegarRefinementRule> =
+                        Vec::new();
+
+                    for mut v in pending_violations {
+                        let conf = match v.confidence {
+                            ilvm_core::graph_lint::TraceConfidence::Exact => {
+                                cegar_verifier_v1::Confidence::Exact
+                            }
+                            ilvm_core::graph_lint::TraceConfidence::Symbolic => {
+                                cegar_verifier_v1::Confidence::Symbolic
+                            }
+                        };
+                        let mut port = CliCegarPort {
+                            harness_prepared,
+                            verdict_entry: run_res
+                                .verdicts
+                                .as_ref()
+                                .map(|m| m.get(&v.id).cloned()),
+                            observed_detail: String::new(),
+                        };
+                        let mut machine = cegar_verifier_v1::Machine::new();
+                        let _ = drive_cegar_verified(
+                            &mut machine,
+                            cegar_verifier_v1::Input::StartVerifyFinding { conf },
+                            &mut port,
+                        );
+                        match machine.state.phase {
+                            cegar_verifier_v1::CegarPhase::Refuted => {
+                                cegar_refuted_notes.push(format!(
+                                    "{}: refuted at CEGAR iter {} by live concrete execution ({})",
+                                    v.id, cegar_iter, port.observed_detail
+                                ));
+                                if let Some(rule) =
+                                    ilvm_core::graph_lint::lift_cegar_refinement_rule(&v)
+                                    && !cegar_cfg.cegar_refinements.contains(&rule)
+                                    && !lifted_rules.contains(&rule)
+                                {
+                                    lifted_rules.push(rule);
+                                }
+                                continue;
+                            }
+                            cegar_verifier_v1::CegarPhase::Confirmed => {
+                                v.confidence = ilvm_core::graph_lint::TraceConfidence::Exact;
+                                let refine_suffix = if cegar_iter > 1 {
+                                    format!(
+                                        "; unmasked at CEGAR iter {cegar_iter} after {} lifted predicate(s)",
+                                        cegar_cfg.cegar_refinements.len()
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                v.message = format!(
+                                    "{} [CEGAR-CONFIRMED ON REAL CODE: {}{}]",
+                                    v.message, port.observed_detail, refine_suffix
+                                );
+                                confirmed_by_id.insert(v.id.clone(), v.clone());
+                            }
+                            cegar_verifier_v1::CegarPhase::Inconclusive => {
+                                let reason = if let Some(ref err) = run_res.failure_reason {
+                                    format!("runner `{}` failed: {err}", run_res.runner_desc)
+                                } else if !port.observed_detail.is_empty() {
+                                    format!(
+                                        "EXACT finding never downgraded to Refuted (`INV_CEGAR_EXACT_NEVER_REFUTED`): {}",
+                                        port.observed_detail
+                                    )
+                                } else if v.trace.is_empty() {
+                                    "structural metric (no executable counterexample trace)"
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "runner `{}` produced no verdict for `{}` (fail-closed)",
+                                        run_res.runner_desc, v.id
+                                    )
+                                };
+                                cegar_inconclusive_notes.push(format!("{}: {reason}", v.id));
+                                v.message =
+                                    format!("{} [CEGAR-INCONCLUSIVE: {reason}]", v.message);
+                            }
+                            _ => {}
+                        }
+                        retained.push(v);
+                    }
+
+                    analysis.violations = retained;
+
+                    if lifted_rules.is_empty() || cegar_iter >= max_iters {
+                        break;
+                    }
+
+                    // True CEGAR Refinement Step (Clarke et al. CAV 2000 / Trace Abstraction):
+                    // Lift concretely refuted symbolic prefixes into `M × A_{¬Π}` and re-run BFS
+                    // so a shorter spurious path can NEVER mask a deeper genuine bug!
+                    cegar_cfg.cegar_refinements.extend(lifted_rules);
+                    match ilvm_core::graph_lint::analyze_state_graph(&ir, &cegar_cfg) {
+                        Ok(mut next_analysis) => {
+                            for drift in &sync_drifts {
+                                next_analysis.violations.push(
+                                    ilvm_core::graph_lint::GraphLintViolation {
+                                        kind: ilvm_core::graph_lint::GraphLintKind::ContractDrift,
+                                        id: "CONTRACT_DRIFT".to_string(),
+                                        confidence:
+                                            ilvm_core::graph_lint::TraceConfidence::Exact,
+                                        message: drift.clone(),
+                                        fix_hint: "Re-sync contract with `ilvm fsm-check ... --sync <file> --update-sync` after reviewing intentional state transitions."
+                                            .to_string(),
+                                        trace: Vec::new(),
+                                    },
+                                );
+                            }
+                            // Preserve already-confirmed violations across refinement iterations.
+                            for (cid, cv) in &confirmed_by_id {
+                                if !next_analysis.violations.iter().any(|x| &x.id == cid) {
+                                    next_analysis.violations.push(cv.clone());
+                                }
+                            }
+                            analysis = next_analysis;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                if !is_temp && !json_output {
+
+                if verify_repro
+                    && !is_temp
+                    && !json_output
+                    && let Some(ref dest) = last_repro_file
+                {
                     println!(
                         "  emitted_concrete_repro: {} (runner={})",
                         dest.display(),
                         resolved_runner.display_name
                     );
                 }
-                emitted_repro_path = Some((dest, is_temp));
-            }
-
-            if verify_repro && let Some((ref repro_file, is_temp)) = emitted_repro_path {
-                let run_res = repro_runner::run_repo_native_cegar_harness(
-                    fsm.language,
-                    &resolved_runner,
-                    repro_file,
-                    &resolved_file,
-                    &source_text,
-                )
-                .unwrap_or_else(|| {
-                    run_live_cegar_harness(fsm.language, repro_file, &resolved_file)
-                });
-                let harness_prepared = repro_file.exists();
-                let mut retained = Vec::with_capacity(analysis.violations.len());
-                for mut v in analysis.violations.drain(..) {
-                    let conf = match v.confidence {
-                        ilvm_core::graph_lint::TraceConfidence::Exact => {
-                            cegar_verifier_v1::Confidence::Exact
-                        }
-                        ilvm_core::graph_lint::TraceConfidence::Symbolic => {
-                            cegar_verifier_v1::Confidence::Symbolic
-                        }
-                    };
-                    let mut port = CliCegarPort {
-                        harness_prepared,
-                        verdict_entry: run_res
-                            .verdicts
-                            .as_ref()
-                            .map(|m| m.get(&v.id).cloned()),
-                        observed_detail: String::new(),
-                    };
-                    let mut machine = cegar_verifier_v1::Machine::new();
-                    let _ = drive_cegar_verified(
-                        &mut machine,
-                        cegar_verifier_v1::Input::StartVerifyFinding { conf },
-                        &mut port,
-                    );
-                    match machine.state.phase {
-                        cegar_verifier_v1::CegarPhase::Refuted => {
-                            cegar_refuted_notes.push(format!(
-                                "{}: refuted by live concrete execution ({})",
-                                v.id, port.observed_detail
-                            ));
-                            continue;
-                        }
-                        cegar_verifier_v1::CegarPhase::Confirmed => {
-                            v.confidence = ilvm_core::graph_lint::TraceConfidence::Exact;
-                            v.message = format!(
-                                "{} [CEGAR-CONFIRMED ON REAL CODE: {}]",
-                                v.message, port.observed_detail
-                            );
-                        }
-                        cegar_verifier_v1::CegarPhase::Inconclusive => {
-                            let reason = if let Some(ref err) = run_res.failure_reason {
-                                format!("runner `{}` failed: {err}", run_res.runner_desc)
-                            } else if v.trace.is_empty() {
-                                "structural metric (no executable counterexample trace)".to_string()
-                            } else {
-                                format!(
-                                    "runner `{}` produced no verdict for `{}` (fail-closed)",
-                                    run_res.runner_desc, v.id
-                                )
-                            };
-                            cegar_inconclusive_notes.push(format!("{}: {reason}", v.id));
-                            v.message =
-                                format!("{} [CEGAR-INCONCLUSIVE: {reason}]", v.message);
-                        }
-                        _ => {}
-                    }
-                    retained.push(v);
-                }
-                analysis.violations = retained;
-                if is_temp && let Some(parent) = repro_file.parent() {
-                    let _ = fs::remove_dir_all(parent);
+                if is_temp {
+                    let _ = fs::remove_dir_all(&dir);
                 }
             }
 
@@ -5062,8 +5445,23 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
         }
     }
 
+    let cutoff_cert = analyze_cluster_cutoff(&ir);
+
     if json_output {
-        print!("{}", format_cluster_report_json(&ir, &report));
+        let mut base = format_cluster_report_json(&ir, &report);
+        if let Some(ref cc) = cutoff_cert
+            && let Some(pos) = base.rfind('}')
+        {
+            let cc_json = format_cutoff_json(cc);
+            let indented = cc_json
+                .lines()
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prefix = base[..pos].trim_end();
+            base = format!("{prefix},\n  \"cutoff_certificate\":\n{indented}\n}}\n");
+        }
+        print!("{base}");
         return if report.is_ok() {
             ExitCode::SUCCESS
         } else {
@@ -5120,6 +5518,15 @@ fn cmd_cluster_check(args: &[String]) -> ExitCode {
         println!(
             "   warning: cluster state space truncated at max_states={}",
             cfg.max_states
+        );
+    }
+    if let Some(ref cc) = cutoff_cert {
+        println!(
+            "   cutoff_certificate: {} (certified_for_all_n={}, cutoff={:?}) — {}",
+            cc.class.as_str(),
+            cc.certified_for_all_n,
+            cc.certified_cutoff_n,
+            cc.recommendation
         );
     }
     ExitCode::SUCCESS

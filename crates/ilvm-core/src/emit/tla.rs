@@ -938,6 +938,8 @@ fn flatten_actions_rec(
     }
 }
 
+pub(crate) type SymEffectPath = (Vec<String>, SymEnv, Option<(String, String)>);
+
 /// Apply an effect's `apply { ... }` (respecting `idempotent(key)`), returning post-apply envs.
 pub(crate) fn apply_effect_sym(
     ir: &IrModule,
@@ -945,7 +947,7 @@ pub(crate) fn apply_effect_sym(
     arg_exprs: &[String],
     base_env: &SymEnv,
     do_apply: bool,
-) -> Vec<(Vec<String>, SymEnv, Option<(String, String)>)> {
+) -> Vec<SymEffectPath> {
     if !do_apply {
         return vec![(Vec::new(), base_env.clone(), None)];
     }
@@ -1383,40 +1385,41 @@ fn emit_checkpoint_actions(
     }
 
     // 2a-stale. Adversarial `StaleRead` on `readonly stale_allowed`
-    if eff.kind == EffectKind::ReadOnly && eff.stale_allowed {
-        if let Some(stale_dom) = stale_return_domain_tla(ctx.ir, eff) {
-            let fresh_set = match &ret_dom {
-                RetDomain::Singleton(s) => format!("{{{s}}}"),
-                RetDomain::Set(s) => s.clone(),
-            };
-            let stale_name = format!("Cp_{}_StaleRead", cp.label);
-            next_disjuncts.push(stale_name.clone());
-            let _ = writeln!(out, "{stale_name} ==");
-            let mut env = make_cp_env();
-            if let Some((bname, bty)) = &cp.bind {
-                env.locals.insert(bname.clone(), "__sv".to_string());
-                env.local_types.insert(bname.clone(), bty.clone());
-            }
-            let paths = flatten_actions(ctx.ir, &cp.on_ok, env, Vec::new(), None);
-            if ctx.concurrent {
-                let _ = writeln!(
-                    out,
-                    "  \\E {fvar} \\in DOMAIN frames : {fvar}.cp = \"{}\" /\\ (\\E __sv \\in (({stale_dom}) \\ ({fresh_set})) : (",
-                    cp.label
-                );
-                emit_sym_paths_expr(out, &paths, ctx, FrameTransition::StepFrame { cur_frame_var: fvar });
-                let _ = writeln!(out, "  ))");
-            } else {
-                let _ = writeln!(out, "  /\\ pc = \"{}\"", cp.label);
-                let _ = writeln!(
-                    out,
-                    "  /\\ (\\E __sv \\in (({stale_dom}) \\ ({fresh_set})) : ("
-                );
-                emit_sym_paths_expr(out, &paths, ctx, FrameTransition::StepFrame { cur_frame_var: fvar });
-                let _ = writeln!(out, "     ))");
-            }
-            let _ = writeln!(out);
+    if eff.kind == EffectKind::ReadOnly
+        && eff.stale_allowed
+        && let Some(stale_dom) = stale_return_domain_tla(ctx.ir, eff)
+    {
+        let fresh_set = match &ret_dom {
+            RetDomain::Singleton(s) => format!("{{{s}}}"),
+            RetDomain::Set(s) => s.clone(),
+        };
+        let stale_name = format!("Cp_{}_StaleRead", cp.label);
+        next_disjuncts.push(stale_name.clone());
+        let _ = writeln!(out, "{stale_name} ==");
+        let mut env = make_cp_env();
+        if let Some((bname, bty)) = &cp.bind {
+            env.locals.insert(bname.clone(), "__sv".to_string());
+            env.local_types.insert(bname.clone(), bty.clone());
         }
+        let paths = flatten_actions(ctx.ir, &cp.on_ok, env, Vec::new(), None);
+        if ctx.concurrent {
+            let _ = writeln!(
+                out,
+                "  \\E {fvar} \\in DOMAIN frames : {fvar}.cp = \"{}\" /\\ (\\E __sv \\in (({stale_dom}) \\ ({fresh_set})) : (",
+                cp.label
+            );
+            emit_sym_paths_expr(out, &paths, ctx, FrameTransition::StepFrame { cur_frame_var: fvar });
+            let _ = writeln!(out, "  ))");
+        } else {
+            let _ = writeln!(out, "  /\\ pc = \"{}\"", cp.label);
+            let _ = writeln!(
+                out,
+                "  /\\ (\\E __sv \\in (({stale_dom}) \\ ({fresh_set})) : ("
+            );
+            emit_sym_paths_expr(out, &paths, ctx, FrameTransition::StepFrame { cur_frame_var: fvar });
+            let _ = writeln!(out, "     ))");
+        }
+        let _ = writeln!(out);
     }
 
     // 2b. Outcome::Rejected (adversarial; supports typed `rejects ErrEnum`)
@@ -1604,8 +1607,8 @@ fn emit_quorum_checkpoint_actions(
 
         // Symmetry deduplication guard for identical earlier pending branches (`checker.rs:1810`)
         let mut sym_guards = Vec::new();
-        for prev_bi in 0..bi {
-            if branches[prev_bi].effect == br.effect {
+        for (prev_bi, prev_br) in branches.iter().enumerate().take(bi) {
+            if prev_br.effect == br.effect {
                 let p_idx = prev_bi + 1;
                 sym_guards.push(format!(
                     "~({fvar}.qstatus[{p_idx}] = \"Pending\" /\\ {fvar}.args[{p_idx}] = {fvar}.args[{b_idx}])"
@@ -1952,7 +1955,7 @@ pub(crate) fn stale_return_domain_tla(ir: &IrModule, eff: &EffectDecl) -> Option
                         let items: Vec<String> = vs.iter().map(|v| format!("\"{v}\"")).collect();
                         Some(format!("{{{}}}", items.join(", ")))
                     } else if ir.opaques.contains(ename) {
-                        Some(format!("{{\"{}\"}}", format!("<opaque:{ename}>")))
+                        Some(format!("{{\"{}\"}}", format_args!("<opaque:{ename}>")))
                     } else {
                         None
                     }

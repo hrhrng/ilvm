@@ -1,6 +1,6 @@
 # ILVM — Intent-Level Virtual Machine
 
-[![8-Pillar Formal Trust Gate](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml/badge.svg)](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml)
+[![9-Pillar Minimal-TCB Formal Trust Gate](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml/badge.svg)](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Rust: forbid(unsafe_code)](https://img.shields.io/badge/rust-forbid%28unsafe__code%29-orange.svg)
 
@@ -9,19 +9,20 @@
 
 ---
 
-## Independent Verification & 8-Pillar Formal Trust Gate
+## Independent Verification & 9-Pillar Minimal-TCB Formal Trust Gate
 
-Every push, PR, and weekly schedule runs a public 5-job GitHub Actions gate ([`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml)) pinning Official TLA+ v1.7.4 (`TLC 2.19`, SHA-256 verified), Official Lean `v4.36.0` (`#print axioms` asserting zero `sorryAx`, zero Mathlib, zero `Lean.ofReduceBool`), and native Rust / Node 24 / Go / OpenJDK toolchains:
+Every push, PR, and weekly schedule runs a public 5-job GitHub Actions gate ([`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml)) pinning Official TLA+ v1.7.4 (`TLC 2.19`, SHA-256 verified), Official Lean `v4.36.0` + **6 independent proof kernels** (`Lean paranoid`, `lean4lean`, `nanoda` Rust, `con-leche --verified`, `con-ron --verified`, `Lean default`), and native Rust / Node 24 / Go / OpenJDK toolchains:
 
 | Verification Pillar | Scope & Cases | Result | Independent Authority |
 | :--- | :--- | :---: | :--- |
-| **Pillars 1–3b & 5 · TLC Cross-Oracle** | Repo specs (`17`), hand-written native TLA+ anchors (`10`), balanced/wild/holdout fuzzers `F1–F6` (`1,120`), distributed cluster `F7` + `S_N` sym (`100`), `compose`/`hyper-check`/`diff --bidirectional` (`15`) | **1,262 / 1,262** (`91,520` states; `68×–166×` faster; 13 real bugs `D1–D13` fixed) | Official TLC 2.19 |
+| **Pillars 1–3b & 5 · TLC Cross-Oracle** | Repo specs (`17`), hand-written native TLA+ anchors (`10`), balanced/wild/holdout fuzzers `F1–F6` (`1,120`), distributed cluster `F7` + `S_N` sym (`100`), `compose`/`hyper-check`/`diff --bidirectional` (`15`) | **1,262 / 1,262** (`91,520` states; `68×–166×` faster; 14 real bugs `D1–D14` fixed) | Official TLC 2.19 |
 | **Pillar 4 · 4-Language Live Execution** | 40 specs compiled & executed live across Rust, Node 24 TS, Go, Java + CEGIS `trace-check` | **160 / 160 PASS** + **48 / 48** CEGIS | `rustc`, `node 24`, `go`, `OpenJDK` |
 | **Pillar 6 (`6a`/`6b`/`6c`) · Unbounded Lean 4** | Single-frame full language (curing bounded `WILD-0005`), multi-frame `--concurrency k` (`k=2,3`), distributed cluster (3-node Raft under **ALL 5 faults** + unbounded message soup) | **90 / 90** zero-`sorryAx` + **29 / 29** negs rejected (+42 CALM thms) | Official Lean 4.36.0 Kernel |
 | **Pillar 7 · Official `tlaplus/Examples` Corpus** | 23 verbatim SHA-256 pinned upstream files (`efba04f0a2b0`: `TCommit`, `TwoPhase`, `Lock`, `Peterson`, `CigaretteSmokers`, `DieHard`, `EWD840`, `MissionariesAndCannibals`) | **12 / 12** TLC match (`7/7` exact states) · **7/7** Lean 4 · **5/5** negs · **28/28** 4-lang TCK | Verbatim `tlaplus/Examples` + TLC + Lean 4 + 4-Lang |
 | **Pillar 8 (`8a`/`8b`/`8c`) · Theoretical Ceilings** | **8a**: `∀N, ∀term` parameterized Raft majority-quorum (`[propext, Quot.sound]`); **8b**: infinite-trace `WF1`/`SF1`/`rank_leads_to` liveness; **8c**: CompCert-style `BitVec 64` codegen refinement & strong bisimulation | **10 / 10** zero-`sorryAx` (`29` thms) + **8 / 8** negs & compiler bugs rejected | Official Lean 4.36.0 Kernel |
+| **Pillar 9 (`9a`/`9b`/`9c`) · Minimal-TCB Frontier** | **9a**: Real-source 4-lang TV (`emit/{rust,typescript,go,java}.rs` out of TCB via `syn`/`oxc_parser`/`tree-sitter`, caught real TS quorum bug `D14`); **9b**: Event-labeled certified CPS lowering (`lower.rs` out of TCB); **9c**: 6-kernel paranoid proof attestation (`Lean C++ kernel` out of TCB) | **26 / 26** zero-`sorryAx` (`112` thms, **5/5 × 6 kernels**) + **11 / 11** real mutations/faults/tampered proofs rejected | 4-Lang Parsers + **6 Independent Proof Kernels** |
 
-Full reproducible methodology, discrepancy ledger (`D1–D13`), honest scope boundaries, and one-command scripts: **[`benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md)**.
+Full reproducible methodology, discrepancy ledger (`D1–D14`), honest minimal-TCB boundary, and one-command scripts: **[`benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md)**.
 
 ---
 
@@ -29,12 +30,12 @@ Full reproducible methodology, discrepancy ledger (`D1–D13`), honest scope bou
 
 | Document | Audience & Contents |
 | :--- | :--- |
-| **[`benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md)** | 8-Pillar Formal Trust Report: Official TLC 2.19 cross-oracle, 4-lang live TCK, Official Lean 4.36.0 unbounded proofs, verbatim `tlaplus/Examples` corpus, Pillar 8 theoretical ceilings & discrepancy ledger (`D1–D13`) |
+| **[`benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md)** | 9-Pillar Minimal-TCB Formal Trust Report: Official TLC 2.19 cross-oracle, 4-lang live TCK, Official Lean 4.36.0 unbounded proofs, verbatim `tlaplus/Examples`, Pillar 8 ceilings, Pillar 9 Minimal-TCB Frontier & discrepancy ledger (`D1–D14`) |
 | **[`docs/cli-reference.md`](docs/cli-reference.md)** | Complete reference for the **6 canonical CLI verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`), v0.5 formal gates, `--emit-lean*`/`--emit-tla` proof exporters, and all **20 backward-compatible legacy aliases** |
 | **[`docs/code-first-and-cegar.md`](docs/code-first-and-cegar.md)** | Tiers 1 → 2 → 2.8 deep dive: AST+CFG radar, impure `.ilvm` extraction, implicit-state discovery, `--verify-repro` CEGAR, Zero-`Clone` Stateless Replay/DST, and honest comparison vs. TLA+/Stateright/CodeQL/Turmoil/Loom |
 | **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `opaque` Wolper types, `--concurrency K` symmetry reduction, Emerson-Lei `WF`/`SF` Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Phased architecture, 6 irreducible core primitives, self-verification ladder & v0.1–v1.0 milestones |
-| **[`spec/invariants.md`](spec/invariants.md)** & **[`spec/ledger.ilvm`](spec/ledger.ilvm)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..38`), compiled `.ilvm` obligation ledger & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
+| **[`spec/invariants.md`](spec/invariants.md)** & **[`spec/ledger.ilvm`](spec/ledger.ilvm)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..43`), compiled `.ilvm` obligation ledger & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
 | **[`benchmarks/oss_eval/README.md`](benchmarks/oss_eval/README.md)** | 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days & [CodeQL 2.27.6 head-to-head + `fsm-check` benchmark](benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) |
 | **[`integrations/codeql/README.md`](integrations/codeql/README.md)** | Companion `ilvm-ql` CodeQL state-lifecycle query packs (26 queries across Rust / TS / Python / Go / Java) |
 
@@ -89,10 +90,17 @@ Every workflow is unified under **6 canonical CLI verbs** (`check`, `diff`, `tra
 cargo build --release -p ilvm-cli
 ILVM=target/release/ilvm
 
-# Tier 1 & v0.5: Compiled ledger + tamper-resistant diff + zero-PII shadow RV + 6-verb CLI
+# Tier 1 & v0.5–v1.0: Compiled ledger + tamper-resistant diff + De Bruijn certs + consistency + SMT + LSP
 $ILVM check spec/ledger.ilvm --root .
 $ILVM check spec/invariants.md --root . --require-prefix INV-ILVM
 $ILVM check crates/ilvm-core/src --purity-check
+$ILVM check examples/liveness_retry_ok.ilvm --emit-cert out/retry.cert.json && \
+  $ILVM check examples/liveness_retry_ok.ilvm --verify-cert out/retry.cert.json
+$ILVM check --middleware storage:si    # catches Write Skew; `storage:ser` passes
+$ILVM trace consistency history.jsonl --model ser
+$ILVM check examples/sandbox_migrate_v1.ilvm --emit-smt out/sandbox.smt2 --smt-mode k-induction --smt-k 2
+$ILVM build --emit middleware-port --out out/ports/
+$ILVM lsp                              # zero-dependency stdio Language Server
 $ILVM diff path/to/service.rs --base origin/main --format seam
 $ILVM diff old.py:OldClient new.rs:NewClient --mode bisim --emit-parity-replay out/parity/
 $ILVM trace diff shadow_old.jsonl shadow_new.jsonl --export-cex out/work_orders.jsonl
@@ -119,12 +127,14 @@ $ILVM build examples/sandbox_migrate_v1.ilvm --emit rust,ts,go,java --out out/
 $ILVM build examples/sandbox_migrate_v1.ilvm --emit rust --layout fvdd --out out/
 $ILVM build examples/quorum_ec_write.ilvm --emit rust --no-std --out out/
 
-# Tier 3+ (Unbounded Official Lean 4.36.0 & Pillar 8 Theoretical Ceiling Proofs — zero Mathlib, zero sorryAx)
+# Tier 3+ (Unbounded Official Lean 4.36.0, Pillar 8 Ceilings & Pillar 9 Minimal-TCB Frontier — 6 Independent Proof Kernels)
 $ILVM check examples/minio_ec_quorum_heal.ilvm --emit-lean out/lean_safety/
 $ILVM check examples/distributed_leader_lease.ilvm --emit-lean-param out/lean_raft_forall_n/
 $ILVM check examples/liveness_retry_ok.ilvm --emit-lean-liveness out/lean_liveness/
 $ILVM check examples/codex_agent_harness.ilvm --emit-lean-refinement out/lean_refinement/
-# Verify any emitted .lean proof directly with official Lean 4 (`lean out/lean_raft_forall_n/*.lean`)
+$ILVM check examples/sandbox_migrate_v1.ilvm --emit-lean-lowering out/lean_lowering/
+$ILVM tv-check examples/sandbox_migrate_v1.ilvm --target-file out/sandbox_migrate_v1.rs --emit-lean out/lean_tv/
+$ILVM attest-lean out/lean_tv/sandbox_migrate_v1_rust_tv.lean --theorems SandboxMigrateV1.tv_compiled_exec_safety --paranoid
 ```
 
 ---
@@ -149,10 +159,10 @@ $ILVM check examples/codex_agent_harness.ilvm --emit-lean-refinement out/lean_re
 
 ## Workspace Structure (Dogfooding FVDD)
 
-- [`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml) — Public 5-job **8-Pillar Formal Trust Gate** (workspace gates, SHA-256 pinned TLC 2.19, 4-lang live execution, Official Lean 4.36.0 unbounded proofs, 90-day SHA-256 audit bundle)
-- [`benchmarks/tlc_oracle/`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md) — Reproducible 8-pillar verification harness (`run_cross_oracle.py`, `render_ci_summary.py`), hand-written native TLA+ anchors, verbatim SHA-256 pinned `tlaplus/Examples` corpus, and raw JSON reports
+- [`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml) — Public 5-job **9-Pillar Minimal-TCB Formal Trust Gate** (workspace gates, SHA-256 pinned TLC 2.19, 4-lang live execution, Official Lean 4.36.0 + 6-kernel paranoid proofs, 90-day SHA-256 audit bundle)
+- [`benchmarks/tlc_oracle/`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md) — Reproducible 9-pillar verification harness (`run_cross_oracle.py`, `render_ci_summary.py`), hand-written native TLA+ anchors, verbatim SHA-256 pinned `tlaplus/Examples` corpus, and raw JSON reports
 - [`benchmarks/oss_eval/`](benchmarks/oss_eval/README.md) — 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days, and CodeQL 2.27.6 head-to-head evaluation
-- [`spec/invariants.md`](spec/invariants.md) & [`spec/ledger.ilvm`](spec/ledger.ilvm) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..38`) + self-dogfooded compiled `.ilvm` obligation ledger
+- [`spec/invariants.md`](spec/invariants.md) & [`spec/ledger.ilvm`](spec/ledger.ilvm) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..43`) + self-dogfooded compiled `.ilvm` obligation ledger
 - [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) — **Pragmatic Self-Hosting**: formal spec for `ilvm-cli --verify-repro`'s CEGAR decision core, verified with 100% mutation score and compiled into `crates/ilvm-cli/src/cegar_verifier_v1/` (zero-drift CI gated via `INV-ILVM-24`)
 - [`examples/`](examples/) — Runnable specs covering MinIO EC Quorum+Heal (`minio_ec_quorum_heal.ilvm`), Ray Plasma `#![no_std]` (`ray_plasma_lifecycle.ilvm`), 3-node Raft §5.2 (`distributed_leader_lease.ilvm`), Agent Harness (`codex_agent_harness.ilvm`), Frontend Checkout with `opaque` Wolper types (`frontend_checkout_flow.ilvm`), concurrency races, `WF`/`SF` liveness, rolling upgrades, and runtime JSONL traces
 - [`docs/`](docs/roadmap.md) — [`roadmap.md`](docs/roadmap.md), [`cli-reference.md`](docs/cli-reference.md), [`language-guide.md`](docs/language-guide.md), [`code-first-and-cegar.md`](docs/code-first-and-cegar.md)
