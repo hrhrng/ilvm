@@ -1,0 +1,121 @@
+{
+  "upstream_repo": "https://github.com/tlaplus/Examples",
+  "commit_sha": "efba04f0a2b0bafea3959d7564c0a3d4019b1cea",
+  "files": {
+    "TCommit.tla": {
+      "upstream_path": "specifications/transaction_commit/TCommit.tla",
+      "sha256": "98974d8c5ee007f4f62188737c20c7dcdb05af099cc53a59c8b8651331fd925d",
+      "bytes": 4122
+    },
+    "TCommit.cfg": {
+      "upstream_path": "specifications/transaction_commit/TCommit.cfg",
+      "sha256": "a896b1bb937ac8fee372e6bc05029c1ffae64acbac7ca58b02e097c40862c415",
+      "bytes": 103
+    },
+    "TwoPhase.tla": {
+      "upstream_path": "specifications/transaction_commit/TwoPhase.tla",
+      "sha256": "e6e72ed0097cca55e80b97af33c3bc54792a504bcbdf639d6d9c666f49c17817",
+      "bytes": 10127
+    },
+    "TwoPhase.cfg": {
+      "upstream_path": "specifications/transaction_commit/TwoPhase.cfg",
+      "sha256": "6f443b596657a26c817ee130a89c0ba84aa1cd06a60d07db449d06382de4fd87",
+      "bytes": 68
+    },
+    "DieHard.tla": {
+      "upstream_path": "specifications/DieHard/DieHard.tla",
+      "sha256": "295495de6509d86a82b88757835b95e3f91fad8691d764ece4d98886dcf42b66",
+      "bytes": 8160
+    },
+    "DieHard.cfg": {
+      "upstream_path": "specifications/DieHard/DieHard.cfg",
+      "sha256": "59fca38d703a0b17f967b35267fad8581e305b442c72147f1b2a530ea0ba6547",
+      "bytes": 47
+    },
+    "Lock.tla": {
+      "upstream_path": "specifications/locks_auxiliary_vars/Lock.tla",
+      "sha256": "f10562642cb5d9cb6a3d3912d93917fa692a97ab9a879fa3b3f2c7989098765f",
+      "bytes": 3158
+    },
+    "Lock.cfg": {
+      "upstream_path": "specifications/locks_auxiliary_vars/Lock.cfg",
+      "sha256": "1fa7fbd2d3841eb52c2e787ae8cef56d734ec5b69d73382f0005bdf2e80c2c98",
+      "bytes": 44
+    },
+    "Peterson.tla": {
+      "upstream_path": "specifications/locks_auxiliary_vars/Peterson.tla",
+      "sha256": "0cad3a0a34bdf495606aa0b3a27d58d2a6568b4d1a4fe4bdc4b45d723a90cba7",
+      "bytes": 6038
+    },
+    "Peterson.cfg": {
+      "upstream_path": "specifications/locks_auxiliary_vars/Peterson.cfg",
+      "sha256": "59b3e1aee1c1bb778175d5a3dbe968934228c58e9b757f2ee29d142cad63c055",
+      "bytes": 55
+    },
+    "EWD840.tla": {
+      "upstream_path": "specifications/ewd840/EWD840.tla",
+      "sha256": "774e52d30200ff2f6ff386cbc90056b67eb13368ad9e7ab3bf38844c68bb9a48",
+      "bytes": 8992
+    },
+    "EWD840.cfg": {
+      "upstream_path": "specifications/ewd840/EWD840.cfg",
+      "sha256": "9a217ccbacc3209c0b132606eef01ccd62c5fc2889cc2ce32c06b478bb9f0e89",
+      "bytes": 157
+    },
+    "SyncTerminationDetection.tla": {
+      "upstream_path": "specifications/ewd840/SyncTerminationDetection.tla",
+      "sha256": "59c00946e0f5d997b1d5764586f67855394c03910611c9a986554f8fabaf4720",
+      "bytes": 2301
+    },
+    "TokenRing.tla": {
+      "upstream_path": "specifications/ewd426/TokenRing.tla",
+      "sha256": "e13841dfa43b3bd65a35d53c0c7c02bf8de42bb6864bd202ba30b724b33a056f",
+      "bytes": 2124
+    },
+    "TokenRing.cfg": {
+      "upstream_path": "specifications/ewd426/TokenRing.cfg",
+      "sha256": "8dcdfc79502bc6074033e444e96adb838b89224a53a00a4d21fac94a7a70c740",
+      "bytes": 141
+    },
+    "CigaretteSmokers.tla": {
+      "upstream_path": "specifications/CigaretteSmokers/CigaretteSmokers.tla",
+      "sha256": "c0dc0ebf3fef3e95be8f7173197f6798f4c2ada5e99aa34fcadc9f71bececa51",
+      "bytes": 2942
+    },
+    "CigaretteSmokers.cfg": {
+      "upstream_path": "specifications/CigaretteSmokers/CigaretteSmokers.cfg",
+      "sha256": "1d3b7af9618a5ed95a4a27562827259196706c3ec5e2976f3a171938757ac3f8",
+      "bytes": 168
+    },
+    "MissionariesAndCannibals.tla": {
+      "upstream_path": "specifications/MissionariesAndCannibals/MissionariesAndCannibals.tla",
+      "sha256": "afb87e6ebc4af897ab9b27f90729c0170f061f8d95444a54035df1afaf21c65a",
+      "bytes": 15962
+    },
+    "MissionariesAndCannibals.cfg": {
+      "upstream_path": "specifications/MissionariesAndCannibals/MissionariesAndCannibals.cfg",
+      "sha256": "8c0b9134393385ec605f5c6cd31e1215aef6f8c7b8b20ffe1e5261c614bcd5b8",
+      "bytes": 121
+    },
+    "ReadersWriters.tla": {
+      "upstream_path": "specifications/ReadersWriters/ReadersWriters.tla",
+      "sha256": "3b51a02efbb409271f00133e32096459e4d0db2deb196dcbbee25638d0d07c8d",
+      "bytes": 3415
+    },
+    "ReadersWriters_MC.tla": {
+      "upstream_path": "specifications/ReadersWriters/MC.tla",
+      "sha256": "ebaa5772aab4758cfc62d249dcae493c60008ced982f428764212feb14a33366",
+      "bytes": 287
+    },
+    "ReadersWriters_MC.cfg": {
+      "upstream_path": "specifications/ReadersWriters/MC.cfg",
+      "sha256": "71c402125bae63c3ac0cf685d990282ab50f8b360f1cfdc8749ad9c1a33f636f",
+      "bytes": 108
+    },
+    "TLAPS.tla": {
+      "upstream_path": "tlaplus/tlapm:library/TLAPS.tla",
+      "sha256": "775e88184bf5914c302653ee96a679dbe483e945d150604d9047711822396ea7",
+      "bytes": 26260
+    }
+  }
+}

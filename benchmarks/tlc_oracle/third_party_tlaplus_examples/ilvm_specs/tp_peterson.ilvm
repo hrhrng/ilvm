@@ -1,0 +1,82 @@
+// Third-Party Official Benchmark: `locks_auxiliary_vars/Peterson.tla`
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+module tp_peterson version 1
+
+type Proc = enum { P1, P2 }
+type Pc = enum { A0, A1, A2, A3, Cs, A4 }
+
+state PetersonState {
+  c1: bool = false,
+  c2: bool = false,
+  turn: Proc = P1,
+  pc1: Pc = A0,
+  pc2: Pc = A0,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+fn in_cs(p: Pc) -> bool {
+  p == Cs || p == A4
+}
+
+fn flag_active(p: Pc) -> bool {
+  p == A2 || p == A3 || p == Cs || p == A4
+}
+
+invariant INV_PETERSON "Peterson Inv: flag soundness, turn/other guard, and Mutual Exclusion" {
+  (c1 == flag_active(pc1))
+    && (c2 == flag_active(pc2))
+    && (in_cs(pc1) => (turn == P1 || pc2 == A0 || pc2 == A1 || pc2 == A2))
+    && (in_cs(pc2) => (turn == P2 || pc1 == A0 || pc1 == A1 || pc1 == A2))
+    && !(in_cs(pc1) && in_cs(pc2))
+}
+
+flow a0(p: Proc) requires (p == P1 && pc1 == A0) || (p == P2 && pc2 == A0) {
+  if p == P1 { pc1 = A1; } else { pc2 = A1; }
+  return Ok();
+}
+
+flow a1(p: Proc) requires (p == P1 && pc1 == A1) || (p == P2 && pc2 == A1) {
+  if p == P1 {
+    c1 = true;
+    pc1 = A2;
+  } else {
+    c2 = true;
+    pc2 = A2;
+  }
+  return Ok();
+}
+
+flow a2(p: Proc) requires (p == P1 && pc1 == A2) || (p == P2 && pc2 == A2) {
+  if p == P1 {
+    turn = P2;
+    pc1 = A3;
+  } else {
+    turn = P1;
+    pc2 = A3;
+  }
+  return Ok();
+}
+
+flow a3(p: Proc) requires (p == P1 && pc1 == A3 && (!c2 || turn == P1)) || (p == P2 && pc2 == A3 && (!c1 || turn == P2)) {
+  if p == P1 { pc1 = Cs; } else { pc2 = Cs; }
+  return Ok();
+}
+
+flow cs(p: Proc) requires (p == P1 && pc1 == Cs) || (p == P2 && pc2 == Cs) {
+  if p == P1 { pc1 = A4; } else { pc2 = A4; }
+  return Ok();
+}
+
+flow a4(p: Proc) requires (p == P1 && pc1 == A4) || (p == P2 && pc2 == A4) {
+  if p == P1 {
+    c1 = false;
+    pc1 = A0;
+  } else {
+    c2 = false;
+    pc2 = A0;
+  }
+  return Ok();
+}

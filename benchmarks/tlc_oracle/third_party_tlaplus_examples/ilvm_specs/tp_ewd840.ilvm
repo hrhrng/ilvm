@@ -1,0 +1,86 @@
+// Third-Party Official Benchmark: Edsger Dijkstra's `EWD840.tla` (N=3 Distributed Termination Detection)
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+module tp_ewd840 version 1
+
+type Color = enum { White, Black }
+type Node = enum { N0, N1, N2 }
+
+state Ewd840State {
+  act0: bool = true,
+  act1: bool = true,
+  act2: bool = true,
+  col0: Color = White,
+  col1: Color = White,
+  col2: Color = White,
+  tpos: Node = N0,
+  tcolor: Color = Black,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+fn terminated(a0: bool, a1: bool, a2: bool) -> bool {
+  !a0 && !a1 && !a2
+}
+
+fn termination_detected(tp: Node, tc: Color, c0: Color, a0: bool) -> bool {
+  tp == N0 && tc == White && c0 == White && !a0
+}
+
+invariant INV_TERMINATION_DETECTION "EWD840 Safety: white token at node 0 with white inactive node 0 implies all nodes inactive" {
+  termination_detected(tpos, tcolor, col0, act0) => terminated(act0, act1, act2)
+}
+
+flow initiate_probe() requires tpos == N0 && (tcolor == Black || col0 == Black) {
+  tpos = N2;
+  tcolor = White;
+  col0 = White;
+  return Ok();
+}
+
+flow pass_token_n2() requires tpos == N2 && (!act2 || col2 == Black || tcolor == Black) {
+  tpos = N1;
+  if col2 == Black { tcolor = Black; }
+  col2 = White;
+  return Ok();
+}
+
+flow pass_token_n1() requires tpos == N1 && (!act1 || col1 == Black || tcolor == Black) {
+  tpos = N0;
+  if col1 == Black { tcolor = Black; }
+  col1 = White;
+  return Ok();
+}
+
+flow send_msg(src: Node, dst: Node) requires src != dst && ((src == N0 && act0) || (src == N1 && act1) || (src == N2 && act2)) {
+  if dst == N0 {
+    act0 = true;
+  } else {
+    if dst == N1 {
+      act1 = true;
+      if src == N0 { col0 = Black; }
+    } else {
+      act2 = true;
+      if src == N0 {
+        col0 = Black;
+      } else {
+        col1 = Black;
+      }
+    }
+  }
+  return Ok();
+}
+
+flow deactivate(n: Node) requires (n == N0 && act0) || (n == N1 && act1) || (n == N2 && act2) {
+  if n == N0 {
+    act0 = false;
+  } else {
+    if n == N1 {
+      act1 = false;
+    } else {
+      act2 = false;
+    }
+  }
+  return Ok();
+}

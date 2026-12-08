@@ -1,0 +1,3 @@
+# Ignore downloaded TLC jar and temp workdirs
+.tools/
+.tmp/

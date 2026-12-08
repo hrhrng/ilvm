@@ -1,0 +1,51 @@
+// Third-Party Official Benchmark: Suhas Patil's `CigaretteSmokers.tla`
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+module tp_cigarette_smokers version 1
+
+type Ingredient = enum { Matches, Paper, Tobacco }
+type Offer = enum { Empty, MatchesPaper, MatchesTobacco, PaperTobacco }
+
+state SmokersState {
+  smoke_matches: bool = false,
+  smoke_paper: bool = false,
+  smoke_tobacco: bool = false,
+  dealer: Offer = MatchesPaper,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+invariant INV_AT_MOST_ONE "AtMostOne: at most one smoker smokes at any particular moment" {
+  !(smoke_matches && smoke_paper)
+    && !(smoke_matches && smoke_tobacco)
+    && !(smoke_paper && smoke_tobacco)
+}
+
+flow start_smoking() requires dealer != Empty {
+  if dealer == PaperTobacco {
+    smoke_matches = true;
+    smoke_paper = false;
+    smoke_tobacco = false;
+  } else {
+    if dealer == MatchesTobacco {
+      smoke_matches = false;
+      smoke_paper = true;
+      smoke_tobacco = false;
+    } else {
+      smoke_matches = false;
+      smoke_paper = false;
+      smoke_tobacco = true;
+    }
+  }
+  dealer = Empty;
+  return Ok();
+}
+
+flow stop_smoking(next_offer: Offer) requires dealer == Empty && next_offer != Empty {
+  smoke_matches = false;
+  smoke_paper = false;
+  smoke_tobacco = false;
+  dealer = next_offer;
+  return Ok();
+}

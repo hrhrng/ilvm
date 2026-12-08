@@ -1,0 +1,46 @@
+// Third-Party Official Benchmark: `locks_auxiliary_vars/Lock.tla`
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+module tp_lock version 1
+
+type Proc = enum { P1, P2 }
+type Pc = enum { L0, L1, Cs, L2 }
+
+state LockState {
+  lock_free: bool = true,
+  pc1: Pc = L0,
+  pc2: Pc = L0,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+fn in_cs(p: Pc) -> bool {
+  p == Cs || p == L2
+}
+
+invariant INV_LOCK_MUTEX "LockInv: mutual exclusion and lock == 0 whenever any process is in critical section" {
+  !(in_cs(pc1) && in_cs(pc2)) && ((in_cs(pc1) || in_cs(pc2)) => !lock_free)
+}
+
+flow step_l0(p: Proc) requires (p == P1 && pc1 == L0) || (p == P2 && pc2 == L0) {
+  if p == P1 { pc1 = L1; } else { pc2 = L1; }
+  return Ok();
+}
+
+flow step_l1(p: Proc) requires lock_free && ((p == P1 && pc1 == L1) || (p == P2 && pc2 == L1)) {
+  lock_free = false;
+  if p == P1 { pc1 = Cs; } else { pc2 = Cs; }
+  return Ok();
+}
+
+flow step_cs(p: Proc) requires (p == P1 && pc1 == Cs) || (p == P2 && pc2 == Cs) {
+  if p == P1 { pc1 = L2; } else { pc2 = L2; }
+  return Ok();
+}
+
+flow step_l2(p: Proc) requires (p == P1 && pc1 == L2) || (p == P2 && pc2 == L2) {
+  lock_free = true;
+  if p == P1 { pc1 = L0; } else { pc2 = L0; }
+  return Ok();
+}

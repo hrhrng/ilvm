@@ -1,0 +1,54 @@
+// Third-Party Official Benchmark: Leslie Lamport's `DieHard.tla` (TypeOK Safety)
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+module tp_diehard version 1
+
+state DieHardState {
+  big: u64 = 0,
+  small: u64 = 0,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+  if a < b { a } else { b }
+}
+
+invariant INV_TYPE_OK "DieHard TypeOK: small in 0..3 and big in 0..5" {
+  small <= 3 && big <= 5
+}
+
+flow fill_small() requires true {
+  small = 3;
+  return Ok();
+}
+
+flow fill_big() requires true {
+  big = 5;
+  return Ok();
+}
+
+flow empty_small() requires true {
+  small = 0;
+  return Ok();
+}
+
+flow empty_big() requires true {
+  big = 0;
+  return Ok();
+}
+
+flow small_to_big() requires true {
+  let nb = min_u64(big + small, 5);
+  small = small - (nb - big);
+  big = nb;
+  return Ok();
+}
+
+flow big_to_small() requires true {
+  let ns = min_u64(big + small, 3);
+  big = big - (ns - small);
+  small = ns;
+  return Ok();
+}

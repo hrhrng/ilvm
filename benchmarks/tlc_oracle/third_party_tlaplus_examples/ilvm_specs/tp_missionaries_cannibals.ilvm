@@ -1,0 +1,64 @@
+// Third-Party Official Benchmark: Leslie Lamport's `MissionariesAndCannibals.tla`
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+module tp_missionaries_cannibals version 1
+
+type Bank = enum { East, West }
+type BoatLoad = enum { OneM, TwoM, OneC, TwoC, OneMOneC }
+
+state RiverState {
+  boat: Bank = East,
+  east_m: u64 = 3,
+  east_c: u64 = 3,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+fn bank_safe(m: u64, c: u64) -> bool {
+  m == 0 || c <= m
+}
+
+fn load_m(load: BoatLoad) -> u64 {
+  if load == OneM { 1 } else {
+    if load == TwoM { 2 } else {
+      if load == OneMOneC { 1 } else { 0 }
+    }
+  }
+}
+
+fn load_c(load: BoatLoad) -> u64 {
+  if load == OneC { 1 } else {
+    if load == TwoC { 2 } else {
+      if load == OneMOneC { 1 } else { 0 }
+    }
+  }
+}
+
+invariant INV_SAFE_BANKS "Missionaries are never outnumbered on either bank" {
+  bank_safe(east_m, east_c) && bank_safe(3 - east_m, 3 - east_c)
+}
+
+invariant INV_SOLUTION "Solution: someone remains on East bank (violated by exact crossing trace!)" {
+  east_m + east_c > 0
+}
+
+flow cross_east_to_west(load: BoatLoad) requires boat == East
+    && load_m(load) <= east_m && load_c(load) <= east_c
+    && bank_safe(east_m - load_m(load), east_c - load_c(load))
+    && bank_safe((3 - east_m) + load_m(load), (3 - east_c) + load_c(load)) {
+  east_m = east_m - load_m(load);
+  east_c = east_c - load_c(load);
+  boat = West;
+  return Ok();
+}
+
+flow cross_west_to_east(load: BoatLoad) requires boat == West
+    && load_m(load) <= (3 - east_m) && load_c(load) <= (3 - east_c)
+    && bank_safe(east_m + load_m(load), east_c + load_c(load))
+    && bank_safe((3 - east_m) - load_m(load), (3 - east_c) - load_c(load)) {
+  east_m = east_m + load_m(load);
+  east_c = east_c + load_c(load);
+  boat = East;
+  return Ok();
+}

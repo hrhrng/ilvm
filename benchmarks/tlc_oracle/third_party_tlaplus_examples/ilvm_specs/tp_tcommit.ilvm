@@ -1,0 +1,72 @@
+// Third-Party Official Benchmark: Leslie Lamport's `TCommit.tla`
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+//           specifications/transaction_commit/TCommit.tla (RM = {r1, r2, r3})
+module tp_tcommit version 1
+
+type Rm = enum { R1, R2, R3 }
+type RmState = enum { Working, Prepared, Committed, Aborted }
+
+state TCommitState {
+  r1: RmState = Working,
+  r2: RmState = Working,
+  r3: RmState = Working,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+fn can_commit(a: RmState, b: RmState, c: RmState) -> bool {
+  (a == Prepared || a == Committed)
+    && (b == Prepared || b == Committed)
+    && (c == Prepared || c == Committed)
+}
+
+fn not_committed(a: RmState, b: RmState, c: RmState) -> bool {
+  a != Committed && b != Committed && c != Committed
+}
+
+invariant INV_TC_CONSISTENT "No two RMs reach conflicting Committed vs Aborted decisions (TCConsistent)" {
+  !(r1 == Aborted && (r2 == Committed || r3 == Committed))
+    && !(r2 == Aborted && (r1 == Committed || r3 == Committed))
+    && !(r3 == Aborted && (r1 == Committed || r2 == Committed))
+}
+
+flow prepare(rm: Rm) requires (rm == R1 && r1 == Working) || (rm == R2 && r2 == Working) || (rm == R3 && r3 == Working) {
+  if rm == R1 {
+    r1 = Prepared;
+  } else {
+    if rm == R2 {
+      r2 = Prepared;
+    } else {
+      r3 = Prepared;
+    }
+  }
+  return Ok();
+}
+
+flow decide_commit(rm: Rm) requires can_commit(r1, r2, r3) && ((rm == R1 && r1 == Prepared) || (rm == R2 && r2 == Prepared) || (rm == R3 && r3 == Prepared)) {
+  if rm == R1 {
+    r1 = Committed;
+  } else {
+    if rm == R2 {
+      r2 = Committed;
+    } else {
+      r3 = Committed;
+    }
+  }
+  return Ok();
+}
+
+flow decide_abort(rm: Rm) requires not_committed(r1, r2, r3) && ((rm == R1 && (r1 == Working || r1 == Prepared)) || (rm == R2 && (r2 == Working || r2 == Prepared)) || (rm == R3 && (r3 == Working || r3 == Prepared))) {
+  if rm == R1 {
+    r1 = Aborted;
+  } else {
+    if rm == R2 {
+      r2 = Aborted;
+    } else {
+      r3 = Aborted;
+    }
+  }
+  return Ok();
+}

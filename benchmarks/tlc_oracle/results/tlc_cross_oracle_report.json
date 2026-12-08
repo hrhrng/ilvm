@@ -1,0 +1,634 @@
+{
+  "seed": 20261207,
+  "count": 300,
+  "wild_count": 0,
+  "cluster_count": 50,
+  "closure_count": 40,
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "wall_seconds": 102.57,
+  "pillar1_summary": {
+    "matched": 17,
+    "total": 17
+  },
+  "pillar2_summary": {
+    "matched": 10,
+    "total": 10
+  },
+  "pillar3a_summary": {
+    "matched": 300,
+    "total": 300,
+    "verdict_matched": 300,
+    "state_matched": 300,
+    "por_matched": 65,
+    "por_total": 65,
+    "distribution": {
+      "OK": 126,
+      "SAFETY_FAIL": 127,
+      "LIVENESS_FAIL": 47,
+      "OTHER": 0
+    },
+    "by_family": {
+      "F1_stateful_faults": {
+        "total": 50,
+        "match": 50,
+        "ok": 14,
+        "safety_fail": 36,
+        "liveness_fail": 0
+      },
+      "F2_quorum": {
+        "total": 50,
+        "match": 50,
+        "ok": 24,
+        "safety_fail": 26,
+        "liveness_fail": 0
+      },
+      "F3_primitives": {
+        "total": 50,
+        "match": 50,
+        "ok": 30,
+        "safety_fail": 20,
+        "liveness_fail": 0
+      },
+      "F4_liveness": {
+        "total": 50,
+        "match": 50,
+        "ok": 12,
+        "safety_fail": 0,
+        "liveness_fail": 38
+      },
+      "F5_concurrency_por": {
+        "total": 50,
+        "match": 50,
+        "ok": 22,
+        "safety_fail": 28,
+        "liveness_fail": 0
+      },
+      "F6_wild_ast_graph": {
+        "total": 50,
+        "match": 50,
+        "ok": 24,
+        "safety_fail": 17,
+        "liveness_fail": 9
+      }
+    },
+    "avg_ilvm_ms": 8.28,
+    "avg_tlc_ms": 1370.96,
+    "speedup_x": 165.6,
+    "total_tlc_states_verified": 6907
+  },
+  "pillar3b_cluster_summary": {
+    "matched": 50,
+    "total": 50,
+    "sym_matched": 50,
+    "state_matched": 50,
+    "by_subfamily": {
+      "cluster_wild": {
+        "total": 13,
+        "match": 13,
+        "ok": 8,
+        "safety_fail": 3,
+        "liveness_fail": 2
+      },
+      "cluster_liveness": {
+        "total": 14,
+        "match": 14,
+        "ok": 12,
+        "safety_fail": 0,
+        "liveness_fail": 2
+      },
+      "unicast_token": {
+        "total": 6,
+        "match": 6,
+        "ok": 0,
+        "safety_fail": 6,
+        "liveness_fail": 0
+      },
+      "raft_vote": {
+        "total": 17,
+        "match": 17,
+        "ok": 13,
+        "safety_fail": 4,
+        "liveness_fail": 0
+      }
+    },
+    "total_tlc_states_verified": 33910
+  },
+  "pillar4_closure_summary": {
+    "tck_matched": 50,
+    "tck_total": 50,
+    "tck_rust_ok": 50,
+    "tck_ts_ok": 50,
+    "cex_replay_matched": 13,
+    "cex_replay_total": 13,
+    "cex_replay_skipped": 12
+  },
+  "pillar1": [
+    {
+      "label": "examples/async_close_race.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 5,
+        "truncated": false,
+        "ms": 1102.6,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 5,
+        "ms": 700.8,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/codex_agent_harness.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 299,
+        "truncated": false,
+        "ms": 1113.3,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 299,
+        "ms": 913.9,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/frontend_checkout_flow.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 33,
+        "truncated": false,
+        "ms": 1102.6,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 33,
+        "ms": 795.6,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/liveness_livelock_buggy.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "LIVE:LIVE_CONVERGE|LIVENESS_LIVELOCK",
+        "states": 4,
+        "truncated": false,
+        "ms": 1103.0,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "LIVE_FAIL",
+        "states": 4,
+        "ms": 699.8,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/liveness_retry_ok.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 4,
+        "truncated": false,
+        "ms": 1103.5,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 4,
+        "ms": 683.8,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/minio_ec_quorum_heal.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 1411,
+        "truncated": false,
+        "ms": 1158.8,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 1411,
+        "ms": 2703.1,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/quorum_ec_write.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 549,
+        "truncated": false,
+        "ms": 12.4,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 549,
+        "ms": 977.9,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/ray_plasma_lifecycle.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 77,
+        "truncated": false,
+        "ms": 4.5,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 77,
+        "ms": 5033.8,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/sandbox_migrate_v1.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 56,
+        "truncated": false,
+        "ms": 5.3,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 56,
+        "ms": 703.6,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/sandbox_migrate_v1_buggy.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "INV:INV_S1",
+        "states": 7,
+        "truncated": false,
+        "ms": 7.3,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "INV:INV_S1",
+        "states": 8,
+        "ms": 753.3,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/sandbox_migrate_v2.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 100,
+        "truncated": false,
+        "ms": 11.6,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 100,
+        "ms": 758.5,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/stale_read_buggy.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "INV:INV_NO_WRITE_AFTER_DELETE",
+        "states": 8,
+        "truncated": false,
+        "ms": 3.9,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "INV:INV_NO_WRITE_AFTER_DELETE",
+        "states": 9,
+        "ms": 623.6,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "spec/cegar_verifier.ilvm",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 16,
+        "truncated": false,
+        "ms": 5.1,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 16,
+        "ms": 709.4,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/async_close_race.ilvm --concurrency 2",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "INV:INV_NO_ZOMBIE_CONN",
+        "states": 7,
+        "truncated": false,
+        "ms": 6.2,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "INV:INV_NO_ZOMBIE_CONN",
+        "states": 8,
+        "ms": 684.2,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/liveness_retry_ok.ilvm --fairness weak",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "LIVE:LIVE_FINISH|LIVENESS_WF_VIOLATION",
+        "states": 4,
+        "truncated": false,
+        "ms": 4.2,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "LIVE_FAIL",
+        "states": 4,
+        "ms": 670.4,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/distributed_leader_lease.ilvm [cluster-check safe, S_3 sym vs no-sym vs TLC]",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 5460,
+        "truncated": false,
+        "ms": 202.5,
+        "stderr": ""
+      },
+      "ilvm_sym": {
+        "tag": "OK",
+        "states": 988,
+        "truncated": false,
+        "ms": 66.8,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 5460,
+        "ms": 1086.0,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "examples/distributed_leader_lease.ilvm [cluster-check volatile split-brain]",
+      "match": true,
+      "verdict_match": true,
+      "state_match": true,
+      "ilvm": {
+        "tag": "INV:INV_ONE_LEADER_T1",
+        "states": 11069,
+        "truncated": false,
+        "ms": 803.7,
+        "stderr": ""
+      },
+      "ilvm_sym": {
+        "tag": "INV:INV_ONE_LEADER_T1",
+        "states": 2083,
+        "truncated": false,
+        "ms": 407.4,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "INV:INV_ONE_LEADER_T1",
+        "states": 10942,
+        "ms": 1592.9,
+        "error_snippet": ""
+      }
+    }
+  ],
+  "pillar2": [
+    {
+      "label": "HW-01a Sandbox Migrate (Safe)",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 56,
+        "truncated": false,
+        "ms": 4.4,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 34,
+        "ms": 648.5,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-01b Sandbox Migrate (Buggy order)",
+      "match": true,
+      "ilvm": {
+        "tag": "INV:INV_S1",
+        "states": 7,
+        "truncated": false,
+        "ms": 3.7,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "INV:INV_S1",
+        "states": 6,
+        "ms": 648.5,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-02a Async Close Race (k=1)",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 5,
+        "truncated": false,
+        "ms": 5.5,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 5,
+        "ms": 574.8,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-02b Async Close Race (k=2)",
+      "match": true,
+      "ilvm": {
+        "tag": "INV:INV_NO_ZOMBIE_CONN",
+        "states": 7,
+        "truncated": false,
+        "ms": 3.0,
+        "stderr": ""
+      },
+      "tlc": {
+        "tag": "INV:INV_NO_ZOMBIE_CONN",
+        "states": 8,
+        "ms": 527.6,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-03a Raft 3-Node (Durable vote, S_3 sym)",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 988,
+        "truncated": false,
+        "ms": 80.8
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 5760,
+        "ms": 684.3,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-03b Raft 3-Node (Durable vote, raw no-sym)",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 5460,
+        "truncated": false,
+        "ms": 338.8
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 5760,
+        "ms": 801.3,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-03c Raft 3-Node (Volatile vote split-brain)",
+      "match": true,
+      "ilvm": {
+        "tag": "INV:INV_ONE_LEADER_T1",
+        "states": 2083,
+        "truncated": false,
+        "ms": 275.8
+      },
+      "tlc": {
+        "tag": "INV:INV_ONE_LEADER_T1",
+        "states": 5698,
+        "ms": 735.2,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-04a Liveness Bug L1: Adversarial-Only Stall (SF)",
+      "match": true,
+      "ilvm": {
+        "tag": "LIVE:LIVENESS_ADVERSARIAL_STALL",
+        "states": 4,
+        "truncated": false,
+        "ms": 3.7
+      },
+      "tlc": {
+        "tag": "LIVE_FAIL",
+        "states": 2,
+        "ms": 747.3,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-04b Liveness Bug L2: Stuttering Self-Loop (WF)",
+      "match": true,
+      "ilvm": {
+        "tag": "LIVE:LIVENESS_WF_VIOLATION",
+        "states": 3,
+        "truncated": false,
+        "ms": 2.9
+      },
+      "tlc": {
+        "tag": "LIVE_FAIL",
+        "states": 3,
+        "ms": 504.4,
+        "error_snippet": ""
+      }
+    },
+    {
+      "label": "HW-04c Liveness Bug L2: Stuttering Self-Loop (SF)",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 3,
+        "truncated": false,
+        "ms": 3.9
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 3,
+        "ms": 619.2,
+        "error_snippet": ""
+      }
+    }
+  ],
+  "discrepancies_p3a": [],
+  "discrepancies_p3b_cluster": [],
+  "discrepancies_p4_tck": [],
+  "discrepancies_p4_cex": []
+}

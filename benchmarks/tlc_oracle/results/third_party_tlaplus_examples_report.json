@@ -1,0 +1,333 @@
+{
+  "seed": 20261207,
+  "count": 0,
+  "wild_count": 0,
+  "cluster_count": 0,
+  "closure_count": 0,
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "wall_seconds": 28.01,
+  "pillar1_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar2_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar3a_summary": {
+    "matched": 0,
+    "total": 0,
+    "verdict_matched": 0,
+    "state_matched": 0,
+    "por_matched": 0,
+    "por_total": 0,
+    "distribution": {
+      "OK": 0,
+      "SAFETY_FAIL": 0,
+      "LIVENESS_FAIL": 0,
+      "OTHER": 0
+    },
+    "by_family": {},
+    "avg_ilvm_ms": 0.0,
+    "avg_tlc_ms": 0.0,
+    "speedup_x": 0.0,
+    "total_tlc_states_verified": 0
+  },
+  "pillar3b_cluster_summary": {
+    "matched": 0,
+    "total": 0,
+    "sym_matched": 0,
+    "state_matched": 0,
+    "by_subfamily": {},
+    "total_tlc_states_verified": 0
+  },
+  "pillar4_closure_summary": null,
+  "pillar5_advanced_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar6_lean4_summary": null,
+  "pillar7_third_party_summary": {
+    "upstream_repo": "https://github.com/tlaplus/Examples",
+    "upstream_commit_sha": "efba04f0a2b0bafea3959d7564c0a3d4019b1cea",
+    "manifest_files_verified": 23,
+    "manifest_sha_mismatches": [],
+    "matched": 12,
+    "total": 12,
+    "exact_state_matched": 7,
+    "exact_state_total": 7,
+    "lean_safe_proved": 7,
+    "lean_safe_total": 7,
+    "lean_negatives_rejected": 5,
+    "lean_negatives_total": 5,
+    "tck_4lang": {
+      "langs": [
+        "rust",
+        "ts",
+        "go",
+        "java"
+      ],
+      "tck_matched": 7,
+      "tck_total": 7,
+      "tck_rust_ok": 7,
+      "tck_ts_ok": 7,
+      "tck_go_ok": 7,
+      "tck_java_ok": 7,
+      "tck_failures": []
+    }
+  },
+  "pillar1": [],
+  "pillar2": [],
+  "pillar5": [],
+  "pillar6": null,
+  "pillar7": {
+    "upstream_repo": "https://github.com/tlaplus/Examples",
+    "upstream_commit_sha": "efba04f0a2b0bafea3959d7564c0a3d4019b1cea",
+    "manifest_files_verified": 23,
+    "manifest_sha_mismatches": [],
+    "matched": 12,
+    "total": 12,
+    "exact_state_matched": 7,
+    "exact_state_total": 7,
+    "lean_safe_proved": 7,
+    "lean_safe_total": 7,
+    "lean_negatives_rejected": 5,
+    "lean_negatives_total": 5,
+    "lean_checked": true,
+    "tck_4lang": {
+      "langs": [
+        "rust",
+        "ts",
+        "go",
+        "java"
+      ],
+      "tck_matched": 7,
+      "tck_total": 7,
+      "tck_rust_ok": 7,
+      "tck_ts_ok": 7,
+      "tck_go_ok": 7,
+      "tck_java_ok": 7,
+      "tck_failures": []
+    },
+    "cases": [
+      {
+        "case_id": "TP-01 TCommit (RM=3)",
+        "author": "Leslie Lamport",
+        "upstream_tla": "TCommit.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 34,
+        "ilvm_tag": "OK",
+        "ilvm_states": 34,
+        "lean_proved": true,
+        "lean_seconds": 2.83,
+        "lean_axioms": [
+          "[propext]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-02 TwoPhase (RM=3)",
+        "author": "Leslie Lamport",
+        "upstream_tla": "TwoPhase.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 288,
+        "ilvm_tag": "OK",
+        "ilvm_states": 288,
+        "lean_proved": true,
+        "lean_seconds": 22.28,
+        "lean_axioms": [
+          "[propext]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-03 Lock (2-proc mutex)",
+        "author": "tlaplus/Examples",
+        "upstream_tla": "Lock.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 12,
+        "ilvm_tag": "OK",
+        "ilvm_states": 12,
+        "lean_proved": true,
+        "lean_seconds": 1.83,
+        "lean_axioms": [
+          "[propext]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-04 Peterson (2-proc mutex)",
+        "author": "tlaplus/Examples",
+        "upstream_tla": "Peterson.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 42,
+        "ilvm_tag": "OK",
+        "ilvm_states": 42,
+        "lean_proved": true,
+        "lean_seconds": 2.94,
+        "lean_axioms": [
+          "[propext]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-05 CigaretteSmokers (N=3)",
+        "author": "Suhas Patil",
+        "upstream_tla": "CigaretteSmokers.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 6,
+        "ilvm_tag": "OK",
+        "ilvm_states": 6,
+        "lean_proved": true,
+        "lean_seconds": 1.76,
+        "lean_axioms": [
+          "[propext]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-06 DieHard TypeOK",
+        "author": "Leslie Lamport",
+        "upstream_tla": "DieHard.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 16,
+        "ilvm_tag": "OK",
+        "ilvm_states": 16,
+        "lean_proved": true,
+        "lean_seconds": 1.91,
+        "lean_axioms": [
+          "[propext, Quot.sound]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-07 EWD840 Ring Termination (N=3)",
+        "author": "Edsger Dijkstra",
+        "upstream_tla": "EWD840DetInit.tla",
+        "expect_ok": true,
+        "exact_states_checked": true,
+        "tlc_tag": "OK",
+        "tlc_states": 110,
+        "ilvm_tag": "OK",
+        "ilvm_states": 110,
+        "lean_proved": true,
+        "lean_seconds": 8.54,
+        "lean_axioms": [
+          "[propext]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-08 DieHard NotSolved (CEX)",
+        "author": "Leslie Lamport",
+        "upstream_tla": "DieHard.tla",
+        "expect_ok": false,
+        "exact_states_checked": false,
+        "tlc_tag": "INV:NotSolved",
+        "tlc_states": 14,
+        "ilvm_tag": "INV:INV_NOT_SOLVED",
+        "ilvm_states": 13,
+        "lean_proved": false,
+        "lean_seconds": 2.36,
+        "lean_axioms": [
+          "[propext, sorryAx, Quot.sound]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-09 MissionariesAndCannibals (CEX)",
+        "author": "Leslie Lamport",
+        "upstream_tla": "MissionariesAndCannibals.tla",
+        "expect_ok": false,
+        "exact_states_checked": false,
+        "tlc_tag": "INV:Solution",
+        "tlc_states": 61,
+        "ilvm_tag": "INV:INV_SOLUTION",
+        "ilvm_states": 14,
+        "lean_proved": false,
+        "lean_seconds": 3.6,
+        "lean_axioms": [
+          "[propext, sorryAx, Classical.choice, Quot.sound]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-10 TwoPhase Mutant (no tmPrepared)",
+        "author": "Leslie Lamport (mutant)",
+        "upstream_tla": "(mutant)",
+        "expect_ok": false,
+        "exact_states_checked": false,
+        "tlc_tag": "MUTANT_NEG",
+        "tlc_states": -1,
+        "ilvm_tag": "INV:INV_TC_CONSISTENT",
+        "ilvm_states": 59,
+        "lean_proved": false,
+        "lean_seconds": 6.01,
+        "lean_axioms": [],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-11 Peterson Mutant (no turn)",
+        "author": "tlaplus/Examples (mutant)",
+        "upstream_tla": "(mutant)",
+        "expect_ok": false,
+        "exact_states_checked": false,
+        "tlc_tag": "MUTANT_NEG",
+        "tlc_states": -1,
+        "ilvm_tag": "INV:INV_PETERSON",
+        "ilvm_states": 28,
+        "lean_proved": false,
+        "lean_seconds": 2.72,
+        "lean_axioms": [
+          "[propext, sorryAx]"
+        ],
+        "match": true,
+        "state_match": true
+      },
+      {
+        "case_id": "TP-12 EWD840 Mutant (no black stain)",
+        "author": "Edsger Dijkstra (mutant)",
+        "upstream_tla": "(mutant)",
+        "expect_ok": false,
+        "exact_states_checked": false,
+        "tlc_tag": "MUTANT_NEG",
+        "tlc_states": -1,
+        "ilvm_tag": "INV:INV_TERMINATION_DETECTION",
+        "ilvm_states": 28,
+        "lean_proved": false,
+        "lean_seconds": 3.83,
+        "lean_axioms": [
+          "[propext, sorryAx]"
+        ],
+        "match": true,
+        "state_match": true
+      }
+    ]
+  },
+  "discrepancies_p3a": [],
+  "discrepancies_p3b_cluster": [],
+  "discrepancies_p4_tck": [],
+  "discrepancies_p4_cex": []
+}

@@ -1,0 +1,96 @@
+{
+  "seed": 20261208,
+  "count": 0,
+  "wild_count": 500,
+  "cluster_count": 50,
+  "closure_count": 40,
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "wall_seconds": 71.81,
+  "pillar1_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar2_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar3a_summary": {
+    "matched": 500,
+    "total": 500,
+    "verdict_matched": 500,
+    "state_matched": 500,
+    "por_matched": 86,
+    "por_total": 86,
+    "distribution": {
+      "OK": 258,
+      "SAFETY_FAIL": 174,
+      "LIVENESS_FAIL": 68,
+      "OTHER": 0
+    },
+    "by_family": {
+      "F6_wild_ast_graph": {
+        "total": 500,
+        "match": 500,
+        "ok": 258,
+        "safety_fail": 174,
+        "liveness_fail": 68
+      }
+    },
+    "avg_ilvm_ms": 5.53,
+    "avg_tlc_ms": 692.97,
+    "speedup_x": 125.3,
+    "total_tlc_states_verified": 20370
+  },
+  "pillar3b_cluster_summary": {
+    "matched": 50,
+    "total": 50,
+    "sym_matched": 50,
+    "state_matched": 50,
+    "by_subfamily": {
+      "cluster_liveness": {
+        "total": 14,
+        "match": 14,
+        "ok": 10,
+        "safety_fail": 0,
+        "liveness_fail": 4
+      },
+      "raft_vote": {
+        "total": 16,
+        "match": 16,
+        "ok": 10,
+        "safety_fail": 6,
+        "liveness_fail": 0
+      },
+      "cluster_wild": {
+        "total": 10,
+        "match": 10,
+        "ok": 7,
+        "safety_fail": 1,
+        "liveness_fail": 2
+      },
+      "unicast_token": {
+        "total": 10,
+        "match": 10,
+        "ok": 0,
+        "safety_fail": 10,
+        "liveness_fail": 0
+      }
+    },
+    "total_tlc_states_verified": 28264
+  },
+  "pillar4_closure_summary": {
+    "tck_matched": 50,
+    "tck_total": 50,
+    "tck_rust_ok": 50,
+    "tck_ts_ok": 50,
+    "cex_replay_matched": 20,
+    "cex_replay_total": 20,
+    "cex_replay_skipped": 5
+  },
+  "pillar1": [],
+  "pillar2": [],
+  "discrepancies_p3a": [],
+  "discrepancies_p3b_cluster": [],
+  "discrepancies_p4_tck": [],
+  "discrepancies_p4_cex": []
+}

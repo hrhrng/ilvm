@@ -1,0 +1,99 @@
+// Third-Party Official Benchmark: Leslie Lamport's `TwoPhase.tla` (Two-Phase Commit)
+// Upstream: github.com/tlaplus/Examples @ efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+//           specifications/transaction_commit/TwoPhase.tla (RM = {r1, r2, r3})
+module tp_twophase version 1
+
+type Rm = enum { R1, R2, R3 }
+type RmState = enum { Working, Prepared, Committed, Aborted }
+type TmState = enum { Init, TmCommitted, TmAborted }
+
+state TwoPhaseState {
+  r1: RmState = Working,
+  r2: RmState = Working,
+  r3: RmState = Working,
+  tm_state: TmState = Init,
+  tm_prepared: set<Rm> = {},
+  msg_prepared: set<Rm> = {},
+  msg_commit: bool = false,
+  msg_abort: bool = false,
+}
+
+effects {
+  readonly nop() -> ();
+}
+
+invariant INV_TC_CONSISTENT "TwoPhase implements TCConsistent: no RM commits while another aborts" {
+  !(r1 == Aborted && (r2 == Committed || r3 == Committed))
+    && !(r2 == Aborted && (r1 == Committed || r3 == Committed))
+    && !(r3 == Aborted && (r1 == Committed || r2 == Committed))
+}
+
+flow tm_rcv_prepared(rm: Rm) requires tm_state == Init && msg_prepared.contains(rm) {
+  tm_prepared.insert(rm);
+  return Ok();
+}
+
+flow tm_commit() requires tm_state == Init && tm_prepared.len() == 3 {
+  tm_state = TmCommitted;
+  msg_commit = true;
+  return Ok();
+}
+
+flow tm_abort() requires tm_state == Init {
+  tm_state = TmAborted;
+  msg_abort = true;
+  return Ok();
+}
+
+flow rm_prepare(rm: Rm) requires (rm == R1 && r1 == Working) || (rm == R2 && r2 == Working) || (rm == R3 && r3 == Working) {
+  if rm == R1 {
+    r1 = Prepared;
+  } else {
+    if rm == R2 {
+      r2 = Prepared;
+    } else {
+      r3 = Prepared;
+    }
+  }
+  msg_prepared.insert(rm);
+  return Ok();
+}
+
+flow rm_choose_to_abort(rm: Rm) requires (rm == R1 && r1 == Working) || (rm == R2 && r2 == Working) || (rm == R3 && r3 == Working) {
+  if rm == R1 {
+    r1 = Aborted;
+  } else {
+    if rm == R2 {
+      r2 = Aborted;
+    } else {
+      r3 = Aborted;
+    }
+  }
+  return Ok();
+}
+
+flow rm_rcv_commit_msg(rm: Rm) requires msg_commit {
+  if rm == R1 {
+    r1 = Committed;
+  } else {
+    if rm == R2 {
+      r2 = Committed;
+    } else {
+      r3 = Committed;
+    }
+  }
+  return Ok();
+}
+
+flow rm_rcv_abort_msg(rm: Rm) requires msg_abort {
+  if rm == R1 {
+    r1 = Aborted;
+  } else {
+    if rm == R2 {
+      r2 = Aborted;
+    } else {
+      r3 = Aborted;
+    }
+  }
+  return Ok();
+}

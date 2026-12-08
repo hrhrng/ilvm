@@ -1,0 +1,468 @@
+{
+  "seed": 20260402,
+  "count": 120,
+  "wild_count": 0,
+  "cluster_count": 0,
+  "closure_count": 30,
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "wall_seconds": 107.01,
+  "pillar1_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar2_summary": {
+    "matched": 0,
+    "total": 0
+  },
+  "pillar3a_summary": {
+    "matched": 120,
+    "total": 120,
+    "verdict_matched": 120,
+    "state_matched": 120,
+    "por_matched": 23,
+    "por_total": 23,
+    "distribution": {
+      "OK": 48,
+      "SAFETY_FAIL": 51,
+      "LIVENESS_FAIL": 21,
+      "OTHER": 0
+    },
+    "by_family": {
+      "F1_stateful_faults": {
+        "total": 20,
+        "match": 20,
+        "ok": 3,
+        "safety_fail": 17,
+        "liveness_fail": 0
+      },
+      "F2_quorum": {
+        "total": 20,
+        "match": 20,
+        "ok": 9,
+        "safety_fail": 11,
+        "liveness_fail": 0
+      },
+      "F3_primitives": {
+        "total": 20,
+        "match": 20,
+        "ok": 11,
+        "safety_fail": 9,
+        "liveness_fail": 0
+      },
+      "F4_liveness": {
+        "total": 20,
+        "match": 20,
+        "ok": 2,
+        "safety_fail": 0,
+        "liveness_fail": 18
+      },
+      "F5_concurrency_por": {
+        "total": 20,
+        "match": 20,
+        "ok": 15,
+        "safety_fail": 5,
+        "liveness_fail": 0
+      },
+      "F6_wild_ast_graph": {
+        "total": 20,
+        "match": 20,
+        "ok": 8,
+        "safety_fail": 9,
+        "liveness_fail": 3
+      }
+    },
+    "avg_ilvm_ms": 9.37,
+    "avg_tlc_ms": 638.49,
+    "speedup_x": 68.1,
+    "total_tlc_states_verified": 2069
+  },
+  "pillar3b_cluster_summary": {
+    "matched": 0,
+    "total": 0,
+    "sym_matched": 0,
+    "state_matched": 0,
+    "by_subfamily": {},
+    "total_tlc_states_verified": 0
+  },
+  "pillar4_closure_summary": {
+    "langs": [
+      "rust",
+      "ts",
+      "go",
+      "java"
+    ],
+    "tck_matched": 40,
+    "tck_total": 40,
+    "tck_rust_ok": 40,
+    "tck_ts_ok": 40,
+    "tck_go_ok": 40,
+    "tck_java_ok": 40,
+    "cex_replay_matched": 15,
+    "cex_replay_total": 15,
+    "cex_replay_skipped": 10
+  },
+  "pillar5_advanced_summary": {
+    "matched": 15,
+    "total": 15
+  },
+  "pillar6_lean4_summary": {
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "repo_proved": 10,
+    "repo_total": 10,
+    "repo_calm_theorems": 6,
+    "random_proved": 33,
+    "random_total": 33,
+    "random_calm_theorems": 14,
+    "negatives_rejected": 7,
+    "negatives_total": 7
+  },
+  "pillar1": [],
+  "pillar2": [],
+  "pillar5": [
+    {
+      "label": "ADV-C1 compose safe (JointInv + exact states)",
+      "engine": "compose",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "states": 11
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 11
+      }
+    },
+    {
+      "label": "ADV-C2 compose retry-after-amb (--strict-ag)",
+      "engine": "compose",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL"
+      },
+      "tlc": {
+        "tag": "INV:StrictAGInv"
+      }
+    },
+    {
+      "label": "ADV-C3 compose skip_lock (--strict-ag)",
+      "engine": "compose",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL"
+      },
+      "tlc": {
+        "tag": "INV:StrictAGInv"
+      }
+    },
+    {
+      "label": "ADV-C4 compose amb_bug (JointInv)",
+      "engine": "compose",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL"
+      },
+      "tlc": {
+        "tag": "INV:JointInv"
+      }
+    },
+    {
+      "label": "ADV-H1 hyper non-interference clean",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "pairs": 27
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 27
+      }
+    },
+    {
+      "label": "ADV-H2 hyper non-interference value leak",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL",
+        "pairs": 6
+      },
+      "tlc": {
+        "tag": "INV:HyperInv",
+        "states": 7
+      }
+    },
+    {
+      "label": "ADV-H3 hyper non-interference guard leak",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL",
+        "pairs": 6
+      },
+      "tlc": {
+        "tag": "INV:HyperInv",
+        "states": 2
+      }
+    },
+    {
+      "label": "ADV-H4 hyper crash-transparency clean",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "pairs": 8
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 18
+      }
+    },
+    {
+      "label": "ADV-H5 hyper crash-transparency buggy",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL",
+        "pairs": 2
+      },
+      "tlc": {
+        "tag": "INV:HyperInv",
+        "states": 3
+      }
+    },
+    {
+      "label": "ADV-H6 hyper equivalence clean",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "OK",
+        "pairs": 3
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 3
+      }
+    },
+    {
+      "label": "ADV-H7 hyper equivalence divergent",
+      "engine": "hyper-check",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL",
+        "pairs": 1
+      },
+      "tlc": {
+        "tag": "INV:HyperInv",
+        "states": 2
+      }
+    },
+    {
+      "label": "ADV-D1 diff --bidirectional v1<->v2 OK",
+      "engine": "diff --bidirectional",
+      "match": true,
+      "ilvm": {
+        "tag": "OK"
+      },
+      "tlc": {
+        "tag": "OK",
+        "states": 72
+      }
+    },
+    {
+      "label": "ADV-D2 diff --bidirectional forward inv break",
+      "engine": "diff --bidirectional",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL"
+      },
+      "tlc": {
+        "tag": "INV:BidirLensInv"
+      }
+    },
+    {
+      "label": "ADV-D3 diff --bidirectional rollback inv break",
+      "engine": "diff --bidirectional",
+      "match": true,
+      "ilvm": {
+        "tag": "fwd=OK,bidir=FAIL"
+      },
+      "tlc": {
+        "tag": "INV:BidirLensInv"
+      }
+    },
+    {
+      "label": "ADV-D4 diff --bidirectional unmapped checkpoint",
+      "engine": "diff --bidirectional",
+      "match": true,
+      "ilvm": {
+        "tag": "FAIL"
+      },
+      "tlc": {
+        "tag": "INV:BidirLensInv"
+      }
+    }
+  ],
+  "pillar6": {
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "repo_proved": 10,
+    "repo_total": 10,
+    "repo_calm_theorems": 6,
+    "random_proved": 33,
+    "random_total": 33,
+    "random_calm_theorems": 14,
+    "negatives_rejected": 7,
+    "negatives_total": 7,
+    "repo_results": [
+      {
+        "label": "examples/async_close_race.ilvm",
+        "proved": true,
+        "seconds": 1.79,
+        "calm_theorems": [],
+        "axioms": [
+          "'AsyncCloseRaceV1.unbounded_safety' depends on axioms: [propext]"
+        ]
+      },
+      {
+        "label": "examples/codex_agent_harness.ilvm",
+        "proved": true,
+        "seconds": 2.41,
+        "calm_theorems": [
+          "unbounded_calm_monotonic_turn_epoch"
+        ],
+        "axioms": [
+          "'CodexAgentHarnessV1.unbounded_safety' depends on axioms: [propext]",
+          "'CodexAgentHarnessV1.unbounded_calm_monotonic_turn_epoch' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "examples/frontend_checkout_flow.ilvm",
+        "proved": true,
+        "seconds": 1.96,
+        "calm_theorems": [
+          "unbounded_calm_monotonic_attempt_seq"
+        ],
+        "axioms": [
+          "'FrontendCheckoutFlowV1.unbounded_safety' depends on axioms: [propext, Quot.sound]",
+          "'FrontendCheckoutFlowV1.unbounded_calm_monotonic_attempt_seq' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "examples/liveness_retry_ok.ilvm",
+        "proved": true,
+        "seconds": 1.8,
+        "calm_theorems": [],
+        "axioms": [
+          "'LivenessRetryOkV1.unbounded_safety' depends on axioms: [propext]"
+        ]
+      },
+      {
+        "label": "examples/minio_ec_quorum_heal.ilvm",
+        "proved": true,
+        "seconds": 56.45,
+        "calm_theorems": [
+          "unbounded_calm_monotonic_write_epoch"
+        ],
+        "axioms": [
+          "'MinioEcQuorumHealV1.unbounded_safety' depends on axioms: [propext, Quot.sound]",
+          "'MinioEcQuorumHealV1.unbounded_calm_monotonic_write_epoch' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "examples/quorum_ec_write.ilvm",
+        "proved": true,
+        "seconds": 7.8,
+        "calm_theorems": [
+          "unbounded_calm_monotonic_write_epoch"
+        ],
+        "axioms": [
+          "'QuorumEcWriteV1.unbounded_safety' depends on axioms: [propext, Quot.sound]",
+          "'QuorumEcWriteV1.unbounded_calm_monotonic_write_epoch' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "examples/ray_plasma_lifecycle.ilvm",
+        "proved": true,
+        "seconds": 3.48,
+        "calm_theorems": [
+          "unbounded_calm_monotonic_obj_gen"
+        ],
+        "axioms": [
+          "'RayPlasmaLifecycleV1.unbounded_safety' depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "'RayPlasmaLifecycleV1.unbounded_calm_monotonic_obj_gen' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "examples/sandbox_migrate_v1.ilvm",
+        "proved": true,
+        "seconds": 2.42,
+        "calm_theorems": [],
+        "axioms": [
+          "'SandboxMigrateV1.unbounded_safety' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "examples/sandbox_migrate_v2.ilvm",
+        "proved": true,
+        "seconds": 2.76,
+        "calm_theorems": [],
+        "axioms": [
+          "'SandboxMigrateV2.unbounded_safety' depends on axioms: [propext, Quot.sound]"
+        ]
+      },
+      {
+        "label": "spec/cegar_verifier.ilvm",
+        "proved": true,
+        "seconds": 2.22,
+        "calm_theorems": [
+          "unbounded_calm_monotonic_run_epoch"
+        ],
+        "axioms": [
+          "'CegarVerifierV1.unbounded_safety' depends on axioms: [propext]",
+          "'CegarVerifierV1.unbounded_calm_monotonic_run_epoch' depends on axioms: [propext, Quot.sound]"
+        ]
+      }
+    ],
+    "random_failures": [],
+    "negative_results": [
+      {
+        "label": "examples/sandbox_migrate_v1_buggy.ilvm",
+        "rejected_ok": true,
+        "seconds": 1.76
+      },
+      {
+        "label": "WILD-0005 (bounded-masked at --max-u64 2!)",
+        "rejected_ok": true,
+        "seconds": 3.22
+      },
+      {
+        "label": "F2-001 (F2_quorum)",
+        "rejected_ok": true,
+        "seconds": 2.76
+      },
+      {
+        "label": "F1-006 (F1_stateful_faults)",
+        "rejected_ok": true,
+        "seconds": 1.82
+      },
+      {
+        "label": "F3-008 (F3_primitives)",
+        "rejected_ok": true,
+        "seconds": 1.91
+      },
+      {
+        "label": "F2-013 (F2_quorum)",
+        "rejected_ok": true,
+        "seconds": 3.98
+      },
+      {
+        "label": "F3-014 (F3_primitives)",
+        "rejected_ok": true,
+        "seconds": 1.77
+      }
+    ]
+  },
+  "discrepancies_p3a": [],
+  "discrepancies_p3b_cluster": [],
+  "discrepancies_p4_tck": [],
+  "discrepancies_p4_cex": []
+}
