@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::cegar_verifier_v1;
 
-fn cegar_timeout() -> Duration {
+pub(crate) fn cegar_timeout() -> Duration {
     let secs = env::var("ILVM_CEGAR_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -20,7 +20,7 @@ fn cegar_timeout() -> Duration {
 
 /// Execute `cmd` with a hard wall-clock timeout and deadlock-free stdout/stderr draining.
 /// Returns `Ok(None)` when the subprocess timed out (and was killed cleanly).
-fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut stdout_pipe = child.stdout.take();
@@ -114,7 +114,7 @@ fn find_global_tsx_bin() -> Option<PathBuf> {
     None
 }
 
-fn discover_java_bins(disable_v06_cegar: bool) -> (String, String) {
+pub(crate) fn discover_java_bins(disable_v06_cegar: bool) -> (String, String) {
     let explicit_javac = env::var("ILVM_CEGAR_JAVAC").ok().filter(|s| !s.is_empty());
     let explicit_java = env::var("ILVM_CEGAR_JAVA").ok().filter(|s| !s.is_empty());
     if disable_v06_cegar || explicit_javac.is_some() || explicit_java.is_some() {

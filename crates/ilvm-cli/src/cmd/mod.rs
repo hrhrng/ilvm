@@ -4,6 +4,7 @@ pub(crate) mod distributed;
 pub(crate) mod fsm_check;
 pub(crate) mod fsm_diff;
 pub(crate) mod fsm_scan;
+pub(crate) mod replay;
 pub(crate) mod spec_check;
 pub(crate) mod traces;
 
@@ -21,6 +22,10 @@ pub(crate) fn env_disable_v06_extractor() -> bool {
 
 pub(crate) fn env_disable_v06_cegar() -> bool {
     env::var("ILVM_CEGAR_V06").ok().as_deref() == Some("0")
+}
+
+pub(crate) fn env_disable_v06_replay_guided() -> bool {
+    env::var("ILVM_REPLAY_GUIDED").ok().as_deref() == Some("0")
 }
 
 pub(crate) fn read_src(path: &str) -> Result<String, ExitCode> {

@@ -677,6 +677,12 @@ fn exec_raw_apply(
     Ok(())
 }
 
+enum TraceExecOutcome {
+    Continue,
+    Returned,
+    Parked(ActiveFrame),
+}
+
 fn exec_trace_actions(
     ir: &IrModule,
     flow_name: &str,
@@ -684,6 +690,19 @@ fn exec_trace_actions(
     fields: &mut BTreeMap<String, Value>,
     locals: &mut BTreeMap<String, Value>,
 ) -> Result<Option<ActiveFrame>, Diagnostic> {
+    match exec_trace_actions_inner(ir, flow_name, actions, fields, locals)? {
+        TraceExecOutcome::Parked(f) => Ok(Some(f)),
+        TraceExecOutcome::Continue | TraceExecOutcome::Returned => Ok(None),
+    }
+}
+
+fn exec_trace_actions_inner(
+    ir: &IrModule,
+    flow_name: &str,
+    actions: &[IrAction],
+    fields: &mut BTreeMap<String, Value>,
+    locals: &mut BTreeMap<String, Value>,
+) -> Result<TraceExecOutcome, Diagnostic> {
     for action in actions {
         match action {
             IrAction::Let { name, expr } => {
@@ -757,8 +776,9 @@ fn exec_trace_actions(
                 } else {
                     else_actions
                 };
-                if let Some(f) = exec_trace_actions(ir, flow_name, branch, fields, locals)? {
-                    return Ok(Some(f));
+                match exec_trace_actions_inner(ir, flow_name, branch, fields, locals)? {
+                    TraceExecOutcome::Continue => {}
+                    done => return Ok(done),
                 }
             }
             IrAction::ParkAt {
@@ -778,7 +798,7 @@ fn exec_trace_actions(
                         captured.insert(name.clone(), v.clone());
                     }
                 }
-                return Ok(Some(ActiveFrame {
+                return Ok(TraceExecOutcome::Parked(ActiveFrame {
                     flow: flow_name.to_string(),
                     checkpoint: checkpoint.clone(),
                     locals: captured,
@@ -820,7 +840,7 @@ fn exec_trace_actions(
                     .first()
                     .map(|b| b.args.clone())
                     .unwrap_or_default();
-                return Ok(Some(ActiveFrame {
+                return Ok(TraceExecOutcome::Parked(ActiveFrame {
                     flow: flow_name.to_string(),
                     checkpoint: checkpoint.clone(),
                     locals: captured,
@@ -829,10 +849,12 @@ fn exec_trace_actions(
                     quorum_branches: q_branches,
                 }));
             }
-            IrAction::ReturnOk(_) | IrAction::ReturnErr(_) => return Ok(None),
+            IrAction::ReturnOk(_) | IrAction::ReturnErr(_) => {
+                return Ok(TraceExecOutcome::Returned);
+            }
         }
     }
-    Ok(None)
+    Ok(TraceExecOutcome::Continue)
 }
 
 fn json_to_typed_value(j: &JsonVal, ty: &TypeExpr, ir: &IrModule) -> Result<Value, String> {

@@ -17,6 +17,7 @@ use ilvm_scan::extract::{
     extract_multi_object_fsm_with_options, inject_cli_invariants,
 };
 use ilvm_scan::model::ScanOptions;
+use ilvm_scan::replay_guide::build_control_guidance;
 use ilvm_scan::repro::{
     ReproEmitOptions, ReproRunnerKind, ReproTraceInputStep, ReproViolationPlan,
     emit_replay_harness, emit_repro_harness,
@@ -28,15 +29,16 @@ use super::cegar::{
 };
 use super::distributed::print_composition_result;
 use super::fsm_diff::run_fsm_check_diff_mode;
+use super::replay::{ReplayRunStatus, run_live_replay_harness, write_replay_jsonl_if_dir};
 use super::{
-    env_disable_v06_cegar, env_disable_v06_extractor, json_escape_cli, load_workspace_sources,
-    read_src,
+    env_disable_v06_cegar, env_disable_v06_extractor, env_disable_v06_replay_guided,
+    json_escape_cli, load_workspace_sources, read_src,
 };
 
 pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--runner auto|standalone|vitest|pytest|cargo|go-test|junit] [--replay-seed N] [--replay-depth N] [--format text|json]"
+            "usage: ilvm fsm-check <file_or_dir> [--type <Type>] [--audit] [--invariant <expr>] [--diff-base <ref_or_path>] [--concurrency K] [--max-reachable-states N] [--max-ghost-ratio P] [--max-states N] [--sync <contract.ilvm>] [--update-sync] [--emit-repro <dir>] [--emit-replay <dir>] [--verify-repro] [--run-replay] [--no-replay-guided] [--runner auto|standalone|vitest|pytest|cargo|go-test|junit] [--replay-seed N] [--replay-depth N] [--replay-runs N] [--replay-trials N] [--replay-steps N] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
@@ -55,10 +57,12 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut emit_repro_dir: Option<PathBuf> = None;
     let mut emit_replay_dir: Option<PathBuf> = None;
     let mut verify_repro = false;
+    let mut run_replay = false;
     let mut cegar_max_iters: usize = 5;
     let mut audit_locate = false;
     let mut disable_v06_extract = env_disable_v06_extractor();
     let mut disable_v06_cegar = env_disable_v06_cegar();
+    let mut disable_guided_replay = env_disable_v06_replay_guided();
     let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
     let mut json_output = false;
@@ -168,6 +172,14 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
             "--verify-repro" => {
                 verify_repro = true;
+                i += 1;
+            }
+            "--run-replay" | "--verify-replay" => {
+                run_replay = true;
+                i += 1;
+            }
+            "--no-replay-guided" => {
+                disable_guided_replay = true;
                 i += 1;
             }
             "--cegar-max-iters" => {
@@ -293,6 +305,39 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --replay-depth requires an integer");
                 return ExitCode::FAILURE;
             }
+            "--replay-runs" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(runs) = v.parse::<usize>()
+                {
+                    replay_opts.replay_max_runs = runs;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --replay-runs requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--replay-trials" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(trials) = v.parse::<usize>()
+                {
+                    replay_opts.replay_dst_trials = trials;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --replay-trials requires an integer");
+                return ExitCode::FAILURE;
+            }
+            "--replay-steps" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(steps) = v.parse::<usize>()
+                {
+                    replay_opts.replay_dst_steps = steps;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --replay-steps requires an integer");
+                return ExitCode::FAILURE;
+            }
             "--format" => {
                 if let Some(fmt) = args.get(i + 1) {
                     match fmt.as_str() {
@@ -327,6 +372,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     }
 
     replay_opts.disable_v06_cegar = disable_v06_cegar;
+    replay_opts.disable_guided_replay = disable_guided_replay;
 
     let Ok(loaded) = load_workspace_sources(target) else {
         return ExitCode::FAILURE;
@@ -506,10 +552,11 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
         }
 
         // Optional Tier 2.8 concrete repro, True Iterative CEGAR Refinement Loop (`--verify-repro`),
-        // and stateless-replay harness emission
+        // and control-plane-guided stateless-replay bridge (`--emit-replay` / `--run-replay`)
         let mut cegar_refuted_notes: Vec<String> = Vec::new();
         let mut cegar_inconclusive_notes: Vec<String> = Vec::new();
-        if emit_repro_dir.is_some() || emit_replay_dir.is_some() || verify_repro {
+        let mut replay_notes: Vec<String> = Vec::new();
+        if emit_repro_dir.is_some() || emit_replay_dir.is_some() || verify_repro || run_replay {
             let target_base = Path::new(target);
             let resolved_file = if target_base.is_file() {
                 fs::canonicalize(target_base).unwrap_or_else(|_| target_base.to_path_buf())
@@ -821,8 +868,21 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 }
             }
 
-            if let Some(ref dir) = emit_replay_dir {
-                if let Err(e) = fs::create_dir_all(dir) {
+            if emit_replay_dir.is_some() || run_replay {
+                per_type_opts.replay_guidance = build_control_guidance(fsm, &analysis);
+                let (dir, is_temp) = if let Some(ref d) = emit_replay_dir {
+                    (d.clone(), false)
+                } else {
+                    (
+                        env::temp_dir().join(format!(
+                            "ilvm_replay_{}_{}",
+                            std::process::id(),
+                            fsm.module_name
+                        )),
+                        true,
+                    )
+                };
+                if let Err(e) = fs::create_dir_all(&dir) {
                     eprintln!("error: cannot create replay dir '{}': {e}", dir.display());
                     return ExitCode::FAILURE;
                 }
@@ -832,8 +892,76 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                     eprintln!("error: failed to write '{}': {e}", dest.display());
                     return ExitCode::FAILURE;
                 }
-                if !json_output {
-                    println!("  emitted_stateless_replay: {}", dest.display());
+                if !is_temp {
+                    let spec_dest = dir.join(format!("{}.ilvm", fsm.module_name));
+                    let _ = fs::write(&spec_dest, &fsm.ilvm_source);
+                    if !json_output {
+                        println!("  emitted_stateless_replay: {}", dest.display());
+                    }
+                }
+                if run_replay {
+                    let rep = run_live_replay_harness(
+                        fsm.language,
+                        &dest,
+                        &resolved_file,
+                        disable_v06_cegar,
+                    );
+                    let jsonl_path = if !is_temp
+                        && let Ok(ir) = compile_source(&fsm.ilvm_source)
+                    {
+                        write_replay_jsonl_if_dir(&dir, &fsm.module_name, &ir, &rep)
+                    } else {
+                        None
+                    };
+                    let guided_flag = if rep.guided { 1 } else { 0 };
+                    match rep.status {
+                        ReplayRunStatus::Violation(ref msg) => {
+                            any_blocking = true;
+                            let trace_note = jsonl_path
+                                .as_ref()
+                                .map(|p| format!(" trace_jsonl={}", p.display()))
+                                .unwrap_or_default();
+                            replay_notes.push(format!(
+                                "[REPLAY-VIOLATION] `{}` ({}, guided={guided_flag}, seed={}, runs={}, states={}, targets={}/{}): {msg}{trace_note}",
+                                fsm.type_name,
+                                rep.runner_desc,
+                                rep.seed,
+                                rep.runs,
+                                rep.concrete_states,
+                                rep.covered_targets,
+                                rep.target_states,
+                            ));
+                            for line in rep.human_trace.iter().take(16) {
+                                replay_notes.push(format!("    {line}"));
+                            }
+                        }
+                        ReplayRunStatus::Ok => {
+                            let trace_note = jsonl_path
+                                .as_ref()
+                                .map(|p| format!(" trace_jsonl={}", p.display()))
+                                .unwrap_or_default();
+                            replay_notes.push(format!(
+                                "[REPLAY-OK] `{}` ({}, guided={guided_flag}, seed={}, runs={}, steps={}, states={}, targets={}/{}){trace_note}",
+                                fsm.type_name,
+                                rep.runner_desc,
+                                rep.seed,
+                                rep.runs,
+                                rep.steps,
+                                rep.concrete_states,
+                                rep.covered_targets,
+                                rep.target_states,
+                            ));
+                        }
+                        ReplayRunStatus::Error(ref err) => {
+                            replay_notes.push(format!(
+                                "[REPLAY-ERROR] `{}` ({}): {err}",
+                                fsm.type_name, rep.runner_desc
+                            ));
+                        }
+                    }
+                }
+                if is_temp {
+                    let _ = fs::remove_dir_all(&dir);
                 }
             }
         }
@@ -848,6 +976,9 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
             for note in &cegar_inconclusive_notes {
                 println!("  [CEGAR-INCONCLUSIVE] {note}");
+            }
+            for note in &replay_notes {
+                println!("  {note}");
             }
         }
 
