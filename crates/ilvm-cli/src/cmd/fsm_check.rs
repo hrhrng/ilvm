@@ -33,9 +33,10 @@ use super::fsm_diff::{is_blocking_lint_kind, run_fsm_check_diff_mode};
 use super::replay::{ReplayRunStatus, run_live_replay_harness, write_replay_jsonl_if_dir};
 use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
 use super::{
-    env_disable_sync_primitive_fsm, env_disable_v06_cegar, env_disable_v06_extractor,
-    env_disable_v06_frontend_lifecycle, env_disable_v06_go_java_precision,
-    env_disable_v06_replay_guided, json_escape_cli, load_workspace_sources, read_src,
+    env_disable_diff_inferred_contracts, env_disable_sync_primitive_fsm, env_disable_v06_cegar,
+    env_disable_v06_extractor, env_disable_v06_frontend_lifecycle,
+    env_disable_v06_go_java_precision, env_disable_v06_replay_guided, json_escape_cli,
+    load_workspace_sources, read_src,
 };
 
 pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
@@ -67,6 +68,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
     let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
     let mut disable_sync_fsm = env_disable_sync_primitive_fsm();
+    let mut disable_diff_inferred_contracts = env_disable_diff_inferred_contracts();
     let mut disable_v06_cegar = env_disable_v06_cegar();
     let mut disable_guided_replay = env_disable_v06_replay_guided();
     let mut replay_opts = ReproEmitOptions::default();
@@ -232,6 +234,10 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
             "--no-sync-fsm" => {
                 disable_sync_fsm = true;
+                i += 1;
+            }
+            "--no-diff-inferred-contracts" => {
+                disable_diff_inferred_contracts = true;
                 i += 1;
             }
             "--no-cegar-v06" => {
@@ -457,6 +463,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             &cli_invariants,
             ledger_path.as_deref(),
             verify_repro,
+            disable_diff_inferred_contracts,
             &replay_opts,
             &cfg,
             json_output,

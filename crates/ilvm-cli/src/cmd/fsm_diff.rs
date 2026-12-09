@@ -8,6 +8,7 @@ use ilvm_core::contract_diff::{
     format_contract_diff_json, format_seam_review_card,
 };
 use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
+use ilvm_core::invariant_gap::{InvariantGapConfig, find_broken_base_inferred_contracts};
 use ilvm_core::ledger_ilvm::parse_and_validate_ledger;
 use ilvm_core::lint_graph_source;
 use ilvm_scan::extract::{
@@ -378,6 +379,7 @@ struct CliDiffGatePort<'a> {
     cli_invariants: &'a [String],
     ledger_path: Option<&'a str>,
     verify_repro: bool,
+    disable_diff_inferred_contracts: bool,
     replay_opts: &'a ReproEmitOptions,
     cfg: &'a GraphLintConfig,
     json_output: bool,
@@ -740,6 +742,70 @@ impl<'a> diff_gate_v1::DiffGateStatePort for CliDiffGatePort<'a> {
                     }
                 }
 
+                // Differential Base-Contract Regression Oracle (Issue #24):
+                // Mine implicit relational safety contracts holding on 100% of reachable `base`
+                // states and flag `head` whenever it strictly expands the 2-field projection
+                // (`Proj(base) ⊂ Proj(head)`) along pre-existing reachable flows.
+                if !self.disable_diff_inferred_contracts {
+                    let gap_cfg = InvariantGapConfig {
+                        max_states: self.cfg.max_states.min(4_096),
+                        max_u64_bound: self.cfg.max_u64_bound,
+                        max_concurrent_frames: self.cfg.max_concurrent_frames,
+                        check_mutation_score: false,
+                        ..InvariantGapConfig::default()
+                    };
+                    for (tname, (head_ir, _, head_fsm)) in &self.head_models {
+                        let Some((base_ir, _, _)) = self.base_models.get(tname) else {
+                            continue;
+                        };
+                        let Ok(broken) =
+                            find_broken_base_inferred_contracts(base_ir, head_ir, &gap_cfg)
+                        else {
+                            continue;
+                        };
+                        for b in broken {
+                            let id = format!("DIFF_BASE_INVARIANT({})", b.expr);
+                            let fp = canonical_fingerprint(
+                                tname,
+                                ilvm_core::graph_lint::GraphLintKind::ContractDrift.as_str(),
+                                &id,
+                            );
+                            let is_exempt = self.exemptions.contains_key(&fp);
+                            if is_exempt {
+                                self.any_violation_exempted = true;
+                            }
+                            let conf = if b.is_exact {
+                                ilvm_core::graph_lint::TraceConfidence::Exact
+                            } else {
+                                ilvm_core::graph_lint::TraceConfidence::Symbolic
+                            };
+                            let extra = if b.co_broken_exprs.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (also broke: {})", b.co_broken_exprs.join("; "))
+                            };
+                            self.new_entries.push(DiffViolationEntry {
+                                type_name: tname.clone(),
+                                file: head_fsm.file.clone(),
+                                kind: ilvm_core::graph_lint::GraphLintKind::ContractDrift,
+                                id,
+                                is_blocking: !is_exempt,
+                                base_confidence: None,
+                                head_confidence: Some(conf),
+                                message: format!(
+                                    "head broke implicit base contract `{}`{extra}: {}",
+                                    b.expr, b.rationale
+                                ),
+                                fix_hint: format!(
+                                    "Preserve the base relational coupling `{}` across all paths (or lock it explicitly with `// @ilvm-invariant: {}`).",
+                                    b.expr, b.expr
+                                ),
+                                trace: b.violating_trace,
+                            });
+                        }
+                    }
+                }
+
                 // Bidirectional Non-Vacuous CEGAR Verification (`--verify-repro` paired with `--diff-base`):
                 // For any concretizable FIXED violation, verify `base` reproduces CONFIRMED_REAL_BUG
                 // (`M_base |/= phi`) and `head` passes (`M_head |= phi`).
@@ -909,6 +975,7 @@ pub(crate) fn run_fsm_check_diff_mode(
     cli_invariants: &[String],
     ledger_path: Option<&str>,
     verify_repro: bool,
+    disable_diff_inferred_contracts: bool,
     replay_opts: &ReproEmitOptions,
     cfg: &GraphLintConfig,
     json_output: bool,
@@ -924,6 +991,7 @@ pub(crate) fn run_fsm_check_diff_mode(
         cli_invariants,
         ledger_path,
         verify_repro,
+        disable_diff_inferred_contracts,
         replay_opts,
         cfg,
         json_output,

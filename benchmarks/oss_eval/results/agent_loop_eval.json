@@ -1,49 +1,75 @@
 {
-  "wall_seconds": 71.57,
+  "wall_seconds": 110.97,
   "suite1_historical_prs": {
     "splits": {
       "dev": {
         "total_prs": 25,
-        "extractable": 19,
+        "extractable": 22,
         "zero_spec_k1": {
-          "tp": 0,
+          "tp": 1,
           "fp": 0,
-          "total_pos": 19,
-          "total_neg": 19,
-          "recall_pct": 0.0,
+          "total_pos": 22,
+          "total_neg": 22,
+          "recall_pct": 4.5,
           "specificity_pct": 100.0,
           "precision_pct": 100.0,
-          "balanced_accuracy_pct": 50.0,
+          "balanced_accuracy_pct": 52.3,
           "fault_broken_tp": 0,
           "fault_broken_fp": 0,
-          "details": []
+          "details": [
+            {
+              "dir": "TP",
+              "id": "tokio-8529",
+              "type": "Semaphore",
+              "violations": [
+                [
+                  "INVARIANT_VIOLATION",
+                  "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                  "EXACT"
+                ]
+              ]
+            }
+          ]
         },
         "zero_spec_k2": {
-          "tp": 0,
+          "tp": 1,
           "fp": 0,
-          "total_pos": 19,
-          "total_neg": 19,
-          "recall_pct": 0.0,
+          "total_pos": 22,
+          "total_neg": 22,
+          "recall_pct": 4.5,
           "specificity_pct": 100.0,
           "precision_pct": 100.0,
-          "balanced_accuracy_pct": 50.0,
+          "balanced_accuracy_pct": 52.3,
           "fault_broken_tp": 0,
           "fault_broken_fp": 0,
-          "details": []
+          "details": [
+            {
+              "dir": "TP",
+              "id": "tokio-8529",
+              "type": "Semaphore",
+              "violations": [
+                [
+                  "INVARIANT_VIOLATION",
+                  "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                  "EXACT"
+                ]
+              ]
+            }
+          ]
         }
       },
       "val1": {
         "total_prs": 14,
         "extractable": 13,
         "zero_spec_k1": {
-          "tp": 2,
+          "tp": 3,
           "fp": 0,
           "total_pos": 13,
           "total_neg": 13,
-          "recall_pct": 15.4,
+          "recall_pct": 23.1,
           "specificity_pct": 100.0,
           "precision_pct": 100.0,
-          "balanced_accuracy_pct": 57.7,
+          "balanced_accuracy_pct": 61.5,
           "fault_broken_tp": 1,
           "fault_broken_fp": 0,
           "details": [
@@ -85,18 +111,35 @@
                   "EXACT"
                 ]
               ]
+            },
+            {
+              "dir": "TP",
+              "id": "aiohttp-14552",
+              "type": "StreamWriter",
+              "violations": [
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+                  "EXACT"
+                ],
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+                  "EXACT"
+                ]
+              ]
             }
           ]
         },
         "zero_spec_k2": {
-          "tp": 3,
+          "tp": 4,
           "fp": 0,
           "total_pos": 13,
           "total_neg": 13,
-          "recall_pct": 23.1,
+          "recall_pct": 30.8,
           "specificity_pct": 100.0,
           "precision_pct": 100.0,
-          "balanced_accuracy_pct": 61.5,
+          "balanced_accuracy_pct": 65.4,
           "fault_broken_tp": 1,
           "fault_broken_fp": 0,
           "details": [
@@ -150,6 +193,23 @@
                   "SYMBOLIC"
                 ]
               ]
+            },
+            {
+              "dir": "TP",
+              "id": "aiohttp-14552",
+              "type": "StreamWriter",
+              "violations": [
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+                  "EXACT"
+                ],
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+                  "EXACT"
+                ]
+              ]
             }
           ]
         }
@@ -186,19 +246,33 @@
       }
     },
     "agent_loop_dev_val1": {
-      "extractable_dev_val1": 32,
+      "extractable_dev_val1": 35,
       "annotated_classes": 16,
-      "avg_lines_per_annotated_class": 2.12,
-      "wall_seconds": 19.13,
-      "tp": 4,
+      "avg_lines_per_annotated_class": 2.25,
+      "wall_seconds": 32.72,
+      "tp": 5,
       "fp": 0,
-      "total_pos": 32,
-      "total_neg": 32,
-      "recall_pct": 12.5,
+      "total_pos": 35,
+      "total_neg": 35,
+      "recall_pct": 14.3,
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
-      "balanced_accuracy_pct": 56.2,
+      "balanced_accuracy_pct": 57.1,
       "details": [
+        {
+          "dir": "TP",
+          "split": "dev",
+          "id": "tokio-8529",
+          "type": "Semaphore",
+          "locks": [],
+          "violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "INV_SYNC_NO_LOCK_HELD_BLOCK",
+              "EXACT"
+            ]
+          ]
+        },
         {
           "dir": "TP",
           "split": "val1",
@@ -287,6 +361,16 @@
               "LIVENESS_VIOLATION",
               "LIVE_USER_2",
               "SYMBOLIC"
+            ],
+            [
+              "CONTRACT_DRIFT",
+              "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+              "EXACT"
+            ],
+            [
+              "CONTRACT_DRIFT",
+              "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+              "EXACT"
             ]
           ]
         }
@@ -297,39 +381,28 @@
     "total_scenarios": 20,
     "negative_controls": 20,
     "tier_a_zero_spec_k1_pre_fb": {
-      "tp": 4,
+      "tp": 15,
       "fp": 0,
       "total_pos": 20,
       "total_neg": 20,
-      "recall_pct": 20.0,
+      "recall_pct": 75.0,
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
-      "balanced_accuracy_pct": 60.0,
-      "avg_ms": 52.2
+      "balanced_accuracy_pct": 87.5,
+      "avg_ms": 71.4
     },
     "tier_b1_zero_spec_k1_with_fb": {
-      "tp": 7,
+      "tp": 15,
       "fp": 0,
       "total_pos": 20,
       "total_neg": 20,
-      "recall_pct": 35.0,
+      "recall_pct": 75.0,
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
-      "balanced_accuracy_pct": 67.5,
-      "avg_ms": 52.2
+      "balanced_accuracy_pct": 87.5,
+      "avg_ms": 71.4
     },
     "tier_b2_zero_spec_k2_with_fb": {
-      "tp": 11,
-      "fp": 0,
-      "total_pos": 20,
-      "total_neg": 20,
-      "recall_pct": 55.0,
-      "specificity_pct": 100.0,
-      "precision_pct": 100.0,
-      "balanced_accuracy_pct": 77.5,
-      "avg_ms": 318.8
-    },
-    "tier_c_agent_closed_loop": {
       "tp": 18,
       "fp": 0,
       "total_pos": 20,
@@ -338,10 +411,21 @@
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
       "balanced_accuracy_pct": 95.0,
+      "avg_ms": 411.0
+    },
+    "tier_c_agent_closed_loop": {
+      "tp": 20,
+      "fp": 0,
+      "total_pos": 20,
+      "total_neg": 20,
+      "recall_pct": 100.0,
+      "specificity_pct": 100.0,
+      "precision_pct": 100.0,
+      "balanced_accuracy_pct": 100.0,
       "auto_mined_count": 17,
       "agent_guided_count": 3,
       "avg_annotation_lines": 1.0,
-      "avg_ms": 331.1
+      "avg_ms": 419.7
     },
     "cases": [
       {
@@ -362,7 +446,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 18.1
+        "ms": 33.9
       },
       {
         "id": "S2-02-quinn-handshake-err",
@@ -370,9 +454,9 @@
         "lang": "rust",
         "lock_annotation": "// @ilvm-invariant: has_on_handshake_data => !has_error",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
         "tier_c_violations": [
@@ -382,7 +466,7 @@
             "EXACT"
           ]
         ],
-        "ms": 19.0
+        "ms": 29.7
       },
       {
         "id": "S2-03-rustls-close-notify",
@@ -390,9 +474,9 @@
         "lang": "rust",
         "lock_annotation": "// @ilvm-invariant: has_received_close_notify => may_receive_application_data",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
         "tier_c_violations": [
@@ -402,7 +486,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 77.2
+        "ms": 156.8
       },
       {
         "id": "S2-04-rustls-key-update-drain",
@@ -410,9 +494,9 @@
         "lang": "rust",
         "lock_annotation": "// @ilvm-eventually: has_queued_key_update_message ~> !has_queued_key_update_message",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
         "tier_c_violations": [
@@ -420,9 +504,14 @@
             "LIVENESS_VIOLATION",
             "LIVE_USER_1",
             "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_queued_key_update_message ~> !has_queued_key_update_message)",
+            "EXACT"
           ]
         ],
-        "ms": 80.2
+        "ms": 112.8
       },
       {
         "id": "S2-05-libp2p-fanout-ts",
@@ -442,7 +531,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 53.3
+        "ms": 83.3
       },
       {
         "id": "S2-06-codex-jwt-adoption",
@@ -470,9 +559,14 @@
             "LIVENESS_VIOLATION",
             "LIVE_USER_1",
             "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_pending ~> !has_pending)",
+            "SYMBOLIC"
           ]
         ],
-        "ms": 3.5
+        "ms": 4.2
       },
       {
         "id": "S2-07-rust-post-await-race",
@@ -515,9 +609,14 @@
             "TERMINAL_RESURRECTION",
             "TERMINAL_RESURRECTION",
             "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_handle => !closed)",
+            "EXACT"
           ]
         ],
-        "ms": 2.6
+        "ms": 3.1
       },
       {
         "id": "S2-08-redis-shutdown-ready",
@@ -525,9 +624,9 @@
         "lang": "typescript",
         "lock_annotation": "// @ilvm-invariant: shutdown => !isready",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
         "tier_c_violations": [
@@ -540,9 +639,14 @@
             "INVARIANT_VIOLATION",
             "INV_USER_1",
             "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(isready => isopen)",
+            "EXACT"
           ]
         ],
-        "ms": 150.7
+        "ms": 517.5
       },
       {
         "id": "S2-09-redis-connect-toctou",
@@ -575,9 +679,14 @@
             "FAULT_BROKEN_INVARIANT",
             "CONCURRENT_FAULT_BROKEN(shutdown => !isready)",
             "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(shutdown => !isready)",
+            "EXACT"
           ]
         ],
-        "ms": 158.3
+        "ms": 529.0
       },
       {
         "id": "S2-10-redis-shutdown-open",
@@ -585,8 +694,8 @@
         "lang": "typescript",
         "lock_annotation": "// @ilvm-invariant: shutdown => !isopen",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
         "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
@@ -605,9 +714,19 @@
             "TERMINAL_RESURRECTION",
             "CONCURRENT_TERMINAL_RESURRECTION",
             "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(isopen => isready)",
+            "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(shutdown => !isready)",
+            "EXACT"
           ]
         ],
-        "ms": 155.1
+        "ms": 511.5
       },
       {
         "id": "S2-11-playwright-watcher-ready",
@@ -615,13 +734,24 @@
         "lang": "typescript",
         "lock_annotation": "// @ilvm-invariant: has_ready => has_watcher",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
-        "tier_c_agent_loop": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
+        "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
-        "tier_c_violations": [],
-        "ms": 3.3
+        "tier_c_violations": [
+          [
+            "INVARIANT_VIOLATION",
+            "INV_USER_1",
+            "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_ready ~> !has_ready)",
+            "EXACT"
+          ]
+        ],
+        "ms": 5.8
       },
       {
         "id": "S2-12-aiohttp-headers-buf",
@@ -646,7 +776,7 @@
             "EXACT"
           ]
         ],
-        "ms": 468.1
+        "ms": 628.4
       },
       {
         "id": "S2-13-aiohttp-14552-reset",
@@ -654,9 +784,9 @@
         "lang": "python",
         "lock_annotation": "# @ilvm-eventually: has_compress ~> !has_compress",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
         "tier_c_fp_clean": false,
         "tier_c_violations": [
@@ -664,9 +794,19 @@
             "LIVENESS_VIOLATION",
             "LIVE_USER_1",
             "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+            "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+            "EXACT"
           ]
         ],
-        "ms": 448.8
+        "ms": 600.2
       },
       {
         "id": "S2-14-aiohttp-ws-prepare-tear",
@@ -674,7 +814,37 @@
         "lang": "python",
         "lock_annotation": "# @ilvm-invariant: has_loop => has_reader",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
+        "tier_a_k1_pre_fb": true,
+        "tier_b1_k1_fb": true,
+        "tier_b2_k2_fb": true,
+        "tier_c_agent_loop": true,
+        "tier_c_fp_clean": false,
+        "tier_c_violations": [
+          [
+            "INVARIANT_VIOLATION",
+            "INV_USER_1",
+            "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_loop ~> !has_loop)",
+            "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_writer ~> !has_writer)",
+            "SYMBOLIC"
+          ]
+        ],
+        "ms": 3188.7
+      },
+      {
+        "id": "S2-15-mcp-py-client-aenter-tear",
+        "source": "mcp/python-sdk::Client",
+        "lang": "python",
+        "lock_annotation": "# @ilvm-invariant: entered => has_exit_stack",
+        "origin": "AUTO_MINED",
+        "tier_a_k1_pre_fb": true,
         "tier_b1_k1_fb": true,
         "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
@@ -686,21 +856,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 3576.9
-      },
-      {
-        "id": "S2-15-mcp-py-client-aenter-tear",
-        "source": "mcp/python-sdk::Client",
-        "lang": "python",
-        "lock_annotation": "# @ilvm-invariant: entered => has_exit_stack",
-        "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
-        "tier_b1_k1_fb": false,
-        "tier_b2_k2_fb": false,
-        "tier_c_agent_loop": false,
-        "tier_c_fp_clean": false,
-        "tier_c_violations": [],
-        "ms": 222.1
+        "ms": 447.4
       },
       {
         "id": "S2-16-mcp-py-client-session-leak",
@@ -723,9 +879,14 @@
             "LIVENESS_VIOLATION",
             "LIVE_USER_1",
             "SYMBOLIC"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(has_session ~> !has_session)",
+            "SYMBOLIC"
           ]
         ],
-        "ms": 167.8
+        "ms": 374.5
       },
       {
         "id": "S2-17-aiohttp-14519-write-eof",
@@ -745,7 +906,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 1008.5
+        "ms": 1158.7
       },
       {
         "id": "S2-18-k8s-eviction-manager",
@@ -753,7 +914,7 @@
         "lang": "go",
         "lock_annotation": "// @ilvm-invariant: has_dedicatedimagefs => signaltorankfunc_nonempty",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
+        "tier_a_k1_pre_fb": true,
         "tier_b1_k1_fb": true,
         "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
@@ -765,7 +926,7 @@
             "EXACT"
           ]
         ],
-        "ms": 2.5
+        "ms": 2.7
       },
       {
         "id": "S2-19-k8s-scheduler-snapshot",
@@ -773,7 +934,7 @@
         "lang": "go",
         "lock_annotation": "// @ilvm-invariant: usedpvcrefcounts_nonempty => assumedpodstates_nonempty",
         "origin": "AUTO_MINED",
-        "tier_a_k1_pre_fb": false,
+        "tier_a_k1_pre_fb": true,
         "tier_b1_k1_fb": true,
         "tier_b2_k2_fb": true,
         "tier_c_agent_loop": true,
@@ -783,9 +944,14 @@
             "INVARIANT_VIOLATION",
             "INV_USER_1",
             "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(assumedpodstates_nonempty => usedpvcrefcounts_nonempty)",
+            "EXACT"
           ]
         ],
-        "ms": 2.9
+        "ms": 3.5
       },
       {
         "id": "S2-20-java-pool-close-leak",
@@ -808,9 +974,14 @@
             "INVARIANT_VIOLATION",
             "INV_USER_1",
             "EXACT"
+          ],
+          [
+            "CONTRACT_DRIFT",
+            "DIFF_BASE_INVARIANT(pending_nonempty ~> !pending_nonempty)",
+            "EXACT"
           ]
         ],
-        "ms": 2.4
+        "ms": 2.8
       }
     ]
   }

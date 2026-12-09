@@ -130,7 +130,9 @@ fn classify_java_resource_alloc(decl_ty: Option<&str>, expr: &JavaExpr) -> Optio
         } => {
             let recv_txt = receiver.as_deref().map(java_expr_compact).unwrap_or_default();
             let recv_simple = recv_txt.rsplit('.').next().unwrap_or(&recv_txt);
-            if method == "createTempFile" && matches!(recv_simple, "File" | "Files") {
+            if matches!(method.as_str(), "createTempFile" | "createTempDirectory")
+                && matches!(recv_simple, "File" | "Files")
+            {
                 return Some(JavaLocalResKind::TempFile);
             }
             if matches!(
@@ -526,6 +528,7 @@ struct JavaProtocolCtx<'a> {
     method: &'a JavaMethodDecl,
     class_fields: &'a BTreeMap<String, &'a JavaFieldDecl>,
     locks_with_separate_unlock_method: &'a BTreeSet<String>,
+    method_direct_locks: &'a BTreeMap<String, BTreeSet<String>>,
     local_locks: BTreeMap<String, SyncFieldKind>,
     local_fresh_objects: BTreeSet<String>,
     shadowed: BTreeSet<String>,
@@ -895,6 +898,32 @@ impl JavaProtocolCtx<'_> {
                         self.record_lock_acquire(state, &k, mode, *line, false);
                     } else {
                         self.record_lock_release(state, &k, *line);
+                    }
+                } else if !state.held.is_empty()
+                    && (receiver.is_none()
+                        || matches!(receiver.as_deref(), Some(JavaExpr::This { .. })))
+                    && let Some(callee_locks) = self.method_direct_locks.get(method)
+                {
+                    // 2-hop cross-method lock-order propagation (`outer -> callee_lock`)
+                    for outer in state.held.keys() {
+                        for inner in callee_locks {
+                            if outer != inner {
+                                let mut gates = BTreeSet::new();
+                                for g in state.held.keys() {
+                                    if g != outer && g != inner {
+                                        gates.insert(g.clone());
+                                    }
+                                }
+                                self.analysis.lock_order_edges.push(LockOrderEdge {
+                                    outer: outer.clone(),
+                                    inner: inner.clone(),
+                                    gate_locks: gates,
+                                    method: self.method.name.clone(),
+                                    file: self.file.to_string(),
+                                    line: *line,
+                                });
+                            }
+                        }
                     }
                 }
                 if let Some(r) = receiver {
@@ -1572,11 +1601,14 @@ fn java_res_closed_in_any_finally(stmts: &[JavaStmt], var: &str, kind: JavaLocal
     false
 }
 
-/// True if `var` escapes the method (returned, stored to field/array, or passed into a wrapper
-/// resource `outer = new BufferedReader(var)` that IS safely closed in `finally` or returned).
+/// True if `var` escapes the method (returned, stored to field/array, or—for `Closeable`
+/// streams only—passed into a wrapper resource `outer = new BufferedReader(var)` that IS safely
+/// closed in `finally` or returned). Note: wrapping a `TempFile` in `new FileOutputStream(temp)`
+/// NEVER deletes the underlying temporary file on disk when the stream closes!
 fn java_res_escapes_or_wrapped_closed(
     stmts: &[JavaStmt],
     var: &str,
+    kind: JavaLocalResKind,
     all_stmts: &[JavaStmt],
 ) -> bool {
     for s in stmts {
@@ -1599,39 +1631,53 @@ fn java_res_escapes_or_wrapped_closed(
                     return true;
                 }
                 // Wrapped into another local closeable variable `outer = new Wrapper(var)`
-                if let JavaExpr::Ident { name: outer, .. } = left.as_ref()
+                // (strictly for `Closeable`, NEVER for `TempFile`!)
+                if kind == JavaLocalResKind::Closeable
+                    && let JavaExpr::Ident { name: outer, .. } = left.as_ref()
                     && outer != var
                     && let JavaExpr::New { args, .. } = right.as_ref()
                     && args
                         .iter()
                         .any(|a| matches!(a, JavaExpr::Ident { name, .. } if name == var))
                     && (java_res_closed_in_any_finally(all_stmts, outer, JavaLocalResKind::Closeable)
-                        || java_res_escapes_or_wrapped_closed(all_stmts, outer, all_stmts))
+                        || java_res_escapes_or_wrapped_closed(
+                            all_stmts,
+                            outer,
+                            JavaLocalResKind::Closeable,
+                            all_stmts,
+                        ))
                 {
                     return true;
                 }
             }
             JavaStmt::LocalVar { decls, .. } => {
-                for (outer, init) in decls {
-                    if let Some(JavaExpr::New { args, .. }) = init
-                        && outer != var
-                        && args
-                            .iter()
-                            .any(|a| matches!(a, JavaExpr::Ident { name, .. } if name == var))
-                        && (java_res_closed_in_any_finally(
-                            all_stmts,
-                            outer,
-                            JavaLocalResKind::Closeable,
-                        ) || java_res_escapes_or_wrapped_closed(all_stmts, outer, all_stmts))
-                    {
-                        return true;
+                if kind == JavaLocalResKind::Closeable {
+                    for (outer, init) in decls {
+                        if let Some(JavaExpr::New { args, .. }) = init
+                            && outer != var
+                            && args
+                                .iter()
+                                .any(|a| matches!(a, JavaExpr::Ident { name, .. } if name == var))
+                            && (java_res_closed_in_any_finally(
+                                all_stmts,
+                                outer,
+                                JavaLocalResKind::Closeable,
+                            ) || java_res_escapes_or_wrapped_closed(
+                                all_stmts,
+                                outer,
+                                JavaLocalResKind::Closeable,
+                                all_stmts,
+                            ))
+                        {
+                            return true;
+                        }
                     }
                 }
             }
             JavaStmt::Block { stmts, .. }
             | JavaStmt::Synchronized { body: stmts, .. }
             | JavaStmt::Loop { body: stmts, .. } => {
-                if java_res_escapes_or_wrapped_closed(stmts, var, all_stmts) {
+                if java_res_escapes_or_wrapped_closed(stmts, var, kind, all_stmts) {
                     return true;
                 }
             }
@@ -1640,8 +1686,8 @@ fn java_res_escapes_or_wrapped_closed(
                 else_body,
                 ..
             } => {
-                if java_res_escapes_or_wrapped_closed(then_body, var, all_stmts)
-                    || java_res_escapes_or_wrapped_closed(else_body, var, all_stmts)
+                if java_res_escapes_or_wrapped_closed(then_body, var, kind, all_stmts)
+                    || java_res_escapes_or_wrapped_closed(else_body, var, kind, all_stmts)
                 {
                     return true;
                 }
@@ -1653,23 +1699,26 @@ fn java_res_escapes_or_wrapped_closed(
                 finally_body,
                 ..
             } => {
-                // If `var` is wrapped inside a try-with-resources `try (BufferedReader br = new BufferedReader(var))`
-                for r in resources {
-                    if let JavaStmt::LocalVar { decls, .. } = r {
-                        for (_, init) in decls {
-                            if let Some(e) = init
-                                && java_expr_uses_ident_as_value(e, var)
-                            {
-                                return true;
+                // If a `Closeable` is wrapped inside a try-with-resources
+                // `try (BufferedReader br = new BufferedReader(var))` (never applies to `TempFile`!)
+                if kind == JavaLocalResKind::Closeable {
+                    for r in resources {
+                        if let JavaStmt::LocalVar { decls, .. } = r {
+                            for (_, init) in decls {
+                                if let Some(e) = init
+                                    && java_expr_uses_ident_as_value(e, var)
+                                {
+                                    return true;
+                                }
                             }
                         }
                     }
                 }
-                if java_res_escapes_or_wrapped_closed(body, var, all_stmts)
+                if java_res_escapes_or_wrapped_closed(body, var, kind, all_stmts)
                     || catches
                         .iter()
-                        .any(|c| java_res_escapes_or_wrapped_closed(&c.body, var, all_stmts))
-                    || java_res_escapes_or_wrapped_closed(finally_body, var, all_stmts)
+                        .any(|c| java_res_escapes_or_wrapped_closed(&c.body, var, kind, all_stmts))
+                    || java_res_escapes_or_wrapped_closed(finally_body, var, kind, all_stmts)
                 {
                     return true;
                 }
@@ -1677,7 +1726,7 @@ fn java_res_escapes_or_wrapped_closed(
             JavaStmt::Switch { cases, .. }
                 if cases
                     .iter()
-                    .any(|c| java_res_escapes_or_wrapped_closed(&c.body, var, all_stmts)) =>
+                    .any(|c| java_res_escapes_or_wrapped_closed(&c.body, var, kind, all_stmts)) =>
             {
                 return true;
             }
@@ -1879,16 +1928,77 @@ pub(crate) fn analyze_java_class_protocol(
     };
 
     // Pass 1: Identify lock fields that have a dedicated unlock-only wrapper method on the class
+    //         and collect each method's directly-acquired lock/monitor set for 2-hop AB-BA edges.
     let mut locks_with_separate_unlock_method = BTreeSet::new();
+    let mut method_direct_locks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for m in &cls.methods {
         let mut locked = BTreeSet::new();
         let mut unlocked = BTreeSet::new();
         java_method_has_any_lock(&m.body, &class_fields, &mut locked);
         java_method_has_any_unlock(&m.body, &class_fields, &mut unlocked);
+        if m.is_synchronized {
+            locked.insert(if m.is_static { "<class>" } else { "<this>" }.to_string());
+        }
+        fn collect_sync_monitors(
+            stmts: &[JavaStmt],
+            class_fields: &BTreeMap<String, &JavaFieldDecl>,
+            out: &mut BTreeSet<String>,
+        ) {
+            let empty_loc = BTreeMap::new();
+            let empty_shad = BTreeSet::new();
+            for s in stmts {
+                match s {
+                    JavaStmt::Synchronized { lock, body, .. } => {
+                        let lk = lock
+                            .as_ref()
+                            .and_then(|l| {
+                                java_resolve_lock_target(l, class_fields, &empty_loc, &empty_shad)
+                                    .map(|(k, _)| k)
+                            })
+                            .unwrap_or_else(|| "<this>".to_string());
+                        out.insert(lk);
+                        collect_sync_monitors(body, class_fields, out);
+                    }
+                    JavaStmt::Block { stmts, .. } | JavaStmt::Loop { body: stmts, .. } => {
+                        collect_sync_monitors(stmts, class_fields, out);
+                    }
+                    JavaStmt::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        collect_sync_monitors(then_body, class_fields, out);
+                        collect_sync_monitors(else_body, class_fields, out);
+                    }
+                    JavaStmt::Try {
+                        body,
+                        catches,
+                        finally_body,
+                        ..
+                    } => {
+                        collect_sync_monitors(body, class_fields, out);
+                        for c in catches {
+                            collect_sync_monitors(&c.body, class_fields, out);
+                        }
+                        collect_sync_monitors(finally_body, class_fields, out);
+                    }
+                    JavaStmt::Switch { cases, .. } => {
+                        for c in cases {
+                            collect_sync_monitors(&c.body, class_fields, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect_sync_monitors(&m.body, &class_fields, &mut locked);
         for uk in unlocked {
             if !locked.contains(&uk) {
                 locks_with_separate_unlock_method.insert(uk);
             }
+        }
+        if !locked.is_empty() {
+            method_direct_locks.insert(m.name.clone(), locked);
         }
     }
 
@@ -1918,6 +2028,7 @@ pub(crate) fn analyze_java_class_protocol(
             method: m,
             class_fields: &class_fields,
             locks_with_separate_unlock_method: &locks_with_separate_unlock_method,
+            method_direct_locks: &method_direct_locks,
             local_locks,
             local_fresh_objects: BTreeSet::new(),
             shadowed: std::mem::take(&mut shadowed),
@@ -1973,7 +2084,7 @@ pub(crate) fn analyze_java_class_protocol(
             if res.in_try_resources || !reported_res.insert(res.var_name.clone()) {
                 continue;
             }
-            if java_res_escapes_or_wrapped_closed(&m.body, &res.var_name, &m.body) {
+            if java_res_escapes_or_wrapped_closed(&m.body, &res.var_name, res.kind, &m.body) {
                 continue;
             }
             match res.kind {
@@ -4257,4 +4368,249 @@ pub(crate) fn analyze_go_func_local_resource_leaks(
         }
     }
     (saw_any, leaks)
+}
+
+// ===========================================================================
+// PART 4b: GO `sync.WaitGroup` LINEAR COUNTER PROTOCOL FSM (P3, Zero-Wordlist)
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub(crate) struct GoWaitGroupBug {
+    pub pattern: &'static str,
+    pub wg_var: String,
+    pub line: usize,
+    pub summary: String,
+    pub fix_hint: String,
+}
+
+fn go_expr_is_wg_call(expr: &GoExpr, target_method: &str) -> Option<String> {
+    let GoExpr::Call { callee, .. } = expr else {
+        return None;
+    };
+    let GoExpr::Selector { base, field, .. } = callee.as_ref() else {
+        return None;
+    };
+    if field != target_method {
+        return None;
+    }
+    match base.as_ref() {
+        GoExpr::Ident { name, .. } => Some(name.clone()),
+        GoExpr::Selector {
+            base: root,
+            field: fld,
+            ..
+        } => {
+            if let GoExpr::Ident { name: r, .. } = root.as_ref() {
+                Some(format!("{r}.{fld}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn go_stmts_collect_wg_calls(stmts: &[GoStmt], target_method: &str, out: &mut Vec<(String, usize)>) {
+    for s in stmts {
+        match s {
+            GoStmt::Expr { line, expr } => {
+                if let Some(v) = go_expr_is_wg_call(expr, target_method) {
+                    out.push((v, *line));
+                }
+            }
+            GoStmt::Defer { line, call } => {
+                if let Some(v) = go_expr_is_wg_call(call, target_method) {
+                    out.push((v, *line));
+                } else if let GoExpr::Call { callee, .. } = call
+                    && let GoExpr::FuncLit { body, .. } = callee.as_ref()
+                {
+                    go_stmts_collect_wg_calls(body, target_method, out);
+                }
+            }
+            GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+                go_stmts_collect_wg_calls(stmts, target_method, out);
+            }
+            GoStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                go_stmts_collect_wg_calls(then_body, target_method, out);
+                go_stmts_collect_wg_calls(else_body, target_method, out);
+            }
+            GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. } => {
+                for c in cases {
+                    go_stmts_collect_wg_calls(&c.body, target_method, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn go_body_can_return_without_wg_done(stmts: &[GoStmt], wg_key: &str) -> bool {
+    let mut deferred_done = false;
+    let mut done_called = false;
+    for s in stmts {
+        match s {
+            GoStmt::Defer { .. } => {
+                let mut calls = Vec::new();
+                go_stmts_collect_wg_calls(std::slice::from_ref(s), "Done", &mut calls);
+                if calls.iter().any(|(v, _)| v == wg_key) {
+                    deferred_done = true;
+                }
+            }
+            GoStmt::Expr { expr, .. } => {
+                if go_expr_is_wg_call(expr, "Done").as_deref() == Some(wg_key) {
+                    done_called = true;
+                }
+            }
+            GoStmt::Return { .. } => {
+                if !deferred_done && !done_called {
+                    return true;
+                }
+            }
+            GoStmt::If {
+                then_body,
+                else_body,
+                ..
+            } if !deferred_done && !done_called => {
+                let t_leak = then_body.iter().any(|x| matches!(x, GoStmt::Return { .. }))
+                    && !{
+                        let mut c = Vec::new();
+                        go_stmts_collect_wg_calls(then_body, "Done", &mut c);
+                        c.iter().any(|(v, _)| v == wg_key)
+                    };
+                let e_leak = else_body.iter().any(|x| matches!(x, GoStmt::Return { .. }))
+                    && !{
+                        let mut c = Vec::new();
+                        go_stmts_collect_wg_calls(else_body, "Done", &mut c);
+                        c.iter().any(|(v, _)| v == wg_key)
+                    };
+                if t_leak || e_leak {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Zero-wordlist Go `sync.WaitGroup` protocol analyzer:
+/// 1. `go_waitgroup_add_in_goroutine`: `wg.Add(...)` invoked inside `go func() { ... }()`
+///    where `wg` is also paired with `.Done()` / `.Wait()` (classic Go race/deadlock!).
+/// 2. `go_waitgroup_missing_done`: `wg.Add(...)` followed by `go func() { ... }()` that calls
+///    `wg.Done()` without `defer` and has an early `return` skipping `wg.Done()`.
+pub(crate) fn analyze_go_func_waitgroup_bugs(func: &GoFuncDecl) -> (bool, Vec<GoWaitGroupBug>) {
+    let mut saw_any = false;
+    let mut bugs = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let mut wg_vars: BTreeSet<String> = BTreeSet::new();
+    for s in &func.body {
+        if let GoStmt::VarDecl { names, ty, .. } = s
+            && ty.as_deref().is_some_and(|t| t.contains("WaitGroup"))
+        {
+            for n in names {
+                wg_vars.insert(n.clone());
+            }
+        }
+    }
+    let mut done_calls = Vec::new();
+    let mut wait_calls = Vec::new();
+    go_stmts_collect_wg_calls(&func.body, "Done", &mut done_calls);
+    go_stmts_collect_wg_calls(&func.body, "Wait", &mut wait_calls);
+    for (v, _) in done_calls.iter().chain(wait_calls.iter()) {
+        wg_vars.insert(v.clone());
+    }
+
+    fn walk_spawns(
+        stmts: &[GoStmt],
+        wg_vars: &mut BTreeSet<String>,
+        saw_any: &mut bool,
+        bugs: &mut Vec<GoWaitGroupBug>,
+        seen: &mut BTreeSet<(&'static str, String, usize)>,
+    ) {
+        let mut added_before: BTreeSet<String> = BTreeSet::new();
+        for s in stmts {
+            match s {
+                GoStmt::Expr { expr, .. } => {
+                    if let Some(v) = go_expr_is_wg_call(expr, "Add") {
+                        added_before.insert(v);
+                    }
+                }
+                GoStmt::GoSpawn { call, .. } => {
+                    if let GoExpr::Call { callee, .. } = call
+                        && let GoExpr::FuncLit { body, .. } = callee.as_ref()
+                    {
+                        let mut inner_adds = Vec::new();
+                        let mut inner_dones = Vec::new();
+                        go_stmts_collect_wg_calls(body, "Add", &mut inner_adds);
+                        go_stmts_collect_wg_calls(body, "Done", &mut inner_dones);
+                        for (v, _) in &inner_dones {
+                            wg_vars.insert(v.clone());
+                            *saw_any = true;
+                        }
+                        for (v, line) in &inner_adds {
+                            if wg_vars.contains(v) {
+                                *saw_any = true;
+                                if seen.insert(("go_waitgroup_add_in_goroutine", v.clone(), *line)) {
+                                    bugs.push(GoWaitGroupBug {
+                                        pattern: "go_waitgroup_add_in_goroutine",
+                                        wg_var: v.clone(),
+                                        line: *line,
+                                        summary: format!(
+                                            "calls `{v}.Add(...)` inside spawned `go func()` (races with `{v}.Wait()`)"
+                                        ),
+                                        fix_hint: format!(
+                                            "Move `{v}.Add(...)` immediately BEFORE the `go func()` statement."
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        for (v, line) in &inner_dones {
+                            if added_before.contains(v)
+                                && go_body_can_return_without_wg_done(body, v)
+                                && seen.insert(("go_waitgroup_missing_done", v.clone(), *line))
+                            {
+                                bugs.push(GoWaitGroupBug {
+                                    pattern: "go_waitgroup_missing_done",
+                                    wg_var: v.clone(),
+                                    line: *line,
+                                    summary: format!(
+                                        "goroutine can return early without calling `{v}.Done()` (causes `{v}.Wait()` deadlock)"
+                                    ),
+                                    fix_hint: format!(
+                                        "Use `defer {v}.Done()` at the top of the spawned goroutine."
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+                    walk_spawns(stmts, wg_vars, saw_any, bugs, seen);
+                }
+                GoStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk_spawns(then_body, wg_vars, saw_any, bugs, seen);
+                    walk_spawns(else_body, wg_vars, saw_any, bugs, seen);
+                }
+                GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. } => {
+                    for c in cases {
+                        walk_spawns(&c.body, wg_vars, saw_any, bugs, seen);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_spawns(&func.body, &mut wg_vars, &mut saw_any, &mut bugs, &mut seen);
+    (saw_any, bugs)
 }

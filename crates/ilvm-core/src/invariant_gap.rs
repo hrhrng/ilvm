@@ -1918,3 +1918,492 @@ pub fn format_invariant_gap_json(report: &InvariantGapReport) -> String {
     out.push_str("}\n");
     out
 }
+
+/// Differential Base-Contract Regression Violation (`Issue #24`):
+/// A non-vacuous implicit relational safety invariant that held across 100% of reachable idle
+/// states in `base`, where `head` strictly expands the 2-field reachable projection
+/// (`Proj(base) ⊂ Proj(head)`) along pre-existing reachable flows without adding new symbolic
+/// over-approximation parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffInferredContractViolation {
+    pub expr: String,
+    pub co_broken_exprs: Vec<String>,
+    pub fields: (String, String),
+    pub is_exact: bool,
+    pub is_fault_or_concurrent: bool,
+    pub base_pair_count: usize,
+    pub head_pair_count: usize,
+    pub violating_trace: Vec<TraceStep>,
+    pub rationale: String,
+}
+
+fn parse_trace_flow_name(event: &str) -> Option<&str> {
+    let rest = event
+        .strip_prefix("concurrent call ")
+        .or_else(|| event.strip_prefix("call "))?;
+    let name = rest.split('(').next()?.trim();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn diff_field_types_compatible(
+    bty: &TypeExpr,
+    hty: &TypeExpr,
+    base_ir: &IrModule,
+    head_ir: &IrModule,
+) -> bool {
+    if bty != hty {
+        return false;
+    }
+    if let TypeExpr::Named(ename) = bty {
+        let bv = base_ir.enums.get(ename);
+        let hv = head_ir.enums.get(ename);
+        return bv.is_some() && bv == hv;
+    }
+    true
+}
+
+/// Pure, zero-I/O, zero-wordlist Differential Base-Contract Regression Oracle.
+///
+/// Mines non-vacuous relational invariants (`A => !B`, `A => B`) that hold across 100% of
+/// reachable idle states in `base_ir`, then checks whether `head_ir` breaks any shared-field
+/// contract while satisfying **Strict Projection-Superset Monotonicity**:
+/// - `Proj_{a,b}(base) ⊂ Proj_{a,b}(head)` (guarantees 0 FP on leak-fixes & state-remaps that
+///   remove buggy states from `base`);
+/// - every flow invoked along the shortest violating trace already existed and was reachable in
+///   `base_ir` (guarantees 0 FP on brand-new feature methods or unblocked dead flows);
+/// - no flow along the violating trace gained additional unconstrained `cond_*` parameters in
+///   `head_ir` relative to `base_ir` (guarantees 0 FP on extraction over-approximation drift).
+pub fn find_broken_base_inferred_contracts(
+    base_ir: &IrModule,
+    head_ir: &IrModule,
+    cfg: &InvariantGapConfig,
+) -> Result<Vec<DiffInferredContractViolation>, Diagnostic> {
+    let base_field_map: BTreeMap<&str, &crate::ast::StateField> = base_ir
+        .fields
+        .iter()
+        .filter(|f| !f.ghost)
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let head_field_map: BTreeMap<&str, &crate::ast::StateField> = head_ir
+        .fields
+        .iter()
+        .filter(|f| !f.ghost)
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+
+    let mut shared_fields: BTreeSet<String> = BTreeSet::new();
+    for (&fname, bf) in &base_field_map {
+        if let Some(hf) = head_field_map.get(fname)
+            && diff_field_types_compatible(&bf.ty, &hf.ty, base_ir, head_ir)
+            && bf.init == hf.init
+        {
+            shared_fields.insert(fname.to_string());
+        }
+    }
+    if shared_fields.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let base_flow_conds: BTreeMap<&str, usize> = base_ir
+        .flows
+        .iter()
+        .filter(|f| !f.name.starts_with("sync_check_"))
+        .map(|f| {
+            let c = f.params.iter().filter(|p| p.name.starts_with("cond_")).count();
+            (f.name.as_str(), c)
+        })
+        .collect();
+    let head_flow_conds: BTreeMap<&str, usize> = head_ir
+        .flows
+        .iter()
+        .filter(|f| !f.name.starts_with("sync_check_"))
+        .map(|f| {
+            let c = f.params.iter().filter(|p| p.name.starts_with("cond_")).count();
+            (f.name.as_str(), c)
+        })
+        .collect();
+
+    let mut all_cfg = CheckConfig {
+        max_states: cfg.max_states.min(4_096),
+        max_u64_bound: cfg.max_u64_bound,
+        max_concurrent_frames: cfg.max_concurrent_frames.max(1),
+        concurrent_por: cfg.max_concurrent_frames > 1,
+        ..CheckConfig::default()
+    };
+
+    let base_init = build_initial_state(base_ir)?;
+    let head_init = build_initial_state(head_ir)?;
+
+    let mut base_graph = explore_all_states(base_ir, &base_init, &all_cfg)?;
+    let mut head_graph = explore_all_states(head_ir, &head_init, &all_cfg)?;
+    // Preserve k=1 monotonicity: if k>1 exploration truncated the state graph, fall back to
+    // exact single-actor (k=1) exploration so higher concurrency never loses a k=1 contract break.
+    if all_cfg.max_concurrent_frames > 1 && (base_graph.truncated || head_graph.truncated) {
+        all_cfg.max_concurrent_frames = 1;
+        all_cfg.concurrent_por = false;
+        base_graph = explore_all_states(base_ir, &base_init, &all_cfg)?;
+        head_graph = explore_all_states(head_ir, &head_init, &all_cfg)?;
+    }
+    if base_graph.truncated {
+        return Ok(Vec::new());
+    }
+    let base_idle: Vec<MachineState> = base_graph
+        .states
+        .iter()
+        .filter(|s| s.is_idle())
+        .cloned()
+        .collect();
+    if base_idle.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    // Collect flows that were actually reachable / exercised in `base_graph`
+    let mut base_reached_flows: BTreeSet<String> = BTreeSet::new();
+    for edges in &base_graph.adj {
+        for (ev, _) in edges {
+            if let Some(fn_name) = parse_trace_flow_name(ev) {
+                base_reached_flows.insert(fn_name.to_string());
+            }
+        }
+    }
+
+    let head_idle: Vec<MachineState> = head_graph
+        .states
+        .iter()
+        .filter(|s| s.is_idle())
+        .cloned()
+        .collect();
+    if head_idle.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    // Non-constant atoms witnessed BOTH true and false in `base_idle`, restricted to shared fields
+    let atoms: Vec<Atom> = collect_non_constant_atoms(base_ir, &base_idle)
+        .into_iter()
+        .filter(|a| shared_fields.contains(&a.field))
+        .collect();
+    if atoms.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    // Skip invariants already declared explicitly in `head_ir` (both syntactically AND semantically:
+    // if an explicit `head_ir` invariant held across `base_idle` and already rejects a violating
+    // state `vs` in `head`, `INVARIANT_VIOLATION` already reports it — avoid De Morgan duplicates).
+    let head_explicit_norm: BTreeSet<String> = head_ir
+        .invariants
+        .iter()
+        .map(|inv| normalize_expr_key(&inv.expr))
+        .collect();
+    let empty_locals: BTreeMap<String, Value> = BTreeMap::new();
+    let head_explicit_base_holding: Vec<&crate::ast::InvariantDecl> = head_ir
+        .invariants
+        .iter()
+        .filter(|inv| {
+            base_idle.iter().all(|s| {
+                matches!(
+                    eval_expr(&inv.expr, head_ir, &s.fields, &empty_locals, Some(&TypeExpr::Bool)),
+                    Ok(Value::Bool(true))
+                )
+            })
+        })
+        .collect();
+    let already_caught_by_explicit_inv = |st: &MachineState| -> bool {
+        head_explicit_base_holding.iter().any(|inv| {
+            matches!(
+                eval_expr(&inv.expr, head_ir, &st.fields, &empty_locals, Some(&TypeExpr::Bool)),
+                Ok(Value::Bool(false))
+            )
+        })
+    };
+
+    // Helper: check strict 2-field projection superset `Proj_{fa,fb}(base) ⊂ Proj_{fa,fb}(head)`
+    let mut proj_cache: BTreeMap<(String, String), (usize, usize, bool)> = BTreeMap::new();
+    let mut check_strict_superset = |fa: &str, fb: &str| -> (usize, usize, bool) {
+        let key = if fa <= fb {
+            (fa.to_string(), fb.to_string())
+        } else {
+            (fb.to_string(), fa.to_string())
+        };
+        if let Some(&cached) = proj_cache.get(&key) {
+            return cached;
+        }
+        let mut bp: BTreeSet<(Option<Value>, Option<Value>)> = BTreeSet::new();
+        for s in &base_idle {
+            bp.insert((s.fields.get(&key.0).cloned(), s.fields.get(&key.1).cloned()));
+        }
+        let mut hp: BTreeSet<(Option<Value>, Option<Value>)> = BTreeSet::new();
+        for s in &head_idle {
+            hp.insert((s.fields.get(&key.0).cloned(), s.fields.get(&key.1).cloned()));
+        }
+        let ok = bp.len() >= 2 && hp.len() > bp.len() && bp.is_subset(&hp);
+        let res = (bp.len(), hp.len(), ok);
+        proj_cache.insert(key, res);
+        res
+    };
+
+    // Validate trace against Gates 1 & 2 (pre-existing reachable flows, no new `cond_*` drift)
+    let validate_trace = |trace: &[TraceStep]| -> Option<(bool, bool)> {
+        let mut is_exact = true;
+        let mut is_fault_or_conc = false;
+        let mut saw_call = false;
+        for st in trace {
+            if st.event == "Init" {
+                continue;
+            }
+            if st.event.starts_with("concurrent call ")
+                || st.event.contains("-> Err(")
+                || st.event.contains("Rejected")
+                || st.event.contains("Ambiguous")
+            {
+                is_fault_or_conc = true;
+            }
+            if let Some(fn_name) = parse_trace_flow_name(&st.event) {
+                saw_call = true;
+                let &base_c = base_flow_conds.get(fn_name)?;
+                if !base_reached_flows.contains(fn_name) {
+                    return None;
+                }
+                let head_c = head_flow_conds.get(fn_name).copied().unwrap_or(0);
+                if head_c > base_c {
+                    return None;
+                }
+                if head_c > 0 {
+                    is_exact = false;
+                }
+            }
+        }
+        if !saw_call {
+            return None;
+        }
+        Some((is_exact, is_fault_or_conc))
+    };
+
+    let mut seen_exprs: BTreeSet<String> = BTreeSet::new();
+    let mut grouped: BTreeMap<BTreeMap<String, Value>, DiffInferredContractViolation> = BTreeMap::new();
+
+    let mut try_record = |expr_str: String,
+                          fa: &str,
+                          fb: &str,
+                          bp_len: usize,
+                          hp_len: usize,
+                          violators: Vec<&MachineState>| {
+        if violators.is_empty()
+            || !seen_exprs.insert(expr_str.clone())
+            || is_already_declared(&expr_str, &head_explicit_norm)
+        {
+            return;
+        }
+        // Pick the shortest valid trace among all violating head idle states
+        let mut best: Option<(&MachineState, Vec<TraceStep>, bool, bool)> = None;
+        for &vs in &violators {
+            if already_caught_by_explicit_inv(vs) {
+                continue;
+            }
+            let trace = reconstruct_trace(&head_graph.parents, vs);
+            if let Some((is_exact, is_fault_or_conc)) = validate_trace(&trace) {
+                let better = match &best {
+                    None => true,
+                    Some((_, bt, be, _)) => {
+                        (is_exact && !*be) || (is_exact == *be && trace.len() < bt.len())
+                    }
+                };
+                if better {
+                    best = Some((vs, trace, is_exact, is_fault_or_conc));
+                }
+            }
+        }
+        let Some((bad_st, trace, is_exact, is_fault_or_conc)) = best else {
+            return;
+        };
+        let mut proj = BTreeMap::new();
+        for fname in &shared_fields {
+            if let Some(v) = bad_st.fields.get(fname) {
+                proj.insert(fname.clone(), v.clone());
+            }
+        }
+        let rationale = format!(
+            "held across 100% of {} reachable base states (`({fa}, {fb})` projection {} -> {} pairs, strict superset), violated in head via pre-existing flow(s)",
+            base_idle.len(),
+            bp_len,
+            hp_len
+        );
+        grouped
+            .entry(proj)
+            .and_modify(|existing| {
+                if expr_str != existing.expr && !existing.co_broken_exprs.contains(&expr_str) {
+                    existing.co_broken_exprs.push(expr_str.clone());
+                }
+                if (is_exact && !existing.is_exact)
+                    || (is_exact == existing.is_exact
+                        && trace.len() < existing.violating_trace.len())
+                {
+                    existing.violating_trace = trace.clone();
+                    existing.is_exact = is_exact;
+                    existing.is_fault_or_concurrent |= is_fault_or_conc;
+                }
+            })
+            .or_insert_with(|| DiffInferredContractViolation {
+                expr: expr_str,
+                co_broken_exprs: Vec::new(),
+                fields: (fa.to_string(), fb.to_string()),
+                is_exact,
+                is_fault_or_concurrent: is_fault_or_conc,
+                base_pair_count: bp_len,
+                head_pair_count: hp_len,
+                violating_trace: trace,
+                rationale,
+            });
+    };
+
+    // 1. Mutual exclusion (`A => !B`)
+    for i in 0..atoms.len() {
+        for j in (i + 1)..atoms.len() {
+            let a = &atoms[i];
+            let b = &atoms[j];
+            if a.field == b.field {
+                continue;
+            }
+            if !base_idle.iter().all(|s| !(a.eval.eval(s) && b.eval.eval(s))) {
+                continue;
+            }
+            let (bp_len, hp_len, strict_sup) = check_strict_superset(&a.field, &b.field);
+            if !strict_sup {
+                continue;
+            }
+            let (lhs, rhs) = if (a.structural_priority, &a.pos_expr)
+                >= (b.structural_priority, &b.pos_expr)
+            {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let violators: Vec<&MachineState> = head_idle
+                .iter()
+                .filter(|s| lhs.eval.eval(s) && rhs.eval.eval(s))
+                .collect();
+            let expr_str = format!("{} => {}", lhs.pos_expr, rhs.neg_expr);
+            try_record(expr_str, &lhs.field, &rhs.field, bp_len, hp_len, violators);
+        }
+    }
+
+    // 2. Positive coupling / dependency implication (`A => B`)
+    for i in 0..atoms.len() {
+        for j in 0..atoms.len() {
+            if i == j {
+                continue;
+            }
+            let a = &atoms[i];
+            let b = &atoms[j];
+            if a.field == b.field {
+                continue;
+            }
+            if !base_idle.iter().all(|s| !a.eval.eval(s) || b.eval.eval(s)) {
+                continue;
+            }
+            let (bp_len, hp_len, strict_sup) = check_strict_superset(&a.field, &b.field);
+            // Also detect a dropped-companion-write regression: `A => B` held in `base`
+            // (both A and B non-constant), and in `head` A still becomes true while B became
+            // completely dead/constant-false across 100% of reachable idle states!
+            let b_dead_in_head = !head_idle.iter().any(|s| b.eval.eval(s));
+            let a_alive_in_head = head_idle.iter().any(|s| a.eval.eval(s));
+            let dropped_companion = b_dead_in_head && a_alive_in_head;
+            if !strict_sup && !dropped_companion {
+                continue;
+            }
+            let violators: Vec<&MachineState> = head_idle
+                .iter()
+                .filter(|s| a.eval.eval(s) && !b.eval.eval(s))
+                .collect();
+            let expr_str = format!("{} => {}", a.pos_expr, b.pos_expr);
+            try_record(expr_str, &a.field, &b.field, bp_len, hp_len, violators);
+        }
+    }
+
+    // 3. Differential Drainability / Resettable Liveness Monotonicity (`base |= (f ~> !f)`, `head |/= (f ~> !f)`):
+    //    If a shared boolean field `f` (initially `false`) was non-constant AND 100% drainable back to
+    //    `false` from every reachable non-torn-down idle state in `base`, and `head` introduces a
+    //    reachable non-torn-down idle state (along pre-existing reachable flows) from which `f` can
+    //    NEVER return to `false`, report a blocking drainability regression (0 FP on fixes, because
+    //    a trapped `buggy` base does not satisfy `f ~> !f`).
+    let can_reach_false = |graph: &ExploredGraph, fname: &str| -> Vec<bool> {
+        let n = graph.states.len();
+        let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (u, edges) in graph.adj.iter().enumerate() {
+            for &(_, v) in edges {
+                rev_adj[v].push(u);
+            }
+        }
+        let mut good = vec![false; n];
+        let mut q = VecDeque::new();
+        for (idx, st) in graph.states.iter().enumerate() {
+            if st.is_idle() && matches!(st.fields.get(fname), Some(Value::Bool(false))) {
+                good[idx] = true;
+                q.push_back(idx);
+            }
+        }
+        while let Some(v) = q.pop_front() {
+            for &u in &rev_adj[v] {
+                if !good[u] {
+                    good[u] = true;
+                    q.push_back(u);
+                }
+            }
+        }
+        good
+    };
+
+    if !head_graph.truncated {
+        for fname in &shared_fields {
+            let Some(bf) = base_field_map.get(fname.as_str()) else {
+                continue;
+            };
+            if bf.ty != TypeExpr::Bool || bf.init != crate::ast::Expr::Bool(false) {
+                continue;
+            }
+            let base_has_true = base_idle.iter().any(|s| {
+                !matches!(s.fields.get("torn_down"), Some(Value::Bool(true)))
+                    && matches!(s.fields.get(fname), Some(Value::Bool(true)))
+            });
+            if !base_has_true {
+                continue;
+            }
+            let base_drain = can_reach_false(&base_graph, fname);
+            let base_all_drainable = base_graph.states.iter().enumerate().all(|(idx, st)| {
+                !st.is_idle()
+                    || matches!(st.fields.get("torn_down"), Some(Value::Bool(true)))
+                    || !matches!(st.fields.get(fname), Some(Value::Bool(true)))
+                    || base_drain[idx]
+            });
+            if !base_all_drainable {
+                continue;
+            }
+            let head_drain = can_reach_false(&head_graph, fname);
+            let trapped: Vec<&MachineState> = head_graph
+                .states
+                .iter()
+                .enumerate()
+                .filter(|(idx, st)| {
+                    st.is_idle()
+                        && !matches!(st.fields.get("torn_down"), Some(Value::Bool(true)))
+                        && matches!(st.fields.get(fname), Some(Value::Bool(true)))
+                        && !head_drain[*idx]
+                })
+                .map(|(_, st)| st)
+                .collect();
+            if trapped.is_empty() {
+                continue;
+            }
+            let expr_str = format!("{fname} ~> !{fname}");
+            try_record(expr_str, fname, fname, 2, 2, trapped);
+        }
+    }
+
+    let mut out: Vec<DiffInferredContractViolation> = grouped.into_values().collect();
+    out.sort_by(|a, b| {
+        b.is_exact
+            .cmp(&a.is_exact)
+            .then_with(|| a.violating_trace.len().cmp(&b.violating_trace.len()))
+            .then_with(|| a.expr.cmp(&b.expr))
+    });
+    Ok(out)
+}

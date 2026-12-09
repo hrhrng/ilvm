@@ -1441,3 +1441,157 @@ func (g *G5) M2() {
         "clean Go Tier 2 FlowIR must yield 0 violations, got: {viols_go_fixed:?}"
     );
 }
+
+#[test]
+fn test_issue24_rust_lock_held_wake_go_waitgroup_java_tempfile_wrap_and_2hop_abba() {
+    let opts_on = ScanOptions::default();
+
+    // 1. Rust P1: calling `waker.wake()` / `notify_waiters()` while holding std::sync::Mutex (vs drop first)
+    let rust_buggy = r#"
+use std::sync::Mutex;
+use std::task::Waker;
+pub struct B9 {
+    x1: Mutex<Option<Waker>>,
+}
+impl B9 {
+    pub fn fire(&self) {
+        let mut g = self.x1.lock().unwrap();
+        if let Some(w) = g.take() {
+            w.wake();
+        }
+    }
+}
+"#;
+    let rust_fixed = r#"
+use std::sync::Mutex;
+use std::task::Waker;
+pub struct B9 {
+    x1: Mutex<Option<Waker>>,
+}
+impl B9 {
+    pub fn fire(&self) {
+        let mut g = self.x1.lock().unwrap();
+        let w = g.take();
+        drop(g);
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+"#;
+    let rb = scan_sources_with_options([("b9.rs", rust_buggy)], opts_on);
+    assert!(
+        rb.findings.iter().any(|f| {
+            f.kind == FindingKind::SyncPrimitiveHazard
+                && f.patterns.iter().any(|p| p == "rust_lock_held_blocking_wake")
+        }),
+        "expected rust_lock_held_blocking_wake, got: {:?}",
+        rb.findings
+    );
+    let (_, rvb) = lint_extracted("b9.rs", rust_buggy, "B9", 1, opts_on);
+    assert!(
+        rvb.iter().any(|(_, id)| id == "INV_SYNC_NO_LOCK_HELD_BLOCK"),
+        "expected INV_SYNC_NO_LOCK_HELD_BLOCK, got: {rvb:?}"
+    );
+    let rf = scan_sources_with_options([("b9.rs", rust_fixed)], opts_on);
+    assert!(
+        !rf.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "dropping guard before wake() must be 0 FP, got: {:?}",
+        rf.findings
+    );
+
+    // 2. Go P3: sync.WaitGroup Add inside goroutine & early-return missing Done() (vs clean Add + defer Done)
+    let go_wg_buggy = r#"
+package p9
+import "sync"
+type W9 struct { k int }
+func (w *W9) RunBad(flag bool) {
+    var z1 sync.WaitGroup
+    go func() {
+        z1.Add(1)
+        defer z1.Done()
+    }()
+    z1.Wait()
+}
+func (w *W9) RunLeak(flag bool) {
+    var z2 sync.WaitGroup
+    z2.Add(1)
+    go func() {
+        if flag {
+            return
+        }
+        z2.Done()
+    }()
+    z2.Wait()
+}
+"#;
+    let go_wg_fixed = r#"
+package p9
+import "sync"
+type W9 struct { k int }
+func (w *W9) RunOk(flag bool) {
+    var z1 sync.WaitGroup
+    z1.Add(1)
+    go func() {
+        defer z1.Done()
+        if flag {
+            return
+        }
+    }()
+    z1.Wait()
+}
+"#;
+    let gwb = scan_sources_with_options([("w9.go", go_wg_buggy)], opts_on);
+    let gw_pats: std::collections::BTreeSet<&str> = gwb
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SyncPrimitiveHazard)
+        .flat_map(|f| f.patterns.iter().map(String::as_str))
+        .collect();
+    assert!(
+        gw_pats.contains("go_waitgroup_add_in_goroutine")
+            && gw_pats.contains("go_waitgroup_missing_done"),
+        "expected both Go WaitGroup bugs, got: {gw_pats:?}\n{:?}",
+        gwb.findings
+    );
+    let gwf = scan_sources_with_options([("w9.go", go_wg_fixed)], opts_on);
+    assert!(
+        !gwf.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "clean WaitGroup Add-before-spawn + defer Done must be 0 FP, got: {:?}",
+        gwf.findings
+    );
+
+    // 3. Java P3: TempFile wrapped in FileOutputStream (closing stream does NOT delete temp file!) + 2-hop AB-BA
+    let java_p3_buggy = r#"
+import java.io.*;
+public class J9 {
+    private final Object a = new Object();
+    private final Object b = new Object();
+
+    public void writeTmp() throws Exception {
+        File f = File.createTempFile("p", ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(f)) {
+            fos.write(1);
+        }
+    }
+
+    public void m1() { synchronized (a) { h2(); } }
+    public void m2() { synchronized (b) { h1(); } }
+    private void h1() { synchronized (a) {} }
+    private void h2() { synchronized (b) {} }
+}
+"#;
+    let jp = scan_sources_with_options([("J9.java", java_p3_buggy)], opts_on);
+    let jp_pats: std::collections::BTreeSet<&str> = jp
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SyncPrimitiveHazard)
+        .flat_map(|f| f.patterns.iter().map(String::as_str))
+        .collect();
+    assert!(
+        jp_pats.contains("java_temp_file_cleanup_leak")
+            && jp_pats.contains("java_abba_lock_order"),
+        "expected Java TempFile stream-wrap leak + 2-hop AB-BA, got: {jp_pats:?}\n{:?}",
+        jp.findings
+    );
+}

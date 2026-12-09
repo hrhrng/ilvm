@@ -59,9 +59,12 @@ pub fn compute_signal_score(finding: &AstFinding) -> u16 {
                 || has_pattern("java_double_unlock")
                 || has_pattern("py_lock_leak")
                 || has_pattern("rust_sync_lock_across_await")
+                || has_pattern("rust_lock_held_blocking_wake")
                 || has_pattern("py_blocking_lock_across_await")
                 || has_pattern("go_chan_double_close")
                 || has_pattern("go_unbuffered_chan_cancel_leak")
+                || has_pattern("go_waitgroup_add_in_goroutine")
+                || has_pattern("go_waitgroup_missing_done")
                 || has_pattern("ts_unsettled_promise")
                 || has_pattern("py_swallowed_cancelled_error")
             {

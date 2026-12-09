@@ -115,6 +115,10 @@ pub struct StructSyncAnalysis {
     pub unsettled_promise_methods: BTreeMap<String, BTreeSet<String>>,
     /// Python `async def` handlers catching `BaseException`/`CancelledError` without re-raising.
     pub swallowed_cancel_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods calling blocking wake/notify/channel-send while holding a non-async mutex guard (P1).
+    pub lock_held_blocking_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods with Go `sync.WaitGroup` protocol bugs (`Add` inside goroutine or early-return missing `Done`) (P3).
+    pub waitgroup_bug_methods: BTreeMap<String, BTreeSet<String>>,
     /// True if any method on this struct has a `bool`/atomic/enum closed/stop guard in the same struct.
     pub has_lifecycle_guard_field: bool,
     /// All methods that acquire at least one tracked lock or close/send/spawn on a tracked channel.
@@ -138,6 +142,8 @@ impl StructSyncAnalysis {
             || !self.local_resource_leak_methods.is_empty()
             || !self.unsettled_promise_methods.is_empty()
             || !self.swallowed_cancel_methods.is_empty()
+            || !self.lock_held_blocking_methods.is_empty()
+            || !self.waitgroup_bug_methods.is_empty()
     }
 
     pub fn has_any_closable_chan_or_lock_ops(&self) -> bool {
@@ -1456,6 +1462,29 @@ pub(crate) fn analyze_go_struct_sync(
                 ),
             });
         }
+        let (saw_wg, wg_bugs) = crate::protocol_fsm::analyze_go_func_waitgroup_bugs(func);
+        if saw_wg {
+            analysis
+                .touching_methods
+                .entry(func.name.clone())
+                .or_insert(func.line);
+        }
+        for wb in wg_bugs {
+            analysis
+                .waitgroup_bug_methods
+                .entry(func.name.clone())
+                .or_default()
+                .insert(wb.wg_var.clone());
+            analysis.hazards.push(SyncHazardRecord {
+                pattern: wb.pattern,
+                file: mfile.clone(),
+                line: wb.line,
+                method: func.name.clone(),
+                fields: vec![wb.wg_var.clone()],
+                summary: format!("Go `(*{}).{}()`: {}", st.name, func.name, wb.summary),
+                fix_hint: wb.fix_hint,
+            });
+        }
     }
 
     if sync_fields.is_empty() {
@@ -1811,6 +1840,23 @@ pub fn scan_go_sync_primitives(files: &[(&str, &str)], report: &mut AstScanRepor
                         "Add `defer {}.{}()` immediately after checking the error.",
                         rleak.var_name, rleak.cleanup_method
                     ),
+                });
+            }
+            let (_, wg_bugs) = crate::protocol_fsm::analyze_go_func_waitgroup_bugs(func);
+            for wb in wg_bugs {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::SyncPrimitiveHazard,
+                    patterns: vec![wb.pattern.to_string()],
+                    language: Language::Go,
+                    file: path.clone(),
+                    line: wb.line,
+                    type_name: owner.clone(),
+                    method_name: Some(func.name.clone()),
+                    caller_scope: None,
+                    fields: vec![wb.wg_var],
+                    summary: format!("Go `{}()`: {}", func.name, wb.summary),
+                    fix_hint: wb.fix_hint,
                 });
             }
         }
@@ -3240,6 +3286,35 @@ impl RustSyncWalkCtx<'_> {
                     self.scope_stack.pop();
                     return;
                 }
+                // P1 (Lock-Held Blocking Wake): calling `Waker::wake()` / `wake_by_ref()` /
+                // `Notify::notify_waiters()` while holding a blocking `Mutex`/`RwLock` guard
+                // risks re-entrant deadlock (`tokio-8556`, `tokio-8558`, `tokio-8529`).
+                let mname_str = mc.method.to_string();
+                if matches!(mname_str.as_str(), "wake" | "wake_by_ref" | "notify_waiters") {
+                    let held = self.active_locks();
+                    let wline = mc.method.span().start().line;
+                    for (fk, (_, is_async_lock)) in held {
+                        if !is_async_lock {
+                            self.analysis
+                                .lock_held_blocking_methods
+                                .entry(self.method_name.to_string())
+                                .or_default()
+                                .insert(fk.clone());
+                            self.record_hazard(
+                                "rust_lock_held_blocking_wake",
+                                wline,
+                                &fk,
+                                format!(
+                                    "Rust `{}::{}()` invokes `.{mname_str}()` at line {wline} while holding blocking lock guard on `self.{fk}` (re-entrant wake deadlock hazard)",
+                                    self.type_name, self.method_name
+                                ),
+                                format!(
+                                    "Collect wakers and explicitly `drop()` the lock guard on `self.{fk}` before calling `.{mname_str}()`."
+                                ),
+                            );
+                        }
+                    }
+                }
                 // Synchronous 1-hop `self.helper(...)` call
                 if matches!(mc.receiver.as_ref(), Expr::Path(p) if p.path.is_ident("self")) {
                     let hname = mc.method.to_string();
@@ -4065,9 +4140,9 @@ pub(crate) fn inject_sync_into_extracted_fsm(
     }
 
     // 9. Universal 5-Language Protocol Monitors (Double-Unlock, Improper Locking, DCL Volatile,
-    //    Local Resource/Tx Leak, Unsettled Promise, Swallowed Cancel) -> Orthogonal `sync_check_*`!
+    //    Local Resource/Tx Leak, Unsettled Promise, Swallowed Cancel, Lock-Held Wake, WaitGroup) -> Orthogonal `sync_check_*`!
     type ProtocolMonitorSpec<'a> = (&'a BTreeMap<String, BTreeSet<String>>, &'a str, &'a str, &'a str, &'a str);
-    let extra_monitors: [ProtocolMonitorSpec<'_>; 6] = [
+    let extra_monitors: [ProtocolMonitorSpec<'_>; 8] = [
         (
             &analysis.double_unlock_methods,
             "sync_double_unlock",
@@ -4109,6 +4184,20 @@ pub(crate) fn inject_sync_into_extracted_fsm(
             "INV_SYNC_CANCEL_PROPAGATED",
             "Async cancellation exception must be re-raised rather than swallowed silently",
             "sync_check_cancel",
+        ),
+        (
+            &analysis.lock_held_blocking_methods,
+            "sync_lock_held_block",
+            "INV_SYNC_NO_LOCK_HELD_BLOCK",
+            "Blocking lock guard must be released before invoking wake/notify/blocking operations",
+            "sync_check_lblock",
+        ),
+        (
+            &analysis.waitgroup_bug_methods,
+            "sync_waitgroup_bug",
+            "INV_SYNC_WAITGROUP_SAFE",
+            "WaitGroup Add must happen before spawning goroutine and every goroutine exit must invoke Done",
+            "sync_check_wg",
         ),
     ];
     for (methods_map, field_name, inv_id, desc, flow_prefix) in extra_monitors {

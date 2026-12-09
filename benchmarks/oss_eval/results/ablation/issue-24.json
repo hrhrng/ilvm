@@ -1,0 +1,2836 @@
+{
+  "issue": 24,
+  "title": "Differential Base-Contract Regression Oracle & Unified 5-Language Linear-Resource / Lock-Held-Blocking / WaitGroup / 2-Hop Call-Graph Semantics",
+  "ablation_flags": [
+    "--no-diff-inferred-contracts / ILVM_DIFF_INFERRED_CONTRACTS=0 (OFF vs ON)",
+    "--no-sync-fsm / ILVM_SYNC_FSM=0 (OFF vs ON)"
+  ],
+  "anti_contamination": "Strictly black-box OFF vs ON evaluation across all 8 validation/blind splits (NIST Juliet Java 54 files / 8 CWEs, PLDI20 LockBud Rust 83 bugs, ASPLOS19 Go 148 bugs, val1 14 PRs, go_java_holdout 2,825 files / 24 PRs, holdout2_blind 15 PRs, BugsInPy 110 bugs, TSBugs 69 commits); zero source files inside any blind split were ever read or inspected.",
+  "summary_8_validation_sets_before_issue23_vs_after_issue24": {
+    "nist_juliet_java_54": {
+      "before_issue23": {
+        "tp": 34,
+        "fp": 0,
+        "precision_pct": 100.0,
+        "recall_pct": 63.0
+      },
+      "after_issue24": {
+        "tp": 34,
+        "fp": 0,
+        "precision_pct": 100.0,
+        "recall_pct": 63.0
+      },
+      "delta_tp": 0,
+      "delta_fp": 0
+    },
+    "pldi_rust_83": {
+      "before_issue23": {
+        "tp": 8,
+        "fp": 1,
+        "ext": 16,
+        "precision_pct": 88.9,
+        "ext_recall_pct": 50.0,
+        "full_recall_pct": 9.6
+      },
+      "after_issue24": {
+        "tp": 8,
+        "fp": 1,
+        "ext": 16,
+        "precision_pct": 88.9,
+        "ext_recall_pct": 50.0,
+        "full_recall_pct": 9.6
+      },
+      "delta_tp": 0,
+      "delta_fp": 0
+    },
+    "val1_14prs": {
+      "before_issue23": {
+        "tp": 3,
+        "fp": 0,
+        "ext": 13,
+        "precision_pct": 100.0,
+        "ext_recall_pct": 23.1
+      },
+      "after_issue24": {
+        "tp": 4,
+        "fp": 0,
+        "ext": 13,
+        "precision_pct": 100.0,
+        "ext_recall_pct": 30.8
+      },
+      "delta_tp": 1,
+      "delta_fp": 0
+    },
+    "asplos_go_148": {
+      "before_issue23": {
+        "tp": 8,
+        "fp": 3,
+        "ext": 42,
+        "precision_pct": 72.7,
+        "ext_recall_pct": 19.0,
+        "full_recall_pct": 5.4
+      },
+      "after_issue24": {
+        "tp": 9,
+        "fp": 3,
+        "ext": 44,
+        "precision_pct": 75.0,
+        "ext_recall_pct": 20.5,
+        "full_recall_pct": 6.1
+      },
+      "delta_tp": 1,
+      "delta_fp": 0
+    },
+    "go_java_holdout_24prs": {
+      "before_issue23": {
+        "tp": 1,
+        "fp": 0,
+        "ext": 18,
+        "precision_pct": 100.0,
+        "ext_recall_pct": 5.6,
+        "sweep_files": 2825,
+        "parse_err": 0
+      },
+      "after_issue24": {
+        "tp": 1,
+        "fp": 0,
+        "ext": 18,
+        "precision_pct": 100.0,
+        "ext_recall_pct": 5.6,
+        "sweep_files": 2825,
+        "parse_err": 0
+      },
+      "delta_tp": 0,
+      "delta_fp": 0
+    },
+    "holdout2_blind_15prs": {
+      "before_issue23": {
+        "tp": 0,
+        "fp": 1,
+        "ext": 12,
+        "precision_pct": 0.0,
+        "ext_recall_pct": 0.0
+      },
+      "after_issue24": {
+        "tp": 1,
+        "fp": 1,
+        "ext": 12,
+        "precision_pct": 50.0,
+        "ext_recall_pct": 8.3
+      },
+      "delta_tp": 1,
+      "delta_fp": 0
+    },
+    "bugsinpy_python_110": {
+      "before_issue23": {
+        "tp": 0,
+        "fp": 0,
+        "ext": 36,
+        "spec_pct": 100.0,
+        "parse_err": 0
+      },
+      "after_issue24": {
+        "tp": 0,
+        "fp": 0,
+        "ext": 36,
+        "spec_pct": 100.0,
+        "parse_err": 0
+      },
+      "delta_tp": 0,
+      "delta_fp": 0
+    },
+    "tsbugs_typescript_69": {
+      "before_issue23": {
+        "tp": 0,
+        "fp": 0,
+        "ext": 13,
+        "spec_pct": 100.0,
+        "parse_err": 0
+      },
+      "after_issue24": {
+        "tp": 0,
+        "fp": 0,
+        "ext": 13,
+        "spec_pct": 100.0,
+        "parse_err": 0
+      },
+      "delta_tp": 0,
+      "delta_fp": 0
+    },
+    "aggregate_8_validation_sets": {
+      "before_issue23": {
+        "tp": 54,
+        "fp": 5,
+        "micro_precision_pct": 91.5
+      },
+      "after_issue24": {
+        "tp": 57,
+        "fp": 5,
+        "micro_precision_pct": 91.9
+      },
+      "delta_tp": 3,
+      "delta_fp": 0
+    }
+  },
+  "dev_and_prospective_ai_agent_suite2_ablation": {
+    "dev_25prs_ext22": {
+      "before_issue23": {
+        "tp": 0,
+        "fp": 0,
+        "ext_recall_pct": 0.0,
+        "spec_pct": 100.0
+      },
+      "after_issue24": {
+        "tp": 1,
+        "fp": 0,
+        "ext_recall_pct": 4.5,
+        "spec_pct": 100.0,
+        "new_tp": "tokio-8529 (INV_SYNC_NO_LOCK_HELD_BLOCK)"
+      }
+    },
+    "go_java_dev_24prs_ext17": {
+      "before_issue23": {
+        "tp": 0,
+        "fp": 0,
+        "ext_recall_pct": 0.0,
+        "spec_pct": 100.0
+      },
+      "after_issue24": {
+        "tp": 1,
+        "fp": 0,
+        "ext_recall_pct": 5.9,
+        "spec_pct": 100.0,
+        "new_tp": "nats-go-2299 (DIFF_BASE_INVARIANT)"
+      }
+    },
+    "permitted_dev_6repos_4185files_new_p1_p3_fp": 0,
+    "suite2_zero_spec_off_vs_on": {
+      "k1_pre_fb": {
+        "OFF": "4/20 (20.0% Rec, 0 FP)",
+        "ON": "15/20 (75.0% Rec, 0 FP)",
+        "delta_rec_pp": 55.0,
+        "delta_fp": 0
+      },
+      "k1_plus_fb": {
+        "OFF": "8/20 (40.0% Rec, 0 FP)",
+        "ON": "15/20 (75.0% Rec, 0 FP)",
+        "delta_rec_pp": 35.0,
+        "delta_fp": 0
+      },
+      "k2_plus_fb": {
+        "OFF": "12/20 (60.0% Rec, 0 FP)",
+        "ON": "18/20 (90.0% Rec, 0 FP)",
+        "delta_rec_pp": 30.0,
+        "delta_fp": 0
+      },
+      "tier_c_1line_lock": {
+        "OFF": "20/20 (100.0% Rec, 0 FP)",
+        "ON": "20/20 (100.0% Rec, 0 FP)"
+      }
+    }
+  },
+  "raw_snapshots": {
+    "multidomain_off_vs_on": {
+      "juliet_java": {
+        "OFF": {
+          "mode": "OFF",
+          "wall_seconds": 0.1,
+          "overall": {
+            "testcase_files": 54,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "bad_recall_pct": 0.0,
+            "good_specificity_pct": 100.0,
+            "bad_vs_good_precision_pct": null,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "class_level_findings": 0
+          },
+          "kinds_on_bad_methods": {},
+          "kinds_on_good_methods": {},
+          "patterns_on_bad_methods": {},
+          "patterns_on_good_methods": {},
+          "by_cwe": {
+            "juliet-cwe404": {
+              "files": 5,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe459": {
+              "files": 34,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe609": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe667": {
+              "files": 1,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe764": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe765": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe772": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            },
+            "juliet-cwe833": {
+              "files": 6,
+              "parse_errors": 0,
+              "files_with_ast_finding": 0,
+              "bad_method_files_hit": 0,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 0,
+              "fsm_types_blocking": 0,
+              "ast_kinds": {}
+            }
+          }
+        },
+        "ON": {
+          "mode": "ON",
+          "wall_seconds": 0.28,
+          "overall": {
+            "testcase_files": 54,
+            "parse_errors": 0,
+            "files_with_ast_finding": 34,
+            "bad_method_files_hit": 34,
+            "good_method_files_hit": 0,
+            "bad_recall_pct": 63.0,
+            "good_specificity_pct": 100.0,
+            "bad_vs_good_precision_pct": 100.0,
+            "fsm_types_extracted": 34,
+            "fsm_types_blocking": 34,
+            "class_level_findings": 0
+          },
+          "kinds_on_bad_methods": {
+            "SYNC_PRIMITIVE_HAZARD": 39
+          },
+          "kinds_on_good_methods": {},
+          "patterns_on_bad_methods": {
+            "java_local_resource_leak": 11,
+            "java_lock_leak": 2,
+            "java_temp_file_cleanup_leak": 16,
+            "java_dcl_missing_volatile": 2,
+            "java_double_lock": 2,
+            "java_double_unlock": 2,
+            "java_abba_lock_order": 4
+          },
+          "patterns_on_good_methods": {},
+          "by_cwe": {
+            "juliet-cwe404": {
+              "files": 5,
+              "parse_errors": 0,
+              "files_with_ast_finding": 5,
+              "bad_method_files_hit": 5,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 5,
+              "fsm_types_blocking": 5,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 8
+              }
+            },
+            "juliet-cwe459": {
+              "files": 34,
+              "parse_errors": 0,
+              "files_with_ast_finding": 16,
+              "bad_method_files_hit": 16,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 16,
+              "fsm_types_blocking": 16,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 16
+              }
+            },
+            "juliet-cwe609": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 2,
+              "bad_method_files_hit": 2,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 2,
+              "fsm_types_blocking": 2,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 2
+              }
+            },
+            "juliet-cwe667": {
+              "files": 1,
+              "parse_errors": 0,
+              "files_with_ast_finding": 1,
+              "bad_method_files_hit": 1,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 1,
+              "fsm_types_blocking": 1,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 1
+              }
+            },
+            "juliet-cwe764": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 2,
+              "bad_method_files_hit": 2,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 2,
+              "fsm_types_blocking": 2,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 2
+              }
+            },
+            "juliet-cwe765": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 2,
+              "bad_method_files_hit": 2,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 2,
+              "fsm_types_blocking": 2,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 2
+              }
+            },
+            "juliet-cwe772": {
+              "files": 2,
+              "parse_errors": 0,
+              "files_with_ast_finding": 2,
+              "bad_method_files_hit": 2,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 2,
+              "fsm_types_blocking": 2,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 4
+              }
+            },
+            "juliet-cwe833": {
+              "files": 6,
+              "parse_errors": 0,
+              "files_with_ast_finding": 4,
+              "bad_method_files_hit": 4,
+              "good_method_files_hit": 0,
+              "fsm_types_extracted": 4,
+              "fsm_types_blocking": 4,
+              "ast_kinds": {
+                "SYNC_PRIMITIVE_HAZARD": 4
+              }
+            }
+          }
+        }
+      },
+      "bugsinpy_python": {
+        "OFF": {
+          "dataset": "BugsInPy",
+          "mode": "OFF",
+          "wall_seconds": 2.39,
+          "overall": {
+            "n": 110,
+            "parse_errors": 0,
+            "ast_hit": 35,
+            "sync_hit": 0,
+            "ast_fix_cleared": 0,
+            "ast_rev_cleared": 0,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 33,
+            "diff_tp": 0,
+            "diff_fp": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": null
+          },
+          "sync_patterns_buggy": {}
+        },
+        "ON": {
+          "dataset": "BugsInPy",
+          "mode": "ON",
+          "wall_seconds": 2.81,
+          "overall": {
+            "n": 110,
+            "parse_errors": 0,
+            "ast_hit": 38,
+            "sync_hit": 7,
+            "ast_fix_cleared": 0,
+            "ast_rev_cleared": 0,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 36,
+            "diff_tp": 0,
+            "diff_fp": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": null
+          },
+          "sync_patterns_buggy": {
+            "py_local_resource_leak": 3,
+            "py_swallowed_cancelled_error": 4
+          }
+        }
+      },
+      "tsbugs_typescript": {
+        "OFF": {
+          "dataset": "TSBugs",
+          "mode": "OFF",
+          "wall_seconds": 0.93,
+          "overall": {
+            "n": 69,
+            "parse_errors": 0,
+            "ast_hit": 16,
+            "sync_hit": 0,
+            "ast_fix_cleared": 0,
+            "ast_rev_cleared": 0,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 13,
+            "diff_tp": 0,
+            "diff_fp": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": null
+          },
+          "sync_patterns_buggy": {}
+        },
+        "ON": {
+          "dataset": "TSBugs",
+          "mode": "ON",
+          "wall_seconds": 0.88,
+          "overall": {
+            "n": 69,
+            "parse_errors": 0,
+            "ast_hit": 16,
+            "sync_hit": 0,
+            "ast_fix_cleared": 0,
+            "ast_rev_cleared": 0,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 13,
+            "diff_tp": 0,
+            "diff_fp": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": null
+          },
+          "sync_patterns_buggy": {}
+        }
+      }
+    },
+    "sync_blind_off_vs_on": {
+      "asplos_go": {
+        "off": {
+          "dataset": "ASPLOS'19 system-pclub/go-concurrency-bugs",
+          "sync_fsm": "OFF",
+          "wall_seconds": 9.06,
+          "overall": {
+            "n": 148,
+            "files_scanned": 332,
+            "valid_parse_bugs": 148,
+            "parse_errors": 0,
+            "ast_hit": 62,
+            "ast_hit_pct": 41.9,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 4,
+            "ast_rev_cleared": 5,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 39,
+            "diff_tp": 2,
+            "diff_fp": 2,
+            "diff_net": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 1.4,
+            "diff_recall_ext_pct": 5.1,
+            "diff_spec_ext_pct": 94.9,
+            "diff_prec_pct": 50.0
+          },
+          "by_cat": {
+            "blocking-bugs": {
+              "n": 79,
+              "files_scanned": 176,
+              "valid_parse_bugs": 79,
+              "parse_errors": 0,
+              "ast_hit": 38,
+              "ast_hit_pct": 48.1,
+              "sync_hit": 0,
+              "sync_hit_pct": 0.0,
+              "ast_fix_cleared": 2,
+              "ast_rev_cleared": 4,
+              "sync_fix_cleared": 0,
+              "sync_rev_cleared": 0,
+              "extractable": 27,
+              "diff_tp": 0,
+              "diff_fp": 2,
+              "diff_net": -2,
+              "diff_sync_tp": 0,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 0.0,
+              "diff_recall_ext_pct": 0.0,
+              "diff_spec_ext_pct": 92.6,
+              "diff_prec_pct": 0.0
+            },
+            "non-blocking-bugs": {
+              "n": 69,
+              "files_scanned": 156,
+              "valid_parse_bugs": 69,
+              "parse_errors": 0,
+              "ast_hit": 24,
+              "ast_hit_pct": 34.8,
+              "sync_hit": 0,
+              "sync_hit_pct": 0.0,
+              "ast_fix_cleared": 2,
+              "ast_rev_cleared": 1,
+              "sync_fix_cleared": 0,
+              "sync_rev_cleared": 0,
+              "extractable": 12,
+              "diff_tp": 2,
+              "diff_fp": 0,
+              "diff_net": 2,
+              "diff_sync_tp": 0,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 2.9,
+              "diff_recall_ext_pct": 16.7,
+              "diff_spec_ext_pct": 100.0,
+              "diff_prec_pct": 100.0
+            }
+          },
+          "ast_kinds": {
+            "IMPLICIT_FSM": 37,
+            "EARLY_RETURN_STATE_TEAR": 38,
+            "ASYMMETRIC_CLEANUP": 17,
+            "ASYNC_AWAIT_CANCEL_UNSAFE": 9
+          },
+          "sync_patterns_buggy": {},
+          "sync_patterns_fixed": {},
+          "diff_new_kinds_tp": {
+            "DEADLOCK": 1,
+            "TERMINAL_RESURRECTION": 1
+          },
+          "diff_new_kinds_fp": {
+            "FAULT_BROKEN_INVARIANT": 1,
+            "INVARIANT_VIOLATION": 2
+          }
+        },
+        "on": {
+          "dataset": "ASPLOS'19 system-pclub/go-concurrency-bugs",
+          "sync_fsm": "ON",
+          "wall_seconds": 9.23,
+          "overall": {
+            "n": 148,
+            "files_scanned": 332,
+            "valid_parse_bugs": 148,
+            "parse_errors": 0,
+            "ast_hit": 73,
+            "ast_hit_pct": 49.3,
+            "sync_hit": 24,
+            "sync_hit_pct": 16.2,
+            "ast_fix_cleared": 15,
+            "ast_rev_cleared": 6,
+            "sync_fix_cleared": 11,
+            "sync_rev_cleared": 1,
+            "extractable": 44,
+            "diff_tp": 9,
+            "diff_fp": 3,
+            "diff_net": 6,
+            "diff_sync_tp": 7,
+            "diff_sync_fp": 1,
+            "diff_recall_all_pct": 6.1,
+            "diff_recall_ext_pct": 20.5,
+            "diff_spec_ext_pct": 93.2,
+            "diff_prec_pct": 75.0
+          },
+          "by_cat": {
+            "blocking-bugs": {
+              "n": 79,
+              "files_scanned": 176,
+              "valid_parse_bugs": 79,
+              "parse_errors": 0,
+              "ast_hit": 45,
+              "ast_hit_pct": 57.0,
+              "sync_hit": 15,
+              "sync_hit_pct": 19.0,
+              "ast_fix_cleared": 11,
+              "ast_rev_cleared": 4,
+              "sync_fix_cleared": 9,
+              "sync_rev_cleared": 0,
+              "extractable": 30,
+              "diff_tp": 6,
+              "diff_fp": 2,
+              "diff_net": 4,
+              "diff_sync_tp": 6,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 7.6,
+              "diff_recall_ext_pct": 20.0,
+              "diff_spec_ext_pct": 93.3,
+              "diff_prec_pct": 75.0
+            },
+            "non-blocking-bugs": {
+              "n": 69,
+              "files_scanned": 156,
+              "valid_parse_bugs": 69,
+              "parse_errors": 0,
+              "ast_hit": 28,
+              "ast_hit_pct": 40.6,
+              "sync_hit": 9,
+              "sync_hit_pct": 13.0,
+              "ast_fix_cleared": 4,
+              "ast_rev_cleared": 2,
+              "sync_fix_cleared": 2,
+              "sync_rev_cleared": 1,
+              "extractable": 14,
+              "diff_tp": 3,
+              "diff_fp": 1,
+              "diff_net": 2,
+              "diff_sync_tp": 1,
+              "diff_sync_fp": 1,
+              "diff_recall_all_pct": 4.3,
+              "diff_recall_ext_pct": 21.4,
+              "diff_spec_ext_pct": 92.9,
+              "diff_prec_pct": 75.0
+            }
+          },
+          "ast_kinds": {
+            "IMPLICIT_FSM": 37,
+            "SYNC_PRIMITIVE_HAZARD": 24,
+            "EARLY_RETURN_STATE_TEAR": 38,
+            "ASYMMETRIC_CLEANUP": 17,
+            "ASYNC_AWAIT_CANCEL_UNSAFE": 9
+          },
+          "sync_patterns_buggy": {
+            "go_lock_early_return_leak": 8,
+            "go_unbuffered_chan_cancel_leak": 7,
+            "go_double_lock": 2,
+            "go_chan_send_after_close": 3,
+            "go_chan_double_close": 1,
+            "go_local_resource_leak": 2,
+            "go_waitgroup_add_in_goroutine": 2
+          },
+          "sync_patterns_fixed": {
+            "go_lock_early_return_leak": 5,
+            "go_unbuffered_chan_cancel_leak": 3,
+            "go_chan_send_after_close": 3,
+            "go_chan_double_close": 1,
+            "go_local_resource_leak": 2,
+            "go_waitgroup_add_in_goroutine": 1
+          },
+          "diff_new_kinds_tp": {
+            "INV_SYNC": 16,
+            "DEADLOCK": 1,
+            "TERMINAL_RESURRECTION": 1
+          },
+          "diff_new_kinds_fp": {
+            "FAULT_BROKEN_INVARIANT": 1,
+            "INVARIANT_VIOLATION": 2,
+            "INV_SYNC": 2
+          }
+        }
+      },
+      "pldi_rust": {
+        "off": {
+          "dataset": "PLDI'20 BurtonQin/lockbud RustStudy",
+          "sync_fsm": "OFF",
+          "wall_seconds": 1.43,
+          "overall": {
+            "n": 83,
+            "files_scanned": 280,
+            "valid_parse_bugs": 57,
+            "parse_errors": 90,
+            "ast_hit": 17,
+            "ast_hit_pct": 20.5,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 1,
+            "ast_rev_cleared": 2,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 7,
+            "diff_tp": 1,
+            "diff_fp": 1,
+            "diff_net": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 1.2,
+            "diff_recall_ext_pct": 14.3,
+            "diff_spec_ext_pct": 85.7,
+            "diff_prec_pct": 50.0
+          },
+          "by_cat": {
+            "blocking": {
+              "n": 45,
+              "files_scanned": 154,
+              "valid_parse_bugs": 32,
+              "parse_errors": 40,
+              "ast_hit": 14,
+              "ast_hit_pct": 31.1,
+              "sync_hit": 0,
+              "sync_hit_pct": 0.0,
+              "ast_fix_cleared": 1,
+              "ast_rev_cleared": 1,
+              "sync_fix_cleared": 0,
+              "sync_rev_cleared": 0,
+              "extractable": 5,
+              "diff_tp": 1,
+              "diff_fp": 1,
+              "diff_net": 0,
+              "diff_sync_tp": 0,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 2.2,
+              "diff_recall_ext_pct": 20.0,
+              "diff_spec_ext_pct": 80.0,
+              "diff_prec_pct": 50.0
+            },
+            "non-blocking": {
+              "n": 38,
+              "files_scanned": 126,
+              "valid_parse_bugs": 25,
+              "parse_errors": 50,
+              "ast_hit": 3,
+              "ast_hit_pct": 7.9,
+              "sync_hit": 0,
+              "sync_hit_pct": 0.0,
+              "ast_fix_cleared": 0,
+              "ast_rev_cleared": 1,
+              "sync_fix_cleared": 0,
+              "sync_rev_cleared": 0,
+              "extractable": 2,
+              "diff_tp": 0,
+              "diff_fp": 0,
+              "diff_net": 0,
+              "diff_sync_tp": 0,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 0.0,
+              "diff_recall_ext_pct": 0.0,
+              "diff_spec_ext_pct": 100.0,
+              "diff_prec_pct": null
+            }
+          },
+          "ast_kinds": {
+            "EARLY_RETURN_STATE_TEAR": 2,
+            "IMPLICIT_FSM": 15,
+            "ASYMMETRIC_CLEANUP": 3,
+            "MISSING_TEARDOWN_CLEANUP": 1
+          },
+          "sync_patterns_buggy": {},
+          "sync_patterns_fixed": {},
+          "diff_new_kinds_tp": {
+            "DEADLOCK": 1
+          },
+          "diff_new_kinds_fp": {
+            "INVARIANT_VIOLATION": 1,
+            "TERMINAL_RESURRECTION": 1
+          }
+        },
+        "on": {
+          "dataset": "PLDI'20 BurtonQin/lockbud RustStudy",
+          "sync_fsm": "ON",
+          "wall_seconds": 1.48,
+          "overall": {
+            "n": 83,
+            "files_scanned": 280,
+            "valid_parse_bugs": 57,
+            "parse_errors": 90,
+            "ast_hit": 23,
+            "ast_hit_pct": 27.7,
+            "sync_hit": 9,
+            "sync_hit_pct": 10.8,
+            "ast_fix_cleared": 8,
+            "ast_rev_cleared": 2,
+            "sync_fix_cleared": 7,
+            "sync_rev_cleared": 0,
+            "extractable": 16,
+            "diff_tp": 8,
+            "diff_fp": 1,
+            "diff_net": 7,
+            "diff_sync_tp": 7,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 9.6,
+            "diff_recall_ext_pct": 50.0,
+            "diff_spec_ext_pct": 93.8,
+            "diff_prec_pct": 88.9
+          },
+          "by_cat": {
+            "blocking": {
+              "n": 45,
+              "files_scanned": 154,
+              "valid_parse_bugs": 32,
+              "parse_errors": 40,
+              "ast_hit": 20,
+              "ast_hit_pct": 44.4,
+              "sync_hit": 9,
+              "sync_hit_pct": 20.0,
+              "ast_fix_cleared": 8,
+              "ast_rev_cleared": 1,
+              "sync_fix_cleared": 7,
+              "sync_rev_cleared": 0,
+              "extractable": 14,
+              "diff_tp": 8,
+              "diff_fp": 1,
+              "diff_net": 7,
+              "diff_sync_tp": 7,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 17.8,
+              "diff_recall_ext_pct": 57.1,
+              "diff_spec_ext_pct": 92.9,
+              "diff_prec_pct": 88.9
+            },
+            "non-blocking": {
+              "n": 38,
+              "files_scanned": 126,
+              "valid_parse_bugs": 25,
+              "parse_errors": 50,
+              "ast_hit": 3,
+              "ast_hit_pct": 7.9,
+              "sync_hit": 0,
+              "sync_hit_pct": 0.0,
+              "ast_fix_cleared": 0,
+              "ast_rev_cleared": 1,
+              "sync_fix_cleared": 0,
+              "sync_rev_cleared": 0,
+              "extractable": 2,
+              "diff_tp": 0,
+              "diff_fp": 0,
+              "diff_net": 0,
+              "diff_sync_tp": 0,
+              "diff_sync_fp": 0,
+              "diff_recall_all_pct": 0.0,
+              "diff_recall_ext_pct": 0.0,
+              "diff_spec_ext_pct": 100.0,
+              "diff_prec_pct": null
+            }
+          },
+          "ast_kinds": {
+            "SYNC_PRIMITIVE_HAZARD": 9,
+            "EARLY_RETURN_STATE_TEAR": 2,
+            "IMPLICIT_FSM": 15,
+            "ASYMMETRIC_CLEANUP": 3,
+            "MISSING_TEARDOWN_CLEANUP": 1
+          },
+          "sync_patterns_buggy": {
+            "rust_abba_lock_order": 7,
+            "rust_rwlock_upgrade": 1,
+            "rust_double_lock": 2
+          },
+          "sync_patterns_fixed": {
+            "rust_abba_lock_order": 3
+          },
+          "diff_new_kinds_tp": {
+            "INV_SYNC": 10,
+            "DEADLOCK": 1
+          },
+          "diff_new_kinds_fp": {
+            "INVARIANT_VIOLATION": 1,
+            "TERMINAL_RESURRECTION": 1
+          }
+        }
+      }
+    },
+    "agent_loop_diff_oracle_off": {
+      "wall_seconds": 81.9,
+      "suite1_historical_prs": {
+        "splits": {
+          "dev": {
+            "total_prs": 25,
+            "extractable": 22,
+            "zero_spec_k1": {
+              "tp": 1,
+              "fp": 0,
+              "total_pos": 22,
+              "total_neg": 22,
+              "recall_pct": 4.5,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 52.3,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "tokio-8529",
+                  "type": "Semaphore",
+                  "violations": [
+                    [
+                      "INVARIANT_VIOLATION",
+                      "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "zero_spec_k2": {
+              "tp": 1,
+              "fp": 0,
+              "total_pos": 22,
+              "total_neg": 22,
+              "recall_pct": 4.5,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 52.3,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "tokio-8529",
+                  "type": "Semaphore",
+                  "violations": [
+                    [
+                      "INVARIANT_VIOLATION",
+                      "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            }
+          },
+          "val1": {
+            "total_prs": 14,
+            "extractable": 13,
+            "zero_spec_k1": {
+              "tp": 2,
+              "fp": 0,
+              "total_pos": 13,
+              "total_neg": 13,
+              "recall_pct": 15.4,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 57.7,
+              "fault_broken_tp": 1,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "mcp-py-3395",
+                  "type": "StreamableHTTPServerTransport",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14492",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "zero_spec_k2": {
+              "tp": 3,
+              "fp": 0,
+              "total_pos": 13,
+              "total_neg": 13,
+              "recall_pct": 23.1,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 61.5,
+              "fault_broken_tp": 1,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "mcp-py-3395",
+                  "type": "StreamableHTTPServerTransport",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14492",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14519",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "CONCURRENT_TERMINAL_RESURRECTION",
+                      "SYMBOLIC"
+                    ]
+                  ]
+                }
+              ]
+            }
+          },
+          "holdout2_blind": {
+            "total_prs": 15,
+            "extractable": 12,
+            "zero_spec_k1": {
+              "tp": 0,
+              "fp": 1,
+              "total_pos": 12,
+              "total_neg": 12,
+              "recall_pct": 0.0,
+              "specificity_pct": 91.7,
+              "precision_pct": 0.0,
+              "balanced_accuracy_pct": 45.8,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": []
+            },
+            "zero_spec_k2": {
+              "tp": 0,
+              "fp": 1,
+              "total_pos": 12,
+              "total_neg": 12,
+              "recall_pct": 0.0,
+              "specificity_pct": 91.7,
+              "precision_pct": 0.0,
+              "balanced_accuracy_pct": 45.8,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": []
+            }
+          }
+        },
+        "agent_loop_dev_val1": {
+          "extractable_dev_val1": 35,
+          "annotated_classes": 16,
+          "avg_lines_per_annotated_class": 2.25,
+          "wall_seconds": 22.51,
+          "tp": 5,
+          "fp": 0,
+          "total_pos": 35,
+          "total_neg": 35,
+          "recall_pct": 14.3,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 57.1,
+          "details": [
+            {
+              "dir": "TP",
+              "split": "dev",
+              "id": "tokio-8529",
+              "type": "Semaphore",
+              "locks": [],
+              "violations": [
+                [
+                  "INVARIANT_VIOLATION",
+                  "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                  "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "mcp-py-3395",
+              "type": "StreamableHTTPServerTransport",
+              "locks": [
+                "# @ilvm-invariant: has_read_stream => has_write_stream",
+                "# @ilvm-invariant: has_read_stream => has_write_stream_reader"
+              ],
+              "violations": [
+                [
+                  "TERMINAL_RESURRECTION",
+                  "TERMINAL_RESURRECTION",
+                  "EXACT"
+                ],
+                [
+                  "FAULT_BROKEN_INVARIANT",
+                  "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                  "EXACT"
+                ],
+                [
+                  "FAULT_BROKEN_INVARIANT",
+                  "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                  "EXACT"
+                ],
+                [
+                  "FAULT_BROKEN_INVARIANT",
+                  "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                  "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "aiohttp-14492",
+              "type": "StreamWriter",
+              "locks": [
+                "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf",
+                "# @ilvm-invariant: headers_written => !has_headers_buf",
+                "# @ilvm-eventually: headers_written ~> !headers_written"
+              ],
+              "violations": [
+                [
+                  "TERMINAL_RESURRECTION",
+                  "TERMINAL_RESURRECTION",
+                  "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "aiohttp-14519",
+              "type": "StreamWriter",
+              "locks": [
+                "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf",
+                "# @ilvm-invariant: headers_written => !has_headers_buf",
+                "# @ilvm-eventually: headers_written ~> !headers_written"
+              ],
+              "violations": [
+                [
+                  "TERMINAL_RESURRECTION",
+                  "CONCURRENT_TERMINAL_RESURRECTION",
+                  "SYMBOLIC"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "aiohttp-14552",
+              "type": "StreamWriter",
+              "locks": [
+                "# @ilvm-eventually: chunked ~> !chunked",
+                "# @ilvm-eventually: has_compress ~> !has_compress",
+                "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf"
+              ],
+              "violations": [
+                [
+                  "LIVENESS_VIOLATION",
+                  "LIVE_USER_1",
+                  "SYMBOLIC"
+                ],
+                [
+                  "LIVENESS_VIOLATION",
+                  "LIVE_USER_2",
+                  "SYMBOLIC"
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "suite2_agent_coding_loop": {
+        "total_scenarios": 20,
+        "negative_controls": 20,
+        "tier_a_zero_spec_k1_pre_fb": {
+          "tp": 4,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 20.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 60.0,
+          "avg_ms": 60.8
+        },
+        "tier_b1_zero_spec_k1_with_fb": {
+          "tp": 8,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 40.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 70.0,
+          "avg_ms": 60.8
+        },
+        "tier_b2_zero_spec_k2_with_fb": {
+          "tp": 12,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 60.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 80.0,
+          "avg_ms": 361.1
+        },
+        "tier_c_agent_closed_loop": {
+          "tp": 20,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 100.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 100.0,
+          "auto_mined_count": 17,
+          "agent_guided_count": 3,
+          "avg_annotation_lines": 1.0,
+          "avg_ms": 367.4
+        },
+        "cases": [
+          {
+            "id": "S2-01-quinn-timer-deadline",
+            "source": "quinn-rs/quinn::State",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: has_timer_deadline => has_timer",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 22.4
+          },
+          {
+            "id": "S2-02-quinn-handshake-err",
+            "source": "quinn-rs/quinn::State",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: has_on_handshake_data => !has_error",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 23.2
+          },
+          {
+            "id": "S2-03-rustls-close-notify",
+            "source": "rustls/rustls::CommonState",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: has_received_close_notify => may_receive_application_data",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 110.4
+          },
+          {
+            "id": "S2-04-rustls-key-update-drain",
+            "source": "rustls/rustls::CommonState",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-eventually: has_queued_key_update_message ~> !has_queued_key_update_message",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 87.0
+          },
+          {
+            "id": "S2-05-libp2p-fanout-ts",
+            "source": "libp2p/rust-libp2p::Behaviour",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: fanout_nonempty => fanout_last_pub_nonempty",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 78.4
+          },
+          {
+            "id": "S2-06-codex-jwt-adoption",
+            "source": "openai/codex::JwtGrant::Cache",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-eventually: has_pending ~> !has_pending",
+            "origin": "AGENT_GUIDED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_CANCEL_SAFE_HAS_PENDING",
+                "SYMBOLIC"
+              ],
+              [
+                "DEADLOCK",
+                "DEADLOCK",
+                "SYMBOLIC"
+              ],
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 3.9
+          },
+          {
+            "id": "S2-07-rust-post-await-race",
+            "source": "AsyncSession (Rust k=2 race)",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: closed => !has_handle",
+            "origin": "AGENT_GUIDED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_TEARDOWN_CLEAN",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_TEARDOWN_CLEAN",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "TERMINAL_RESURRECTION",
+                "EXACT"
+              ]
+            ],
+            "ms": 3.1
+          },
+          {
+            "id": "S2-08-redis-shutdown-ready",
+            "source": "redis/node-redis::RedisClusterSlots",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: shutdown => !isready",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 423.1
+          },
+          {
+            "id": "S2-09-redis-connect-toctou",
+            "source": "redis/node-redis::RedisClusterSlots",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: isready => isopen",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "FAULT_BROKEN_INVARIANT",
+                "CONCURRENT_FAULT_BROKEN(shutdown => !isready)",
+                "EXACT"
+              ]
+            ],
+            "ms": 455.0
+          },
+          {
+            "id": "S2-10-redis-shutdown-open",
+            "source": "redis/node-redis::RedisClusterSlots",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: shutdown => !isopen",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "EXACT"
+              ]
+            ],
+            "ms": 438.0
+          },
+          {
+            "id": "S2-11-playwright-watcher-ready",
+            "source": "microsoft/playwright::ServerRegistry",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: has_ready => has_watcher",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 5.5
+          },
+          {
+            "id": "S2-12-aiohttp-headers-buf",
+            "source": "aio-libs/aiohttp::StreamWriter",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: headers_written => !has_headers_buf",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "TERMINAL_RESURRECTION",
+                "EXACT"
+              ]
+            ],
+            "ms": 531.9
+          },
+          {
+            "id": "S2-13-aiohttp-14552-reset",
+            "source": "aio-libs/aiohttp::StreamWriter (#14552)",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-eventually: has_compress ~> !has_compress",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 506.2
+          },
+          {
+            "id": "S2-14-aiohttp-ws-prepare-tear",
+            "source": "aio-libs/aiohttp::WebSocketResponse",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: has_loop => has_reader",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 2882.8
+          },
+          {
+            "id": "S2-15-mcp-py-client-aenter-tear",
+            "source": "mcp/python-sdk::Client",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: entered => has_exit_stack",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 385.1
+          },
+          {
+            "id": "S2-16-mcp-py-client-session-leak",
+            "source": "mcp/python-sdk::Client",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-eventually: has_session ~> !has_session",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "LIVELOCK_TRAP",
+                "LIVELOCK_TRAP",
+                "SYMBOLIC"
+              ],
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 319.6
+          },
+          {
+            "id": "S2-17-aiohttp-14519-write-eof",
+            "source": "aio-libs/aiohttp::StreamWriter (#14519)",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: headers_written => !has_headers_buf",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 1064.4
+          },
+          {
+            "id": "S2-18-k8s-eviction-manager",
+            "source": "kubernetes/kubelet::EvictionManager",
+            "lang": "go",
+            "lock_annotation": "// @ilvm-invariant: has_dedicatedimagefs => signaltorankfunc_nonempty",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 2.9
+          },
+          {
+            "id": "S2-19-k8s-scheduler-snapshot",
+            "source": "kubernetes/scheduler::Snapshot",
+            "lang": "go",
+            "lock_annotation": "// @ilvm-invariant: usedpvcrefcounts_nonempty => assumedpodstates_nonempty",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 3.2
+          },
+          {
+            "id": "S2-20-java-pool-close-leak",
+            "source": "ConnectionPool (Java)",
+            "lang": "java",
+            "lock_annotation": "// @ilvm-invariant: closed => !pending_nonempty",
+            "origin": "AGENT_GUIDED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_TEARDOWN_CLEAN",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 2.9
+          }
+        ]
+      }
+    },
+    "agent_loop_diff_oracle_on": {
+      "wall_seconds": 110.97,
+      "suite1_historical_prs": {
+        "splits": {
+          "dev": {
+            "total_prs": 25,
+            "extractable": 22,
+            "zero_spec_k1": {
+              "tp": 1,
+              "fp": 0,
+              "total_pos": 22,
+              "total_neg": 22,
+              "recall_pct": 4.5,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 52.3,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "tokio-8529",
+                  "type": "Semaphore",
+                  "violations": [
+                    [
+                      "INVARIANT_VIOLATION",
+                      "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "zero_spec_k2": {
+              "tp": 1,
+              "fp": 0,
+              "total_pos": 22,
+              "total_neg": 22,
+              "recall_pct": 4.5,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 52.3,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "tokio-8529",
+                  "type": "Semaphore",
+                  "violations": [
+                    [
+                      "INVARIANT_VIOLATION",
+                      "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            }
+          },
+          "val1": {
+            "total_prs": 14,
+            "extractable": 13,
+            "zero_spec_k1": {
+              "tp": 3,
+              "fp": 0,
+              "total_pos": 13,
+              "total_neg": 13,
+              "recall_pct": 23.1,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 61.5,
+              "fault_broken_tp": 1,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "mcp-py-3395",
+                  "type": "StreamableHTTPServerTransport",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14492",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14552",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "CONTRACT_DRIFT",
+                      "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+                      "EXACT"
+                    ],
+                    [
+                      "CONTRACT_DRIFT",
+                      "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "zero_spec_k2": {
+              "tp": 4,
+              "fp": 0,
+              "total_pos": 13,
+              "total_neg": 13,
+              "recall_pct": 30.8,
+              "specificity_pct": 100.0,
+              "precision_pct": 100.0,
+              "balanced_accuracy_pct": 65.4,
+              "fault_broken_tp": 1,
+              "fault_broken_fp": 0,
+              "details": [
+                {
+                  "dir": "TP",
+                  "id": "mcp-py-3395",
+                  "type": "StreamableHTTPServerTransport",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                      "EXACT"
+                    ],
+                    [
+                      "FAULT_BROKEN_INVARIANT",
+                      "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14492",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "TERMINAL_RESURRECTION",
+                      "EXACT"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14519",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "TERMINAL_RESURRECTION",
+                      "CONCURRENT_TERMINAL_RESURRECTION",
+                      "SYMBOLIC"
+                    ]
+                  ]
+                },
+                {
+                  "dir": "TP",
+                  "id": "aiohttp-14552",
+                  "type": "StreamWriter",
+                  "violations": [
+                    [
+                      "CONTRACT_DRIFT",
+                      "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+                      "EXACT"
+                    ],
+                    [
+                      "CONTRACT_DRIFT",
+                      "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+                      "EXACT"
+                    ]
+                  ]
+                }
+              ]
+            }
+          },
+          "holdout2_blind": {
+            "total_prs": 15,
+            "extractable": 12,
+            "zero_spec_k1": {
+              "tp": 1,
+              "fp": 1,
+              "total_pos": 12,
+              "total_neg": 12,
+              "recall_pct": 8.3,
+              "specificity_pct": 91.7,
+              "precision_pct": 50.0,
+              "balanced_accuracy_pct": 50.0,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": []
+            },
+            "zero_spec_k2": {
+              "tp": 1,
+              "fp": 1,
+              "total_pos": 12,
+              "total_neg": 12,
+              "recall_pct": 8.3,
+              "specificity_pct": 91.7,
+              "precision_pct": 50.0,
+              "balanced_accuracy_pct": 50.0,
+              "fault_broken_tp": 0,
+              "fault_broken_fp": 0,
+              "details": []
+            }
+          }
+        },
+        "agent_loop_dev_val1": {
+          "extractable_dev_val1": 35,
+          "annotated_classes": 16,
+          "avg_lines_per_annotated_class": 2.25,
+          "wall_seconds": 32.72,
+          "tp": 5,
+          "fp": 0,
+          "total_pos": 35,
+          "total_neg": 35,
+          "recall_pct": 14.3,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 57.1,
+          "details": [
+            {
+              "dir": "TP",
+              "split": "dev",
+              "id": "tokio-8529",
+              "type": "Semaphore",
+              "locks": [],
+              "violations": [
+                [
+                  "INVARIANT_VIOLATION",
+                  "INV_SYNC_NO_LOCK_HELD_BLOCK",
+                  "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "mcp-py-3395",
+              "type": "StreamableHTTPServerTransport",
+              "locks": [
+                "# @ilvm-invariant: has_read_stream => has_write_stream",
+                "# @ilvm-invariant: has_read_stream => has_write_stream_reader"
+              ],
+              "violations": [
+                [
+                  "TERMINAL_RESURRECTION",
+                  "TERMINAL_RESURRECTION",
+                  "EXACT"
+                ],
+                [
+                  "FAULT_BROKEN_INVARIANT",
+                  "FAULT_BROKEN(has_read_stream => has_read_stream_writer)",
+                  "EXACT"
+                ],
+                [
+                  "FAULT_BROKEN_INVARIANT",
+                  "FAULT_BROKEN(has_write_stream => has_read_stream)",
+                  "EXACT"
+                ],
+                [
+                  "FAULT_BROKEN_INVARIANT",
+                  "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
+                  "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "aiohttp-14492",
+              "type": "StreamWriter",
+              "locks": [
+                "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf",
+                "# @ilvm-invariant: headers_written => !has_headers_buf",
+                "# @ilvm-eventually: headers_written ~> !headers_written"
+              ],
+              "violations": [
+                [
+                  "TERMINAL_RESURRECTION",
+                  "TERMINAL_RESURRECTION",
+                  "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "aiohttp-14519",
+              "type": "StreamWriter",
+              "locks": [
+                "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf",
+                "# @ilvm-invariant: headers_written => !has_headers_buf",
+                "# @ilvm-eventually: headers_written ~> !headers_written"
+              ],
+              "violations": [
+                [
+                  "TERMINAL_RESURRECTION",
+                  "CONCURRENT_TERMINAL_RESURRECTION",
+                  "SYMBOLIC"
+                ]
+              ]
+            },
+            {
+              "dir": "TP",
+              "split": "val1",
+              "id": "aiohttp-14552",
+              "type": "StreamWriter",
+              "locks": [
+                "# @ilvm-eventually: chunked ~> !chunked",
+                "# @ilvm-eventually: has_compress ~> !has_compress",
+                "# @ilvm-eventually: has_headers_buf ~> !has_headers_buf"
+              ],
+              "violations": [
+                [
+                  "LIVENESS_VIOLATION",
+                  "LIVE_USER_1",
+                  "SYMBOLIC"
+                ],
+                [
+                  "LIVENESS_VIOLATION",
+                  "LIVE_USER_2",
+                  "SYMBOLIC"
+                ],
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+                  "EXACT"
+                ],
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+                  "EXACT"
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "suite2_agent_coding_loop": {
+        "total_scenarios": 20,
+        "negative_controls": 20,
+        "tier_a_zero_spec_k1_pre_fb": {
+          "tp": 15,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 75.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 87.5,
+          "avg_ms": 71.4
+        },
+        "tier_b1_zero_spec_k1_with_fb": {
+          "tp": 15,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 75.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 87.5,
+          "avg_ms": 71.4
+        },
+        "tier_b2_zero_spec_k2_with_fb": {
+          "tp": 18,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 90.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 95.0,
+          "avg_ms": 411.0
+        },
+        "tier_c_agent_closed_loop": {
+          "tp": 20,
+          "fp": 0,
+          "total_pos": 20,
+          "total_neg": 20,
+          "recall_pct": 100.0,
+          "specificity_pct": 100.0,
+          "precision_pct": 100.0,
+          "balanced_accuracy_pct": 100.0,
+          "auto_mined_count": 17,
+          "agent_guided_count": 3,
+          "avg_annotation_lines": 1.0,
+          "avg_ms": 419.7
+        },
+        "cases": [
+          {
+            "id": "S2-01-quinn-timer-deadline",
+            "source": "quinn-rs/quinn::State",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: has_timer_deadline => has_timer",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 33.9
+          },
+          {
+            "id": "S2-02-quinn-handshake-err",
+            "source": "quinn-rs/quinn::State",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: has_on_handshake_data => !has_error",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 29.7
+          },
+          {
+            "id": "S2-03-rustls-close-notify",
+            "source": "rustls/rustls::CommonState",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: has_received_close_notify => may_receive_application_data",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 156.8
+          },
+          {
+            "id": "S2-04-rustls-key-update-drain",
+            "source": "rustls/rustls::CommonState",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-eventually: has_queued_key_update_message ~> !has_queued_key_update_message",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_queued_key_update_message ~> !has_queued_key_update_message)",
+                "EXACT"
+              ]
+            ],
+            "ms": 112.8
+          },
+          {
+            "id": "S2-05-libp2p-fanout-ts",
+            "source": "libp2p/rust-libp2p::Behaviour",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: fanout_nonempty => fanout_last_pub_nonempty",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": false,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 83.3
+          },
+          {
+            "id": "S2-06-codex-jwt-adoption",
+            "source": "openai/codex::JwtGrant::Cache",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-eventually: has_pending ~> !has_pending",
+            "origin": "AGENT_GUIDED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_CANCEL_SAFE_HAS_PENDING",
+                "SYMBOLIC"
+              ],
+              [
+                "DEADLOCK",
+                "DEADLOCK",
+                "SYMBOLIC"
+              ],
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_pending ~> !has_pending)",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 4.2
+          },
+          {
+            "id": "S2-07-rust-post-await-race",
+            "source": "AsyncSession (Rust k=2 race)",
+            "lang": "rust",
+            "lock_annotation": "// @ilvm-invariant: closed => !has_handle",
+            "origin": "AGENT_GUIDED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_TEARDOWN_CLEAN",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_TEARDOWN_CLEAN",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_handle => !closed)",
+                "EXACT"
+              ]
+            ],
+            "ms": 3.1
+          },
+          {
+            "id": "S2-08-redis-shutdown-ready",
+            "source": "redis/node-redis::RedisClusterSlots",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: shutdown => !isready",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(isready => isopen)",
+                "EXACT"
+              ]
+            ],
+            "ms": 517.5
+          },
+          {
+            "id": "S2-09-redis-connect-toctou",
+            "source": "redis/node-redis::RedisClusterSlots",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: isready => isopen",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "FAULT_BROKEN_INVARIANT",
+                "CONCURRENT_FAULT_BROKEN(shutdown => !isready)",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(shutdown => !isready)",
+                "EXACT"
+              ]
+            ],
+            "ms": 529.0
+          },
+          {
+            "id": "S2-10-redis-shutdown-open",
+            "source": "redis/node-redis::RedisClusterSlots",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: shutdown => !isopen",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "CONCURRENT_INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(isopen => isready)",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(shutdown => !isready)",
+                "EXACT"
+              ]
+            ],
+            "ms": 511.5
+          },
+          {
+            "id": "S2-11-playwright-watcher-ready",
+            "source": "microsoft/playwright::ServerRegistry",
+            "lang": "typescript",
+            "lock_annotation": "// @ilvm-invariant: has_ready => has_watcher",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_ready ~> !has_ready)",
+                "EXACT"
+              ]
+            ],
+            "ms": 5.8
+          },
+          {
+            "id": "S2-12-aiohttp-headers-buf",
+            "source": "aio-libs/aiohttp::StreamWriter",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: headers_written => !has_headers_buf",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "TERMINAL_RESURRECTION",
+                "TERMINAL_RESURRECTION",
+                "EXACT"
+              ]
+            ],
+            "ms": 628.4
+          },
+          {
+            "id": "S2-13-aiohttp-14552-reset",
+            "source": "aio-libs/aiohttp::StreamWriter (#14552)",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-eventually: has_compress ~> !has_compress",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(chunked ~> !chunked)",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_compress ~> !has_compress)",
+                "EXACT"
+              ]
+            ],
+            "ms": 600.2
+          },
+          {
+            "id": "S2-14-aiohttp-ws-prepare-tear",
+            "source": "aio-libs/aiohttp::WebSocketResponse",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: has_loop => has_reader",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_loop ~> !has_loop)",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_writer ~> !has_writer)",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 3188.7
+          },
+          {
+            "id": "S2-15-mcp-py-client-aenter-tear",
+            "source": "mcp/python-sdk::Client",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: entered => has_exit_stack",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 447.4
+          },
+          {
+            "id": "S2-16-mcp-py-client-session-leak",
+            "source": "mcp/python-sdk::Client",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-eventually: has_session ~> !has_session",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "LIVELOCK_TRAP",
+                "LIVELOCK_TRAP",
+                "SYMBOLIC"
+              ],
+              [
+                "LIVENESS_VIOLATION",
+                "LIVE_USER_1",
+                "SYMBOLIC"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(has_session ~> !has_session)",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 374.5
+          },
+          {
+            "id": "S2-17-aiohttp-14519-write-eof",
+            "source": "aio-libs/aiohttp::StreamWriter (#14519)",
+            "lang": "python",
+            "lock_annotation": "# @ilvm-invariant: headers_written => !has_headers_buf",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": false,
+            "tier_b1_k1_fb": false,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "TERMINAL_RESURRECTION",
+                "CONCURRENT_TERMINAL_RESURRECTION",
+                "SYMBOLIC"
+              ]
+            ],
+            "ms": 1158.7
+          },
+          {
+            "id": "S2-18-k8s-eviction-manager",
+            "source": "kubernetes/kubelet::EvictionManager",
+            "lang": "go",
+            "lock_annotation": "// @ilvm-invariant: has_dedicatedimagefs => signaltorankfunc_nonempty",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ]
+            ],
+            "ms": 2.7
+          },
+          {
+            "id": "S2-19-k8s-scheduler-snapshot",
+            "source": "kubernetes/scheduler::Snapshot",
+            "lang": "go",
+            "lock_annotation": "// @ilvm-invariant: usedpvcrefcounts_nonempty => assumedpodstates_nonempty",
+            "origin": "AUTO_MINED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(assumedpodstates_nonempty => usedpvcrefcounts_nonempty)",
+                "EXACT"
+              ]
+            ],
+            "ms": 3.5
+          },
+          {
+            "id": "S2-20-java-pool-close-leak",
+            "source": "ConnectionPool (Java)",
+            "lang": "java",
+            "lock_annotation": "// @ilvm-invariant: closed => !pending_nonempty",
+            "origin": "AGENT_GUIDED",
+            "tier_a_k1_pre_fb": true,
+            "tier_b1_k1_fb": true,
+            "tier_b2_k2_fb": true,
+            "tier_c_agent_loop": true,
+            "tier_c_fp_clean": false,
+            "tier_c_violations": [
+              [
+                "INVARIANT_VIOLATION",
+                "INV_TEARDOWN_CLEAN",
+                "EXACT"
+              ],
+              [
+                "INVARIANT_VIOLATION",
+                "INV_USER_1",
+                "EXACT"
+              ],
+              [
+                "CONTRACT_DRIFT",
+                "DIFF_BASE_INVARIANT(pending_nonempty ~> !pending_nonempty)",
+                "EXACT"
+              ]
+            ],
+            "ms": 2.8
+          }
+        ]
+      }
+    }
+  }
+}
