@@ -3,14 +3,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ilvm_core::compile_source;
+use ilvm_core::contract_diff::canonical_fingerprint;
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_scan::extract::{
     extract_fsm_from_sources_with_options, extract_multi_object_fsm_with_options,
     inject_cli_invariants,
 };
-use ilvm_scan::model::ScanOptions;
+use ilvm_scan::model::{FindingKind, ScanOptions, Severity};
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::scan_sources_with_options;
+use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
 use super::{
     collect_rust_and_ts_prod_files, collect_rust_prod_files, env_disable_v06_extractor,
     env_disable_v06_frontend_lifecycle, env_disable_v06_go_java_precision, load_workspace_sources,
@@ -19,7 +21,7 @@ use super::{
 pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let Some(target_path_str) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-scan <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json]"
+            "usage: ilvm fsm-scan <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json|sarif]"
         );
         return ExitCode::FAILURE;
     };
@@ -31,6 +33,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut max_suspects: usize = 25;
     let mut min_score: u16 = 0;
     let mut json_output = false;
+    let mut sarif_output = false;
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
     let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
 
@@ -89,17 +92,29 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             "--format" => {
                 if let Some(fmt) = args.get(i + 1) {
                     match fmt.as_str() {
-                        "json" => json_output = true,
-                        "text" => json_output = false,
+                        "json" => {
+                            json_output = true;
+                            sarif_output = false;
+                        }
+                        "sarif" => {
+                            json_output = false;
+                            sarif_output = true;
+                        }
+                        "text" => {
+                            json_output = false;
+                            sarif_output = false;
+                        }
                         other => {
-                            eprintln!("error: unknown --format '{other}' (expected text or json)");
+                            eprintln!(
+                                "error: unknown --format '{other}' (expected text, json, or sarif)"
+                            );
                             return ExitCode::FAILURE;
                         }
                     }
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --format requires 'text' or 'json'");
+                eprintln!("error: --format requires 'text', 'json', or 'sarif'");
                 return ExitCode::FAILURE;
             }
             "--no-go-java-v06" => {
@@ -227,7 +242,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 rust_purity_rep.purity_violations.len() + ml_purity_rep.violations.len();
             if total_core_files == 0 {
                 purity_failed = true;
-                if !json_output {
+                if !json_output && !sarif_output {
                     eprintln!(
                         "FAIL purity-check: 0 supported pure-core source files found under `{}` (fail-closed).",
                         target_path.display()
@@ -235,7 +250,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 }
             } else if total_violations > 0 {
                 purity_failed = true;
-                if !json_output {
+                if !json_output && !sarif_output {
                     eprintln!(
                         "FAIL purity-check: {} violation(s) found across {} pure-core file(s):",
                         total_violations, total_core_files
@@ -247,12 +262,60 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                         eprintln!("  {}:{}: forbidden {} (`{}`)", v.file, v.line, v.rule, v.token);
                     }
                 }
-            } else if !json_output {
+            } else if !json_output && !sarif_output {
                 println!(
                     "OK purity-check: 0 forbidden impure constructs across {} pure-core file(s).",
                     total_core_files
                 );
             }
+        }
+
+        if sarif_output {
+            let mut sarif = SarifLogBuilder::new();
+            for f in ast_report.prioritized_findings() {
+                let code = f.kind.as_str();
+                let rule_id = format!("ILVM/{code}");
+                let level = match f.kind {
+                    FindingKind::ImplicitFsm | FindingKind::OuterStatefulEnum => SarifLevel::Note,
+                    _ => match f.severity {
+                        Severity::High => SarifLevel::Error,
+                        Severity::Medium => SarifLevel::Warning,
+                    },
+                };
+                sarif.ensure_rule(SarifRule {
+                    id: rule_id.clone(),
+                    name: rule_name_from_code(code),
+                    short_description: format!("ILVM AST+CFG check: {code}"),
+                    full_description: f.fix_hint.clone(),
+                    default_level: level,
+                    tags: vec![
+                        "state-machine".to_string(),
+                        "static-analysis".to_string(),
+                        f.language.as_str().to_string(),
+                    ],
+                });
+                let fp_id = f
+                    .method_name
+                    .as_deref()
+                    .map(|m| format!("{}:{m}", f.line))
+                    .unwrap_or_else(|| format!("L{}", f.line));
+                let fp = canonical_fingerprint(&f.type_name, code, &fp_id);
+                let msg = format!("{} Fix hint: {}", f.summary, f.fix_hint);
+                sarif.push_result(SarifResult {
+                    rule_id,
+                    level,
+                    message: msg,
+                    uri: f.file.clone(),
+                    start_line: f.line,
+                    fingerprint: fp,
+                });
+            }
+            print!("{}", sarif.to_json());
+            return if purity_failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
 
         if json_output {
@@ -418,6 +481,45 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             let total_core_files = rust_rep.core_files_scanned + ml_rep.files_scanned;
             let total_violations =
                 rust_rep.purity_violations.len() + ml_rep.violations.len();
+            if sarif_output {
+                let mut sarif = SarifLogBuilder::new();
+                sarif.ensure_rule(SarifRule {
+                    id: "ILVM/PURITY_VIOLATION".to_string(),
+                    name: "PurityViolation".to_string(),
+                    short_description: "Forbidden impure construct inside Sans-I/O pure core".to_string(),
+                    full_description: "Move I/O, clock, randomness, or external side effects out of the pure functional core into an explicit shell adapter.".to_string(),
+                    default_level: SarifLevel::Error,
+                    tags: vec!["purity".to_string(), "sans-io".to_string()],
+                });
+                for v in &rust_rep.purity_violations {
+                    let fp = canonical_fingerprint(&v.file, "PURITY_VIOLATION", &format!("{}:{}", v.rule, v.line));
+                    sarif.push_result(SarifResult {
+                        rule_id: "ILVM/PURITY_VIOLATION".to_string(),
+                        level: SarifLevel::Error,
+                        message: format!("forbidden {} (`{}`)", v.rule, v.token),
+                        uri: v.file.clone(),
+                        start_line: v.line,
+                        fingerprint: fp,
+                    });
+                }
+                for v in &ml_rep.violations {
+                    let fp = canonical_fingerprint(&v.file, "PURITY_VIOLATION", &format!("{}:{}", v.rule, v.line));
+                    sarif.push_result(SarifResult {
+                        rule_id: "ILVM/PURITY_VIOLATION".to_string(),
+                        level: SarifLevel::Error,
+                        message: format!("forbidden {} (`{}`)", v.rule, v.token),
+                        uri: v.file.clone(),
+                        start_line: v.line,
+                        fingerprint: fp,
+                    });
+                }
+                print!("{}", sarif.to_json());
+                return if total_core_files == 0 || total_violations > 0 {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
             if json_output {
                 let mut viol_json = Vec::new();
                 for v in &rust_rep.purity_violations {
@@ -527,6 +629,34 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
         .iter()
         .map(|(p, s, c)| (p.as_str(), s.as_str(), *c));
     let report = scan_rust_files(scan_input, purity_check);
+
+    if sarif_output {
+        let mut sarif = SarifLogBuilder::new();
+        for v in &report.purity_violations {
+            sarif.ensure_rule(SarifRule {
+                id: "ILVM/PURITY_VIOLATION".to_string(),
+                name: "PurityViolation".to_string(),
+                short_description: "Forbidden impure construct inside Sans-I/O pure core".to_string(),
+                full_description: "Move I/O, clock, randomness, or external side effects out of the pure functional core into an explicit shell adapter.".to_string(),
+                default_level: SarifLevel::Error,
+                tags: vec!["purity".to_string(), "sans-io".to_string()],
+            });
+            let fp = canonical_fingerprint(&v.file, "PURITY_VIOLATION", &format!("{}:{}", v.rule, v.line));
+            sarif.push_result(SarifResult {
+                rule_id: "ILVM/PURITY_VIOLATION".to_string(),
+                level: SarifLevel::Error,
+                message: format!("forbidden {} (`{}`)", v.rule, v.token),
+                uri: v.file.clone(),
+                start_line: v.line,
+                fingerprint: fp,
+            });
+        }
+        print!("{}", sarif.to_json());
+        if purity_check && !report.purity_violations.is_empty() {
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     if json_output {
         print!("{}", format_fsm_scan_json(&report));

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use ilvm_core::compose::{
     CompositionConfig, JointInvariantSpec, auto_discover_pair_links, check_composition,
 };
+use ilvm_core::contract_diff::canonical_fingerprint;
 use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
 use ilvm_core::invariant_gap::{
     InvariantGapConfig, SuggestionKind, analyze_invariant_gaps, format_adt_skeleton_for_ext,
@@ -28,8 +29,9 @@ use super::cegar::{
     CliCegarPort, drive_cegar_verified, run_live_cegar_harness_with_options,
 };
 use super::distributed::print_composition_result;
-use super::fsm_diff::run_fsm_check_diff_mode;
+use super::fsm_diff::{is_blocking_lint_kind, run_fsm_check_diff_mode};
 use super::replay::{ReplayRunStatus, run_live_replay_harness, write_replay_jsonl_if_dir};
+use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
 use super::{
     env_disable_v06_cegar, env_disable_v06_extractor, env_disable_v06_frontend_lifecycle,
     env_disable_v06_go_java_precision, env_disable_v06_replay_guided, json_escape_cli,
@@ -70,6 +72,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut update_sync = false;
     let mut json_output = false;
     let mut seam_output = false;
+    let mut sarif_output = false;
     let mut cfg = GraphLintConfig::default();
 
     let mut i = 1;
@@ -355,24 +358,32 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                         "json" => {
                             json_output = true;
                             seam_output = false;
+                            sarif_output = false;
                         }
                         "text" => {
                             json_output = false;
                             seam_output = false;
+                            sarif_output = false;
                         }
                         "seam" => {
                             json_output = false;
                             seam_output = true;
+                            sarif_output = false;
+                        }
+                        "sarif" => {
+                            json_output = false;
+                            seam_output = false;
+                            sarif_output = true;
                         }
                         other => {
-                            eprintln!("error: unknown --format '{other}' (expected text, json, or seam)");
+                            eprintln!("error: unknown --format '{other}' (expected text, json, seam, or sarif)");
                             return ExitCode::FAILURE;
                         }
                     }
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --format requires 'text', 'json', or 'seam'");
+                eprintln!("error: --format requires 'text', 'json', 'seam', or 'sarif'");
                 return ExitCode::FAILURE;
             }
             other => {
@@ -444,6 +455,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             &cfg,
             json_output,
             seam_output,
+            sarif_output,
         );
     }
 
@@ -497,6 +509,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
 
     let mut any_blocking = false;
     let mut json_entries = Vec::new();
+    let mut sarif_builder = SarifLogBuilder::new();
 
     for fsm in &fsms {
         // Optional Code <-> .ilvm contract sync gate
@@ -983,7 +996,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             any_blocking = true;
         }
 
-        if !json_output {
+        if !json_output && !sarif_output {
             for note in &cegar_refuted_notes {
                 println!("  [CEGAR-REFUTED] {note}");
             }
@@ -995,7 +1008,57 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
         }
 
-        if json_output {
+        if sarif_output {
+            for v in &analysis.violations {
+                let code = v.kind.as_str();
+                let rule_id = format!("ILVM/{code}");
+                let level = if is_blocking_lint_kind(v.kind) {
+                    SarifLevel::Error
+                } else {
+                    SarifLevel::Warning
+                };
+                sarif_builder.ensure_rule(SarifRule {
+                    id: rule_id.clone(),
+                    name: rule_name_from_code(code),
+                    short_description: format!("ILVM FSM formal check: {code}"),
+                    full_description: v.fix_hint.clone(),
+                    default_level: level,
+                    tags: vec![
+                        "state-machine".to_string(),
+                        "formal-verification".to_string(),
+                        fsm.language.as_str().to_string(),
+                    ],
+                });
+                let fp = canonical_fingerprint(&fsm.type_name, code, &v.id);
+                let trace_str = if v.trace.is_empty() {
+                    String::new()
+                } else {
+                    let steps: Vec<String> = v
+                        .trace
+                        .iter()
+                        .take(8)
+                        .map(|s| format!("{} => {}", s.event, s.state_summary))
+                        .collect();
+                    format!(" Counterexample: {}", steps.join(" | "))
+                };
+                sarif_builder.push_result(SarifResult {
+                    rule_id,
+                    level,
+                    message: format!(
+                        "`{}` [{} | {}] {}: {} Hint: {}{trace_str}",
+                        fsm.type_name,
+                        code,
+                        v.confidence.as_str(),
+                        v.id,
+                        v.message,
+                        v.fix_hint
+                    ),
+                    uri: fsm.file.clone(),
+                    start_line: fsm.line,
+                    fingerprint: fp,
+                });
+            }
+        } else if json_output {
             json_entries.push(format_graph_analysis_json(&analysis));
         } else {
             let status = if analysis.has_blocking_violations() {
@@ -1102,7 +1165,9 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
         }
     }
 
-    if json_output {
+    if sarif_output {
+        print!("{}", sarif_builder.to_json());
+    } else if json_output {
         println!(
             "{{\n  \"types_checked\": {},\n  \"blocking_violations\": {},\n  \"results\": [\n{}\n  ]\n}}",
             json_entries.len(),

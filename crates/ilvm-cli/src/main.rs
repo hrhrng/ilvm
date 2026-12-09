@@ -28,6 +28,10 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("ilvm {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
 
     match args[0].as_str() {
         // Canonical Occam's Razor 6-Verb CLI (`INV-ILVM-38`)
@@ -72,8 +76,8 @@ fn print_usage() {
          \n\
          6 ORTHOGONAL CORE COMMANDS (zero-TLA+, zero-JVM; Rust/TS/Python/Go/Java + .ilvm):\n\
            ilvm check   <target>   Single-target verification (auto-dispatches .ilvm, cluster, compiled ledger.ilvm, invariants.md, or source code)\n\
-                                   [--static | --mutate | --shadow-safe | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json]\n\
-           ilvm diff    <a> [b]    Relational comparison: rolling upgrade (v1.ilvm v2.ilvm [--bidirectional]), tamper-resistant PR gate (--base <ref> [--ledger <l.ilvm>] [--format text|json|seam]), same/cross-language parity (<left> <right> --mode bisim|refine [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]), or --parity-manifest / --sync\n\
+                                   [--static | --mutate | --shadow-safe | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json|sarif]\n\
+           ilvm diff    <a> [b]    Relational comparison: rolling upgrade (v1.ilvm v2.ilvm [--bidirectional]), tamper-resistant PR gate (--base <ref> [--ledger <l.ilvm>] [--format text|json|seam|sarif]), same/cross-language parity (<left> <right> --mode bisim|refine [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]), or --parity-manifest / --sync\n\
            ilvm trace   <subcmd>   Formal Runtime Verification lifecycle:\n\
                                      check <spec.ilvm> <actual.jsonl>\n\
                                      cov   <spec.ilvm> <t1.jsonl> [...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\

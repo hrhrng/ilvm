@@ -188,7 +188,7 @@ pub(crate) fn cmd_unified_diff(args: &[String]) -> ExitCode {
             "usage:\n\
                ilvm diff <v1.ilvm> <v2.ilvm> [--bidirectional]                      # Rolling upgrade / rollback lens\n\
                ilvm diff <left> <right> --mode bisim|refine [--left-type A] [--right-type B] [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]\n\
-               ilvm diff <path> --base <git-ref|path> [--type T] [--ledger <ledger.ilvm>] [--format text|json|seam]\n\
+               ilvm diff <path> --base <git-ref|path> [--type T] [--ledger <ledger.ilvm>] [--format text|json|seam|sarif]\n\
                ilvm diff <path> --sync <contract.ilvm> [--type T] [--update-sync]\n\
                ilvm diff --parity-manifest <manifest.txt> [--base <git-ref>]"
         );

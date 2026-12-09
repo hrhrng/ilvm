@@ -20,6 +20,7 @@ use ilvm_scan::repro::{
     ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_repro_harness,
 };
 use super::cegar::run_live_cegar_harness_with_options;
+use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
 use super::{json_escape_cli, load_workspace_sources, read_src};
 
 pub(crate) fn canonical_diff_violation_id(
@@ -331,6 +332,7 @@ pub(crate) fn run_fsm_check_diff_mode(
     cfg: &GraphLintConfig,
     json_output: bool,
     seam_output: bool,
+    sarif_output: bool,
 ) -> ExitCode {
     let exemptions: BTreeMap<String, String> = if let Some(lp) = ledger_path {
         let Ok(lsrc) = read_src(lp) else {
@@ -756,7 +758,115 @@ pub(crate) fn run_fsm_check_diff_mode(
     let blocking_regressions =
         new_entries.iter().any(|e| e.is_blocking) || blocking_guard_regressions;
 
-    if seam_output {
+    if sarif_output {
+        let mut sarif = SarifLogBuilder::new();
+        let line_by_type: BTreeMap<&str, (&str, usize)> = head_fsms
+            .iter()
+            .map(|f| (f.type_name.as_str(), (f.file.as_str(), f.line)))
+            .collect();
+        for cd in &contract_diffs {
+            for g in &cd.regressions {
+                if g.exempted_by.is_some() {
+                    continue;
+                }
+                let code = g.kind.code();
+                let rule_id = format!("ILVM/{code}");
+                sarif.ensure_rule(SarifRule {
+                    id: rule_id.clone(),
+                    name: rule_name_from_code(code),
+                    short_description: format!("ILVM contract monotonicity regression: {code}"),
+                    full_description: "PR introduced a blocking behavioral contract regression against the diff base.".to_string(),
+                    default_level: SarifLevel::Error,
+                    tags: vec![
+                        "state-machine".to_string(),
+                        "contract-diff".to_string(),
+                        "pr-gate".to_string(),
+                    ],
+                });
+                let (uri, line) = line_by_type
+                    .get(g.type_name.as_str())
+                    .copied()
+                    .unwrap_or((target, 1));
+                sarif.push_result(SarifResult {
+                    rule_id,
+                    level: SarifLevel::Error,
+                    message: format!("[GUARD | {}] `{}`: {}", g.kind.category(), g.type_name, g.message),
+                    uri: uri.to_string(),
+                    start_line: line,
+                    fingerprint: g.fingerprint.clone(),
+                });
+            }
+        }
+        for bvf in &bidirectional_vacuous_failures {
+            let rule_id = "ILVM/BIDIRECTIONAL_CEGAR_FAILURE".to_string();
+            sarif.ensure_rule(SarifRule {
+                id: rule_id.clone(),
+                name: "BidirectionalCegarFailure".to_string(),
+                short_description: "Bidirectional CEGAR concrete regression check failed".to_string(),
+                full_description: "A claimed fix failed bidirectional red->green concrete execution verification.".to_string(),
+                default_level: SarifLevel::Error,
+                tags: vec!["cegar".to_string(), "pr-gate".to_string()],
+            });
+            sarif.push_result(SarifResult {
+                rule_id,
+                level: SarifLevel::Error,
+                message: bvf.clone(),
+                uri: target.to_string(),
+                start_line: 1,
+                fingerprint: canonical_fingerprint(target, "BIDIRECTIONAL_CEGAR_FAILURE", bvf),
+            });
+        }
+        for e in &new_entries {
+            let code = e.kind.as_str();
+            let rule_id = format!("ILVM/{code}");
+            let level = if e.is_blocking {
+                SarifLevel::Error
+            } else {
+                SarifLevel::Warning
+            };
+            sarif.ensure_rule(SarifRule {
+                id: rule_id.clone(),
+                name: rule_name_from_code(code),
+                short_description: format!("ILVM PR diff regression: {code}"),
+                full_description: e.fix_hint.clone(),
+                default_level: level,
+                tags: vec![
+                    "state-machine".to_string(),
+                    "formal-verification".to_string(),
+                    "pr-gate".to_string(),
+                ],
+            });
+            let fp = canonical_fingerprint(&e.type_name, code, &e.id);
+            let (_, line) = line_by_type
+                .get(e.type_name.as_str())
+                .copied()
+                .unwrap_or((e.file.as_str(), 1));
+            let conf = e.head_confidence.map(|c| c.as_str()).unwrap_or("EXACT");
+            let trace_str = if e.trace.is_empty() {
+                String::new()
+            } else {
+                let steps: Vec<String> = e
+                    .trace
+                    .iter()
+                    .take(8)
+                    .map(|s| format!("{} => {}", s.event, s.state_summary))
+                    .collect();
+                format!(" Counterexample: {}", steps.join(" | "))
+            };
+            sarif.push_result(SarifResult {
+                rule_id,
+                level,
+                message: format!(
+                    "[NEW | {code} | {conf}] `{}` {}: {} Hint: {}{trace_str}",
+                    e.type_name, e.id, e.message, e.fix_hint
+                ),
+                uri: e.file.clone(),
+                start_line: line,
+                fingerprint: fp,
+            });
+        }
+        print!("{}", sarif.to_json());
+    } else if seam_output {
         print!(
             "{}",
             format_seam_review_card(

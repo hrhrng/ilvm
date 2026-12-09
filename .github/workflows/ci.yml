@@ -1,0 +1,238 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cross-platform-ci:
+    name: "CI (${{ matrix.label }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            bin: target/release/ilvm
+          - label: macos-arm64
+            os: macos-14
+            bin: target/release/ilvm
+          - label: windows-x86_64
+            os: windows-latest
+            bin: target/release/ilvm.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Clippy zero-warnings gate
+        id: clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          cargo clippy --workspace --all-targets -- -D warnings
+          T1=$(date +%s)
+          echo "seconds=$((T1 - T0))" >> "$GITHUB_OUTPUT"
+
+      - name: Release build & stripped binary size
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          cargo build --release -p ilvm-cli
+          T1=$(date +%s)
+          BYTES=$(wc -c < "${{ matrix.bin }}" | tr -d '[:space:]')
+          echo "seconds=$((T1 - T0))" >> "$GITHUB_OUTPUT"
+          echo "bytes=${BYTES}" >> "$GITHUB_OUTPUT"
+          echo "Built ${{ matrix.bin }}: ${BYTES} bytes in $((T1 - T0))s"
+
+      - name: Full workspace test suite
+        id: tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          cargo test --workspace
+          T1=$(date +%s)
+          echo "seconds=$((T1 - T0))" >> "$GITHUB_OUTPUT"
+
+      - name: Ledger, purity, and SARIF 2.1.0 gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="./${{ matrix.bin }}"
+          "$BIN" check spec/ledger.ilvm --root .
+          "$BIN" ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+          "$BIN" fsm-scan crates/ilvm-core/src --purity-check
+          "$BIN" fsm-scan crates/ilvm-core/src --purity-check --format sarif > purity.sarif
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync("purity.sarif", "utf8"));
+            if (s.version !== "2.1.0" || !Array.isArray(s.runs) || s.runs.length !== 1) {
+              throw new Error("Invalid SARIF 2.1.0 payload");
+            }
+            if (s.runs[0].results.length !== 0) {
+              throw new Error("Expected 0 purity violations in SARIF");
+            }
+            console.log("OK SARIF 2.1.0 validated:", s.runs[0].tool.driver.name, s.runs[0].tool.driver.version);
+          '
+
+      - name: Record cross-platform CI metrics
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-metrics
+          cat > "ci-metrics/${{ matrix.label }}.json" <<EOF
+          {
+            "platform": "${{ matrix.label }}",
+            "runner_os": "${{ matrix.os }}",
+            "clippy_seconds": ${{ steps.clippy.outputs.seconds }},
+            "release_build_seconds": ${{ steps.build.outputs.seconds }},
+            "stripped_binary_bytes": ${{ steps.build.outputs.bytes }},
+            "workspace_test_seconds": ${{ steps.tests.outputs.seconds }}
+          }
+          EOF
+          cat "ci-metrics/${{ matrix.label }}.json"
+          {
+            echo "### Cross-Platform CI Metrics (${{ matrix.label }})"
+            echo "| Metric | Value |"
+            echo "|---|---:|"
+            echo "| Clippy (\`-D warnings\`) | ${{ steps.clippy.outputs.seconds }}s |"
+            echo "| Release Build | ${{ steps.build.outputs.seconds }}s |"
+            echo "| Stripped Binary Size | ${{ steps.build.outputs.bytes }} bytes |"
+            echo "| Workspace Tests | ${{ steps.tests.outputs.seconds }}s |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-metrics-${{ matrix.label }}
+          path: ci-metrics/${{ matrix.label }}.json
+          retention-days: 30
+
+  packaging-and-action-check:
+    name: "Packaging (crates.io) & Reusable PR Action E2E"
+    needs: cross-platform-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release ilvm binary
+        run: cargo build --release -p ilvm-cli
+
+      - name: Verify crates.io package manifests (cargo package --list & ilvm-core tarball)
+        run: |
+          set -euo pipefail
+          cargo package -p ilvm-core --list
+          cargo package -p ilvm-scan --list
+          cargo package -p ilvm-cli --list
+          cargo package -p ilvm-core --no-verify
+
+      - name: Exercise reusable PR Action on a sample git PR (clean + regressed + SARIF)
+        id: sample-pr
+        shell: bash
+        run: |
+          set -euo pipefail
+          SAMPLE_DIR="${RUNNER_TEMP}/ilvm_sample_pr"
+          rm -rf "$SAMPLE_DIR"
+          mkdir -p "$SAMPLE_DIR/src"
+          git -C "$SAMPLE_DIR" init -q
+          git -C "$SAMPLE_DIR" config user.email "ci@ilvm.local"
+          git -C "$SAMPLE_DIR" config user.name "ILVM CI"
+          cat > "$SAMPLE_DIR/src/ws_gate.ts" <<'EOF'
+          export class WsGate {
+            private connecting = false;
+            private socket: WebSocket | null = null;
+            private closed = false;
+            // @ilvm-invariant: connecting => has_socket
+            connect(url: string) {
+              if (this.closed || this.connecting) return;
+              this.connecting = true;
+              try {
+                this.socket = new WebSocket(url);
+              } catch (err) {
+                this.connecting = false;
+                throw err;
+              }
+            }
+            close() {
+              this.closed = true;
+              this.socket?.close();
+              this.socket = null;
+              this.connecting = false;
+            }
+          }
+          EOF
+          git -C "$SAMPLE_DIR" add -A
+          git -C "$SAMPLE_DIR" commit -q -m "base: safe WsGate"
+          # Introduce a real regression on the PR branch
+          cat > "$SAMPLE_DIR/src/ws_gate.ts" <<'EOF'
+          export class WsGate {
+            private connecting = false;
+            private socket: WebSocket | null = null;
+            private closed = false;
+            // @ilvm-invariant: connecting => has_socket
+            connect(url: string) {
+              if (this.closed || this.connecting) return;
+              this.connecting = true;
+              this.socket = new WebSocket(url);
+            }
+            close() {
+              this.closed = true;
+              this.socket?.close();
+              this.socket = null;
+              this.connecting = false;
+            }
+          }
+          EOF
+          git -C "$SAMPLE_DIR" add -A
+          git -C "$SAMPLE_DIR" commit -q -m "pr: drop catch rollback"
+          echo "dir=${SAMPLE_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Run ./action.yml against regressed sample PR (expect fail verdict + valid SARIF)
+        id: pr-action-regressed
+        uses: ./
+        with:
+          path: ${{ steps.sample-pr.outputs.dir }}/src
+          base: HEAD~1
+          ilvm-bin: ${{ github.workspace }}/target/release/ilvm
+          format: seam
+          sarif-file: ${{ runner.temp }}/sample_pr.sarif
+          fail-on-regression: "false"
+
+      - name: Assert PR Action caught regression and emitted valid SARIF 2.1.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.pr-action-regressed.outputs.verdict }}" = "fail"
+          python3 -c '
+          import json
+          s = json.load(open("${{ runner.temp }}/sample_pr.sarif"))
+          assert s["version"] == "2.1.0"
+          assert len(s["runs"]) == 1
+          assert len(s["runs"][0]["results"]) >= 1
+          print("OK PR Action caught regression in ${{ steps.pr-action-regressed.outputs.elapsed-ms }}ms, SARIF results =", len(s["runs"][0]["results"]))
+          '

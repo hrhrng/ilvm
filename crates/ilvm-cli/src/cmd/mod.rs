@@ -5,6 +5,7 @@ pub(crate) mod fsm_check;
 pub(crate) mod fsm_diff;
 pub(crate) mod fsm_scan;
 pub(crate) mod replay;
+pub(crate) mod sarif;
 pub(crate) mod spec_check;
 pub(crate) mod traces;
 
@@ -86,6 +87,9 @@ pub(crate) fn json_escape_cli(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             other => out.push(other),
         }
     }

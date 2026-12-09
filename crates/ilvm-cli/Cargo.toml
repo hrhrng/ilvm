@@ -12,8 +12,8 @@ name = "ilvm"
 path = "src/main.rs"
 
 [dependencies]
-ilvm-core = { path = "../ilvm-core" }
-ilvm-scan = { path = "../ilvm-scan" }
+ilvm-core = { version = "0.5.0", path = "../ilvm-core" }
+ilvm-scan = { version = "0.5.0", path = "../ilvm-scan" }
 
 [lints]
 workspace = true

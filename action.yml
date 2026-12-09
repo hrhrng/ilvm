@@ -1,0 +1,213 @@
+name: "ILVM Formal PR Diff Gate"
+description: "1-step zero-intrusion formal state-machine PR diff gate (`ilvm diff --base --format seam` + optional SARIF 2.1.0 upload)."
+author: "hrhrng"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Source directory or file to verify (default: repository root '.')"
+    required: false
+    default: "."
+  base:
+    description: "Git ref or path for diff baseline (defaults to PR base SHA or HEAD~1)"
+    required: false
+    default: ""
+  type:
+    description: "Optional specific struct/class/hook type name to check"
+    required: false
+    default: ""
+  ledger:
+    description: "Optional compiled `.ilvm` ledger path for audited exemptions"
+    required: false
+    default: ""
+  concurrency:
+    description: "Interleaving concurrency bound K >= 1 for async races"
+    required: false
+    default: "1"
+  format:
+    description: "Primary stdout/summary format: seam | text | json | sarif"
+    required: false
+    default: "seam"
+  sarif-file:
+    description: "Optional file path to write SARIF 2.1.0 output for GitHub Code Scanning upload"
+    required: false
+    default: ""
+  ilvm-bin:
+    description: "Optional path to an already-built `ilvm` executable (skips download)"
+    required: false
+    default: ""
+  version:
+    description: "Release tag to download when `ilvm-bin` is unset (e.g. v0.6.0 or latest)"
+    required: false
+    default: "latest"
+  fail-on-regression:
+    description: "Fail the workflow step when ILVM detects a blocking PR regression"
+    required: false
+    default: "true"
+  summary:
+    description: "Append ILVM seam review summary to GITHUB_STEP_SUMMARY"
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Verification verdict: pass | fail"
+    value: ${{ steps.run-ilvm.outputs.verdict }}
+  elapsed-ms:
+    description: "End-to-end `ilvm diff` wall-clock runtime in milliseconds"
+    value: ${{ steps.run-ilvm.outputs.elapsed_ms }}
+  sarif-file:
+    description: "Path to emitted SARIF 2.1.0 file (if requested)"
+    value: ${{ steps.run-ilvm.outputs.sarif_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve or download ILVM binary
+      id: resolve-bin
+      shell: bash
+      env:
+        INPUT_ILVM_BIN: ${{ inputs.ilvm-bin }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -n "$INPUT_ILVM_BIN" ]; then
+          echo "bin=$INPUT_ILVM_BIN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if command -v ilvm >/dev/null 2>&1; then
+          echo "bin=$(command -v ilvm)" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}_${ARCH}" in
+          Linux_x86_64)   TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Linux_aarch64)  TARGET="aarch64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Darwin_arm64)   TARGET="aarch64-apple-darwin"; EXT="tar.gz" ;;
+          Darwin_x86_64)  TARGET="x86_64-apple-darwin"; EXT="tar.gz" ;;
+          MINGW*_x86_64|MSYS*_x86_64|CYGWIN*_x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
+          *)
+            echo "::error::Unsupported platform ${OS}_${ARCH} for prebuilt ilvm binary"
+            exit 1
+            ;;
+        esac
+        ASSET="ilvm-${TARGET}.${EXT}"
+        if [ "$INPUT_VERSION" = "latest" ]; then
+          BASE_URL="https://github.com/hrhrng/ilvm/releases/latest/download"
+        else
+          BASE_URL="https://github.com/hrhrng/ilvm/releases/download/${INPUT_VERSION}"
+        fi
+        INSTALL_DIR="${RUNNER_TEMP:-/tmp}/ilvm-action-bin"
+        mkdir -p "$INSTALL_DIR"
+        curl -fsSL "${BASE_URL}/${ASSET}" -o "${INSTALL_DIR}/${ASSET}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${INSTALL_DIR}/SHA256SUMS.txt"
+        (
+          cd "$INSTALL_DIR"
+          EXPECTED="$(grep " ${ASSET}$" SHA256SUMS.txt | awk '{print $1}')"
+          if [ -z "$EXPECTED" ]; then
+            echo "::error::Missing SHA-256 entry for ${ASSET}"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED}  ${ASSET}" | sha256sum -c -
+          else
+            echo "${EXPECTED}  ${ASSET}" | shasum -a 256 -c -
+          fi
+          if [ "$EXT" = "tar.gz" ]; then
+            tar -xzf "$ASSET"
+          else
+            unzip -qo "$ASSET"
+          fi
+        )
+        BIN_PATH="${INSTALL_DIR}/ilvm"
+        if [ -f "${INSTALL_DIR}/ilvm.exe" ]; then
+          BIN_PATH="${INSTALL_DIR}/ilvm.exe"
+        else
+          chmod +x "$BIN_PATH"
+        fi
+        echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Run ILVM Formal PR Diff Gate
+      id: run-ilvm
+      shell: bash
+      env:
+        ILVM_BIN: ${{ steps.resolve-bin.outputs.bin }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_TYPE: ${{ inputs.type }}
+        INPUT_LEDGER: ${{ inputs.ledger }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_FAIL: ${{ inputs.fail-on-regression }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        BASE_REF="$INPUT_BASE"
+        if [ -z "$BASE_REF" ]; then
+          if [ -n "$PR_BASE_SHA" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          else
+            BASE_REF="HEAD~1"
+          fi
+        fi
+
+        ARGS=("diff" "$INPUT_PATH" "--base" "$BASE_REF" "--concurrency" "$INPUT_CONCURRENCY")
+        if [ -n "$INPUT_TYPE" ]; then
+          ARGS+=("--type" "$INPUT_TYPE")
+        fi
+        if [ -n "$INPUT_LEDGER" ]; then
+          ARGS+=("--ledger" "$INPUT_LEDGER")
+        fi
+
+        START_MS="$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || node -e 'console.log(Date.now())' 2>/dev/null || echo 0)"
+        OUT_FILE="${RUNNER_TEMP:-/tmp}/ilvm_diff_out.txt"
+
+        set +e
+        "$ILVM_BIN" "${ARGS[@]}" --format "$INPUT_FORMAT" > "$OUT_FILE"
+        RC=$?
+        set -e
+
+        if [ -n "$INPUT_SARIF_FILE" ]; then
+          mkdir -p "$(dirname "$INPUT_SARIF_FILE")"
+          set +e
+          "$ILVM_BIN" "${ARGS[@]}" --format sarif > "$INPUT_SARIF_FILE"
+          set -e
+          echo "sarif_file=${INPUT_SARIF_FILE}" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif_file=" >> "$GITHUB_OUTPUT"
+        fi
+
+        END_MS="$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || node -e 'console.log(Date.now())' 2>/dev/null || echo 0)"
+        ELAPSED_MS=$((END_MS - START_MS))
+        if [ "$ELAPSED_MS" -lt 0 ]; then ELAPSED_MS=0; fi
+        echo "elapsed_ms=${ELAPSED_MS}" >> "$GITHUB_OUTPUT"
+
+        cat "$OUT_FILE"
+
+        if [ "$INPUT_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "## ILVM Formal PR Diff Gate (\`${BASE_REF}\`, ${ELAPSED_MS} ms)"
+            echo ""
+            if [ "$INPUT_FORMAT" = "seam" ]; then
+              cat "$OUT_FILE"
+            else
+              echo '```'
+              cat "$OUT_FILE"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        if [ "$RC" -eq 0 ]; then
+          echo "verdict=pass" >> "$GITHUB_OUTPUT"
+        else
+          echo "verdict=fail" >> "$GITHUB_OUTPUT"
+          if [ "$INPUT_FAIL" = "true" ]; then
+            exit "$RC"
+          fi
+        fi

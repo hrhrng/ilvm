@@ -95,7 +95,12 @@ pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
     if run_now && let Some(entry) = harness_entry {
         match lang {
             HarnessLang::Rust => {
-                let bin = out_dir.join(format!("{}_v{}_harness_bin", ir.name, ir.version));
+                let bin = out_dir.join(format!(
+                    "{}_v{}_harness_bin{}",
+                    ir.name,
+                    ir.version,
+                    std::env::consts::EXE_SUFFIX
+                ));
                 let comp = Command::new("rustc")
                     .args([
                         "--edition",

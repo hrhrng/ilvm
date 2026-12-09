@@ -72,6 +72,7 @@ fn find_modern_python_bin() -> Option<PathBuf> {
         "python3.11",
         "python3.10",
         "python3",
+        "python",
     ];
     for cand in candidates {
         let p = PathBuf::from(cand);
@@ -530,7 +531,11 @@ pub(crate) fn run_live_cegar_harness_with_options(
     let timeout = cegar_timeout();
     match lang {
         ilvm_scan::model::Language::Rust => {
-            let bin = repro_file.with_extension("cegar_bin");
+            let bin = repro_file.with_extension(if cfg!(windows) {
+                "exe"
+            } else {
+                "cegar_bin"
+            });
             let Some(repro_s) = repro_file.to_str() else {
                 return CegarRunResult {
                     verdicts: None,

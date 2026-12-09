@@ -331,3 +331,33 @@ ilvm build examples/sandbox_migrate_v1.ilvm --emit rust --no-std --out out/
 - `--layout single|fvdd`: `single` emits `<name>_v<ver>.rs`; `fvdd` emits the canonical 5-file FVDD pure-core module (`mod.rs`, `state.rs`, `input.rs`, `invariants.rs`, `transition.rs`, `effect.rs`).
 - `--no-std`: emits strict `#![no_std]` zero-heap Rust (`u64` bitmask sets, `&'static str`, callback `step_into`/`step_batch`/`observe`, and fixed-stack `InMemoryPort<N>`).
 - `--shadow-probe`: adds an optional zero-PII `observe_shadow_jsonl(...)` shadow telemetry emitter onto generated Rust machines (matching `ilvm trace diff`'s schema).
+
+---
+
+## CI, SARIF 2.1.0 & 1-Step GitHub PR Action
+
+### `--version` / `-V` & `--format sarif`
+
+```bash
+ilvm --version
+ilvm fsm-scan src/ --ast --format sarif > ilvm-scan.sarif
+ilvm fsm-check src/ --format sarif > ilvm-check.sarif
+ilvm diff src/ --base origin/main --format sarif > ilvm-diff.sarif
+ilvm fsm-scan crates/ilvm-core/src --purity-check --format sarif > ilvm-purity.sarif
+```
+
+All `--format sarif` commands emit OASIS **SARIF 2.1.0** (`https://json.schemastore.org/sarif-2.1.0.json`) with canonical `partialFingerprints` and forward-slash relative URIs ready for `github/codeql-action/upload-sarif@v3`.
+
+### Reusable 1-Step GitHub PR Action (`action.yml`)
+
+```yaml
+- uses: hrhrng/ilvm@v0.6.0
+  with:
+    path: src
+    base: ${{ github.event.pull_request.base.sha }}
+    format: seam
+    sarif-file: ilvm.sarif
+```
+
+- Automatically resolves or downloads the SHA-256-verified prebuilt single binary for Linux (`x86_64` / `aarch64`), macOS (`arm64` / `x86_64`), or Windows (`x86_64`), runs `ilvm diff --base --format seam`, appends the PR seam review card to `$GITHUB_STEP_SUMMARY`, and optionally emits SARIF 2.1.0.
+- Ablation switches for controlled benchmarking: `--no-extract-v06` (`ILVM_EXTRACT_V06=0`), `--no-cegar-v06` (`ILVM_CEGAR_V06=0`), `--no-replay-guided` (`ILVM_REPLAY_GUIDED=0`), `--no-go-java-v06` (`ILVM_GO_JAVA_V06=0`), and `--no-frontend-v06` (`ILVM_FRONTEND_V06=0`).

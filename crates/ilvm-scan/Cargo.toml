@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Multi-file AST + path-sensitive CFG radar, code-first .ilvm extractor, Liskov-Wing subtyping resolver, and concrete CEGAR / stateless-replay / parity-replay harness emitter for Rust, TS/JS, Python, Go, and Java."
 
 [dependencies]
-ilvm-core = { path = "../ilvm-core" }
+ilvm-core = { version = "0.5.0", path = "../ilvm-core" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 oxc_allocator = "0.161.0"

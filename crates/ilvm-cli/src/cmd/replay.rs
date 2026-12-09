@@ -145,7 +145,11 @@ pub(crate) fn run_live_replay_harness(
     let timeout = cegar_timeout();
     match lang {
         Language::Rust => {
-            let bin = replay_file.with_extension("replay_bin");
+            let bin = replay_file.with_extension(if cfg!(windows) {
+                "exe"
+            } else {
+                "replay_bin"
+            });
             let Some(replay_s) = replay_file.to_str() else {
                 return error_report("rustc".to_string(), "non-UTF-8 replay path".to_string());
             };
