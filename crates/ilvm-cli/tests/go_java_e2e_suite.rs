@@ -342,3 +342,73 @@ func (t *Transport) Close() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v06_cli_no_go_java_v06_ablation_switch() {
+    let tmp = std::env::temp_dir().join(format!("ilvm_go_java_v06_ablation_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let go_file = tmp.join("slice_reset.go");
+    fs::write(
+        &go_file,
+        r#"package demo
+import "errors"
+type Item struct{}
+type Pool struct { items []*Item }
+func (p *Pool) Reset(capHint int, fail bool) error {
+    p.items = make([]*Item, 0, capHint)
+    if fail { return errors.New("fail") }
+    p.items = append(p.items, &Item{})
+    return nil
+}
+"#,
+    )
+    .unwrap();
+
+    // Default ON: 0 findings
+    let on_out = Command::new(ilvm_bin())
+        .args(["fsm-scan", go_file.to_str().unwrap(), "--ast", "--format", "json"])
+        .output()
+        .expect("run fsm-scan ON");
+    assert!(on_out.status.success());
+    let on_json = String::from_utf8_lossy(&on_out.stdout);
+    assert!(
+        !on_json.contains("EARLY_RETURN_STATE_TEAR"),
+        "v0.6 ON must not flag 3-arg make([]T, 0, cap): {on_json}"
+    );
+
+    // OFF via CLI flag `--no-go-java-v06`
+    let off_flag = Command::new(ilvm_bin())
+        .args([
+            "fsm-scan",
+            go_file.to_str().unwrap(),
+            "--ast",
+            "--no-go-java-v06",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run fsm-scan --no-go-java-v06");
+    assert!(off_flag.status.success());
+    let off_flag_json = String::from_utf8_lossy(&off_flag.stdout);
+    assert!(
+        off_flag_json.contains("EARLY_RETURN_STATE_TEAR"),
+        "--no-go-java-v06 must restore OFF baseline behavior: {off_flag_json}"
+    );
+
+    // OFF via env `ILVM_GO_JAVA_V06=0`
+    let off_env = Command::new(ilvm_bin())
+        .env("ILVM_GO_JAVA_V06", "0")
+        .args(["fsm-scan", go_file.to_str().unwrap(), "--ast", "--format", "json"])
+        .output()
+        .expect("run fsm-scan ILVM_GO_JAVA_V06=0");
+    assert!(off_env.status.success());
+    let off_env_json = String::from_utf8_lossy(&off_env.stdout);
+    assert!(
+        off_env_json.contains("EARLY_RETURN_STATE_TEAR"),
+        "ILVM_GO_JAVA_V06=0 must restore OFF baseline behavior: {off_env_json}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

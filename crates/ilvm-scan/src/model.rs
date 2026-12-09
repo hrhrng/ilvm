@@ -56,11 +56,22 @@ pub struct ScanOptions {
     /// helpers, `Pin<&mut Self>` / returning `match`-arm precision, and multi-object delegation)
     /// so exact `OFF vs ON` ablation snapshots can be regenerated without cross-commit drift.
     pub disable_v06_extractor_semantics: bool,
+    /// Controlled single-commit ablation switch (`OFF` vs `ON`, Issue `#8`): when `true`
+    /// (`--no-go-java-v06` / `ILVM_GO_JAVA_V06=0`), disables v0.6 Go & Java precision upgrades
+    /// (Java sync-primitive exclusion, `catch` rollback before re-throw, 32-bit/non-counter atomic
+    /// FSM precision, fluent builder suppression, Go 3-arg empty slice `make([]T, 0, cap)` /
+    /// `s[0:0]` clear recognition, lazy-init `option` exclusion, precision sink-teardown, and
+    /// multi-hop intra-type clear propagation).
+    pub disable_v06_go_java_precision: bool,
 }
 
 impl ScanOptions {
     pub fn v06_semantics_enabled(self) -> bool {
         !self.disable_v06_extractor_semantics
+    }
+
+    pub fn v06_go_java_precision_enabled(self) -> bool {
+        !self.disable_v06_go_java_precision
     }
 }
 

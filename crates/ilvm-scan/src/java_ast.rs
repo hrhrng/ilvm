@@ -105,11 +105,16 @@ pub fn scan_java_workspace(
                 if f.is_static {
                     continue;
                 }
-                if let Some(kind) =
-                    classify_java_field_type(&f.ty, f.init.as_ref(), p_enums, &cls.nested_enums, &all_enums)
-                {
+                if let Some(kind) = classify_java_field_type(
+                    &f.ty,
+                    f.init.as_ref(),
+                    p_enums,
+                    &cls.nested_enums,
+                    &all_enums,
+                    options.v06_go_java_precision_enabled(),
+                ) {
                     fdefs.insert(f.name.clone(), (f.ty.clone(), kind));
-                } else if is_java_atomic_int_type(&f.ty) {
+                } else if is_java_atomic_int_type(&f.ty, options.v06_go_java_precision_enabled()) {
                     atom_ints.insert(f.name.clone());
                 }
             }
@@ -189,7 +194,10 @@ pub fn scan_java_workspace(
             .iter()
             .map(|(k, (_, kind))| (k.clone(), *kind))
             .collect();
-        class_method_clears.insert(anc_key.clone(), collect_java_class_method_clears(cls, &known));
+        class_method_clears.insert(
+            anc_key.clone(),
+            collect_java_class_method_clears(cls, &known, options.v06_go_java_precision_enabled()),
+        );
     }
 
     // Pass 2: Full path-sensitive CFG analysis per class
@@ -221,6 +229,7 @@ pub(crate) fn classify_java_field_type(
     pkg_enums: &BTreeMap<String, Vec<String>>,
     nested_enums: &BTreeMap<String, Vec<String>>,
     all_enums: &BTreeMap<String, Vec<String>>,
+    v06_precision: bool,
 ) -> Option<&'static str> {
     let base = java_simple_type_name(ty);
     if base.is_empty() {
@@ -232,7 +241,9 @@ pub(crate) fn classify_java_field_type(
     if base == "AtomicBoolean" {
         return Some("atomic_bool");
     }
-    if is_java_atomic_int_type(ty) {
+    if is_java_atomic_int_type(ty, v06_precision)
+        || matches!(base.as_str(), "AtomicInteger" | "AtomicLong")
+    {
         return None;
     }
     if matches!(
@@ -291,14 +302,14 @@ pub(crate) fn classify_java_field_type(
             | "AutoCloseable"
             | "Connection"
             | "Session"
-            | "Lock"
-            | "ReentrantLock"
-            | "ReadWriteLock"
-            | "Semaphore"
-            | "CountDownLatch"
             | "Subscription"
             | "Flow"
-    ) {
+    ) || (!v06_precision
+        && matches!(
+            base.as_str(),
+            "Lock" | "ReentrantLock" | "ReadWriteLock" | "Semaphore" | "CountDownLatch"
+        ))
+    {
         return Some("handle");
     }
     if nested_enums.contains_key(&base)
@@ -323,9 +334,13 @@ pub(crate) fn classify_java_field_type(
     None
 }
 
-fn is_java_atomic_int_type(ty: &str) -> bool {
+fn is_java_atomic_int_type(ty: &str, v06_precision: bool) -> bool {
     let base = java_simple_type_name(ty);
-    matches!(base.as_str(), "AtomicInteger" | "AtomicLong")
+    if v06_precision {
+        base == "AtomicInteger"
+    } else {
+        matches!(base.as_str(), "AtomicInteger" | "AtomicLong")
+    }
 }
 
 fn resolve_java_inherited_fields(
@@ -384,6 +399,7 @@ fn collect_java_ancestor_clears(
 fn collect_java_class_method_clears(
     cls: &JavaClassDecl,
     known_fields: &BTreeMap<String, &'static str>,
+    v06_precision: bool,
 ) -> BTreeMap<String, MethodClearSummary> {
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -391,7 +407,7 @@ fn collect_java_class_method_clears(
         if m.is_constructor || m.is_static {
             continue;
         }
-        let mut cfg = JavaMethodCfg::new(known_fields, &m.params);
+        let mut cfg = JavaMethodCfg::new(known_fields, &m.params, v06_precision);
         cfg.analyze_stmts(&m.body, false, false);
         raw.insert(
             m.name.clone(),
@@ -403,14 +419,17 @@ fn collect_java_class_method_clears(
         );
         calls.insert(m.name.clone(), cfg.self_calls);
     }
-    let snapshot = raw.clone();
-    for (mname, mcalls) in calls {
-        if let Some(entry) = raw.get_mut(&mname) {
-            for callee in mcalls {
-                if let Some(sub) = snapshot.get(&callee) {
-                    entry.clears.extend(sub.clears.iter().cloned());
-                    entry.whole_clears.extend(sub.whole_clears.iter().cloned());
-                    entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+    let hops = if v06_precision { 4 } else { 1 };
+    for _ in 0..hops {
+        let snapshot = raw.clone();
+        for (mname, mcalls) in &calls {
+            if let Some(entry) = raw.get_mut(mname) {
+                for callee in mcalls {
+                    if let Some(sub) = snapshot.get(callee) {
+                        entry.clears.extend(sub.clears.iter().cloned());
+                        entry.whole_clears.extend(sub.whole_clears.iter().cloned());
+                        entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                    }
                 }
             }
         }
@@ -466,11 +485,12 @@ fn analyze_java_class(
     let mut atomic_int_mutated: BTreeSet<String> = BTreeSet::new();
     let mut atomic_int_guarded: BTreeSet<String> = BTreeSet::new();
 
+    let v06_precision = options.v06_go_java_precision_enabled();
     for m in &cls.methods {
         if m.is_static {
             continue;
         }
-        let mut cfg = JavaMethodCfg::new(&known_fields, &m.params);
+        let mut cfg = JavaMethodCfg::new(&known_fields, &m.params, v06_precision);
         cfg.field_types = field_tracks
             .iter()
             .map(|(k, sf)| (k.clone(), java_simple_type_name(&sf.ty)))
@@ -510,11 +530,23 @@ fn analyze_java_class(
             "public"
         };
         let is_sink_return = m.return_type == "void" || m.return_type == "Void";
-        let is_fluent_builder_step = !m.is_constructor
-            && java_simple_type_name(&m.return_type) == *class_name
-            && cfg.clears.is_empty()
-            && cfg.guards.is_empty()
-            && method_returns_this(m);
+        let clears_resource = cfg.clears.iter().any(|f| {
+            known_fields
+                .get(f)
+                .is_some_and(|k| matches!(*k, "collection" | "timer" | "handle"))
+        });
+        let is_fluent_builder_step = if v06_precision {
+            !m.is_constructor
+                && java_simple_type_name(&m.return_type) == *class_name
+                && !clears_resource
+                && method_returns_this(m)
+        } else {
+            !m.is_constructor
+                && java_simple_type_name(&m.return_type) == *class_name
+                && cfg.clears.is_empty()
+                && cfg.guards.is_empty()
+                && method_returns_this(m)
+        };
 
         if !m.is_constructor && !cfg.early_throw_torn_fields.is_empty() {
             let fields: Vec<String> = cfg.early_throw_torn_fields.iter().cloned().collect();
@@ -570,25 +602,15 @@ fn analyze_java_class(
         });
     }
 
-    // 1-hop intra-class & cross-file `super.*` call-graph propagation + pure sink-teardown discovery
-    let helper_clears: HelperClearsMap = methods
-        .iter()
-        .map(|m| {
-            (
-                m.method_name.clone(),
-                (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
-            )
-        })
-        .collect();
-
+    // Intra-class & cross-file `super.*` call-graph propagation (4-hop fixed-point in v0.6+,
+    // 1-hop in OFF baseline) + pure sink-teardown discovery
+    let direct_names: BTreeSet<String> = methods.iter().map(|m| m.method_name.clone()).collect();
     for (m, super_calls) in methods.iter_mut().zip(method_super_calls.iter()) {
         let calls: Vec<String> = m.self_calls.iter().cloned().collect();
         for callee in calls {
-            if let Some((c, wc, bc)) = helper_clears.get(&callee) {
-                m.clears.extend(c.iter().cloned());
-                m.whole_clears.extend(wc.iter().cloned());
-                m.bulk_clears.extend(bc.iter().cloned());
-            } else if let Some((anc_idx, sub)) = ancestor_clears.get(&callee) {
+            if !direct_names.contains(&callee)
+                && let Some((anc_idx, sub)) = ancestor_clears.get(&callee)
+            {
                 m.clears.extend(sub.clears.iter().cloned());
                 m.whole_clears.extend(sub.whole_clears.iter().cloned());
                 m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
@@ -607,7 +629,40 @@ fn analyze_java_class(
                 }
             }
         }
+    }
 
+    let hops = if v06_precision { 4 } else { 1 };
+    for _ in 0..hops {
+        let helper_clears: HelperClearsMap = methods
+            .iter()
+            .map(|m| {
+                (
+                    m.method_name.clone(),
+                    (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
+                )
+            })
+            .collect();
+        for m in &mut methods {
+            let calls: Vec<String> = m.self_calls.iter().cloned().collect();
+            for callee in calls {
+                if let Some((c, wc, bc)) = helper_clears.get(&callee) {
+                    m.clears.extend(c.iter().cloned());
+                    m.whole_clears.extend(wc.iter().cloned());
+                    m.bulk_clears.extend(bc.iter().cloned());
+                }
+            }
+        }
+    }
+
+    let tracked_res_count = field_tracks
+        .values()
+        .filter(|sf| {
+            matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                && !sf.populated_in.is_empty()
+        })
+        .count();
+
+    for m in &mut methods {
         if !m.is_constructor && m.is_sink_return {
             let whole_clears_res = m.whole_clears.iter().any(|f| {
                 field_tracks.get(f).is_some_and(|sf| {
@@ -616,7 +671,11 @@ fn analyze_java_class(
             });
             let bulk_clears_res = m.bulk_clears.iter().any(|f| {
                 field_tracks.get(f).is_some_and(|sf| {
-                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                    if v06_precision {
+                        sf.kind == "collection"
+                    } else {
+                        matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                    }
                 })
             });
             let populates_res = m.populates.iter().any(|f| {
@@ -631,7 +690,11 @@ fn analyze_java_class(
                             .get(f)
                             .is_some_and(|sf| matches!(sf.kind.as_str(), "bool" | "atomic_bool"))
                     }));
-            if whole_clears_res && !populates_res && (bulk_clears_res || multi_field_teardown) {
+            let single_res_class = v06_precision && tracked_res_count <= 1;
+            if whole_clears_res
+                && !populates_res
+                && (bulk_clears_res || multi_field_teardown || single_res_class)
+            {
                 m.is_teardown = true;
             }
         }
@@ -817,9 +880,16 @@ fn analyze_java_class(
             .filter(|f| {
                 matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
                     && !f.populated_in.is_empty()
-                    && (matches!(f.kind.as_str(), "timer" | "handle")
-                        || !f.cleared_in.is_empty()
-                        || !f.guarded_in.is_empty())
+                    && if v06_precision {
+                        matches!(f.kind.as_str(), "timer" | "handle")
+                            || (f.kind == "collection"
+                                && (!f.cleared_in.is_empty() || !f.guarded_in.is_empty()))
+                            || (f.kind == "option" && !f.cleared_in.is_empty())
+                    } else {
+                        matches!(f.kind.as_str(), "timer" | "handle")
+                            || !f.cleared_in.is_empty()
+                            || !f.guarded_in.is_empty()
+                    }
             })
             .map(|f| f.name.clone())
             .collect();
@@ -912,6 +982,7 @@ fn method_returns_this(m: &JavaMethodDecl) -> bool {
 
 struct JavaMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
+    v06_precision: bool,
     field_types: BTreeMap<String, String>,
     local_types: BTreeMap<String, String>,
     shadowed: BTreeSet<String>,
@@ -942,6 +1013,7 @@ impl<'a> JavaMethodCfg<'a> {
     fn new(
         known_fields: &'a BTreeMap<String, &'static str>,
         params: &[crate::java_parser::JavaParam],
+        v06_precision: bool,
     ) -> Self {
         let shadowed: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
         let local_types: BTreeMap<String, String> = params
@@ -950,6 +1022,7 @@ impl<'a> JavaMethodCfg<'a> {
             .collect();
         Self {
             known_fields,
+            v06_precision,
             field_types: BTreeMap::new(),
             local_types,
             shadowed,
@@ -1107,6 +1180,7 @@ impl<'a> JavaMethodCfg<'a> {
                 self.analyze_stmts(resources, inner_protected, in_finally);
 
                 let before_try = self.mutated_so_far.clone();
+                let early_throws_before_try = self.early_throw_torn_fields.clone();
                 let blocking_before = self.blocking_points;
                 self.analyze_stmts(body, inner_protected, in_finally);
                 let try_had_blocking = self.blocking_points > blocking_before;
@@ -1122,11 +1196,21 @@ impl<'a> JavaMethodCfg<'a> {
                 let mut catch_clears = BTreeSet::new();
                 for cc in catches {
                     let prev_clears = self.clears.clone();
+                    let prev_early_throws = self.early_throw_torn_fields.clone();
+                    let catches_broad = cc.types.iter().any(|t| {
+                        matches!(t.as_str(), "Throwable" | "Exception" | "RuntimeException")
+                    });
                     let saved_mut = self.mutated_so_far.clone();
                     self.mutated_so_far = before_try.clone();
                     self.analyze_stmts(&cc.body, inner_protected, in_finally);
                     for f in self.clears.difference(&prev_clears) {
                         catch_clears.insert(f.clone());
+                        if self.v06_precision
+                            && (!prev_early_throws.contains(f)
+                                || (catches_broad && !early_throws_before_try.contains(f)))
+                        {
+                            self.early_throw_torn_fields.remove(f);
+                        }
                     }
                     self.mutated_so_far = saved_mut;
                 }
@@ -1313,7 +1397,7 @@ impl<'a> JavaMethodCfg<'a> {
                                 }
                                 "incrementAndGet" | "decrementAndGet" | "addAndGet"
                                 | "getAndIncrement" | "getAndDecrement" => {
-                                    if self.atomic_int_fields.contains(&rf) {
+                                    if !self.v06_precision && self.atomic_int_fields.contains(&rf) {
                                         self.atomic_int_mutated.insert(rf);
                                     }
                                 }

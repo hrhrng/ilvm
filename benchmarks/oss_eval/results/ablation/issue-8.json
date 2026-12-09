@@ -1,0 +1,1401 @@
+{
+  "issue": 8,
+  "commit": "46b2663",
+  "splits": {
+    "dev": {
+      "off": {
+        "repo_sweep": {
+          "total_files": 2212,
+          "total_parse_errors": 0,
+          "total_l1_findings": 0,
+          "total_ast_findings": 203,
+          "total_ast_ms": 526.0,
+          "aggregate_files_per_sec": 4205.0,
+          "alerts_per_100_files": 9.18,
+          "by_kind": {
+            "ASYMMETRIC_CLEANUP": 28,
+            "ASYNC_AWAIT_CANCEL_UNSAFE": 7,
+            "EARLY_RETURN_STATE_TEAR": 41,
+            "IMPLICIT_FSM": 126,
+            "MISSING_TEARDOWN_CLEANUP": 1
+          },
+          "repos": [
+            {
+              "repo": "nats-io/nats.go",
+              "language": "go",
+              "files_scanned": 43,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 36,
+              "ast_ms": 57.9,
+              "l1_ms": 2.8,
+              "files_per_sec": 743.2,
+              "alerts_per_100_files": 83.72,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 3,
+                "EARLY_RETURN_STATE_TEAR": 16,
+                "IMPLICIT_FSM": 17
+              }
+            },
+            {
+              "repo": "hashicorp/raft",
+              "language": "go",
+              "files_scanned": 39,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 8,
+              "ast_ms": 24.1,
+              "l1_ms": 3.1,
+              "files_per_sec": 1615.8,
+              "alerts_per_100_files": 20.51,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 1,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+                "EARLY_RETURN_STATE_TEAR": 2,
+                "IMPLICIT_FSM": 4
+              }
+            },
+            {
+              "repo": "quic-go/quic-go",
+              "language": "go",
+              "files_scanned": 210,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 70,
+              "ast_ms": 88.7,
+              "l1_ms": 4.3,
+              "files_per_sec": 2368.7,
+              "alerts_per_100_files": 33.33,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 17,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 6,
+                "EARLY_RETURN_STATE_TEAR": 20,
+                "IMPLICIT_FSM": 27
+              }
+            },
+            {
+              "repo": "brettwooldridge/HikariCP",
+              "language": "java",
+              "files_scanned": 49,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 8,
+              "ast_ms": 16.1,
+              "l1_ms": 3.4,
+              "files_per_sec": 3038.5,
+              "alerts_per_100_files": 16.33,
+              "by_kind": {
+                "IMPLICIT_FSM": 8
+              }
+            },
+            {
+              "repo": "lettuce-io/lettuce-core",
+              "language": "java",
+              "files_scanned": 1139,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 69,
+              "ast_ms": 242.8,
+              "l1_ms": 10.2,
+              "files_per_sec": 4690.7,
+              "alerts_per_100_files": 6.06,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 5,
+                "EARLY_RETURN_STATE_TEAR": 2,
+                "IMPLICIT_FSM": 61,
+                "MISSING_TEARDOWN_CLEANUP": 1
+              }
+            },
+            {
+              "repo": "resilience4j/resilience4j",
+              "language": "java",
+              "files_scanned": 732,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 12,
+              "ast_ms": 96.4,
+              "l1_ms": 18.7,
+              "files_per_sec": 7589.7,
+              "alerts_per_100_files": 1.64,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 2,
+                "EARLY_RETURN_STATE_TEAR": 1,
+                "IMPLICIT_FSM": 9
+              }
+            }
+          ]
+        },
+        "pr_benchmark": {
+          "total_prs": 24,
+          "parse_errors": 0,
+          "l1_recall": {
+            "hits": 0,
+            "total": 24,
+            "pct": 0.0
+          },
+          "ast_recall": {
+            "expected_hits": 10,
+            "any_target_hits": 11,
+            "fix_cleared": 0,
+            "total": 24,
+            "pct": 41.7
+          },
+          "bfs_diff_k2": {
+            "extractable": 17,
+            "tp": 1,
+            "fp": 2,
+            "recall_pct": 5.9,
+            "specificity_pct": 88.2,
+            "precision_pct": 33.3,
+            "suggest_extractable": 17,
+            "suggest_total_candidates": 36
+          },
+          "cegar_verify_repro": {
+            "confirmed": 0,
+            "refuted": 0,
+            "inconclusive": 23
+          },
+          "by_language": {
+            "go": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 7,
+              "bfs_ext": 9,
+              "bfs_tp": 0,
+              "bfs_fp": 1
+            },
+            "java": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 3,
+              "bfs_ext": 8,
+              "bfs_tp": 1,
+              "bfs_fp": 1
+            }
+          },
+          "details": [
+            {
+              "id": "nats-go-2299",
+              "language": "go",
+              "target_type": "js",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "nats-go-2298",
+              "language": "go",
+              "target_type": "js",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "nats-go-2297",
+              "language": "go",
+              "target_type": "jetStreamMsg",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "nats-go-2236",
+              "language": "go",
+              "target_type": "ObjectInfo",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-591",
+              "language": "go",
+              "target_type": "NetworkTransport",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-581",
+              "language": "go",
+              "target_type": "Raft",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-570",
+              "language": "go",
+              "target_type": "Raft",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-471",
+              "language": "go",
+              "target_type": "Raft",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "quic-go-6396",
+              "language": "go",
+              "target_type": "sentPacketHandler",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "quic-go-6409",
+              "language": "go",
+              "target_type": "rawConn",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "quic-go-6345",
+              "language": "go",
+              "target_type": "SendStream",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": true
+            },
+            {
+              "id": "quic-go-6368",
+              "language": "go",
+              "target_type": "Conn",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "ASYNC_AWAIT_CANCEL_UNSAFE",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "ASYNC_AWAIT_CANCEL_UNSAFE",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2346",
+              "language": "java",
+              "target_type": "ProxyConnection",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2243",
+              "language": "java",
+              "target_type": "ProxyDatabaseMetaData",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2157",
+              "language": "java",
+              "target_type": "HikariPool",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2199",
+              "language": "java",
+              "target_type": "ProxyConnection",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3867",
+              "language": "java",
+              "target_type": "NodeSelectionAsyncCommands",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3959",
+              "language": "java",
+              "target_type": "ReplayOutput",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3958",
+              "language": "java",
+              "target_type": "CipherCodec",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3943",
+              "language": "java",
+              "target_type": "RedisPublisher",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2507",
+              "language": "java",
+              "target_type": "ThreadPoolBulkheadConfig",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2510",
+              "language": "java",
+              "target_type": "TimerImpl",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2490",
+              "language": "java",
+              "target_type": "SemaphoreBasedRateLimiter",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": true,
+              "bfs_fp": true
+            },
+            {
+              "id": "resilience4j-2488",
+              "language": "java",
+              "target_type": "CircuitBreakerStateMachine",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            }
+          ]
+        }
+      },
+      "on": {
+        "repo_sweep": {
+          "total_files": 2212,
+          "total_parse_errors": 0,
+          "total_l1_findings": 0,
+          "total_ast_findings": 181,
+          "total_ast_ms": 542.8,
+          "aggregate_files_per_sec": 4074.9,
+          "alerts_per_100_files": 8.18,
+          "by_kind": {
+            "ASYMMETRIC_CLEANUP": 20,
+            "ASYNC_AWAIT_CANCEL_UNSAFE": 7,
+            "EARLY_RETURN_STATE_TEAR": 40,
+            "IMPLICIT_FSM": 113,
+            "MISSING_TEARDOWN_CLEANUP": 1
+          },
+          "repos": [
+            {
+              "repo": "nats-io/nats.go",
+              "language": "go",
+              "files_scanned": 43,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 36,
+              "ast_ms": 60.3,
+              "l1_ms": 2.9,
+              "files_per_sec": 713.0,
+              "alerts_per_100_files": 83.72,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 3,
+                "EARLY_RETURN_STATE_TEAR": 16,
+                "IMPLICIT_FSM": 17
+              }
+            },
+            {
+              "repo": "hashicorp/raft",
+              "language": "go",
+              "files_scanned": 39,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 10,
+              "ast_ms": 25.0,
+              "l1_ms": 3.2,
+              "files_per_sec": 1559.5,
+              "alerts_per_100_files": 25.64,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 2,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+                "EARLY_RETURN_STATE_TEAR": 2,
+                "IMPLICIT_FSM": 5
+              }
+            },
+            {
+              "repo": "quic-go/quic-go",
+              "language": "go",
+              "files_scanned": 210,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 66,
+              "ast_ms": 91.1,
+              "l1_ms": 4.3,
+              "files_per_sec": 2305.9,
+              "alerts_per_100_files": 31.43,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 13,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 6,
+                "EARLY_RETURN_STATE_TEAR": 20,
+                "IMPLICIT_FSM": 27
+              }
+            },
+            {
+              "repo": "brettwooldridge/HikariCP",
+              "language": "java",
+              "files_scanned": 49,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 7,
+              "ast_ms": 16.8,
+              "l1_ms": 3.5,
+              "files_per_sec": 2910.5,
+              "alerts_per_100_files": 14.29,
+              "by_kind": {
+                "IMPLICIT_FSM": 7
+              }
+            },
+            {
+              "repo": "lettuce-io/lettuce-core",
+              "language": "java",
+              "files_scanned": 1139,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 55,
+              "ast_ms": 252.1,
+              "l1_ms": 10.6,
+              "files_per_sec": 4518.4,
+              "alerts_per_100_files": 4.83,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 2,
+                "EARLY_RETURN_STATE_TEAR": 2,
+                "IMPLICIT_FSM": 50,
+                "MISSING_TEARDOWN_CLEANUP": 1
+              }
+            },
+            {
+              "repo": "resilience4j/resilience4j",
+              "language": "java",
+              "files_scanned": 732,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 7,
+              "ast_ms": 97.5,
+              "l1_ms": 18.8,
+              "files_per_sec": 7504.8,
+              "alerts_per_100_files": 0.96,
+              "by_kind": {
+                "IMPLICIT_FSM": 7
+              }
+            }
+          ]
+        },
+        "pr_benchmark": {
+          "total_prs": 24,
+          "parse_errors": 0,
+          "l1_recall": {
+            "hits": 0,
+            "total": 24,
+            "pct": 0.0
+          },
+          "ast_recall": {
+            "expected_hits": 10,
+            "any_target_hits": 10,
+            "fix_cleared": 0,
+            "total": 24,
+            "pct": 41.7
+          },
+          "bfs_diff_k2": {
+            "extractable": 17,
+            "tp": 0,
+            "fp": 1,
+            "recall_pct": 0.0,
+            "specificity_pct": 94.1,
+            "precision_pct": 0.0,
+            "suggest_extractable": 17,
+            "suggest_total_candidates": 35
+          },
+          "cegar_verify_repro": {
+            "confirmed": 0,
+            "refuted": 0,
+            "inconclusive": 22
+          },
+          "by_language": {
+            "go": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 7,
+              "bfs_ext": 9,
+              "bfs_tp": 0,
+              "bfs_fp": 1
+            },
+            "java": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 3,
+              "bfs_ext": 8,
+              "bfs_tp": 0,
+              "bfs_fp": 0
+            }
+          },
+          "details": [
+            {
+              "id": "nats-go-2299",
+              "language": "go",
+              "target_type": "js",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "nats-go-2298",
+              "language": "go",
+              "target_type": "js",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "nats-go-2297",
+              "language": "go",
+              "target_type": "jetStreamMsg",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "nats-go-2236",
+              "language": "go",
+              "target_type": "ObjectInfo",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-591",
+              "language": "go",
+              "target_type": "NetworkTransport",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-581",
+              "language": "go",
+              "target_type": "Raft",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-570",
+              "language": "go",
+              "target_type": "Raft",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "raft-471",
+              "language": "go",
+              "target_type": "Raft",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "quic-go-6396",
+              "language": "go",
+              "target_type": "sentPacketHandler",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "quic-go-6409",
+              "language": "go",
+              "target_type": "rawConn",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "quic-go-6345",
+              "language": "go",
+              "target_type": "SendStream",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": true
+            },
+            {
+              "id": "quic-go-6368",
+              "language": "go",
+              "target_type": "Conn",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "ASYMMETRIC_CLEANUP",
+                "ASYNC_AWAIT_CANCEL_UNSAFE",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "ASYMMETRIC_CLEANUP",
+                "ASYNC_AWAIT_CANCEL_UNSAFE",
+                "EARLY_RETURN_STATE_TEAR",
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2346",
+              "language": "java",
+              "target_type": "ProxyConnection",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2243",
+              "language": "java",
+              "target_type": "ProxyDatabaseMetaData",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2157",
+              "language": "java",
+              "target_type": "HikariPool",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "HikariCP-2199",
+              "language": "java",
+              "target_type": "ProxyConnection",
+              "l1_hit": false,
+              "ast_hit": true,
+              "ast_kinds_pre": [
+                "IMPLICIT_FSM"
+              ],
+              "ast_kinds_post": [
+                "IMPLICIT_FSM"
+              ],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3867",
+              "language": "java",
+              "target_type": "NodeSelectionAsyncCommands",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3959",
+              "language": "java",
+              "target_type": "ReplayOutput",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3958",
+              "language": "java",
+              "target_type": "CipherCodec",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": false,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "lettuce-core-3943",
+              "language": "java",
+              "target_type": "RedisPublisher",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2507",
+              "language": "java",
+              "target_type": "ThreadPoolBulkheadConfig",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2510",
+              "language": "java",
+              "target_type": "TimerImpl",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2490",
+              "language": "java",
+              "target_type": "SemaphoreBasedRateLimiter",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            },
+            {
+              "id": "resilience4j-2488",
+              "language": "java",
+              "target_type": "CircuitBreakerStateMachine",
+              "l1_hit": false,
+              "ast_hit": false,
+              "ast_kinds_pre": [],
+              "ast_kinds_post": [],
+              "bfs_extracted": true,
+              "bfs_tp": false,
+              "bfs_fp": false
+            }
+          ]
+        }
+      }
+    },
+    "holdout": {
+      "off": {
+        "repo_sweep": {
+          "total_files": 2825,
+          "total_parse_errors": 0,
+          "total_l1_findings": 0,
+          "total_ast_findings": 397,
+          "total_ast_ms": 959.3,
+          "aggregate_files_per_sec": 2944.8,
+          "alerts_per_100_files": 14.05,
+          "by_kind": {
+            "ASYMMETRIC_CLEANUP": 52,
+            "ASYNC_AWAIT_CANCEL_UNSAFE": 14,
+            "EARLY_RETURN_STATE_TEAR": 91,
+            "IMPLICIT_FSM": 238,
+            "MISSING_TEARDOWN_CLEANUP": 2
+          },
+          "repos": [
+            {
+              "repo": "redis/go-redis",
+              "language": "go",
+              "files_scanned": 210,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 106,
+              "ast_ms": 204.8,
+              "l1_ms": 5.2,
+              "files_per_sec": 1025.6,
+              "alerts_per_100_files": 50.48,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 11,
+                "EARLY_RETURN_STATE_TEAR": 46,
+                "IMPLICIT_FSM": 49
+              }
+            },
+            {
+              "repo": "grpc/grpc-go",
+              "language": "go",
+              "files_scanned": 585,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 143,
+              "ast_ms": 223.6,
+              "l1_ms": 10.1,
+              "files_per_sec": 2615.8,
+              "alerts_per_100_files": 24.44,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 27,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 12,
+                "EARLY_RETURN_STATE_TEAR": 34,
+                "IMPLICIT_FSM": 69,
+                "MISSING_TEARDOWN_CLEANUP": 1
+              }
+            },
+            {
+              "repo": "hashicorp/yamux",
+              "language": "go",
+              "files_scanned": 6,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 9,
+              "ast_ms": 5.8,
+              "l1_ms": 2.8,
+              "files_per_sec": 1029.1,
+              "alerts_per_100_files": 150.0,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 1,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 2,
+                "EARLY_RETURN_STATE_TEAR": 4,
+                "IMPLICIT_FSM": 2
+              }
+            },
+            {
+              "repo": "redis/jedis",
+              "language": "java",
+              "files_scanned": 562,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 40,
+              "ast_ms": 172.1,
+              "l1_ms": 8.1,
+              "files_per_sec": 3265.2,
+              "alerts_per_100_files": 7.12,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 3,
+                "IMPLICIT_FSM": 36,
+                "MISSING_TEARDOWN_CLEANUP": 1
+              }
+            },
+            {
+              "repo": "apache/httpcomponents-client",
+              "language": "java",
+              "files_scanned": 663,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 46,
+              "ast_ms": 151.4,
+              "l1_ms": 11.1,
+              "files_per_sec": 4378.1,
+              "alerts_per_100_files": 6.94,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 5,
+                "EARLY_RETURN_STATE_TEAR": 6,
+                "IMPLICIT_FSM": 35
+              }
+            },
+            {
+              "repo": "eclipse-vertx/vert.x",
+              "language": "java",
+              "files_scanned": 799,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 53,
+              "ast_ms": 201.5,
+              "l1_ms": 9.4,
+              "files_per_sec": 3964.6,
+              "alerts_per_100_files": 6.63,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 5,
+                "EARLY_RETURN_STATE_TEAR": 1,
+                "IMPLICIT_FSM": 47
+              }
+            }
+          ]
+        },
+        "pr_benchmark": {
+          "total_prs": 24,
+          "parse_errors": 0,
+          "l1_recall": {
+            "hits": 0,
+            "total": 24,
+            "pct": 0.0
+          },
+          "ast_recall": {
+            "expected_hits": 10,
+            "any_target_hits": 10,
+            "fix_cleared": 0,
+            "total": 24,
+            "pct": 41.7
+          },
+          "bfs_diff_k2": {
+            "extractable": 17,
+            "tp": 1,
+            "fp": 0,
+            "recall_pct": 5.9,
+            "specificity_pct": 100.0,
+            "precision_pct": 100.0,
+            "suggest_extractable": 17,
+            "suggest_total_candidates": 12
+          },
+          "cegar_verify_repro": {
+            "confirmed": 0,
+            "refuted": 0,
+            "inconclusive": 20
+          },
+          "by_language": {
+            "go": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 6,
+              "bfs_ext": 9,
+              "bfs_tp": 0,
+              "bfs_fp": 0
+            },
+            "java": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 4,
+              "bfs_ext": 8,
+              "bfs_tp": 1,
+              "bfs_fp": 0
+            }
+          },
+          "details": []
+        }
+      },
+      "on": {
+        "repo_sweep": {
+          "total_files": 2825,
+          "total_parse_errors": 0,
+          "total_l1_findings": 0,
+          "total_ast_findings": 349,
+          "total_ast_ms": 943.5,
+          "aggregate_files_per_sec": 2994.2,
+          "alerts_per_100_files": 12.35,
+          "by_kind": {
+            "ASYMMETRIC_CLEANUP": 23,
+            "ASYNC_AWAIT_CANCEL_UNSAFE": 14,
+            "EARLY_RETURN_STATE_TEAR": 91,
+            "IMPLICIT_FSM": 218,
+            "MISSING_TEARDOWN_CLEANUP": 3
+          },
+          "repos": [
+            {
+              "repo": "redis/go-redis",
+              "language": "go",
+              "files_scanned": 210,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 97,
+              "ast_ms": 204.5,
+              "l1_ms": 5.1,
+              "files_per_sec": 1026.9,
+              "alerts_per_100_files": 46.19,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 5,
+                "EARLY_RETURN_STATE_TEAR": 46,
+                "IMPLICIT_FSM": 46
+              }
+            },
+            {
+              "repo": "grpc/grpc-go",
+              "language": "go",
+              "files_scanned": 585,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 127,
+              "ast_ms": 231.3,
+              "l1_ms": 11.4,
+              "files_per_sec": 2529.1,
+              "alerts_per_100_files": 21.71,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 10,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 12,
+                "EARLY_RETURN_STATE_TEAR": 34,
+                "IMPLICIT_FSM": 69,
+                "MISSING_TEARDOWN_CLEANUP": 2
+              }
+            },
+            {
+              "repo": "hashicorp/yamux",
+              "language": "go",
+              "files_scanned": 6,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 9,
+              "ast_ms": 6.5,
+              "l1_ms": 3.1,
+              "files_per_sec": 930.1,
+              "alerts_per_100_files": 150.0,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 1,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 2,
+                "EARLY_RETURN_STATE_TEAR": 4,
+                "IMPLICIT_FSM": 2
+              }
+            },
+            {
+              "repo": "redis/jedis",
+              "language": "java",
+              "files_scanned": 562,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 30,
+              "ast_ms": 167.7,
+              "l1_ms": 8.6,
+              "files_per_sec": 3351.3,
+              "alerts_per_100_files": 5.34,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 2,
+                "IMPLICIT_FSM": 27,
+                "MISSING_TEARDOWN_CLEANUP": 1
+              }
+            },
+            {
+              "repo": "apache/httpcomponents-client",
+              "language": "java",
+              "files_scanned": 663,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 39,
+              "ast_ms": 144.0,
+              "l1_ms": 10.2,
+              "files_per_sec": 4603.8,
+              "alerts_per_100_files": 5.88,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 2,
+                "EARLY_RETURN_STATE_TEAR": 6,
+                "IMPLICIT_FSM": 31
+              }
+            },
+            {
+              "repo": "eclipse-vertx/vert.x",
+              "language": "java",
+              "files_scanned": 799,
+              "parse_errors": 0,
+              "l1_findings": 0,
+              "ast_findings": 47,
+              "ast_ms": 189.5,
+              "l1_ms": 8.7,
+              "files_per_sec": 4215.7,
+              "alerts_per_100_files": 5.88,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 3,
+                "EARLY_RETURN_STATE_TEAR": 1,
+                "IMPLICIT_FSM": 43
+              }
+            }
+          ]
+        },
+        "pr_benchmark": {
+          "total_prs": 24,
+          "parse_errors": 0,
+          "l1_recall": {
+            "hits": 0,
+            "total": 24,
+            "pct": 0.0
+          },
+          "ast_recall": {
+            "expected_hits": 10,
+            "any_target_hits": 10,
+            "fix_cleared": 0,
+            "total": 24,
+            "pct": 41.7
+          },
+          "bfs_diff_k2": {
+            "extractable": 17,
+            "tp": 1,
+            "fp": 0,
+            "recall_pct": 5.9,
+            "specificity_pct": 100.0,
+            "precision_pct": 100.0,
+            "suggest_extractable": 17,
+            "suggest_total_candidates": 10
+          },
+          "cegar_verify_repro": {
+            "confirmed": 0,
+            "refuted": 0,
+            "inconclusive": 16
+          },
+          "by_language": {
+            "go": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 6,
+              "bfs_ext": 9,
+              "bfs_tp": 0,
+              "bfs_fp": 0
+            },
+            "java": {
+              "total": 12,
+              "l1_hits": 0,
+              "ast_hits": 4,
+              "bfs_ext": 8,
+              "bfs_tp": 1,
+              "bfs_fp": 0
+            }
+          },
+          "details": []
+        }
+      }
+    }
+  },
+  "wall_seconds": 131.22
+}

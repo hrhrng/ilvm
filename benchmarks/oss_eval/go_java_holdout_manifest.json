@@ -1,0 +1,415 @@
+{
+  "version": "0.6.0-blind-holdout",
+  "anti_contamination_policy": "PERMANENTLY BLIND HOLD-OUT (Go + Java). Curated mechanically from GitHub PR titles and diff headers ONLY. NEVER inspect, print, read, or tune heuristics against source files in these repositories. Aggregate integer counts ONLY.",
+  "repos": [
+    "redis/go-redis",
+    "grpc/grpc-go",
+    "hashicorp/yamux",
+    "redis/jedis",
+    "apache/httpcomponents-client",
+    "eclipse-vertx/vert.x"
+  ],
+  "cases": [
+    {
+      "id": "go-redis-4474",
+      "repo": "redis/go-redis",
+      "pr": 4474,
+      "url": "https://github.com/redis/go-redis/pull/4474",
+      "language": "go",
+      "domain": "redis_client",
+      "base_sha": "df4d33c52bf221da4df0f2e89b622e48e95d0b81",
+      "fix_sha": "752ccf3cb95b4bc72e7e8a4a303bd035f27c7701",
+      "file_path": "redis.go",
+      "target_type": "Client",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "go-redis-4471",
+      "repo": "redis/go-redis",
+      "pr": 4471,
+      "url": "https://github.com/redis/go-redis/pull/4471",
+      "language": "go",
+      "domain": "redis_client",
+      "base_sha": "43f6949f12517282907cad65c2cfcce860ee3e02",
+      "fix_sha": "df4d33c52bf221da4df0f2e89b622e48e95d0b81",
+      "file_path": "osscluster.go",
+      "target_type": "ClusterClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ]
+    },
+    {
+      "id": "go-redis-4376",
+      "repo": "redis/go-redis",
+      "pr": 4376,
+      "url": "https://github.com/redis/go-redis/pull/4376",
+      "language": "go",
+      "domain": "redis_client",
+      "base_sha": "8089a6b72fc913b9c9d8f48ce5f4341e47c5ac94",
+      "fix_sha": "6f4217a3ae8194aec4a90936ad5d9225d244f0b4",
+      "file_path": "string_commands.go",
+      "target_type": "cmdable",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "go-redis-4511",
+      "repo": "redis/go-redis",
+      "pr": 4511,
+      "url": "https://github.com/redis/go-redis/pull/4511",
+      "language": "go",
+      "domain": "redis_client",
+      "base_sha": "3b3c7ad037416e1cac3b5634b469d58fc40399ea",
+      "fix_sha": "8089a6b72fc913b9c9d8f48ce5f4341e47c5ac94",
+      "file_path": "osscluster.go",
+      "target_type": "ClusterClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "grpc-go-9147",
+      "repo": "grpc/grpc-go",
+      "pr": 9147,
+      "url": "https://github.com/grpc/grpc-go/pull/9147",
+      "language": "go",
+      "domain": "rpc_transport",
+      "base_sha": "fef07fbb2b94b668e8daca1f6b70433dcd36c1c8",
+      "fix_sha": "0f3086db7a755b6af83a90809471dd7f645b345a",
+      "file_path": "balancer/rls/control_channel.go",
+      "target_type": "controlChannel",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "grpc-go-9672",
+      "repo": "grpc/grpc-go",
+      "pr": 9672,
+      "url": "https://github.com/grpc/grpc-go/pull/9672",
+      "language": "go",
+      "domain": "rpc_transport",
+      "base_sha": "f26b1a79c3380c0f5d429626d419e4d80f0a0467",
+      "fix_sha": "7c42533bea77c9ca6065e3486963cfc6e3794b06",
+      "file_path": "balancer/autosharding/autosharding.go",
+      "target_type": "autoshardingBalancer",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ]
+    },
+    {
+      "id": "grpc-go-9654",
+      "repo": "grpc/grpc-go",
+      "pr": 9654,
+      "url": "https://github.com/grpc/grpc-go/pull/9654",
+      "language": "go",
+      "domain": "rpc_transport",
+      "base_sha": "b78156ea35afe68ada1ef1600e8cd813ac23a45d",
+      "fix_sha": "00dd8b419bbd7a4b531a757bfd1b9a020a3b6169",
+      "file_path": "internal/transport/handler_server.go",
+      "target_type": "readQuota",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "grpc-go-9633",
+      "repo": "grpc/grpc-go",
+      "pr": 9633,
+      "url": "https://github.com/grpc/grpc-go/pull/9633",
+      "language": "go",
+      "domain": "rpc_transport",
+      "base_sha": "151942036381b04838737ab602f6e2b72c617e82",
+      "fix_sha": "dee51dd1ac8e810eb6b862506447e38c95bfc2c3",
+      "file_path": "internal/mem/buffer_pool.go",
+      "target_type": "SimpleBufferPool",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "yamux-131",
+      "repo": "hashicorp/yamux",
+      "pr": 131,
+      "url": "https://github.com/hashicorp/yamux/pull/131",
+      "language": "go",
+      "domain": "stream_mux",
+      "base_sha": "b5c3b44962f143bac4729a2581e95ce53b2c5e64",
+      "fix_sha": "17017e907efcfb40ef55c8e52ca6149d676375c7",
+      "file_path": "stream.go",
+      "target_type": "Stream",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP"
+      ]
+    },
+    {
+      "id": "yamux-80",
+      "repo": "hashicorp/yamux",
+      "pr": 80,
+      "url": "https://github.com/hashicorp/yamux/pull/80",
+      "language": "go",
+      "domain": "stream_mux",
+      "base_sha": "8f49b6f63f183a0f7d5a6edac511b6f883efc17b",
+      "fix_sha": "574fd304fd659b0dfdd79e221f4e34f6b7cd9ed2",
+      "file_path": "session.go",
+      "target_type": "Session",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ]
+    },
+    {
+      "id": "yamux-74",
+      "repo": "hashicorp/yamux",
+      "pr": 74,
+      "url": "https://github.com/hashicorp/yamux/pull/74",
+      "language": "go",
+      "domain": "stream_mux",
+      "base_sha": "6c5a7317d6e3b6e7f85db696d6c83ed353e7cb4c",
+      "fix_sha": "b48cc0269f694bdecb23f8691e8bb805d4f80519",
+      "file_path": "addr.go",
+      "target_type": "Stream",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "yamux-103",
+      "repo": "hashicorp/yamux",
+      "pr": 103,
+      "url": "https://github.com/hashicorp/yamux/pull/103",
+      "language": "go",
+      "domain": "stream_mux",
+      "base_sha": "4662e3b9b86254d0c0c53ab527da8806c83b1d35",
+      "fix_sha": "5efcc835caae4543392fd716aab7ce9556176caf",
+      "file_path": "stream.go",
+      "target_type": "Stream",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ]
+    },
+    {
+      "id": "jedis-4869",
+      "repo": "redis/jedis",
+      "pr": 4869,
+      "url": "https://github.com/redis/jedis/pull/4869",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "ed286a677bec3022cd5b7798a26f64d0c269453a",
+      "fix_sha": "126f2371d172122fd94bc857a4d74abeba3d27a9",
+      "file_path": "src/main/java/redis/clients/jedis/timeseries/TSMRangeParams.java",
+      "target_type": "TSMRangeParams",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "jedis-4864",
+      "repo": "redis/jedis",
+      "pr": 4864,
+      "url": "https://github.com/redis/jedis/pull/4864",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "1a2f9f81c00d82e9ce769a4e63fb1902079d036a",
+      "fix_sha": "ed286a677bec3022cd5b7798a26f64d0c269453a",
+      "file_path": "src/main/java/redis/clients/jedis/timeseries/TSMGetParams.java",
+      "target_type": "TSMGetParams",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "jedis-4851",
+      "repo": "redis/jedis",
+      "pr": 4851,
+      "url": "https://github.com/redis/jedis/pull/4851",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "250675faff3c788c87c5dca6f1147c5a33bde3fb",
+      "fix_sha": "6160f18a12a60aedd94b4df5e6a4d683cc793b40",
+      "file_path": "src/main/java/redis/clients/jedis/params/GeoSearchParam.java",
+      "target_type": "GeoSearchParam",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "jedis-4781",
+      "repo": "redis/jedis",
+      "pr": 4781,
+      "url": "https://github.com/redis/jedis/pull/4781",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "152fa31fa324d6dc7f3b427224abf0d4940a095c",
+      "fix_sha": "c701a365ab460cb5d4524f8c3ac508baa6c08738",
+      "file_path": "src/main/java/redis/clients/jedis/JedisSafeAuthenticator.java",
+      "target_type": "JedisSafeAuthenticator",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ]
+    },
+    {
+      "id": "httpcomponents-client-3338",
+      "repo": "apache/httpcomponents-client",
+      "pr": 3338,
+      "url": "https://github.com/apache/httpcomponents-client/pull/3338",
+      "language": "java",
+      "domain": "http_client",
+      "base_sha": "c04c9a33b10a019ddfef6e34e8291b3a8506dc0a",
+      "fix_sha": "ba37c09b8cfdb3d3e997cae6469ed1e0093bb3a1",
+      "file_path": "httpclient5/src/main/java/org/apache/hc/client5/http/impl/classic/ProxyClient.java",
+      "target_type": "ProxyClient",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR"
+      ]
+    },
+    {
+      "id": "httpcomponents-client-936",
+      "repo": "apache/httpcomponents-client",
+      "pr": 936,
+      "url": "https://github.com/apache/httpcomponents-client/pull/936",
+      "language": "java",
+      "domain": "http_client",
+      "base_sha": "ed522f637b6d424f409d03b82b7263d9711982e7",
+      "fix_sha": "5b9837710dc84eb49c6d1fb0e70ba3b1174cd5e6",
+      "file_path": "httpclient5/src/main/java/org/apache/hc/client5/http/impl/io/DefaultHttpClientConnectionOperator.java",
+      "target_type": "DefaultHttpClientConnectionOperator",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ]
+    },
+    {
+      "id": "httpcomponents-client-954",
+      "repo": "apache/httpcomponents-client",
+      "pr": 954,
+      "url": "https://github.com/apache/httpcomponents-client/pull/954",
+      "language": "java",
+      "domain": "http_client",
+      "base_sha": "43a2f5a6a43e56ca459ce7140a87e25ae2300de5",
+      "fix_sha": "1ee8fb3c77f1996fd39438657c458b32567d1bdb",
+      "file_path": "httpclient5/src/main/java/org/apache/hc/client5/http/psl/PublicSuffixMatcher.java",
+      "target_type": "PublicSuffixMatcher",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "httpcomponents-client-950",
+      "repo": "apache/httpcomponents-client",
+      "pr": 950,
+      "url": "https://github.com/apache/httpcomponents-client/pull/950",
+      "language": "java",
+      "domain": "http_client",
+      "base_sha": "168c9b5537d168e80f0019f3b948e1f891b09eb0",
+      "fix_sha": "900bcb938b5a3689014d3139642fff770043c992",
+      "file_path": "httpclient5/src/main/java/org/apache/hc/client5/http/impl/nio/DefaultAsyncClientConnectionOperator.java",
+      "target_type": "DefaultAsyncClientConnectionOperator",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ]
+    },
+    {
+      "id": "vert-x-6639",
+      "repo": "eclipse-vertx/vert.x",
+      "pr": 6639,
+      "url": "https://github.com/eclipse-vertx/vert.x/pull/6639",
+      "language": "java",
+      "domain": "async_runtime",
+      "base_sha": "844810db7dde34824d74afe59dd42b9ee02a8e51",
+      "fix_sha": "59ce61b694c7b4843088171a9babb23b03c67665",
+      "file_path": "vertx-core/src/main/java/io/vertx/core/http/impl/headers/HttpRequestHeaders.java",
+      "target_type": "HttpRequestHeaders",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "vert-x-6603",
+      "repo": "eclipse-vertx/vert.x",
+      "pr": 6603,
+      "url": "https://github.com/eclipse-vertx/vert.x/pull/6603",
+      "language": "java",
+      "domain": "async_runtime",
+      "base_sha": "435a2a4ac4bd6e074d5102e5e48a16e1e65bdffa",
+      "fix_sha": "f4e5ea9afba1e7b25cd1ab2d152afec052847cca",
+      "file_path": "vertx-core/src/main/java/io/vertx/core/impl/TaskQueue.java",
+      "target_type": "TaskQueue",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "vert-x-6604",
+      "repo": "eclipse-vertx/vert.x",
+      "pr": 6604,
+      "url": "https://github.com/eclipse-vertx/vert.x/pull/6604",
+      "language": "java",
+      "domain": "async_runtime",
+      "base_sha": "859cd0ee6ab48da748c01436860c12002c46707a",
+      "fix_sha": "a6a814f75ca26c5d6191f7525b3be50cff98349b",
+      "file_path": "vertx-core/src/main/java/io/vertx/core/impl/TaskQueue.java",
+      "target_type": "TaskQueue",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ]
+    },
+    {
+      "id": "vert-x-6595",
+      "repo": "eclipse-vertx/vert.x",
+      "pr": 6595,
+      "url": "https://github.com/eclipse-vertx/vert.x/pull/6595",
+      "language": "java",
+      "domain": "async_runtime",
+      "base_sha": "3b3dddfa91a142ff536aaf04dc5f9906177b9d7d",
+      "fix_sha": "d704a9f0271c54e34ab3425106a49221199a2ba6",
+      "file_path": "vertx-core/src/main/java/io/vertx/core/http/impl/http1/Http1ClientConnection.java",
+      "target_type": "Http1ClientConnection",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ]
+    }
+  ]
+}

@@ -12,7 +12,7 @@ use crate::go_ast::classify_go_field_type;
 use crate::go_parser::parse_go_file;
 use crate::java_ast::classify_java_field_type;
 use crate::java_parser::parse_java_file;
-use crate::model::{AstStateField, Language, TypeStateMatrix};
+use crate::model::{AstStateField, Language, ScanOptions, TypeStateMatrix};
 use crate::ts_closure::{
     collect_closure_slots, collect_top_level_units, collect_ts_enums_from_program,
 };
@@ -27,6 +27,7 @@ use super::ts_extract::{ts_assign_target_this_prop, ts_prop_key_name};
 pub(super) fn find_fallback_type_matrix(
     all_files: &[(&str, &str)],
     target_type: &str,
+    options: ScanOptions,
 ) -> Option<TypeStateMatrix> {
     for &(path, src) in all_files {
         if !src.contains(target_type) {
@@ -223,7 +224,11 @@ pub(super) fn find_fallback_type_matrix(
                     let mut state_fields = Vec::new();
                     for f in &st.fields {
                         if let Some(ref fname) = f.name
-                            && let Some(kind) = classify_go_field_type(&f.ty, &gf.enums)
+                            && let Some(kind) = classify_go_field_type(
+                                &f.ty,
+                                &gf.enums,
+                                options.v06_go_java_precision_enabled(),
+                            )
                         {
                             let mut sf = AstStateField {
                                 name: fname.clone(),
@@ -269,6 +274,7 @@ pub(super) fn find_fallback_type_matrix(
                             &jf.enums,
                             &cls.nested_enums,
                             &jf.enums,
+                            options.v06_go_java_precision_enabled(),
                         ) {
                             let mut sf = AstStateField {
                                 name: f.name.clone(),

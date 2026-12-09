@@ -265,7 +265,7 @@ pub fn extract_fsm_from_sources_with_options<'a>(
         .iter()
         .find(|m| m.type_name == target_type)
         .cloned()
-        .or_else(|| find_fallback_type_matrix(&all_files, target_type));
+        .or_else(|| find_fallback_type_matrix(&all_files, target_type, options));
 
     let Some(matrix) = matrix_opt else {
         // Fallback: check TypeScript pure-function discriminated-union reducers & transition tables
@@ -421,7 +421,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                     if seen_types.contains(&key) {
                         continue;
                     }
-                    if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname)
+                    if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname, options)
                         && let Ok(fsm) = extract_for_matrix(
                             &all_files,
                             &m,

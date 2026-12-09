@@ -89,9 +89,10 @@ pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
 
             for f in &st.fields {
                 if let Some(ref fname) = f.name {
-                    if let Some(kind) = classify_go_field_type(&f.ty, known_enums) {
+                    let v06_precision = options.v06_go_java_precision_enabled();
+                    if let Some(kind) = classify_go_field_type(&f.ty, known_enums, v06_precision) {
                         fdefs.insert(fname.clone(), (f.ty.clone(), kind));
-                    } else if is_go_atomic_int_type(&f.ty) {
+                    } else if is_go_atomic_int_type(&f.ty, v06_precision) {
                         atom_ints.insert(fname.clone());
                     }
                     // Track pointer/struct fields that might wrap an inner struct in the same package
@@ -222,7 +223,7 @@ pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
             .unwrap_or(&[]);
         struct_method_clears.insert(
             anc_key.clone(),
-            collect_go_struct_method_clears(meths, &known),
+            collect_go_struct_method_clears(meths, &known, options.v06_go_java_precision_enabled()),
         );
     }
 
@@ -260,6 +261,7 @@ pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
 pub(crate) fn classify_go_field_type(
     ty: &str,
     known_enums: &BTreeMap<String, Vec<String>>,
+    v06_precision: bool,
 ) -> Option<&'static str> {
     let t = ty.trim();
     if t.is_empty() {
@@ -272,7 +274,12 @@ pub(crate) fn classify_go_field_type(
     if clean == "atomic.Bool" || clean.ends_with(".Bool") && clean.contains("atomic") {
         return Some("atomic_bool");
     }
-    if is_go_atomic_int_type(t) {
+    if is_go_atomic_int_type(t, v06_precision)
+        || matches!(
+            clean,
+            "atomic.Int32" | "atomic.Int64" | "atomic.Uint32" | "atomic.Uint64" | "atomic.Uintptr"
+        )
+    {
         return None;
     }
     if clean == "sync.Once" || clean == "Once" {
@@ -327,12 +334,16 @@ pub(crate) fn classify_go_field_type(
     None
 }
 
-fn is_go_atomic_int_type(ty: &str) -> bool {
+fn is_go_atomic_int_type(ty: &str, v06_precision: bool) -> bool {
     let clean = ty.trim().trim_start_matches('*').trim();
-    matches!(
-        clean,
-        "atomic.Int32" | "atomic.Int64" | "atomic.Uint32" | "atomic.Uint64" | "atomic.Uintptr"
-    )
+    if v06_precision {
+        matches!(clean, "atomic.Int32" | "atomic.Uint32")
+    } else {
+        matches!(
+            clean,
+            "atomic.Int32" | "atomic.Int64" | "atomic.Uint32" | "atomic.Uint64" | "atomic.Uintptr"
+        )
+    }
 }
 
 fn is_go_builtin_or_std_leaf(base: &str) -> bool {
@@ -453,6 +464,7 @@ fn collect_go_ancestor_clears(
 fn collect_go_struct_method_clears(
     meths: &[(usize, &GoFuncDecl)],
     known_fields: &BTreeMap<String, &'static str>,
+    v06_precision: bool,
 ) -> BTreeMap<String, MethodClearSummary> {
     let empty_wrappers = BTreeSet::new();
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
@@ -466,7 +478,7 @@ fn collect_go_struct_method_clears(
         if recv_var.is_empty() {
             continue;
         }
-        let mut cfg = GoMethodCfg::new(recv_var, known_fields, &empty_wrappers);
+        let mut cfg = GoMethodCfg::new(recv_var, known_fields, &empty_wrappers, v06_precision);
         cfg.analyze_stmts(&func.body);
         raw.insert(
             func.name.clone(),
@@ -478,14 +490,17 @@ fn collect_go_struct_method_clears(
         );
         calls.insert(func.name.clone(), cfg.self_calls);
     }
-    let snapshot = raw.clone();
-    for (mname, mcalls) in calls {
-        if let Some(entry) = raw.get_mut(&mname) {
-            for callee in mcalls {
-                if let Some(sub) = snapshot.get(&callee) {
-                    entry.clears.extend(sub.clears.iter().cloned());
-                    entry.whole_clears.extend(sub.whole_clears.iter().cloned());
-                    entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+    let hops = if v06_precision { 4 } else { 1 };
+    for _ in 0..hops {
+        let snapshot = raw.clone();
+        for (mname, mcalls) in &calls {
+            if let Some(entry) = raw.get_mut(mname) {
+                for callee in mcalls {
+                    if let Some(sub) = snapshot.get(callee) {
+                        entry.clears.extend(sub.clears.iter().cloned());
+                        entry.whole_clears.extend(sub.whole_clears.iter().cloned());
+                        entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                    }
                 }
             }
         }
@@ -537,6 +552,8 @@ fn analyze_go_struct(
         })
         .collect();
 
+    let v06_precision = options.v06_go_java_precision_enabled();
+
     // Pre-pass: gather per-method clears + whole-collection rollback replacements and close
     // transitively (up to 3 hops) so `defer r.cleanup()` AND `defer func() { r.rollback() }()`
     // resolve multi-hop rollback helpers without wordlists.
@@ -552,7 +569,7 @@ fn analyze_go_struct(
             if recv_var.is_empty() {
                 continue;
             }
-            let mut c = GoMethodCfg::new(recv_var, &known_fields, wrapper_fields);
+            let mut c = GoMethodCfg::new(recv_var, &known_fields, wrapper_fields, v06_precision);
             c.analyze_stmts(&func.body);
             let mut clears_or_rebuilds = c.clears;
             clears_or_rebuilds.extend(c.whole_collection_rebuilds);
@@ -591,7 +608,7 @@ fn analyze_go_struct(
         if recv_var.is_empty() {
             continue;
         }
-        let mut cfg = GoMethodCfg::new(recv_var, &known_fields, wrapper_fields);
+        let mut cfg = GoMethodCfg::new(recv_var, &known_fields, wrapper_fields, v06_precision);
         cfg.returns_error = func
             .return_types
             .last()
@@ -694,25 +711,15 @@ fn analyze_go_struct(
         });
     }
 
-    // 1-hop intra-struct + embedded ancestor call-graph propagation & pure sink-teardown discovery
-    let helper_clears: HelperClearsMap = methods
-        .iter()
-        .map(|m| {
-            (
-                m.method_name.clone(),
-                (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
-            )
-        })
-        .collect();
-
+    // Intra-struct + embedded ancestor call-graph propagation (4-hop fixed-point in v0.6+,
+    // 1-hop in OFF baseline) & pure sink-teardown discovery
+    let direct_names: BTreeSet<String> = methods.iter().map(|m| m.method_name.clone()).collect();
     for (m, emb_calls) in methods.iter_mut().zip(method_embedded_calls.iter()) {
         let calls: Vec<String> = m.self_calls.iter().cloned().collect();
         for callee in calls {
-            if let Some((c, wc, bc)) = helper_clears.get(&callee) {
-                m.clears.extend(c.iter().cloned());
-                m.whole_clears.extend(wc.iter().cloned());
-                m.bulk_clears.extend(bc.iter().cloned());
-            } else if let Some((anc_idx, sub)) = ancestor_clears.get(&callee) {
+            if !direct_names.contains(&callee)
+                && let Some((anc_idx, sub)) = ancestor_clears.get(&callee)
+            {
                 m.clears.extend(sub.clears.iter().cloned());
                 m.whole_clears.extend(sub.whole_clears.iter().cloned());
                 m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
@@ -731,7 +738,40 @@ fn analyze_go_struct(
                 }
             }
         }
+    }
 
+    let hops = if v06_precision { 4 } else { 1 };
+    for _ in 0..hops {
+        let helper_clears: HelperClearsMap = methods
+            .iter()
+            .map(|m| {
+                (
+                    m.method_name.clone(),
+                    (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
+                )
+            })
+            .collect();
+        for m in &mut methods {
+            let calls: Vec<String> = m.self_calls.iter().cloned().collect();
+            for callee in calls {
+                if let Some((c, wc, bc)) = helper_clears.get(&callee) {
+                    m.clears.extend(c.iter().cloned());
+                    m.whole_clears.extend(wc.iter().cloned());
+                    m.bulk_clears.extend(bc.iter().cloned());
+                }
+            }
+        }
+    }
+
+    let tracked_res_count = field_tracks
+        .values()
+        .filter(|sf| {
+            matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                && !sf.populated_in.is_empty()
+        })
+        .count();
+
+    for m in &mut methods {
         // Pure Sink-Teardown (zero method-name matching)
         if m.is_sink_return {
             let whole_clears_res = m.whole_clears.iter().any(|f| {
@@ -741,7 +781,11 @@ fn analyze_go_struct(
             });
             let bulk_clears_res = m.bulk_clears.iter().any(|f| {
                 field_tracks.get(f).is_some_and(|sf| {
-                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                    if v06_precision {
+                        sf.kind == "collection"
+                    } else {
+                        matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
+                    }
                 })
             });
             let populates_res = m.populates.iter().any(|f| {
@@ -756,7 +800,11 @@ fn analyze_go_struct(
                             .get(f)
                             .is_some_and(|sf| matches!(sf.kind.as_str(), "bool" | "atomic_bool"))
                     }));
-            if whole_clears_res && !populates_res && (bulk_clears_res || multi_field_teardown) {
+            let single_res_struct = v06_precision && tracked_res_count <= 1;
+            if whole_clears_res
+                && !populates_res
+                && (bulk_clears_res || multi_field_teardown || single_res_struct)
+            {
                 m.is_teardown = true;
             }
         }
@@ -943,9 +991,16 @@ fn analyze_go_struct(
             .filter(|f| {
                 matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
                     && !f.populated_in.is_empty()
-                    && (matches!(f.kind.as_str(), "timer" | "handle")
-                        || !f.cleared_in.is_empty()
-                        || !f.guarded_in.is_empty())
+                    && if v06_precision {
+                        matches!(f.kind.as_str(), "timer" | "handle")
+                            || (f.kind == "collection"
+                                && (!f.cleared_in.is_empty() || !f.guarded_in.is_empty()))
+                            || (f.kind == "option" && !f.cleared_in.is_empty())
+                    } else {
+                        matches!(f.kind.as_str(), "timer" | "handle")
+                            || !f.cleared_in.is_empty()
+                            || !f.guarded_in.is_empty()
+                    }
             })
             .map(|f| f.name.clone())
             .collect();
@@ -1030,6 +1085,7 @@ struct GoMethodCfg<'a> {
     recv: &'a str,
     known_fields: &'a BTreeMap<String, &'static str>,
     wrapper_fields: &'a BTreeSet<String>,
+    v06_precision: bool,
     helper_clears: BTreeMap<String, BTreeSet<String>>,
     atomic_int_fields: BTreeSet<String>,
     returns_error: bool,
@@ -1065,11 +1121,13 @@ impl<'a> GoMethodCfg<'a> {
         recv: &'a str,
         known_fields: &'a BTreeMap<String, &'static str>,
         wrapper_fields: &'a BTreeSet<String>,
+        v06_precision: bool,
     ) -> Self {
         Self {
             recv,
             known_fields,
             wrapper_fields,
+            v06_precision,
             helper_clears: BTreeMap::new(),
             atomic_int_fields: BTreeSet::new(),
             returns_error: false,
@@ -1386,7 +1444,12 @@ impl<'a> GoMethodCfg<'a> {
         if let GoExpr::Call { callee, args, .. } = call {
             // `defer func() { s.busy = false; s.rollback(); ... }()`
             if let GoExpr::FuncLit { body, .. } = callee.as_ref() {
-                let mut sub = GoMethodCfg::new(self.recv, self.known_fields, self.wrapper_fields);
+                let mut sub = GoMethodCfg::new(
+                    self.recv,
+                    self.known_fields,
+                    self.wrapper_fields,
+                    self.v06_precision,
+                );
                 sub.helper_clears = self.helper_clears.clone();
                 sub.analyze_stmts(body);
                 self.deferred_clears.extend(sub.clears.iter().cloned());
@@ -1469,7 +1532,7 @@ impl<'a> GoMethodCfg<'a> {
                 return;
             };
             let fkind = self.known_fields.get(&rf).copied().unwrap_or("");
-            if is_go_clear_rhs(rhs, fkind, &rf, self.recv) {
+            if is_go_clear_rhs(rhs, fkind, &rf, self.recv, self.v06_precision) {
                 let is_bulk = matches!(fkind, "collection" | "timer" | "handle")
                     || matches!(rhs, GoExpr::Nil { .. } | GoExpr::Slice { .. });
                 self.mark_clear(&rf, true, is_bulk);
@@ -1612,7 +1675,7 @@ impl<'a> GoMethodCfg<'a> {
                                 }
                             }
                             "Add" => {
-                                if self.atomic_int_fields.contains(&rf) {
+                                if !self.v06_precision && self.atomic_int_fields.contains(&rf) {
                                     self.atomic_int_mutated.insert(rf);
                                 }
                             }
@@ -1678,24 +1741,37 @@ fn is_go_release_method(name: &str) -> bool {
     )
 }
 
-fn is_go_clear_rhs(rhs: &GoExpr, fkind: &str, field_name: &str, recv: &str) -> bool {
+fn is_go_clear_rhs(
+    rhs: &GoExpr,
+    fkind: &str,
+    field_name: &str,
+    recv: &str,
+    v06_precision: bool,
+) -> bool {
     match rhs {
         GoExpr::Bool { value: false, .. } | GoExpr::Nil { .. } => true,
-        // `s.items = s.items[:0]`
+        // `s.items = s.items[:0]` (and in v0.6+: `s.items = s.items[0:0]`)
         GoExpr::Slice {
             base,
-            low: None,
+            low,
             high: Some(h),
             ..
-        } if matches!(h.as_ref(), GoExpr::Int { raw, .. } if raw == "0") => {
+        } if (low.is_none()
+            || (v06_precision
+                && matches!(low.as_deref(), Some(GoExpr::Int { raw, .. }) if raw == "0")))
+            && matches!(h.as_ref(), GoExpr::Int { raw, .. } if raw == "0") =>
+        {
             matches!(base.as_ref(), GoExpr::Selector { base: b, field, .. }
                 if field == field_name && matches!(b.as_ref(), GoExpr::Ident { name, .. } if name == recv))
         }
-        // `s.m = make(map[K]V)` or `s.m = map[K]V{}` or `s.xs = []T{}`
+        // `s.m = make(map[K]V)`, `s.xs = make([]T, 0)`, `s.xs = make([]T, 0, cap)` (v0.6+)
         GoExpr::Call { callee, args, .. }
             if fkind == "collection"
                 && matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "make")
-                && args.len() <= 2 =>
+                && (args.len() <= 2
+                    || (v06_precision
+                        && args.len() == 3
+                        && matches!(args.get(1), Some(GoExpr::Int { raw, .. }) if raw == "0"))) =>
         {
             true
         }

@@ -1,0 +1,441 @@
+{
+  "version": "0.6.0-dev",
+  "selection_protocol": "Real merged bug-fix PRs across 6 iconic Go and Java repositories (disjoint from go_java_holdout_manifest.json). Ground-truth base_sha/fix_sha/file_path/target_type locked directly from GitHub PR merge commits.",
+  "repos": [
+    "nats-io/nats.go",
+    "hashicorp/raft",
+    "quic-go/quic-go",
+    "brettwooldridge/HikariCP",
+    "lettuce-io/lettuce-core",
+    "resilience4j/resilience4j"
+  ],
+  "cases": [
+    {
+      "id": "nats-go-2299",
+      "repo": "nats-io/nats.go",
+      "pr": 2299,
+      "url": "https://github.com/nats-io/nats.go/pull/2299",
+      "language": "go",
+      "domain": "messaging_client",
+      "base_sha": "4e7947ae1a2cef472bba78bcdd96d3a85fccd668",
+      "fix_sha": "80b07272152401541b6bd0e8baa019604272b5ae",
+      "file_path": "js.go",
+      "target_type": "js",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "[FIXED] Release PublishAsyncComplete and stalled publishers when an async publish fails"
+    },
+    {
+      "id": "nats-go-2298",
+      "repo": "nats-io/nats.go",
+      "pr": 2298,
+      "url": "https://github.com/nats-io/nats.go/pull/2298",
+      "language": "go",
+      "domain": "messaging_client",
+      "base_sha": "5e640dd9c4bc0df34dc162e4a6d3962d3ece8f78",
+      "fix_sha": "4e7947ae1a2cef472bba78bcdd96d3a85fccd668",
+      "file_path": "js.go",
+      "target_type": "js",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "[FIXED] Deadlock when the async publish error handler republishes after an ack timeout"
+    },
+    {
+      "id": "nats-go-2297",
+      "repo": "nats-io/nats.go",
+      "pr": 2297,
+      "url": "https://github.com/nats-io/nats.go/pull/2297",
+      "language": "go",
+      "domain": "messaging_client",
+      "base_sha": "0f863291d0067b5b96d5e3dbd53a5609abcccc02",
+      "fix_sha": "5e640dd9c4bc0df34dc162e4a6d3962d3ece8f78",
+      "file_path": "jetstream/message.go",
+      "target_type": "jetStreamMsg",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "[FIXED] Deliver stream messages that have a Status header and no payload"
+    },
+    {
+      "id": "nats-go-2236",
+      "repo": "nats-io/nats.go",
+      "pr": 2236,
+      "url": "https://github.com/nats-io/nats.go/pull/2236",
+      "language": "go",
+      "domain": "messaging_client",
+      "base_sha": "cd8bbf2516e46df4e169e0cbad281516c15302a4",
+      "fix_sha": "4aa896a2763795f537042f0027b3e80d202f7772",
+      "file_path": "jetstream/object.go",
+      "target_type": "ObjectInfo",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ],
+      "summary": "[FIXED] Add ObjectStore get helper to correctly call and propagate timeout cancel"
+    },
+    {
+      "id": "raft-591",
+      "repo": "hashicorp/raft",
+      "pr": 591,
+      "url": "https://github.com/hashicorp/raft/pull/591",
+      "language": "go",
+      "domain": "consensus_raft",
+      "base_sha": "501fbadfdb5e7e9616e2314a7e2c95cbecb732d9",
+      "fix_sha": "341ea38693b41933add6f24a9f544702ffe13391",
+      "file_path": "net_transport.go",
+      "target_type": "NetworkTransport",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "fix: serialize NetworkTransport data race on ServerAddr()"
+    },
+    {
+      "id": "raft-581",
+      "repo": "hashicorp/raft",
+      "pr": 581,
+      "url": "https://github.com/hashicorp/raft/pull/581",
+      "language": "go",
+      "domain": "consensus_raft",
+      "base_sha": "1462fd5e80ad0eb38748f68198505025cb2c96d8",
+      "fix_sha": "62eaa1c192d4c09c90caa5e227177eb9205a6267",
+      "file_path": "raft.go",
+      "target_type": "Raft",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Fix rare leadership transfer failures when writes happen during transfer"
+    },
+    {
+      "id": "raft-570",
+      "repo": "hashicorp/raft",
+      "pr": 570,
+      "url": "https://github.com/hashicorp/raft/pull/570",
+      "language": "go",
+      "domain": "consensus_raft",
+      "base_sha": "a3a1c107918603d3c855205c4eaff47b66ac30b1",
+      "fix_sha": "49bd61b66666fa76cb23fa81897e350f6e9b75de",
+      "file_path": "raft.go",
+      "target_type": "Raft",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Fix race with `candidateFromLeadershipTransfer`"
+    },
+    {
+      "id": "raft-471",
+      "repo": "hashicorp/raft",
+      "pr": 471,
+      "url": "https://github.com/hashicorp/raft/pull/471",
+      "language": "go",
+      "domain": "consensus_raft",
+      "base_sha": "7bba4911cf057f118b3100448538003819fa83d9",
+      "fix_sha": "1a621031eb2b3b8e93a317a1c4babc554803ca32",
+      "file_path": "replication.go",
+      "target_type": "Raft",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Fix peer access race with raft heartbeat."
+    },
+    {
+      "id": "quic-go-6396",
+      "repo": "quic-go/quic-go",
+      "pr": 6396,
+      "url": "https://github.com/quic-go/quic-go/pull/6396",
+      "language": "go",
+      "domain": "quic_transport",
+      "base_sha": "e4a21c82374fc16e698cd5b5fa53346330e988e9",
+      "fix_sha": "42f21930d4a1c6afff4702d07e9c5c060da88c6e",
+      "file_path": "internal/ackhandler/sent_packet_handler.go",
+      "target_type": "sentPacketHandler",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "ackhandler: don't fire the PTO or loss timer before they expire"
+    },
+    {
+      "id": "quic-go-6409",
+      "repo": "quic-go/quic-go",
+      "pr": 6409,
+      "url": "https://github.com/quic-go/quic-go/pull/6409",
+      "language": "go",
+      "domain": "quic_transport",
+      "base_sha": "5c01646ea306c0039cace6dcd03706e0dd7f47d5",
+      "fix_sha": "20798009ad30eac9622390c5f018e33d58a03eed",
+      "file_path": "http3/conn.go",
+      "target_type": "rawConn",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "http3: exclude the stream type from the logged SETTINGS frame length"
+    },
+    {
+      "id": "quic-go-6345",
+      "repo": "quic-go/quic-go",
+      "pr": 6345,
+      "url": "https://github.com/quic-go/quic-go/pull/6345",
+      "language": "go",
+      "domain": "quic_transport",
+      "base_sha": "220f6c06007ad87ed8efa7746052f6aab8137fa6",
+      "fix_sha": "b2cc21c6c06abc430d08f7902b4fa371bc4294e1",
+      "file_path": "send_stream.go",
+      "target_type": "SendStream",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "use mutexes to serialize stream reads and writes"
+    },
+    {
+      "id": "quic-go-6368",
+      "repo": "quic-go/quic-go",
+      "pr": 6368,
+      "url": "https://github.com/quic-go/quic-go/pull/6368",
+      "language": "go",
+      "domain": "quic_transport",
+      "base_sha": "12eabe9462af758d14e81173a259cd4c615f441e",
+      "fix_sha": "e8426b2f413c1cdaddf4bf3f3a8f9fb0161e0826",
+      "file_path": "connection.go",
+      "target_type": "Conn",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "fix race between path switch and Conn.LocalAddr / RemoteAddr"
+    },
+    {
+      "id": "HikariCP-2346",
+      "repo": "brettwooldridge/HikariCP",
+      "pr": 2346,
+      "url": "https://github.com/brettwooldridge/HikariCP/pull/2346",
+      "language": "java",
+      "domain": "connection_pool",
+      "base_sha": "ee5328d209e32d43365538db4d5a2f5ae1361967",
+      "fix_sha": "b81bbc9d438ffac5ef7be4609121d76bb8a31564",
+      "file_path": "src/main/java/com/zaxxer/hikari/pool/ProxyConnection.java",
+      "target_type": "ProxyConnection",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Fix regression with setSchema behavior"
+    },
+    {
+      "id": "HikariCP-2243",
+      "repo": "brettwooldridge/HikariCP",
+      "pr": 2243,
+      "url": "https://github.com/brettwooldridge/HikariCP/pull/2243",
+      "language": "java",
+      "domain": "connection_pool",
+      "base_sha": "39385b943f551d4d26ef5e449ffb12e8725c5a6b",
+      "fix_sha": "e58966bc09a8c4b7862728ce0fcedc0e96ec7ba1",
+      "file_path": "src/main/java/com/zaxxer/hikari/pool/ProxyDatabaseMetaData.java",
+      "target_type": "ProxyDatabaseMetaData",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Fix inconsistency between `isWrapperFor` and `unwrap`"
+    },
+    {
+      "id": "HikariCP-2157",
+      "repo": "brettwooldridge/HikariCP",
+      "pr": 2157,
+      "url": "https://github.com/brettwooldridge/HikariCP/pull/2157",
+      "language": "java",
+      "domain": "connection_pool",
+      "base_sha": "aeabea98b7dc30b89933cdd2b29fa87d1dc62f6b",
+      "fix_sha": "a671b6e24d1b225283c8c3ae07343f7d32276abc",
+      "file_path": "src/main/java/com/zaxxer/hikari/pool/HikariPool.java",
+      "target_type": "HikariPool",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "Close connections marked as evicted instead of returning them to the pool"
+    },
+    {
+      "id": "HikariCP-2199",
+      "repo": "brettwooldridge/HikariCP",
+      "pr": 2199,
+      "url": "https://github.com/brettwooldridge/HikariCP/pull/2199",
+      "language": "java",
+      "domain": "connection_pool",
+      "base_sha": "b3e6d23dc5e7510810de4f98e1ec47012274c5f1",
+      "fix_sha": "bd268c5783fdd08639227a523bbe0d9631b7a98e",
+      "file_path": "src/main/java/com/zaxxer/hikari/pool/ProxyConnection.java",
+      "target_type": "ProxyConnection",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Eliminate network call if state get is called after set"
+    },
+    {
+      "id": "lettuce-core-3867",
+      "repo": "lettuce-io/lettuce-core",
+      "pr": 3867,
+      "url": "https://github.com/lettuce-io/lettuce-core/pull/3867",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "e9d1c7d5e1807e40196a1a476d36b916c1a0d74b",
+      "fix_sha": "f0f74f927f9028979e446d717a8ef63b85a8f1e4",
+      "file_path": "src/main/java/io/lettuce/core/cluster/api/async/NodeSelectionAsyncCommands.java",
+      "target_type": "NodeSelectionAsyncCommands",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "[Commands API interface consistency #3] Fix node-selection aggregate interface wiring"
+    },
+    {
+      "id": "lettuce-core-3959",
+      "repo": "lettuce-io/lettuce-core",
+      "pr": 3959,
+      "url": "https://github.com/lettuce-io/lettuce-core/pull/3959",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "b0101dffe0e33d0d718b0935c2ddd15c8d2f6c10",
+      "fix_sha": "8d4a2317f3857fda63196c9f6487040448593a81",
+      "file_path": "src/main/java/io/lettuce/core/output/ReplayOutput.java",
+      "target_type": "ReplayOutput",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "fix(output): forward RESP3 callbacks in wrapper CommandOutputs (#3937)"
+    },
+    {
+      "id": "lettuce-core-3958",
+      "repo": "lettuce-io/lettuce-core",
+      "pr": 3958,
+      "url": "https://github.com/lettuce-io/lettuce-core/pull/3958",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "a31003a246a4c1f1f888b07de88e1ff69f1bc61d",
+      "fix_sha": "b0101dffe0e33d0d718b0935c2ddd15c8d2f6c10",
+      "file_path": "src/main/java/io/lettuce/core/codec/CipherCodec.java",
+      "target_type": "CipherCodec",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Fix CipherCodec value encoding on the ByteBuf path"
+    },
+    {
+      "id": "lettuce-core-3943",
+      "repo": "lettuce-io/lettuce-core",
+      "pr": 3943,
+      "url": "https://github.com/lettuce-io/lettuce-core/pull/3943",
+      "language": "java",
+      "domain": "redis_client",
+      "base_sha": "3576c0a6bb25b6e6c9fced773d69176154e44167",
+      "fix_sha": "c930d70d22473c288db5ac46b6a8da581701f1a7",
+      "file_path": "src/main/java/io/lettuce/core/RedisPublisher.java",
+      "target_type": "RedisPublisher",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE",
+        "EARLY_RETURN_STATE_TEAR"
+      ],
+      "summary": "RedisPublisher must not drop an error when the state changes concurrently #3942"
+    },
+    {
+      "id": "resilience4j-2507",
+      "repo": "resilience4j/resilience4j",
+      "pr": 2507,
+      "url": "https://github.com/resilience4j/resilience4j/pull/2507",
+      "language": "java",
+      "domain": "resilience_fsm",
+      "base_sha": "158b64c235ecec44791923e4155d7e74e1217c30",
+      "fix_sha": "cec580d01b3fc33dcb501043463f18ca881b9779",
+      "file_path": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/ThreadPoolBulkheadConfig.java",
+      "target_type": "ThreadPoolBulkheadConfig",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Fix ThreadPoolBulkheadConfig.from() mutating base config"
+    },
+    {
+      "id": "resilience4j-2510",
+      "repo": "resilience4j/resilience4j",
+      "pr": 2510,
+      "url": "https://github.com/resilience4j/resilience4j/pull/2510",
+      "language": "java",
+      "domain": "resilience_fsm",
+      "base_sha": "a8a33164256ddb6e4bbc168f5c47ac34a348ee7f",
+      "fix_sha": "158b64c235ecec44791923e4155d7e74e1217c30",
+      "file_path": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/internal/TimerImpl.java",
+      "target_type": "TimerImpl",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM"
+      ],
+      "summary": "Issue #2299: Fixed missing Timer metrics in Prometheus"
+    },
+    {
+      "id": "resilience4j-2490",
+      "repo": "resilience4j/resilience4j",
+      "pr": 2490,
+      "url": "https://github.com/resilience4j/resilience4j/pull/2490",
+      "language": "java",
+      "domain": "resilience_fsm",
+      "base_sha": "7333ba1a28cd53869f115a45ee669b76442df9bb",
+      "fix_sha": "bdae34ae66a4f2d5d548b8e1c03d52358ce05f34",
+      "file_path": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/SemaphoreBasedRateLimiter.java",
+      "target_type": "SemaphoreBasedRateLimiter",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYNC_AWAIT_CANCEL_UNSAFE"
+      ],
+      "summary": "fix(ratelimiter): prevent SemaphoreBasedRateLimiter refresh task from terminating after a downward limit change"
+    },
+    {
+      "id": "resilience4j-2488",
+      "repo": "resilience4j/resilience4j",
+      "pr": 2488,
+      "url": "https://github.com/resilience4j/resilience4j/pull/2488",
+      "language": "java",
+      "domain": "resilience_fsm",
+      "base_sha": "94982b82577d06e7e76ef5fe0e4a7329b8fb2ddd",
+      "fix_sha": "2f3d998c85f10b8ff88a3dca9f24bacf11c3a250",
+      "file_path": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+      "target_type": "CircuitBreakerStateMachine",
+      "target_method": null,
+      "expected_kinds": [
+        "IMPLICIT_FSM",
+        "ASYMMETRIC_CLEANUP",
+        "MISSING_TEARDOWN_CLEANUP"
+      ],
+      "summary": "Issue #2324: Prevent permit leak when a CircuitBreaker record/ignore predicate throws"
+    }
+  ]
+}

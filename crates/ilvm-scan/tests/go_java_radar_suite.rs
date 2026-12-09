@@ -5,12 +5,12 @@ use ilvm_core::checker::CheckConfig;
 use ilvm_core::graph_lint::{GraphLintConfig, GraphLintKind};
 use ilvm_core::{check_source, lint_graph_source};
 use ilvm_scan::extract::extract_fsm_from_sources;
-use ilvm_scan::model::{FindingKind, Language, Severity};
+use ilvm_scan::model::{FindingKind, Language, ScanOptions, Severity};
 use ilvm_scan::repro::{
     ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_replay_harness,
     emit_repro_harness,
 };
-use ilvm_scan::scan_sources;
+use ilvm_scan::{scan_sources, scan_sources_with_options};
 
 #[test]
 fn test_go_ast_cfg_radar_early_return_defer_cancel_asymmetric_and_missing_teardown() {
@@ -1015,5 +1015,334 @@ func (e *EvictionMgr) Synchronize(split bool) error {
             .any(|f| f.type_name == "EvictionMgr" && f.kind == FindingKind::EarlyReturnStateTear),
         "unguarded EvictionMgr::Synchronize early-return tear MUST still be caught: {:?}",
         rep_defer.findings
+    );
+}
+
+#[test]
+fn test_v06_go_java_precision_fixes_ablation_off_vs_on_and_alpha_invariance() {
+    let off_opts = ScanOptions {
+        disable_v06_go_java_precision: true,
+        ..ScanOptions::default()
+    };
+    let on_opts = ScanOptions::default();
+
+    // 1. Java: sync primitives (ReentrantLock/Semaphore), catch rollback before re-throw,
+    //    AtomicLong timestamp & counter-only AtomicInteger, fluent builder, lazy-init AtomicReference,
+    //    single-resource helper, and genuine AtomicInteger CAS FSM + genuine early-throw tear.
+    let java_src = r#"
+package demo.precision;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Timer;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class PermitGate {
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Semaphore sem = new Semaphore(4);
+    private boolean open = true;
+
+    public void acquire() {
+        lock.lock();
+        sem.acquire();
+        open = true;
+    }
+
+    public void release() {
+        sem.release();
+    }
+}
+
+public class RegistryRollback {
+    private final Map<String, Object> entries = new HashMap<>();
+
+    public void register(String k, boolean ok) throws Exception {
+        entries.put(k, new Object());
+        try {
+            if (!ok) {
+                throw new IllegalStateException("boom");
+            }
+        } catch (Throwable t) {
+            if (ok) {
+                entries.remove(k);
+            }
+            throw t;
+        }
+    }
+}
+
+public class MetricsClock {
+    private final AtomicLong reloadAt = new AtomicLong(0);
+    private final AtomicInteger counter = new AtomicInteger(0);
+
+    public void tick(long now) {
+        if (reloadAt.get() < now) {
+            reloadAt.set(now + 1000);
+        }
+        if (counter.get() > 10) {
+            counter.incrementAndGet();
+        }
+    }
+}
+
+public class RealAtomicFsm {
+    private final AtomicInteger phase = new AtomicInteger(0);
+
+    public boolean activate() {
+        if (phase.get() == 0) {
+            return phase.compareAndSet(0, 1);
+        }
+        return false;
+    }
+}
+
+public class ConfigBuilder {
+    private boolean retry = true;
+    private boolean tls = false;
+
+    public ConfigBuilder withRetry(boolean v) {
+        if (!v && tls) {
+            retry = false;
+        } else {
+            retry = v;
+        }
+        return this;
+    }
+
+    public ConfigBuilder withTls(boolean v) {
+        tls = v;
+        return this;
+    }
+}
+
+public class SnapshotBreaker {
+    private final AtomicReference<Object> stateRef = new AtomicReference<>();
+    private Timer heartbeat = null;
+    private boolean closed = false;
+
+    public void start() {
+        if (stateRef.get() == null) {
+            stateRef.set(new Object());
+        }
+        heartbeat = new Timer();
+    }
+
+    public void close() {
+        closed = true;
+        if (heartbeat != null) {
+            heartbeat.cancel();
+            heartbeat = null;
+        }
+    }
+}
+"#;
+    let j_off = scan_sources_with_options([("Precision.java", java_src)], off_opts);
+    let j_on = scan_sources_with_options([("Precision.java", java_src)], on_opts);
+
+    // OFF baseline fires FPs on PermitGate, RegistryRollback, MetricsClock, ConfigBuilder, SnapshotBreaker
+    assert!(
+        j_off.findings.iter().any(|f| f.type_name == "PermitGate" && f.kind == FindingKind::AsymmetricCleanup),
+        "OFF baseline must reproduce PermitGate AsymmetricCleanup FP: {:?}",
+        j_off.findings
+    );
+    assert!(
+        j_off.findings.iter().any(|f| f.type_name == "RegistryRollback" && f.kind == FindingKind::EarlyReturnStateTear),
+        "OFF baseline must reproduce RegistryRollback catch-rollback FP: {:?}",
+        j_off.findings
+    );
+    assert!(
+        j_off.findings.iter().any(|f| f.type_name == "MetricsClock" && f.kind == FindingKind::ImplicitFsm),
+        "OFF baseline must reproduce MetricsClock AtomicLong FP: {:?}",
+        j_off.findings
+    );
+    assert!(
+        j_off.findings.iter().any(|f| f.type_name == "ConfigBuilder" && f.kind == FindingKind::ImplicitFsm),
+        "OFF baseline must reproduce ConfigBuilder fluent-builder FP: {:?}",
+        j_off.findings
+    );
+    assert!(
+        j_off.findings.iter().any(|f| f.type_name == "SnapshotBreaker" && f.kind == FindingKind::AsymmetricCleanup),
+        "OFF baseline must reproduce SnapshotBreaker lazy-init AtomicReference FP: {:?}",
+        j_off.findings
+    );
+
+    // ON eliminates all 5 FPs while preserving RealAtomicFsm!
+    for clean_ty in [
+        "PermitGate",
+        "RegistryRollback",
+        "MetricsClock",
+        "ConfigBuilder",
+    ] {
+        assert!(
+            !j_on.findings.iter().any(|f| f.type_name == clean_ty),
+            "v0.6 ON must eliminate FP on {clean_ty}, got: {:?}",
+            j_on.findings
+        );
+    }
+    assert!(
+        !j_on
+            .findings
+            .iter()
+            .any(|f| f.type_name == "SnapshotBreaker" && f.kind == FindingKind::AsymmetricCleanup),
+        "v0.6 ON must eliminate SnapshotBreaker lazy-init AtomicReference AsymmetricCleanup FP: {:?}",
+        j_on.findings
+    );
+    assert!(
+        j_on.findings.iter().any(|f| f.type_name == "RealAtomicFsm" && f.kind == FindingKind::ImplicitFsm),
+        "v0.6 ON must still detect genuine AtomicInteger CAS FSM RealAtomicFsm: {:?}",
+        j_on.findings
+    );
+
+    // 2. Go: 3-arg `make([]*Item, 0, cap)` & `s[0:0]` clear, 3-hop `Stop -> stop -> cleanup`,
+    //    single-resource helper (`stopPingTimer`), lazy-init `*Config` option, AND genuine
+    //    `orderedConsumer.Consume`-style early-return state tear MUST still be caught!
+    let go_src = r#"
+package precision
+
+import (
+    "errors"
+    "sync/atomic"
+    "time"
+)
+
+type Server struct{}
+type TLSConfig struct{}
+
+type PoolSetup struct {
+    servers []*Server
+    tlsCfg  *TLSConfig
+    ptmr    *time.Timer
+    closedCh chan struct{}
+    connCount atomic.Int64
+}
+
+func (p *PoolSetup) Setup(capHint int, fail bool) error {
+    p.servers = make([]*Server, 0, capHint)
+    if fail {
+        return errors.New("bad seed")
+    }
+    p.servers = append(p.servers, &Server{})
+    if p.tlsCfg == nil {
+        p.tlsCfg = &TLSConfig{}
+    }
+    p.ptmr = time.NewTimer(time.Second)
+    p.closedCh = make(chan struct{})
+    if p.connCount.Load() >= 0 {
+        p.connCount.Add(1)
+    }
+    return nil
+}
+
+func (p *PoolSetup) ResetSlice(fail bool) error {
+    p.servers = p.servers[0:0]
+    if fail {
+        return errors.New("empty")
+    }
+    return nil
+}
+
+func (p *PoolSetup) stopPingTimer() {
+    if p.ptmr != nil {
+        p.ptmr.Stop()
+        p.ptmr = nil
+    }
+}
+
+func (p *PoolSetup) Stop() { p.stopInner() }
+func (p *PoolSetup) stopInner() { p.cleanup() }
+func (p *PoolSetup) cleanup() {
+    p.stopPingTimer()
+    p.servers = nil
+    close(p.closedCh)
+}
+
+type ConsumerKind int
+const (
+    KindNone ConsumerKind = iota
+    KindConsume
+)
+
+type OrderedLike struct {
+    kind ConsumerKind
+    cur  *Server
+}
+
+func (o *OrderedLike) Consume(badOpt bool) error {
+    o.cur = &Server{}
+    o.kind = KindConsume
+    if badOpt {
+        return errors.New("invalid option")
+    }
+    return nil
+}
+"#;
+    let g_off = scan_sources_with_options([("precision.go", go_src)], off_opts);
+    let g_on = scan_sources_with_options([("precision.go", go_src)], on_opts);
+
+    assert!(
+        g_off.findings.iter().any(|f| f.type_name == "PoolSetup" && f.kind == FindingKind::EarlyReturnStateTear),
+        "OFF baseline must reproduce PoolSetup 3-arg make() tear FP: {:?}",
+        g_off.findings
+    );
+    assert!(
+        g_off.findings.iter().any(|f| f.type_name == "PoolSetup" && f.kind == FindingKind::AsymmetricCleanup),
+        "OFF baseline must reproduce PoolSetup single-resource helper/lazy-option/multi-hop FP: {:?}",
+        g_off.findings
+    );
+    assert!(
+        !g_on.findings.iter().any(|f| f.type_name == "PoolSetup"
+            && matches!(
+                f.kind,
+                FindingKind::EarlyReturnStateTear | FindingKind::AsymmetricCleanup
+            )),
+        "v0.6 ON must eliminate PoolSetup make(0,cap), single-resource helper, lazy option, and multi-hop FPs: {:?}",
+        g_on.findings
+    );
+    assert!(
+        !g_on.findings.iter().any(|f| f.type_name == "PoolSetup"
+            && f.patterns.iter().any(|p| p == "atomic_encoded")),
+        "v0.6 ON must not flag 64-bit atomic.Int64 Add() counter as atomic_encoded: {:?}",
+        g_on.findings
+    );
+    assert!(
+        g_on.findings.iter().any(|f| f.type_name == "OrderedLike" && f.kind == FindingKind::EarlyReturnStateTear),
+        "v0.6 ON MUST still catch genuine orderedConsumer.Consume early-return state tear: {:?}",
+        g_on.findings
+    );
+
+    // 3. Alpha-invariance check: rename every user identifier in PoolSetup & OrderedLike
+    let go_alpha = go_src
+        .replace("PoolSetup", "A0")
+        .replace("OrderedLike", "B0")
+        .replace("Setup", "M0")
+        .replace("ResetSlice", "M1")
+        .replace("stopPingTimer", "M2")
+        .replace("Stop", "M3")
+        .replace("stopInner", "M4")
+        .replace("cleanup", "M5")
+        .replace("Consume", "M6")
+        .replace("servers", "f0")
+        .replace("tlsCfg", "f1")
+        .replace("ptmr", "f2")
+        .replace("closedCh", "f3")
+        .replace("connCount", "f4");
+    let g_alpha = scan_sources_with_options([("alpha.go", go_alpha.as_str())], on_opts);
+    assert!(
+        !g_alpha.findings.iter().any(|f| f.type_name == "A0"
+            && matches!(
+                f.kind,
+                FindingKind::EarlyReturnStateTear | FindingKind::AsymmetricCleanup
+            )),
+        "alpha-renamed A0 must match PoolSetup precision: {:?}",
+        g_alpha.findings
+    );
+    assert!(
+        g_alpha.findings.iter().any(|f| f.type_name == "B0" && f.kind == FindingKind::EarlyReturnStateTear),
+        "alpha-renamed B0 must still catch OrderedLike tear: {:?}",
+        g_alpha.findings
     );
 }
