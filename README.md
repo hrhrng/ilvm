@@ -12,7 +12,7 @@
 
 ## Independent Verification & 9-Pillar Minimal-TCB Formal Trust Gate
 
-Every push, PR, and weekly schedule runs a public 5-job GitHub Actions gate ([`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml)) pinning Official TLA+ v1.7.4 (`TLC 2.19`, SHA-256 verified), Official Lean `v4.36.0` + **6 independent proof kernels** (`Lean paranoid`, `lean4lean`, `nanoda` Rust, `con-leche --verified`, `con-ron --verified`, `Lean default`), and native Rust / Node 24 / Go / OpenJDK toolchains:
+Every push, PR, and weekly schedule runs a public 6-job GitHub Actions gate ([`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml)) pinning Official TLA+ v1.7.4 (`TLC 2.19`, SHA-256 verified), Official Lean `v4.36.0` + **6 independent proof kernels** (`Lean paranoid`, `lean4lean`, `nanoda` Rust, `con-leche --verified`, `con-ron --verified`, `Lean default`), **Real Z3 SMT-LIB 2.6 unbounded `k-induction`** + `0-alloc`/`<50ns/step` perf gate, and native Rust / Node 24 / Go / OpenJDK toolchains:
 
 | Verification Pillar | Scope & Cases | Result | Independent Authority |
 | :--- | :--- | :---: | :--- |
@@ -84,7 +84,7 @@ Every workflow is unified under **6 canonical CLI verbs** (`check`, `diff`, `tra
 
 ---
 
-## Install & 1-Step GitHub PR Action (`v0.6.0`)
+## Install & 1-Step GitHub PR Action (`v0.7.0`)
 
 Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Homebrew formula (`ilvm.rb`) are published automatically on every tagged release for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**:
 
@@ -93,13 +93,18 @@ Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Ho
 - **1-Step GitHub PR Diff Gate + SARIF 2.1.0 Code Scanning** ([`action.yml`](action.yml)):
 
 ```yaml
-- uses: hrhrng/ilvm@v0.6.0
+- uses: hrhrng/ilvm@v0.7.0
   with:
     path: src
     format: seam
     sarif-file: ilvm.sarif
 ```
 
+- **What's New in `v0.7.0`**:
+  - **Compiled Ledger Takeover & Self-Hosted Diff Gate (`#15`, `INV-ILVM-43`)**: 100% of `INV-ILVM-1..43` compiled from `spec/ledger.ilvm` with zero-drift read-only `spec/invariants.md`, plus self-hosted `diff_gate_v1` (`9/9` mutants killed, live `OnViolation::FailFast` RV).
+  - **Real SMT-LIB 2.6 (`z3`/`cvc5`), `CompactStateTable` BFS, `--cache` Monorepo Scan & `0-alloc` Gate (`#18`)**: `ilvm smt` / `ilvm check --smt` (`k-induction` `PROVED_UNBOUNDED`), `2.39×` faster BFS, `10k`-file incremental cache (`0.177s`, `16.3 MB` RSS), and `0` heap allocs / `1.92 ns/step` perf gate.
+  - **Zero-PII Production Trace Ingest & Live `--shadow-probe` (`#17`)**: `ilvm trace ingest` for OTel OTLP JSON (`221k ev/s`) & structured logs (`604k ev/s`) with `100%` `secret<T>` redaction.
+  - **First-Class Kernel `guarded_by(mu)` Lock-Set Semantics & 5-Language Protocol Parity (`#21`–`#25`)**: Kernel `guarded_by(mu)` checked by BFS & Z3, Differential Base-Contract Regression Oracle (`Suite 2` zero-spec `k=2`: `90%` recall / `100%` spec; `val1`: `30.8%`), and blind `30/70` third-party evaluation (`NIST Juliet Java` 70% blind `94.7%` recall / `100%` spec; `ASPLOS Go` `12 → 18 TP`, `81.8%` prec; `7,010` real OSS files net `-6` alerts, `0` parse errors).
 - **Project-Wide Multi-File LSP (`ilvm lsp`)**: Zero-dependency stdio Language Server with cross-file workspace resolution, debounced diagnostics, quick-fixes, and thin VS Code / Zed adapters under [`editors/`](editors/).
 
 ---
