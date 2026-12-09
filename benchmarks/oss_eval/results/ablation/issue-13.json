@@ -1,0 +1,89 @@
+{
+  "issue": 13,
+  "generated_at": "2026-12-09T05:12:00Z",
+  "commit": "15a576e",
+  "ci_run_id": 48232353365,
+  "ci_run_url": "https://github.com/hrhrng/ilvm/actions/runs/48232353365",
+  "overall_verdict": "4/4 JOBS PASSED",
+  "cross_platform_metrics": [
+    {
+      "platform": "linux-x86_64",
+      "runner_os": "ubuntu-latest",
+      "job_wall_seconds": 214,
+      "clippy_seconds": 14,
+      "release_build_seconds": 109,
+      "stripped_binary_bytes": 21275904,
+      "stripped_binary_mib": 20.29,
+      "workspace_test_seconds": 75,
+      "gates": [
+        "clippy -D warnings",
+        "cargo test --workspace (all 5 real runtimes)",
+        "ilvm check spec/ledger.ilvm --root .",
+        "ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM",
+        "ilvm fsm-scan crates/ilvm-core/src --purity-check",
+        "SARIF 2.1.0 validation"
+      ]
+    },
+    {
+      "platform": "macos-arm64",
+      "runner_os": "macos-15",
+      "job_wall_seconds": 241,
+      "clippy_seconds": 29,
+      "release_build_seconds": 111,
+      "stripped_binary_bytes": 16731136,
+      "stripped_binary_mib": 15.96,
+      "workspace_test_seconds": 76,
+      "gates": [
+        "clippy -D warnings",
+        "cargo test --workspace (all 5 real runtimes)",
+        "ilvm check spec/ledger.ilvm --root .",
+        "ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM",
+        "ilvm fsm-scan crates/ilvm-core/src --purity-check",
+        "SARIF 2.1.0 validation"
+      ]
+    },
+    {
+      "platform": "windows-x86_64",
+      "runner_os": "windows-latest",
+      "job_wall_seconds": 560,
+      "clippy_seconds": 76,
+      "release_build_seconds": 251,
+      "stripped_binary_bytes": 25139712,
+      "stripped_binary_mib": 23.98,
+      "workspace_test_seconds": 180,
+      "gates": [
+        "clippy -D warnings",
+        "cargo test --workspace (all 5 real runtimes)",
+        "ilvm check spec/ledger.ilvm --root .",
+        "ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM",
+        "ilvm fsm-scan crates/ilvm-core/src --purity-check",
+        "SARIF 2.1.0 validation"
+      ]
+    }
+  ],
+  "packaging_and_pr_action": {
+    "job_wall_seconds": 169,
+    "crates_package_list_passed": [
+      "ilvm-core",
+      "ilvm-scan",
+      "ilvm-cli"
+    ],
+    "ilvm_core_package_tarball_passed": true,
+    "reusable_pr_action_e2e_verdict": "fail (correctly caught WsGate regression)",
+    "reusable_pr_action_elapsed_ms": 34,
+    "sarif_2_1_0_schema_validated": true,
+    "sarif_results_emitted": 1
+  },
+  "release_pipeline": {
+    "workflow": ".github/workflows/release.yml",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-pc-windows-msvc"
+    ],
+    "checksum_file": "SHA256SUMS.txt",
+    "homebrew_formula_template": "packaging/homebrew/ilvm.rb"
+  }
+}
