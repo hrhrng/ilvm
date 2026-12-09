@@ -1222,3 +1222,178 @@ fn test_issue10_third_party_hardening_elle_tail_gnonadj_nemesis_and_cas_lineariz
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_issue10_assume_guarantee_runtime_grounding_impacted_immune_and_safe() {
+    let tmp = std::env::temp_dir().join(format!("ilvm_issue10_ground_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let hist_dir = repo_root().join("examples").join("histories");
+
+    // App A: Doctor On-Call (safe under SER, breaks under SI Write Skew!)
+    let on_call = tmp.join("on_call.ilvm");
+    fs::write(
+        &on_call,
+        r#"module on_call version 1
+state OnCallRoster { alice_on_call: bool = true, bob_on_call: bool = true, }
+invariant INV_AT_LEAST_ONE_ON_CALL "At least one doctor must stay on call" { alice_on_call || bob_on_call }
+flow alice_leave() requires alice_on_call && bob_on_call { if bob_on_call { alice_on_call = false; } }
+flow bob_leave() requires alice_on_call && bob_on_call { if alice_on_call { bob_on_call = false; } }
+"#,
+    )
+    .unwrap();
+
+    // App B: Conflict-materialized Doctor On-Call (IMMUNE even when SER degrades to SI!)
+    let on_call_fenced = tmp.join("on_call_fenced.ilvm");
+    fs::write(
+        &on_call_fenced,
+        r#"module on_call_fenced version 1
+state OnCallRoster { alice_on_call: bool = true, bob_on_call: bool = true, roster_ver: u64 = 0, }
+invariant INV_AT_LEAST_ONE_ON_CALL "At least one doctor must stay on call" { alice_on_call || bob_on_call }
+flow alice_leave() requires alice_on_call && bob_on_call { if bob_on_call { alice_on_call = false; roster_ver = roster_ver + 1; } }
+flow bob_leave() requires alice_on_call && bob_on_call { if alice_on_call { bob_on_call = false; roster_ver = roster_ver + 1; } }
+"#,
+    )
+    .unwrap();
+
+    // App C: Bank Account CAS (IMMUNE even when SI degrades to RC Lost Update!)
+    let bank_cas = tmp.join("bank_cas.ilvm");
+    fs::write(
+        &bank_cas,
+        r#"module bank_account_cas version 1
+state Account { balance: u64 = 0, monotonic ver: u64 = 0, monotonic committed_deposits: u64 = 0, }
+effects { readonly prepare_cas() -> (); }
+invariant INV_NO_LOST_UPDATE "Committed deposits must equal final balance" { balance == committed_deposits }
+flow deposit_cas() requires balance < 2 && committed_deposits < 2 {
+  let snap_bal = balance; let snap_ver = ver;
+  @cas_step perform prepare_cas() on { Rejected | Ambiguous => { return Err("retry"); } };
+  if ver == snap_ver { balance = snap_bal + 1; ver = ver + 1; committed_deposits = committed_deposits + 1; }
+}
+"#,
+    )
+    .unwrap();
+
+    // App D: Profile Reader (safe under Linearizable, breaks under Eventual stale read!)
+    let profile_reader = tmp.join("profile_reader.ilvm");
+    fs::write(
+        &profile_reader,
+        r#"module profile_reader version 1
+type Status = enum { Active, Revoked }
+state Session { status: Status = Active, bad_access: bool = false, }
+effects {
+  readonly read_status(cur: Status) -> Status;
+  mutating revoke() -> () apply { status = Revoked; };
+  mutating grant() -> () apply { if status == Revoked { bad_access = true; } };
+}
+invariant INV_NO_REVOKED_ACCESS "Must never grant access after revocation" { !bad_access }
+flow do_revoke() requires status == Active { @rev perform revoke() on { Rejected | Ambiguous => { return Err("err"); } }; }
+flow check_and_grant() {
+  @rd let st = perform read_status(status) on { Rejected | Ambiguous => { return Err("err"); } };
+  if st == Active { @gr perform grant() on { Rejected | Ambiguous => { return Err("err"); } }; }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. SAFE: valid SER trace + on_call under storage:ser -> ASSUMPTION_HELD_APP_SAFE (exit 0)
+    let r_safe = run_ilvm(&[
+        "trace",
+        "consistency",
+        hist_dir.join("elle_serializable_ok.jsonl").to_str().unwrap(),
+        "--spec",
+        on_call.to_str().unwrap(),
+        "--env",
+        "storage:ser",
+        "--format",
+        "json",
+    ]);
+    assert!(r_safe.status.success(), "expected SAFE: {:?}", r_safe);
+    let j_safe = String::from_utf8_lossy(&r_safe.stdout);
+    assert!(j_safe.contains("\"verdict\": \"ASSUMPTION_HELD_APP_SAFE\""), "{j_safe}");
+
+    // 2. IMPACTED: Elle Write Skew trace breaks SER -> degrades to SI -> kernel catches INV_AT_LEAST_ONE_ON_CALL!
+    let r_imp = run_ilvm(&[
+        "trace",
+        "consistency",
+        hist_dir.join("elle_write_skew.jsonl").to_str().unwrap(),
+        "--spec",
+        on_call.to_str().unwrap(),
+        "--env",
+        "storage:ser",
+        "--format",
+        "json",
+    ]);
+    assert!(!r_imp.status.success(), "IMPACTED must exit non-zero");
+    let j_imp = String::from_utf8_lossy(&r_imp.stdout);
+    assert!(j_imp.contains("\"verdict\": \"ASSUMPTION_BROKEN_APP_IMPACTED\""), "{j_imp}");
+    assert!(j_imp.contains("\"observed_storage\": \"storage:si\""), "{j_imp}");
+    assert!(j_imp.contains("\"broken_invariant\": \"INV_AT_LEAST_ONE_ON_CALL\""), "{j_imp}");
+
+    // 3. IMMUNE: Same broken DB trace (SER -> SI), but conflict-materialized app STILL PASSES in kernel!
+    let r_imm = run_ilvm(&[
+        "trace",
+        "consistency",
+        hist_dir.join("elle_write_skew.jsonl").to_str().unwrap(),
+        "--spec",
+        on_call_fenced.to_str().unwrap(),
+        "--env",
+        "storage:ser",
+        "--format",
+        "json",
+    ]);
+    assert!(r_imm.status.success(), "IMMUNE should exit 0 without --strict-assumption:\n{}", String::from_utf8_lossy(&r_imm.stdout));
+    let j_imm = String::from_utf8_lossy(&r_imm.stdout);
+    assert!(j_imm.contains("\"verdict\": \"ASSUMPTION_BROKEN_APP_IMMUNE\""), "{j_imm}");
+    assert!(j_imm.contains("\"assumption_held\": false"), "{j_imm}");
+    assert!(j_imm.contains("\"app_impacted\": false"), "{j_imm}");
+
+    // Same IMMUNE case with `--strict-assumption` fails closed (exit 1)!
+    let r_imm_strict = run_ilvm(&[
+        "trace",
+        "consistency",
+        hist_dir.join("elle_write_skew.jsonl").to_str().unwrap(),
+        "--spec",
+        on_call_fenced.to_str().unwrap(),
+        "--env",
+        "storage:ser",
+        "--strict-assumption",
+    ]);
+    assert!(!r_imm_strict.status.success(), "--strict-assumption must fail on IMMUNE");
+
+    // 4. IMMUNE (SI -> RC): Elle Lost Update breaks SI, degrades to RC, yet CAS app is formally IMMUNE!
+    let r_cas_imm = run_ilvm(&[
+        "trace",
+        "consistency",
+        hist_dir.join("elle_lost_update.jsonl").to_str().unwrap(),
+        "--spec",
+        bank_cas.to_str().unwrap(),
+        "--env",
+        "storage:si",
+        "--format",
+        "json",
+    ]);
+    assert!(r_cas_imm.status.success());
+    let j_cas = String::from_utf8_lossy(&r_cas_imm.stdout);
+    assert!(j_cas.contains("\"verdict\": \"ASSUMPTION_BROKEN_APP_IMMUNE\""), "{j_cas}");
+    assert!(j_cas.contains("\"observed_storage\": \"storage:rc\""), "{j_cas}");
+
+    // 5. IMPACTED (Linearizable -> Eventual): Jepsen non-linearizable trace breaks profile_reader!
+    let r_lin_imp = run_ilvm(&[
+        "trace",
+        "consistency",
+        hist_dir.join("jepsen_kv_non_linearizable.jsonl").to_str().unwrap(),
+        "--spec",
+        profile_reader.to_str().unwrap(),
+        "--env",
+        "storage:linearizable",
+        "--format",
+        "json",
+    ]);
+    assert!(!r_lin_imp.status.success());
+    let j_lin = String::from_utf8_lossy(&r_lin_imp.stdout);
+    assert!(j_lin.contains("\"verdict\": \"ASSUMPTION_BROKEN_APP_IMPACTED\""), "{j_lin}");
+    assert!(j_lin.contains("\"observed_storage\": \"storage:eventual\""), "{j_lin}");
+    assert!(j_lin.contains("\"broken_invariant\": \"INV_NO_REVOKED_ACCESS\""), "{j_lin}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

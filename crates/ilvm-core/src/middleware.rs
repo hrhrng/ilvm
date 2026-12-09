@@ -16,12 +16,16 @@
 //! `GuardedPort<P>` online consistency monitors, and `verify_port_conformance` TCKs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::ast::{
-    BinOp, EffectDecl, EffectKind, Expr, InvariantDecl, QuantifierDomain, Span, StateField,
-    TypeExpr, UnaryOp,
+    BinOp, Diagnostic, EffectDecl, EffectKind, Expr, InvariantDecl, QuantifierDomain, Span,
+    StateField, TypeExpr, UnaryOp,
 };
-use crate::consistency::ConsistencyModel;
+use crate::checker::{CheckConfig, check_module, json_esc};
+use crate::consistency::{
+    ConsistencyHistory, ConsistencyModel, ConsistencyReport, check_consistency, format_cycle,
+};
 use crate::ir::{IrAction, IrCheckpoint, IrFlow, IrModule, to_pascal_case};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1946,3 +1950,310 @@ pub use crate::middleware_ports::{
     emit_middleware_port_for_lang, emit_middleware_port_go, emit_middleware_port_java,
     emit_middleware_port_rust, emit_middleware_port_ts,
 };
+
+// ---------------------------------------------------------------------------
+// 4. Assume-Guarantee Runtime Assumption Grounding (`consistency` <-> Kernel)
+// ---------------------------------------------------------------------------
+
+impl StorageEnv {
+    /// Map a declared storage environment layer to its corresponding axiomatic consistency model.
+    pub fn to_consistency_model(self) -> ConsistencyModel {
+        match self {
+            Self::ReadCommitted => ConsistencyModel::ReadCommitted,
+            Self::SnapshotIsolation => ConsistencyModel::SnapshotIsolation,
+            Self::Serializable => ConsistencyModel::Serializable,
+            Self::Linearizable => ConsistencyModel::Linearizable,
+            Self::Eventual => ConsistencyModel::ReadYourWrites,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundingVerdict {
+    /// Runtime trace satisfied the declared middleware assumption AND app invariants hold.
+    AssumptionHeldAppSafe,
+    /// Runtime trace satisfied the declared assumption, yet app ALREADY violates an invariant.
+    AssumptionHeldAppAlreadyBuggy,
+    /// Runtime trace broke the declared assumption, AND re-checking the app under the
+    /// empirically degraded middleware environment BREAKS a business invariant!
+    AssumptionBrokenAppImpacted,
+    /// Runtime trace broke the declared assumption, YET re-checking the app under the
+    /// empirically degraded environment STILL PASSES all business invariants!
+    AssumptionBrokenAppImmune,
+}
+
+impl GroundingVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AssumptionHeldAppSafe => "ASSUMPTION_HELD_APP_SAFE",
+            Self::AssumptionHeldAppAlreadyBuggy => "ASSUMPTION_HELD_APP_ALREADY_BUGGY",
+            Self::AssumptionBrokenAppImpacted => "ASSUMPTION_BROKEN_APP_IMPACTED",
+            Self::AssumptionBrokenAppImmune => "ASSUMPTION_BROKEN_APP_IMMUNE",
+        }
+    }
+
+    pub fn app_impacted(self) -> bool {
+        matches!(
+            self,
+            Self::AssumptionBrokenAppImpacted | Self::AssumptionHeldAppAlreadyBuggy
+        )
+    }
+
+    pub fn assumption_held(self) -> bool {
+        matches!(
+            self,
+            Self::AssumptionHeldAppSafe | Self::AssumptionHeldAppAlreadyBuggy
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AssumptionGroundingReport {
+    pub module_name: String,
+    pub verdict: GroundingVerdict,
+    pub declared_storage: String,
+    pub observed_storage: String,
+    pub declared_check_ok: bool,
+    pub declared_states_explored: usize,
+    pub observed_check_ok: bool,
+    pub observed_states_explored: usize,
+    pub trace_report: ConsistencyReport,
+    pub broken_invariant_id: Option<String>,
+    pub broken_invariant_desc: Option<String>,
+    pub counterexample_steps: Vec<String>,
+}
+
+/// Closed-loop Assume-Guarantee Runtime Grounding:
+/// 1. Verifies `module` in `ilvm-core`'s BFS kernel under `declared_env` (`Assume(env) |- App |= Inv`).
+/// 2. Audits real runtime `history` via `consistency::check_consistency` against the declared storage SLA.
+/// 3. If the real middleware broke its SLA, infers the strongest empirically observed storage level
+///    and automatically re-verifies `module` under that degraded `--env`, classifying whether the
+///    real middleware anomaly actually breaks a business invariant (`IMPACTED`) or the app is
+///    formally immune (`IMMUNE`).
+pub fn ground_middleware_assumption(
+    module: &IrModule,
+    declared_env: &MiddlewareEnvSpec,
+    history: &ConsistencyHistory,
+    model_override: Option<ConsistencyModel>,
+    base_cfg: &CheckConfig,
+) -> Result<AssumptionGroundingReport, Diagnostic> {
+    let declared_storage = declared_env.storage.unwrap_or(StorageEnv::Serializable);
+    let mut eff_declared = declared_env.clone();
+    eff_declared.storage = Some(declared_storage);
+
+    // Stage 1: Design-time verification under declared `--env`
+    let composed_decl = compose_module_with_env(module, &eff_declared);
+    let mut cfg_decl = base_cfg.clone();
+    cfg_decl.max_concurrent_frames = cfg_decl
+        .max_concurrent_frames
+        .max(composed_decl.recommended_concurrency);
+    let rep_decl = check_module(&composed_decl.ir, &cfg_decl)?;
+    let declared_check_ok = rep_decl.is_ok();
+
+    // Stage 2: Runtime trace audit against declared storage SLA
+    let checked_model = model_override.unwrap_or_else(|| declared_storage.to_consistency_model());
+    let trace_report = check_consistency(history, checked_model);
+
+    if trace_report.ok {
+        let (verdict, inv_id, inv_desc, steps) = if declared_check_ok {
+            (GroundingVerdict::AssumptionHeldAppSafe, None, None, Vec::new())
+        } else if let Some(ref cex) = rep_decl.violation {
+            (
+                GroundingVerdict::AssumptionHeldAppAlreadyBuggy,
+                Some(cex.invariant_id.clone()),
+                Some(cex.business_description.clone()),
+                cex.trace.iter().map(|s| s.event.clone()).collect(),
+            )
+        } else {
+            (
+                GroundingVerdict::AssumptionHeldAppAlreadyBuggy,
+                Some("LIVENESS".to_string()),
+                rep_decl
+                    .liveness_violation
+                    .as_ref()
+                    .map(|l| l.business_description.clone()),
+                Vec::new(),
+            )
+        };
+        return Ok(AssumptionGroundingReport {
+            module_name: module.name.clone(),
+            verdict,
+            declared_storage: declared_storage.as_str().to_string(),
+            observed_storage: declared_storage.as_str().to_string(),
+            declared_check_ok,
+            declared_states_explored: rep_decl.states_explored,
+            observed_check_ok: declared_check_ok,
+            observed_states_explored: rep_decl.states_explored,
+            trace_report,
+            broken_invariant_id: inv_id,
+            broken_invariant_desc: inv_desc,
+            counterexample_steps: steps,
+        });
+    }
+
+    // Stage 3: Infer empirically degraded storage level from the real trace and re-check `module`!
+    let (degraded_storage, observed_label) = match declared_storage {
+        StorageEnv::Serializable => {
+            if check_consistency(history, ConsistencyModel::SnapshotIsolation).ok {
+                (StorageEnv::SnapshotIsolation, "storage:si".to_string())
+            } else if check_consistency(history, ConsistencyModel::ReadCommitted).ok {
+                (StorageEnv::ReadCommitted, "storage:rc".to_string())
+            } else {
+                (
+                    StorageEnv::ReadCommitted,
+                    "storage:below-rc (re-checked as storage:rc)".to_string(),
+                )
+            }
+        }
+        StorageEnv::SnapshotIsolation => {
+            if check_consistency(history, ConsistencyModel::ReadCommitted).ok {
+                (StorageEnv::ReadCommitted, "storage:rc".to_string())
+            } else {
+                (
+                    StorageEnv::ReadCommitted,
+                    "storage:below-rc (re-checked as storage:rc)".to_string(),
+                )
+            }
+        }
+        StorageEnv::Linearizable | StorageEnv::ReadCommitted | StorageEnv::Eventual => {
+            (StorageEnv::Eventual, "storage:eventual".to_string())
+        }
+    };
+
+    let mut degraded_env = eff_declared.clone();
+    degraded_env.storage = Some(degraded_storage);
+    let composed_deg = compose_module_with_env(module, &degraded_env);
+    let mut cfg_deg = base_cfg.clone();
+    cfg_deg.max_concurrent_frames = cfg_deg
+        .max_concurrent_frames
+        .max(composed_deg.recommended_concurrency);
+    let rep_deg = check_module(&composed_deg.ir, &cfg_deg)?;
+    let observed_check_ok = rep_deg.is_ok();
+
+    let (verdict, inv_id, inv_desc, steps) = if observed_check_ok {
+        (
+            GroundingVerdict::AssumptionBrokenAppImmune,
+            None,
+            None,
+            Vec::new(),
+        )
+    } else if let Some(ref cex) = rep_deg.violation {
+        (
+            GroundingVerdict::AssumptionBrokenAppImpacted,
+            Some(cex.invariant_id.clone()),
+            Some(cex.business_description.clone()),
+            cex.trace.iter().map(|s| s.event.clone()).collect(),
+        )
+    } else {
+        (
+            GroundingVerdict::AssumptionBrokenAppImpacted,
+            Some("LIVENESS".to_string()),
+            rep_deg
+                .liveness_violation
+                .as_ref()
+                .map(|l| l.business_description.clone()),
+            Vec::new(),
+        )
+    };
+
+    Ok(AssumptionGroundingReport {
+        module_name: module.name.clone(),
+        verdict,
+        declared_storage: declared_storage.as_str().to_string(),
+        observed_storage: observed_label,
+        declared_check_ok,
+        declared_states_explored: rep_decl.states_explored,
+        observed_check_ok,
+        observed_states_explored: rep_deg.states_explored,
+        trace_report,
+        broken_invariant_id: inv_id,
+        broken_invariant_desc: inv_desc,
+        counterexample_steps: steps,
+    })
+}
+
+pub fn format_assumption_grounding_json(rep: &AssumptionGroundingReport) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"module\": \"{}\",", json_esc(&rep.module_name));
+    let _ = writeln!(out, "  \"verdict\": \"{}\",", rep.verdict.as_str());
+    let _ = writeln!(
+        out,
+        "  \"assumption_held\": {},",
+        rep.verdict.assumption_held()
+    );
+    let _ = writeln!(out, "  \"app_impacted\": {},", rep.verdict.app_impacted());
+    let _ = writeln!(
+        out,
+        "  \"declared_storage\": \"{}\",",
+        json_esc(&rep.declared_storage)
+    );
+    let _ = writeln!(
+        out,
+        "  \"observed_storage\": \"{}\",",
+        json_esc(&rep.observed_storage)
+    );
+    let _ = writeln!(
+        out,
+        "  \"declared_check_ok\": {},",
+        rep.declared_check_ok
+    );
+    let _ = writeln!(
+        out,
+        "  \"declared_states_explored\": {},",
+        rep.declared_states_explored
+    );
+    let _ = writeln!(
+        out,
+        "  \"observed_check_ok\": {},",
+        rep.observed_check_ok
+    );
+    let _ = writeln!(
+        out,
+        "  \"observed_states_explored\": {},",
+        rep.observed_states_explored
+    );
+    let _ = writeln!(
+        out,
+        "  \"trace_model\": \"{}\",",
+        rep.trace_report.model.as_str()
+    );
+    let _ = writeln!(out, "  \"trace_ok\": {},", rep.trace_report.ok);
+    out.push_str("  \"trace_anomalies\": [");
+    for (i, v) in rep.trace_report.violations.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{{\"anomaly\": \"{}\", \"cycle\": \"{}\"}}",
+            json_esc(&v.anomaly),
+            json_esc(&format_cycle(&v.cycle))
+        );
+    }
+    out.push_str("],\n");
+    match &rep.broken_invariant_id {
+        Some(id) => {
+            let _ = writeln!(out, "  \"broken_invariant\": \"{}\",", json_esc(id));
+        }
+        None => out.push_str("  \"broken_invariant\": null,\n"),
+    }
+    match &rep.broken_invariant_desc {
+        Some(desc) => {
+            let _ = writeln!(
+                out,
+                "  \"broken_invariant_description\": \"{}\",",
+                json_esc(desc)
+            );
+        }
+        None => out.push_str("  \"broken_invariant_description\": null,\n"),
+    }
+    let steps: Vec<String> = rep
+        .counterexample_steps
+        .iter()
+        .map(|s| format!("\"{}\"", json_esc(s)))
+        .collect();
+    let _ = writeln!(out, "  \"counterexample_steps\": [{}]", steps.join(", "));
+    out.push_str("}\n");
+    out
+}

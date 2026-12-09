@@ -26,8 +26,9 @@ use ilvm_core::ledger_ilvm::{
     verify_compiled_ledger_paths,
 };
 use ilvm_core::middleware::{
-    MiddlewareAdapter, MiddlewarePortLang, MiddlewarePreset, emit_middleware_adapter_skeleton,
-    emit_middleware_port_for_lang, emit_middleware_preset_ilvm,
+    MiddlewareAdapter, MiddlewareEnvSpec, MiddlewarePortLang, MiddlewarePreset,
+    emit_middleware_adapter_skeleton, emit_middleware_port_for_lang,
+    emit_middleware_preset_ilvm, format_assumption_grounding_json, ground_middleware_assumption,
 };
 use ilvm_core::mutate::mutate_module;
 use ilvm_core::trace_diff::{
@@ -1673,11 +1674,14 @@ fn cmd_check_middleware_preset(args: &[String]) -> ExitCode {
 fn cmd_trace_consistency(args: &[String]) -> ExitCode {
     let Some(hist_path) = args.first() else {
         eprintln!(
-            "usage: ilvm trace consistency <history.jsonl> --model <ryw|mr|mw|wfr|causal|sequential|linearizable|ru|rc|si|ser> [--format text|json]"
+            "usage: ilvm trace consistency <history.jsonl> [--model <ryw|mr|mw|wfr|causal|sequential|linearizable|ru|rc|si|ser>] [--spec <app.ilvm> --env <layers>] [--strict-assumption] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
-    let mut model = ConsistencyModel::Serializable;
+    let mut model_opt: Option<ConsistencyModel> = None;
+    let mut spec_path: Option<String> = None;
+    let mut env_spec_str: Option<String> = None;
+    let mut strict_assumption = false;
     let mut json_output = false;
     let mut i = 1;
     while i < args.len() {
@@ -1688,7 +1692,7 @@ fn cmd_trace_consistency(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 match ConsistencyModel::parse(v) {
-                    Some(m) => model = m,
+                    Some(m) => model_opt = Some(m),
                     None => {
                         eprintln!(
                             "error: unknown consistency model '{v}' (expected ryw|mr|mw|wfr|causal|sequential|linearizable|ru|rc|si|ser)"
@@ -1697,6 +1701,26 @@ fn cmd_trace_consistency(args: &[String]) -> ExitCode {
                     }
                 }
                 i += 2;
+            }
+            "--spec" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --spec requires <app.ilvm>");
+                    return ExitCode::FAILURE;
+                };
+                spec_path = Some(v.clone());
+                i += 2;
+            }
+            "--env" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: --env requires middleware layers (e.g. storage:ser)");
+                    return ExitCode::FAILURE;
+                };
+                env_spec_str = Some(v.clone());
+                i += 2;
+            }
+            "--strict-assumption" => {
+                strict_assumption = true;
+                i += 1;
             }
             "--format" => {
                 if let Some(v) = args.get(i + 1) {
@@ -1723,6 +1747,81 @@ fn cmd_trace_consistency(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Assume-Guarantee Runtime Assumption Grounding mode (`--spec <app.ilvm> [--env <layers>]`)
+    if let Some(sp) = spec_path {
+        let env_str = env_spec_str.as_deref().unwrap_or("storage:ser");
+        let declared_env = match MiddlewareEnvSpec::parse(env_str) {
+            Ok(e) => e,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Ok(spec_src) = read_src(&sp) else {
+            return ExitCode::FAILURE;
+        };
+        let ir = match compile_source(&spec_src) {
+            Ok(m) => m,
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{d}");
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        let rep = match ground_middleware_assumption(
+            &ir,
+            &declared_env,
+            &hist,
+            model_opt,
+            &CheckConfig::default(),
+        ) {
+            Ok(r) => r,
+            Err(d) => {
+                eprintln!("{d}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if json_output {
+            print!("{}", format_assumption_grounding_json(&rep));
+        } else {
+            println!(
+                "[{}] module `{}` | declared={} -> observed={} | trace_ok={} | app_impacted={}",
+                rep.verdict.as_str(),
+                rep.module_name,
+                rep.declared_storage,
+                rep.observed_storage,
+                rep.trace_report.ok,
+                rep.verdict.app_impacted(),
+            );
+            for v in &rep.trace_report.violations {
+                eprintln!("  trace anomaly [{}]: {}", v.anomaly, v.description);
+                if !v.cycle.is_empty() {
+                    eprintln!("    cycle: {}", format_cycle(&v.cycle));
+                }
+            }
+            if let Some(ref inv) = rep.broken_invariant_id {
+                eprintln!(
+                    "  impacted business invariant `{}`: {}",
+                    inv,
+                    rep.broken_invariant_desc.as_deref().unwrap_or("")
+                );
+                if !rep.counterexample_steps.is_empty() {
+                    eprintln!("    business trace: {}", rep.counterexample_steps.join(" -> "));
+                }
+            }
+        }
+        let fail = rep.verdict.app_impacted()
+            || (strict_assumption && !rep.verdict.assumption_held());
+        return if fail {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    let model = model_opt.unwrap_or(ConsistencyModel::Serializable);
     let rep = check_consistency(&hist, model);
     if json_output {
         print!("{}", format_consistency_report_json(&rep));
