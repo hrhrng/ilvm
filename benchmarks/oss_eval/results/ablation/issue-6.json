@@ -1,0 +1,725 @@
+{
+  "issue": 6,
+  "base_commit": "19eca5d",
+  "ilvm_bin": "/Volumes/Media/cargo-target/shared/release/ilvm",
+  "wall_seconds": 13.45,
+  "ablation_switch": "ILVM_CEGAR_V06=0 (OFF: 1-shot/prefix CEGAR) vs ILVM_CEGAR_V06=1 (ON: predicate-lifting + 5-lang concrete invariants + concretization)",
+  "aggregate": {
+    "off": {
+      "total_classes": 32,
+      "confirmed_real_bugs": 0,
+      "inconclusive_executable_findings": 21,
+      "unmasked_deeper_bugs": 0,
+      "false_or_mocked_confirmations": 0
+    },
+    "on": {
+      "total_classes": 32,
+      "confirmed_real_bugs": 11,
+      "inconclusive_executable_findings": 9,
+      "unmasked_deeper_bugs": 3,
+      "false_or_mocked_confirmations": 0
+    }
+  },
+  "track1_real_oss_repos": {
+    "off": {
+      "total_classes": 17,
+      "confirmed_real_bugs": 0,
+      "inconclusive_findings_total": 15,
+      "inconclusive_findings_executable": 13,
+      "clean_or_refuted_classes": 7,
+      "total_ms": 3149.29,
+      "avg_ms_per_class": 185.25,
+      "per_target": [
+        {
+          "label": "mcp-ts/packages (12 classes)",
+          "classes": 12,
+          "confirmed": 0,
+          "inconclusive_total": 9,
+          "inconclusive_exec": 8,
+          "clean_or_refuted_classes": 7,
+          "ms": 2795.48,
+          "class_rows": [
+            {
+              "type": "Client",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 2,
+              "remaining_violations": 2
+            },
+            {
+              "type": "OpenTelemetryInstrumentation",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            },
+            {
+              "type": "Protocol",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 2,
+              "remaining_violations": 2
+            },
+            {
+              "type": "InMemoryTransport",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "CreateMcpHandler",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 2,
+              "remaining_violations": 2
+            },
+            {
+              "type": "StdioListenRouter",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "McpServer",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "PerRequestHTTPServerTransport",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "StdioConnectionChannel",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "ServeStdio",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "StdioServerTransport",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "WebStandardStreamableHTTPServerTransport",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 1,
+              "remaining_violations": 2
+            }
+          ]
+        },
+        {
+          "label": "node-redis/RedisSocket",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 1,
+          "clean_or_refuted_classes": 0,
+          "ms": 66.18,
+          "class_rows": [
+            {
+              "type": "RedisSocket",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            }
+          ]
+        },
+        {
+          "label": "socketio/Socket",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 0,
+          "clean_or_refuted_classes": 0,
+          "ms": 53.46,
+          "class_rows": [
+            {
+              "type": "Socket",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 0,
+              "remaining_violations": 1
+            }
+          ]
+        },
+        {
+          "label": "socketio/Client",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 1,
+          "clean_or_refuted_classes": 0,
+          "ms": 57.98,
+          "class_rows": [
+            {
+              "type": "Client",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            }
+          ]
+        },
+        {
+          "label": "httpx/Client",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 2,
+          "inconclusive_exec": 2,
+          "clean_or_refuted_classes": 0,
+          "ms": 89.81,
+          "class_rows": [
+            {
+              "type": "Client",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 2,
+              "remaining_violations": 2
+            }
+          ]
+        },
+        {
+          "label": "httpx/AsyncClient",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 1,
+          "clean_or_refuted_classes": 0,
+          "ms": 86.38,
+          "class_rows": [
+            {
+              "type": "AsyncClient",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            }
+          ]
+        }
+      ]
+    },
+    "on": {
+      "total_classes": 17,
+      "confirmed_real_bugs": 2,
+      "inconclusive_findings_total": 11,
+      "inconclusive_findings_executable": 9,
+      "clean_or_refuted_classes": 8,
+      "total_ms": 4905.92,
+      "avg_ms_per_class": 288.58,
+      "per_target": [
+        {
+          "label": "mcp-ts/packages (12 classes)",
+          "classes": 12,
+          "confirmed": 2,
+          "inconclusive_total": 5,
+          "inconclusive_exec": 4,
+          "clean_or_refuted_classes": 8,
+          "ms": 4580.13,
+          "class_rows": [
+            {
+              "type": "Client",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "OpenTelemetryInstrumentation",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            },
+            {
+              "type": "Protocol",
+              "confirmed": 1,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 2
+            },
+            {
+              "type": "InMemoryTransport",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "CreateMcpHandler",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 2,
+              "remaining_violations": 2
+            },
+            {
+              "type": "StdioListenRouter",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "McpServer",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "PerRequestHTTPServerTransport",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "StdioConnectionChannel",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "ServeStdio",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "StdioServerTransport",
+              "confirmed": 0,
+              "inconclusive_total": 0,
+              "inconclusive_exec": 0,
+              "remaining_violations": 0
+            },
+            {
+              "type": "WebStandardStreamableHTTPServerTransport",
+              "confirmed": 1,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 0,
+              "remaining_violations": 2
+            }
+          ]
+        },
+        {
+          "label": "node-redis/RedisSocket",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 1,
+          "clean_or_refuted_classes": 0,
+          "ms": 67.72,
+          "class_rows": [
+            {
+              "type": "RedisSocket",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            }
+          ]
+        },
+        {
+          "label": "socketio/Socket",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 0,
+          "clean_or_refuted_classes": 0,
+          "ms": 5.69,
+          "class_rows": [
+            {
+              "type": "Socket",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 0,
+              "remaining_violations": 1
+            }
+          ]
+        },
+        {
+          "label": "socketio/Client",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 1,
+          "clean_or_refuted_classes": 0,
+          "ms": 49.72,
+          "class_rows": [
+            {
+              "type": "Client",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            }
+          ]
+        },
+        {
+          "label": "httpx/Client",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 2,
+          "inconclusive_exec": 2,
+          "clean_or_refuted_classes": 0,
+          "ms": 113.71,
+          "class_rows": [
+            {
+              "type": "Client",
+              "confirmed": 0,
+              "inconclusive_total": 2,
+              "inconclusive_exec": 2,
+              "remaining_violations": 2
+            }
+          ]
+        },
+        {
+          "label": "httpx/AsyncClient",
+          "classes": 1,
+          "confirmed": 0,
+          "inconclusive_total": 1,
+          "inconclusive_exec": 1,
+          "clean_or_refuted_classes": 0,
+          "ms": 88.95,
+          "class_rows": [
+            {
+              "type": "AsyncClient",
+              "confirmed": 0,
+              "inconclusive_total": 1,
+              "inconclusive_exec": 1,
+              "remaining_violations": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "track2_5lang_invariants_concretization": {
+    "off": {
+      "total_classes": 12,
+      "confirmed_tp": 0,
+      "expected_confirm": 6,
+      "refuted_tn": 3,
+      "expected_refute": 5,
+      "fail_closed_inconclusive_ok": 1,
+      "inconclusive_on_runnable": 8,
+      "false_or_mocked_confirmations": 0,
+      "avg_ms_per_class": 48.48,
+      "rows": [
+        {
+          "id": "L5-01-rust-enum-result-ctor",
+          "lang": "rust",
+          "expect": "confirm",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 39.77
+        },
+        {
+          "id": "L5-02-ts-abstract-returned-closure",
+          "lang": "typescript",
+          "expect": "confirm",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 60.43
+        },
+        {
+          "id": "L5-03-py-di-stream-writer",
+          "lang": "python",
+          "expect": "confirm",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 58.71
+        },
+        {
+          "id": "L5-04-go-standalone-multiret-pool",
+          "lang": "go",
+          "expect": "confirm",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 26.78
+        },
+        {
+          "id": "L5-05-java-private-di-interface",
+          "lang": "java",
+          "expect": "confirm",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 8.93
+        },
+        {
+          "id": "L5-06-java-s2-20-pool-close-leak",
+          "lang": "java",
+          "expect": "confirm",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 7.55
+        },
+        {
+          "id": "L5-07-rust-spurious-guarded",
+          "lang": "rust",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 161.51
+        },
+        {
+          "id": "L5-08-ts-spurious-guarded",
+          "lang": "typescript",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 66.08
+        },
+        {
+          "id": "L5-09-py-spurious-guarded",
+          "lang": "python",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 59.02
+        },
+        {
+          "id": "L5-10-go-spurious-guarded",
+          "lang": "go",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 26.66
+        },
+        {
+          "id": "L5-11-java-spurious-guarded",
+          "lang": "java",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 8.67
+        },
+        {
+          "id": "L5-12-py-unconstructible-fail-closed",
+          "lang": "python",
+          "expect": "inconclusive",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 57.68
+        }
+      ]
+    },
+    "on": {
+      "total_classes": 12,
+      "confirmed_tp": 6,
+      "expected_confirm": 6,
+      "refuted_tn": 5,
+      "expected_refute": 5,
+      "fail_closed_inconclusive_ok": 1,
+      "inconclusive_on_runnable": 0,
+      "false_or_mocked_confirmations": 0,
+      "avg_ms_per_class": 227.85,
+      "rows": [
+        {
+          "id": "L5-01-rust-enum-result-ctor",
+          "lang": "rust",
+          "expect": "confirm",
+          "confirmed": true,
+          "refuted": false,
+          "inconclusive": false,
+          "ms": 383.2
+        },
+        {
+          "id": "L5-02-ts-abstract-returned-closure",
+          "lang": "typescript",
+          "expect": "confirm",
+          "confirmed": true,
+          "refuted": false,
+          "inconclusive": false,
+          "ms": 94.57
+        },
+        {
+          "id": "L5-03-py-di-stream-writer",
+          "lang": "python",
+          "expect": "confirm",
+          "confirmed": true,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 65.98
+        },
+        {
+          "id": "L5-04-go-standalone-multiret-pool",
+          "lang": "go",
+          "expect": "confirm",
+          "confirmed": true,
+          "refuted": false,
+          "inconclusive": false,
+          "ms": 462.53
+        },
+        {
+          "id": "L5-05-java-private-di-interface",
+          "lang": "java",
+          "expect": "confirm",
+          "confirmed": true,
+          "refuted": false,
+          "inconclusive": false,
+          "ms": 341.97
+        },
+        {
+          "id": "L5-06-java-s2-20-pool-close-leak",
+          "lang": "java",
+          "expect": "confirm",
+          "confirmed": true,
+          "refuted": false,
+          "inconclusive": false,
+          "ms": 283.78
+        },
+        {
+          "id": "L5-07-rust-spurious-guarded",
+          "lang": "rust",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 158.66
+        },
+        {
+          "id": "L5-08-ts-spurious-guarded",
+          "lang": "typescript",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 50.86
+        },
+        {
+          "id": "L5-09-py-spurious-guarded",
+          "lang": "python",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 63.55
+        },
+        {
+          "id": "L5-10-go-spurious-guarded",
+          "lang": "go",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 468.31
+        },
+        {
+          "id": "L5-11-java-spurious-guarded",
+          "lang": "java",
+          "expect": "refute",
+          "confirmed": false,
+          "refuted": true,
+          "inconclusive": false,
+          "ms": 301.44
+        },
+        {
+          "id": "L5-12-py-unconstructible-fail-closed",
+          "lang": "python",
+          "expect": "inconclusive",
+          "confirmed": false,
+          "refuted": false,
+          "inconclusive": true,
+          "ms": 59.35
+        }
+      ]
+    }
+  },
+  "track3_deep_bug_unmasking": {
+    "off": {
+      "total_cases": 3,
+      "unmasked_deeper_bugs": 0,
+      "avg_ms_per_class": 394.53,
+      "rows": [
+        {
+          "id": "UNMASK-01-rust-16-prefix-leak",
+          "lang": "rust",
+          "unmasked_confirmed": false,
+          "confirmed": 0,
+          "inconclusive": 0,
+          "ms": 771.35
+        },
+        {
+          "id": "UNMASK-02-ts-16-prefix-leak",
+          "lang": "typescript",
+          "unmasked_confirmed": false,
+          "confirmed": 0,
+          "inconclusive": 0,
+          "ms": 212.5
+        },
+        {
+          "id": "UNMASK-03-py-16-prefix-leak",
+          "lang": "python",
+          "unmasked_confirmed": false,
+          "confirmed": 0,
+          "inconclusive": 0,
+          "ms": 199.74
+        }
+      ]
+    },
+    "on": {
+      "total_cases": 3,
+      "unmasked_deeper_bugs": 3,
+      "avg_ms_per_class": 290.47,
+      "rows": [
+        {
+          "id": "UNMASK-01-rust-16-prefix-leak",
+          "lang": "rust",
+          "unmasked_confirmed": true,
+          "confirmed": 1,
+          "inconclusive": 0,
+          "ms": 639.24
+        },
+        {
+          "id": "UNMASK-02-ts-16-prefix-leak",
+          "lang": "typescript",
+          "unmasked_confirmed": true,
+          "confirmed": 1,
+          "inconclusive": 0,
+          "ms": 114.37
+        },
+        {
+          "id": "UNMASK-03-py-16-prefix-leak",
+          "lang": "python",
+          "unmasked_confirmed": true,
+          "confirmed": 1,
+          "inconclusive": 0,
+          "ms": 117.8
+        }
+      ]
+    }
+  }
+}

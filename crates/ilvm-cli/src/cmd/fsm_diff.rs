@@ -19,7 +19,7 @@ use ilvm_scan::model::ScanOptions;
 use ilvm_scan::repro::{
     ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_repro_harness,
 };
-use super::cegar::run_live_cegar_harness;
+use super::cegar::run_live_cegar_harness_with_options;
 use super::{json_escape_cli, load_workspace_sources, read_src};
 
 pub(crate) fn canonical_diff_violation_id(
@@ -639,14 +639,23 @@ pub(crate) fn run_fsm_check_diff_mode(
             if fe.trace.is_empty() {
                 continue;
             }
-            let concretizable = matches!(
-                fe.kind,
-                ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
-            ) || (matches!(
-                fe.kind,
-                ilvm_core::graph_lint::GraphLintKind::InvariantViolation
-            ) && (fe.id == "INV_TEARDOWN_CLEAN"
-                || fe.id.starts_with("INV_CANCEL_SAFE_")));
+            let concretizable = if replay_opts.disable_v06_cegar {
+                matches!(
+                    fe.kind,
+                    ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
+                ) || (matches!(
+                    fe.kind,
+                    ilvm_core::graph_lint::GraphLintKind::InvariantViolation
+                ) && (fe.id == "INV_TEARDOWN_CLEAN"
+                    || fe.id.starts_with("INV_CANCEL_SAFE_")))
+            } else {
+                matches!(
+                    fe.kind,
+                    ilvm_core::graph_lint::GraphLintKind::TerminalResurrection
+                        | ilvm_core::graph_lint::GraphLintKind::InvariantViolation
+                        | ilvm_core::graph_lint::GraphLintKind::FaultBrokenInvariant
+                )
+            };
             if !concretizable {
                 continue;
             }
@@ -707,8 +716,18 @@ pub(crate) fn run_fsm_check_diff_mode(
                 if fs::write(&b_repro, &b_harness.content).is_ok()
                     && fs::write(&h_repro, &h_harness.content).is_ok()
                 {
-                    let b_run = run_live_cegar_harness(base_fsm.language, &b_repro, &base_tmp);
-                    let h_run = run_live_cegar_harness(head_fsm.language, &h_repro, &head_tmp);
+                    let b_run = run_live_cegar_harness_with_options(
+                        base_fsm.language,
+                        &b_repro,
+                        &base_tmp,
+                        replay_opts.disable_v06_cegar,
+                    );
+                    let h_run = run_live_cegar_harness_with_options(
+                        head_fsm.language,
+                        &h_repro,
+                        &head_tmp,
+                        replay_opts.disable_v06_cegar,
+                    );
                     if let (Some(bv), Some(hv)) = (b_run.verdicts, h_run.verdicts) {
                         let base_verdict = bv.get(&fe.id).map(|(v, _)| v.as_str());
                         let head_verdict = hv.get(&fe.id).map(|(v, _)| v.as_str());

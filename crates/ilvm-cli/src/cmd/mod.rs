@@ -19,6 +19,10 @@ pub(crate) fn env_disable_v06_extractor() -> bool {
     env::var("ILVM_EXTRACT_V06").ok().as_deref() == Some("0")
 }
 
+pub(crate) fn env_disable_v06_cegar() -> bool {
+    env::var("ILVM_CEGAR_V06").ok().as_deref() == Some("0")
+}
+
 pub(crate) fn read_src(path: &str) -> Result<String, ExitCode> {
     fs::read_to_string(path).map_err(|e| {
         eprintln!("error: failed to read '{path}': {e}");

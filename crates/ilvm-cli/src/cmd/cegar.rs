@@ -1,10 +1,166 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::cegar_verifier_v1;
+
+fn cegar_timeout() -> Duration {
+    let secs = env::var("ILVM_CEGAR_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s >= 1)
+        .unwrap_or(15);
+    Duration::from_secs(secs)
+}
+
+/// Execute `cmd` with a hard wall-clock timeout and deadlock-free stdout/stderr draining.
+/// Returns `Ok(None)` when the subprocess timed out (and was killed cleanly).
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(status.map(|st| Output {
+        status: st,
+        stdout,
+        stderr,
+    }))
+}
+
+fn find_modern_python_bin() -> Option<PathBuf> {
+    let candidates = [
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "python3.14",
+        "python3.13",
+        "python3.12",
+        "python3.11",
+        "python3.10",
+        "python3",
+    ];
+    for cand in candidates {
+        let p = PathBuf::from(cand);
+        if cand.starts_with('/') && !p.is_file() {
+            continue;
+        }
+        if let Ok(out) = Command::new(&p)
+            .args([
+                "-c",
+                "import sys; print(1 if sys.version_info >= (3, 10) else 0)",
+            ])
+            .output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "1"
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_global_tsx_bin() -> Option<PathBuf> {
+    for cand in ["/opt/homebrew/bin/tsx", "/usr/local/bin/tsx"] {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(out) = Command::new("which").arg("tsx").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            let p = PathBuf::from(s);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn discover_java_bins(disable_v06_cegar: bool) -> (String, String) {
+    let explicit_javac = env::var("ILVM_CEGAR_JAVAC").ok().filter(|s| !s.is_empty());
+    let explicit_java = env::var("ILVM_CEGAR_JAVA").ok().filter(|s| !s.is_empty());
+    if disable_v06_cegar || explicit_javac.is_some() || explicit_java.is_some() {
+        return (
+            explicit_javac.unwrap_or_else(|| "javac".to_string()),
+            explicit_java.unwrap_or_else(|| "java".to_string()),
+        );
+    }
+    // 1. Prefer JAVA_HOME if set and valid.
+    if let Ok(jh) = env::var("JAVA_HOME") {
+        let jc = Path::new(&jh).join("bin").join("javac");
+        let jv = Path::new(&jh).join("bin").join("java");
+        if jc.is_file() && jv.is_file() {
+            return (
+                jc.to_string_lossy().into_owned(),
+                jv.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    // 2. Use PATH `javac` only if it actually runs cleanly (avoids macOS `/usr/bin/javac` stub).
+    if let Ok(out) = Command::new("javac").arg("-version").output()
+        && out.status.success()
+    {
+        return ("javac".to_string(), "java".to_string());
+    }
+    // 3. Probe standard Homebrew / keg-only OpenJDK installations on macOS/Linux.
+    let jdk_bins = [
+        "/opt/homebrew/opt/openjdk@21/bin",
+        "/opt/homebrew/opt/openjdk/bin",
+        "/opt/homebrew/opt/openjdk@17/bin",
+        "/usr/local/opt/openjdk@21/bin",
+        "/usr/local/opt/openjdk/bin",
+        "/usr/lib/jvm/default-java/bin",
+    ];
+    for dir in jdk_bins {
+        let jc = Path::new(dir).join("javac");
+        let jv = Path::new(dir).join("java");
+        if jc.is_file() && jv.is_file() {
+            return (
+                jc.to_string_lossy().into_owned(),
+                jv.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    ("javac".to_string(), "java".to_string())
+}
 
 /// Thin Port adapter connecting `ilvm-cli`'s live CEGAR execution to its own
 /// self-hosted, formally verified pure core (`crates/ilvm-cli/src/cegar_verifier_v1/`).
@@ -138,6 +294,13 @@ pub(crate) fn extract_concise_error(stderr: &str, stdout: &str) -> String {
 }
 
 pub(crate) fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>) {
+    discover_python_env_with_options(source_file, false)
+}
+
+pub(crate) fn discover_python_env_with_options(
+    source_file: &Path,
+    disable_v06_cegar: bool,
+) -> (PathBuf, Vec<PathBuf>) {
     let mut extra_paths: Vec<PathBuf> = Vec::new();
     let mut discovered_venv_py: Option<PathBuf> = None;
 
@@ -216,6 +379,11 @@ pub(crate) fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>)
             })
         })
         .unwrap_or_else(|| {
+            if !disable_v06_cegar
+                && let Some(modern) = find_modern_python_bin()
+            {
+                return modern;
+            }
             if cfg!(windows) {
                 PathBuf::from("python")
             } else {
@@ -226,7 +394,10 @@ pub(crate) fn discover_python_env(source_file: &Path) -> (PathBuf, Vec<PathBuf>)
     (python_bin, extra_paths)
 }
 
-pub(crate) fn discover_js_env(source_file: &Path) -> (PathBuf, Vec<String>, Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn discover_js_env_with_options(
+    source_file: &Path,
+    disable_v06_cegar: bool,
+) -> (PathBuf, Vec<String>, Option<PathBuf>, Option<PathBuf>) {
     let is_ts = matches!(
         source_file.extension().and_then(|e| e.to_str()),
         Some("ts" | "tsx" | "mts" | "cts" | "jsx")
@@ -276,6 +447,11 @@ pub(crate) fn discover_js_env(source_file: &Path) -> (PathBuf, Vec<String>, Opti
     if is_ts {
         if let Some(tsx) = tsx_bin {
             return (tsx, Vec::new(), node_modules_dir, pkg_root);
+        }
+        if !disable_v06_cegar
+            && let Some(global_tsx) = find_global_tsx_bin()
+        {
+            return (global_tsx, Vec::new(), node_modules_dir, pkg_root);
         }
         return (
             PathBuf::from("node"),
@@ -333,14 +509,25 @@ pub(crate) fn parse_cegar_verdicts(stdout: &str) -> BTreeMap<String, (String, St
 }
 
 /// Live CEGAR concretization runner (`--verify-repro`): auto-discovers repo virtualenv /
-/// `PYTHONPATH` / `node_modules` / `tsx` / `Cargo.toml` context, executes the emitted
-/// concrete harness using the native host toolchain, and returns either parsed
-/// `ILVM_CEGAR_VERDICT` records or an explicit Fail-Closed diagnostic reason.
+/// `PYTHONPATH` / `node_modules` / `tsx` / `Cargo.toml` / standalone `go.mod` / JDK context,
+/// executes the emitted concrete harness using the native host toolchain with timeout protection,
+/// and returns either parsed `ILVM_CEGAR_VERDICT` records or an explicit Fail-Closed diagnostic reason.
+#[allow(dead_code)]
 pub(crate) fn run_live_cegar_harness(
     lang: ilvm_scan::model::Language,
     repro_file: &Path,
     source_file: &Path,
 ) -> CegarRunResult {
+    run_live_cegar_harness_with_options(lang, repro_file, source_file, false)
+}
+
+pub(crate) fn run_live_cegar_harness_with_options(
+    lang: ilvm_scan::model::Language,
+    repro_file: &Path,
+    source_file: &Path,
+    disable_v06_cegar: bool,
+) -> CegarRunResult {
+    let timeout = cegar_timeout();
     match lang {
         ilvm_scan::model::Language::Rust => {
             let bin = repro_file.with_extension("cegar_bin");
@@ -388,8 +575,20 @@ pub(crate) fn run_live_cegar_harness(
                     failure_reason: Some(reason),
                 };
             }
-            let ran = match Command::new(&bin).output() {
-                Ok(out) => out,
+            let mut run_cmd = Command::new(&bin);
+            let ran = match run_command_with_timeout(&mut run_cmd, timeout) {
+                Ok(Some(out)) => out,
+                Ok(None) => {
+                    let _ = fs::remove_file(&bin);
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc: "rustc".to_string(),
+                        failure_reason: Some(format!(
+                            "compiled Rust harness timed out after {}s",
+                            timeout.as_secs()
+                        )),
+                    };
+                }
                 Err(e) => {
                     let _ = fs::remove_file(&bin);
                     return CegarRunResult {
@@ -419,7 +618,8 @@ pub(crate) fn run_live_cegar_harness(
             }
         }
         ilvm_scan::model::Language::TypeScript => {
-            let (runner_bin, runner_args, node_modules, pkg_root) = discover_js_env(source_file);
+            let (runner_bin, runner_args, node_modules, pkg_root) =
+                discover_js_env_with_options(source_file, disable_v06_cegar);
             let runner_desc = if runner_args.is_empty() {
                 runner_bin.display().to_string()
             } else {
@@ -439,8 +639,18 @@ pub(crate) fn run_live_cegar_harness(
                     cmd.env("NODE_PATH", joined);
                 }
             }
-            let ran = match cmd.output() {
-                Ok(out) => out,
+            let ran = match run_command_with_timeout(&mut cmd, timeout) {
+                Ok(Some(out)) => out,
+                Ok(None) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!(
+                            "JS/TS harness timed out after {}s",
+                            timeout.as_secs()
+                        )),
+                    };
+                }
                 Err(e) => {
                     return CegarRunResult {
                         verdicts: None,
@@ -449,26 +659,25 @@ pub(crate) fn run_live_cegar_harness(
                     };
                 }
             };
-            if !ran.status.success() {
-                let err = extract_concise_error(
-                    &String::from_utf8_lossy(&ran.stderr),
-                    &String::from_utf8_lossy(&ran.stdout),
-                );
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let verdicts = parse_cegar_verdicts(&stdout);
+            if !ran.status.success() && (disable_v06_cegar || verdicts.is_empty()) {
+                let err = extract_concise_error(&String::from_utf8_lossy(&ran.stderr), &stdout);
                 return CegarRunResult {
                     verdicts: None,
                     runner_desc,
                     failure_reason: Some(err),
                 };
             }
-            let stdout = String::from_utf8_lossy(&ran.stdout);
             CegarRunResult {
-                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                verdicts: Some(verdicts),
                 runner_desc,
                 failure_reason: None,
             }
         }
         ilvm_scan::model::Language::Python => {
-            let (python_bin, mut py_paths) = discover_python_env(source_file);
+            let (python_bin, mut py_paths) =
+                discover_python_env_with_options(source_file, disable_v06_cegar);
             let runner_desc = python_bin.display().to_string();
             let mut cmd = Command::new(&python_bin);
             cmd.arg(repro_file);
@@ -480,8 +689,18 @@ pub(crate) fn run_live_cegar_harness(
                     cmd.env("PYTHONPATH", joined);
                 }
             }
-            let ran = match cmd.output() {
-                Ok(out) => out,
+            let ran = match run_command_with_timeout(&mut cmd, timeout) {
+                Ok(Some(out)) => out,
+                Ok(None) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!(
+                            "Python harness timed out after {}s",
+                            timeout.as_secs()
+                        )),
+                    };
+                }
                 Err(e) => {
                     return CegarRunResult {
                         verdicts: None,
@@ -490,20 +709,18 @@ pub(crate) fn run_live_cegar_harness(
                     };
                 }
             };
-            if !ran.status.success() {
-                let err = extract_concise_error(
-                    &String::from_utf8_lossy(&ran.stderr),
-                    &String::from_utf8_lossy(&ran.stdout),
-                );
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let verdicts = parse_cegar_verdicts(&stdout);
+            if !ran.status.success() && (disable_v06_cegar || verdicts.is_empty()) {
+                let err = extract_concise_error(&String::from_utf8_lossy(&ran.stderr), &stdout);
                 return CegarRunResult {
                     verdicts: None,
                     runner_desc,
                     failure_reason: Some(err),
                 };
             }
-            let stdout = String::from_utf8_lossy(&ran.stdout);
             CegarRunResult {
-                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                verdicts: Some(verdicts),
                 runner_desc,
                 failure_reason: None,
             }
@@ -528,44 +745,71 @@ pub(crate) fn run_live_cegar_harness(
                     failure_reason: Some(format!("failed to stage Go CEGAR test: {e}")),
                 };
             }
-            let ran = Command::new(&go_bin)
-                .args(["test", "-v", "-run", "TestIlvmCegar"])
-                .current_dir(&work_dir)
-                .output();
+            // v0.6: stage a temporary `go.mod` for standalone `.go` files outside any Go module
+            // so `go test` runs natively without requiring manual `go mod init`.
+            let staged_go_mod = if !disable_v06_cegar
+                && find_ancestor_file(source_file, "go.mod").is_none()
+                && !work_dir.join("go.mod").exists()
+            {
+                let gm = work_dir.join("go.mod");
+                if fs::write(&gm, "module ilvm_cegar_standalone\n\ngo 1.21\n").is_ok() {
+                    Some(gm)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut cmd = Command::new(&go_bin);
+            cmd.args(["test", "-v", "-run", "TestIlvmCegar"])
+                .current_dir(&work_dir);
+            let ran = run_command_with_timeout(&mut cmd, timeout);
             if copied {
                 let _ = fs::remove_file(&temp_test);
             }
+            if let Some(gm) = staged_go_mod {
+                let _ = fs::remove_file(gm);
+            }
             let ran = match ran {
-                Ok(out) => out,
+                Ok(Some(out)) => out,
+                Ok(None) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!(
+                            "Go CEGAR test timed out after {}s",
+                            timeout.as_secs()
+                        )),
+                    };
+                }
                 Err(e) => {
                     return CegarRunResult {
                         verdicts: None,
                         runner_desc,
-                        failure_reason: Some(format!("failed to invoke Go toolchain (`{go_bin}`): {e}")),
+                        failure_reason: Some(format!(
+                            "failed to invoke Go toolchain (`{go_bin}`): {e}"
+                        )),
                     };
                 }
             };
-            if !ran.status.success() {
-                let err = extract_concise_error(
-                    &String::from_utf8_lossy(&ran.stderr),
-                    &String::from_utf8_lossy(&ran.stdout),
-                );
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let verdicts = parse_cegar_verdicts(&stdout);
+            if !ran.status.success() && (disable_v06_cegar || verdicts.is_empty()) {
+                let err = extract_concise_error(&String::from_utf8_lossy(&ran.stderr), &stdout);
                 return CegarRunResult {
                     verdicts: None,
                     runner_desc,
                     failure_reason: Some(err),
                 };
             }
-            let stdout = String::from_utf8_lossy(&ran.stdout);
             CegarRunResult {
-                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                verdicts: Some(verdicts),
                 runner_desc,
                 failure_reason: None,
             }
         }
         ilvm_scan::model::Language::Java => {
-            let javac_bin = env::var("ILVM_CEGAR_JAVAC").unwrap_or_else(|_| "javac".to_string());
-            let java_bin = env::var("ILVM_CEGAR_JAVA").unwrap_or_else(|_| "java".to_string());
+            let (javac_bin, java_bin) = discover_java_bins(disable_v06_cegar);
             let runner_desc = format!("{javac_bin} + {java_bin}");
             let out_dir = repro_file
                 .parent()
@@ -607,12 +851,22 @@ pub(crate) fn run_live_cegar_harness(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            let ran = Command::new(&java_bin)
-                .args(["-ea", "-cp", out_dir.to_str().unwrap_or("."), main_cls])
-                .output();
+            let mut cmd = Command::new(&java_bin);
+            cmd.args(["-ea", "-cp", out_dir.to_str().unwrap_or("."), main_cls]);
+            let ran = run_command_with_timeout(&mut cmd, timeout);
             let _ = fs::remove_dir_all(&out_dir);
             let ran = match ran {
-                Ok(out) => out,
+                Ok(Some(out)) => out,
+                Ok(None) => {
+                    return CegarRunResult {
+                        verdicts: None,
+                        runner_desc,
+                        failure_reason: Some(format!(
+                            "Java harness timed out after {}s",
+                            timeout.as_secs()
+                        )),
+                    };
+                }
                 Err(e) => {
                     return CegarRunResult {
                         verdicts: None,
@@ -621,20 +875,18 @@ pub(crate) fn run_live_cegar_harness(
                     };
                 }
             };
-            if !ran.status.success() {
-                let err = extract_concise_error(
-                    &String::from_utf8_lossy(&ran.stderr),
-                    &String::from_utf8_lossy(&ran.stdout),
-                );
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let verdicts = parse_cegar_verdicts(&stdout);
+            if !ran.status.success() && (disable_v06_cegar || verdicts.is_empty()) {
+                let err = extract_concise_error(&String::from_utf8_lossy(&ran.stderr), &stdout);
                 return CegarRunResult {
                     verdicts: None,
                     runner_desc,
                     failure_reason: Some(err),
                 };
             }
-            let stdout = String::from_utf8_lossy(&ran.stdout);
             CegarRunResult {
-                verdicts: Some(parse_cegar_verdicts(&stdout)),
+                verdicts: Some(verdicts),
                 runner_desc,
                 failure_reason: None,
             }

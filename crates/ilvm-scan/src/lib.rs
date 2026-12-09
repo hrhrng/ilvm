@@ -9,6 +9,7 @@ pub mod purity;
 pub mod py_ast;
 pub mod ranking;
 pub mod repro;
+pub(crate) mod repro_inv;
 pub mod rust_ast;
 pub mod scaffold;
 pub mod subtype;

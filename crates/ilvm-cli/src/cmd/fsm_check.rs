@@ -23,10 +23,15 @@ use ilvm_scan::repro::{
 };
 use crate::cegar_verifier_v1;
 use crate::repro_runner;
-use super::cegar::{CliCegarPort, drive_cegar_verified, run_live_cegar_harness};
+use super::cegar::{
+    CliCegarPort, drive_cegar_verified, run_live_cegar_harness_with_options,
+};
 use super::distributed::print_composition_result;
 use super::fsm_diff::run_fsm_check_diff_mode;
-use super::{env_disable_v06_extractor, json_escape_cli, load_workspace_sources, read_src};
+use super::{
+    env_disable_v06_cegar, env_disable_v06_extractor, json_escape_cli, load_workspace_sources,
+    read_src,
+};
 
 pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let Some(target) = args.first() else {
@@ -53,6 +58,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut cegar_max_iters: usize = 5;
     let mut audit_locate = false;
     let mut disable_v06_extract = env_disable_v06_extractor();
+    let mut disable_v06_cegar = env_disable_v06_cegar();
     let mut replay_opts = ReproEmitOptions::default();
     let mut update_sync = false;
     let mut json_output = false;
@@ -197,6 +203,10 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                 disable_v06_extract = true;
                 i += 1;
             }
+            "--no-cegar-v06" => {
+                disable_v06_cegar = true;
+                i += 1;
+            }
             "--max-reachable-states" => {
                 if let Some(v) = args.get(i + 1)
                     && let Ok(n) = v.parse::<usize>()
@@ -315,6 +325,8 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
         }
     }
+
+    replay_opts.disable_v06_cegar = disable_v06_cegar;
 
     let Ok(loaded) = load_workspace_sources(target) else {
         return ExitCode::FAILURE;
@@ -561,6 +573,8 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                         break;
                     }
 
+                    let has_executable_trace = pending_violations.iter().any(|v| !v.trace.is_empty());
+
                     let plans: Vec<ReproViolationPlan> = pending_violations
                         .iter()
                         .map(|v| ReproViolationPlan {
@@ -597,16 +611,63 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                         break;
                     }
 
-                    let run_res = repro_runner::run_repo_native_cegar_harness(
-                        fsm.language,
-                        &resolved_runner,
-                        &dest,
-                        &resolved_file,
-                        &source_text,
-                    )
-                    .unwrap_or_else(|| {
-                        run_live_cegar_harness(fsm.language, &dest, &resolved_file)
-                    });
+                    // Structural metrics (empty trace) need no external runner invocation in v0.6+.
+                    let run_res = if !disable_v06_cegar && !has_executable_trace {
+                        super::cegar::CegarRunResult {
+                            verdicts: Some(std::collections::BTreeMap::new()),
+                            runner_desc: resolved_runner.display_name.clone(),
+                            failure_reason: None,
+                        }
+                    } else {
+                        let primary = repro_runner::run_repo_native_cegar_harness(
+                            fsm.language,
+                            &resolved_runner,
+                            &dest,
+                            &resolved_file,
+                            &source_text,
+                        )
+                        .unwrap_or_else(|| {
+                            run_live_cegar_harness_with_options(
+                                fsm.language,
+                                &dest,
+                                &resolved_file,
+                                disable_v06_cegar,
+                            )
+                        });
+                        // v0.6 Auto-Fallback: when `--runner auto` picked a repo-native runner
+                        // (e.g. Vitest whose repo config excludes the staged path) and it failed
+                        // before producing any verdict, fall back cleanly to standalone runner.
+                        if !disable_v06_cegar
+                            && primary.verdicts.is_none()
+                            && replay_opts.runner == ReproRunnerKind::Auto
+                            && resolved_runner.kind != ReproRunnerKind::Standalone
+                        {
+                            let mut standalone_opts = per_type_opts.clone();
+                            standalone_opts.runner = ReproRunnerKind::Standalone;
+                            standalone_opts.import_specifier = None;
+                            let standalone_harness =
+                                emit_repro_harness(fsm, &plans, &standalone_opts);
+                            let standalone_dest = dir.join(&standalone_harness.file_name);
+                            if fs::write(&standalone_dest, &standalone_harness.content).is_ok() {
+                                let fallback = run_live_cegar_harness_with_options(
+                                    fsm.language,
+                                    &standalone_dest,
+                                    &resolved_file,
+                                    disable_v06_cegar,
+                                );
+                                if fallback.verdicts.is_some() {
+                                    last_repro_file = Some(standalone_dest);
+                                    fallback
+                                } else {
+                                    primary
+                                }
+                            } else {
+                                primary
+                            }
+                        } else {
+                            primary
+                        }
+                    };
                     let harness_prepared = dest.exists();
                     let mut retained: Vec<ilvm_core::graph_lint::GraphLintViolation> =
                         confirmed_by_id.values().cloned().collect();
@@ -642,8 +703,17 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                                     "{}: refuted at CEGAR iter {} by live concrete execution ({})",
                                     v.id, cegar_iter, port.observed_detail
                                 ));
-                                if let Some(rule) =
+                                let lifted_opt = if disable_v06_cegar {
                                     ilvm_core::graph_lint::lift_cegar_refinement_rule(&v)
+                                } else {
+                                    ilvm_core::graph_lint::lift_cegar_predicate_rule(
+                                        &ir,
+                                        &v,
+                                        (!port.observed_detail.is_empty())
+                                            .then_some(port.observed_detail.as_str()),
+                                    )
+                                };
+                                if let Some(rule) = lifted_opt
                                     && !cegar_cfg.cegar_refinements.contains(&rule)
                                     && !lifted_rules.contains(&rule)
                                 {
@@ -719,9 +789,13 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
                                     },
                                 );
                             }
-                            // Preserve already-confirmed violations across refinement iterations.
+                            // Preserve already-confirmed violations (replacing any unconfirmed re-discovery of the same ID).
                             for (cid, cv) in &confirmed_by_id {
-                                if !next_analysis.violations.iter().any(|x| &x.id == cid) {
+                                if let Some(existing) =
+                                    next_analysis.violations.iter_mut().find(|x| &x.id == cid)
+                                {
+                                    *existing = cv.clone();
+                                } else {
                                     next_analysis.violations.push(cv.clone());
                                 }
                             }

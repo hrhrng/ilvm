@@ -67,19 +67,35 @@ impl GraphLintKind {
     }
 }
 
+/// Transition-level symbolic branch predicate guard lifted during true Predicate-Lifting CEGAR
+/// (`M ∧ ¬Π`). Prunes the concretely refuted symbolic branch assignment across **all** reachable
+/// prefixes without prefix-automaton state explosion.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CegarPredicateGuard {
+    /// Target flow name (`call <flow_name>(...)` / `concurrent call <flow_name>(...)`).
+    pub flow_name: String,
+    /// Concrete `(param_index, bool_value)` bindings on `cond_*` parameters proved infeasible.
+    pub refuted_cond_bindings: Vec<(usize, bool)>,
+    /// Optional abstract pre-state guard (`field_name -> formatted value`); empty means flow-wide.
+    pub pre_state_guard: BTreeMap<String, String>,
+}
+
 /// Predicate refinement constraint lifted from a concretely refuted `SYMBOLIC` counterexample
-/// during iterative CEGAR (`--verify-repro`, Clarke et al. CAV 2000 / Trace Abstraction `M × A_{¬Π}`).
+/// during iterative CEGAR (`--verify-repro`, Clarke et al. CAV 2000 / Predicate-Lifting `M ∧ ¬Π`
+/// + Trace-Abstraction fallback `M × A_{¬Π}`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CegarRefinementRule {
     /// Violation ID whose spurious counterexample trace was concretely refuted.
     pub violation_id: String,
     /// Exact sequence of non-`Init` transition events `[e_1, ..., e_k]` proved concretely
-    /// infeasible; subtracted from the abstract transition system so deeper real bugs are never masked.
+    /// infeasible (used by prefix-only ablation mode or as fallback when no `cond_*` guard exists).
     pub blocked_event_prefix: Vec<String>,
+    /// Lifted data-plane branch predicate guards pruned across all reachable prefixes.
+    pub predicate_guards: Vec<CegarPredicateGuard>,
 }
 
-/// Lift a sound Trace-Abstraction CEGAR blocking predicate from a concretely refuted `SYMBOLIC`
-/// violation. Never refutes an `EXACT` violation (`INV_CEGAR_EXACT_NEVER_REFUTED`).
+/// Lift a legacy prefix-only Trace-Abstraction CEGAR blocking rule from a concretely refuted
+/// `SYMBOLIC` violation. Never refutes an `EXACT` violation (`INV_CEGAR_EXACT_NEVER_REFUTED`).
 pub fn lift_cegar_refinement_rule(violation: &GraphLintViolation) -> Option<CegarRefinementRule> {
     if violation.confidence != TraceConfidence::Symbolic {
         return None;
@@ -96,7 +112,198 @@ pub fn lift_cegar_refinement_rule(violation: &GraphLintViolation) -> Option<Cega
     Some(CegarRefinementRule {
         violation_id: violation.id.clone(),
         blocked_event_prefix: events,
+        predicate_guards: Vec::new(),
     })
+}
+
+fn parse_call_event_args(event: &str) -> Option<(String, Vec<String>)> {
+    let rest = event
+        .strip_prefix("call ")
+        .or_else(|| event.strip_prefix("concurrent call "))?;
+    let (fname, tail) = rest.split_once('(')?;
+    let inner = tail.strip_suffix(')').unwrap_or(tail).trim();
+    let args = if inner.is_empty() {
+        Vec::new()
+    } else {
+        inner
+            .split(',')
+            .map(|a| a.trim().to_string())
+            .collect()
+    };
+    Some((fname.trim().to_string(), args))
+}
+
+fn extract_symbolic_cond_bindings(
+    ir: &IrModule,
+    flow_name: &str,
+    args: &[String],
+) -> Vec<(usize, bool)> {
+    let Some(flow) = ir.flows.iter().find(|f| f.name == flow_name) else {
+        return Vec::new();
+    };
+    let mut bindings = Vec::new();
+    for (idx, param) in flow.params.iter().enumerate() {
+        if !param.name.starts_with("cond_") {
+            continue;
+        }
+        if let Some(arg) = args.get(idx) {
+            if arg == "true" {
+                bindings.push((idx, true));
+            } else if arg == "false" {
+                bindings.push((idx, false));
+            }
+        }
+    }
+    bindings
+}
+
+fn parse_refuted_step_hint(hint: &str) -> (Option<usize>, Option<String>) {
+    let mut step_idx = None;
+    let mut flow_name = None;
+    for tok in hint.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | ']'));
+        if let Some(v) = clean.strip_prefix("refuted_step=")
+            && let Ok(n) = v.parse::<usize>()
+            && n >= 1
+        {
+            step_idx = Some(n);
+        } else if let Some(v) = clean.strip_prefix("flow=")
+            && !v.is_empty()
+        {
+            flow_name = Some(v.to_string());
+        }
+    }
+    (step_idx, flow_name)
+}
+
+/// Lift a true Predicate-Lifting CEGAR guard (`M ∧ ¬Π`) from a concretely refuted `SYMBOLIC`
+/// violation and optional concrete divergence telemetry (`refuted_step=<1-based> flow=<ilvm_name>`).
+///
+/// Prunes the infeasible symbolic branch assignment across **all** reachable prefixes in a single
+/// refinement step, unmasking deeper real bugs without prefix-blocklist exhaustion.
+/// Never refutes an `EXACT` violation (`INV_CEGAR_EXACT_NEVER_REFUTED`).
+pub fn lift_cegar_predicate_rule(
+    ir: &IrModule,
+    violation: &GraphLintViolation,
+    refuted_step_hint: Option<&str>,
+) -> Option<CegarRefinementRule> {
+    if violation.confidence != TraceConfidence::Symbolic {
+        return None;
+    }
+    let events: Vec<String> = violation
+        .trace
+        .iter()
+        .filter(|s| s.event != "Init" && !s.event.starts_with("[CYCLE] "))
+        .map(|s| s.event.clone())
+        .collect();
+    if events.is_empty() {
+        return None;
+    }
+
+    // Collect every 1-based call step along the trace together with its symbolic `cond_*` bindings.
+    type SymbolicCallStep = (usize, String, Vec<(usize, bool)>);
+    let mut call_steps: Vec<SymbolicCallStep> = Vec::new();
+    let mut call_ordinal = 0usize;
+    for step in &violation.trace {
+        if let Some((fname, args)) = parse_call_event_args(&step.event) {
+            call_ordinal += 1;
+            let bindings = extract_symbolic_cond_bindings(ir, &fname, &args);
+            call_steps.push((call_ordinal, fname, bindings));
+        }
+    }
+
+    let (hint_step, hint_flow) = refuted_step_hint
+        .map(parse_refuted_step_hint)
+        .unwrap_or((None, None));
+
+    // Selection order (earliest concrete divergence pinpointing the infeasible branch):
+    // 1. Exact hinted `(refuted_step, flow)` if it has symbolic `cond_*` bindings.
+    // 2. Nearest symbolic call step at or before `refuted_step` (if divergence surfaced at a later step).
+    // 3. Matching `hint_flow` with symbolic bindings.
+    // 4. Last symbolic call step in the trace (decision point closest to the refuted violation).
+    let chosen = hint_step
+        .and_then(|hs| {
+            call_steps
+                .iter()
+                .find(|(ord, fname, b)| {
+                    *ord == hs
+                        && !b.is_empty()
+                        && hint_flow.as_ref().is_none_or(|hf| hf == fname)
+                })
+                .or_else(|| {
+                    call_steps
+                        .iter()
+                        .rev()
+                        .find(|(ord, _, b)| *ord <= hs && !b.is_empty())
+                })
+        })
+        .or_else(|| {
+            hint_flow.as_ref().and_then(|hf| {
+                call_steps
+                    .iter()
+                    .rev()
+                    .find(|(_, fname, b)| fname == hf && !b.is_empty())
+            })
+        })
+        .or_else(|| call_steps.iter().rev().find(|(_, _, b)| !b.is_empty()));
+
+    if let Some((_, flow_name, bindings)) = chosen {
+        return Some(CegarRefinementRule {
+            violation_id: violation.id.clone(),
+            blocked_event_prefix: events,
+            predicate_guards: vec![CegarPredicateGuard {
+                flow_name: flow_name.clone(),
+                refuted_cond_bindings: bindings.clone(),
+                pre_state_guard: BTreeMap::new(),
+            }],
+        });
+    }
+
+    // Fallback: prefix subtraction if trace had no parseable `cond_*` call step.
+    Some(CegarRefinementRule {
+        violation_id: violation.id.clone(),
+        blocked_event_prefix: events,
+        predicate_guards: Vec::new(),
+    })
+}
+
+fn is_transition_pruned_by_predicate(
+    cur_state: &MachineState,
+    event: &str,
+    rules: &[CegarRefinementRule],
+) -> bool {
+    if rules.iter().all(|r| r.predicate_guards.is_empty()) {
+        return false;
+    }
+    let Some((fname, args)) = parse_call_event_args(event) else {
+        return false;
+    };
+    for rule in rules {
+        for guard in &rule.predicate_guards {
+            if guard.flow_name != fname || guard.refuted_cond_bindings.is_empty() {
+                continue;
+            }
+            let conds_match = guard.refuted_cond_bindings.iter().all(|&(pidx, expected)| {
+                let want = if expected { "true" } else { "false" };
+                args.get(pidx).map(String::as_str) == Some(want)
+            });
+            if !conds_match {
+                continue;
+            }
+            let state_matches = guard.pre_state_guard.iter().all(|(fld, expected_val)| {
+                cur_state
+                    .fields
+                    .get(fld)
+                    .map(|v| format!("{v}"))
+                    .as_deref()
+                    == Some(expected_val.as_str())
+            });
+            if state_matches {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 type CegarPrefixState = Vec<(usize, usize)>;
@@ -106,7 +313,7 @@ fn initial_cegar_prefix(rules: &[CegarRefinementRule]) -> CegarPrefixState {
     rules
         .iter()
         .enumerate()
-        .filter(|(_, r)| !r.blocked_event_prefix.is_empty())
+        .filter(|(_, r)| r.predicate_guards.is_empty() && !r.blocked_event_prefix.is_empty())
         .map(|(idx, _)| (idx, 0usize))
         .collect()
 }
@@ -376,6 +583,9 @@ pub fn analyze_state_graph(
         let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
 
         for (event, _outcome_tag, next_state) in transitions {
+            if is_transition_pruned_by_predicate(state, &event, &cfg.cegar_refinements) {
+                continue;
+            }
             let Some(next_prefix) = step_cegar_prefix(
                 cur_prefix,
                 &event,
@@ -475,6 +685,9 @@ pub fn analyze_state_graph(
             let prev_non_ghost = project_non_ghost(&seed.fields, &non_ghost_fields);
             let spawns = targeted_concurrent_spawns(ir, seed, &conc_cfg, &footprints)?;
             for (event, _outcome_tag, next_state) in spawns {
+                if is_transition_pruned_by_predicate(seed, &event, &cfg.cegar_refinements) {
+                    continue;
+                }
                 let Some(next_prefix) = step_cegar_prefix(
                     seed_prefix,
                     &event,
@@ -558,6 +771,9 @@ pub fn analyze_state_graph(
             let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
             let steps = step_active_frames_only(ir, state, &conc_cfg)?;
             for (event, _outcome_tag, next_state) in steps {
+                if is_transition_pruned_by_predicate(state, &event, &cfg.cegar_refinements) {
+                    continue;
+                }
                 let Some(next_prefix) = step_cegar_prefix(
                     cur_prefix,
                     &event,
@@ -656,6 +872,9 @@ pub fn analyze_state_graph(
             let prev_non_ghost = project_non_ghost(&state.fields, &non_ghost_fields);
             let transitions = next_transitions_with_por(ir, state, &conc_cfg, &footprints)?;
             for (event, _outcome_tag, next_state) in transitions {
+                if is_transition_pruned_by_predicate(state, &event, &cfg.cegar_refinements) {
+                    continue;
+                }
                 let Some(next_prefix) = step_cegar_prefix(
                     cur_prefix,
                     &event,

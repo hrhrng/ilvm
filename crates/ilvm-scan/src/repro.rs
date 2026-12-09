@@ -21,6 +21,11 @@ use std::fmt::Write as _;
 
 use crate::extract::{ExtractedField, ExtractedFieldDomain, ExtractedFlow, ExtractedFsm, ExtractedParam};
 use crate::model::Language;
+use crate::repro_inv::{
+    RustCtorWrap, compile_expected_state_match_expr, compile_inv_expr, detect_go_return_info,
+    detect_rust_ctor_wrap, detect_rust_fallback_ctor, detect_ts_abstract_methods,
+    is_user_or_fault_invariant_case, resolve_cancel_safe_field, resolve_violation_invariant_specs,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConcreteIoOutcome {
@@ -107,6 +112,9 @@ pub struct ReproEmitOptions {
     pub replay_dst_trials: usize,
     /// Steps per seeded DST trajectory in Phase B.
     pub replay_dst_steps: usize,
+    /// Ablation switch (`--no-cegar-v06` / `ILVM_CEGAR_V06=0`): disable Issue #6 predicate-lifting
+    /// telemetry, concrete `@ilvm-invariant`/`FAULT_BROKEN` assertions, and v0.6 concretization.
+    pub disable_v06_cegar: bool,
 }
 
 impl Default for ReproEmitOptions {
@@ -122,6 +130,7 @@ impl Default for ReproEmitOptions {
             replay_max_runs: 256,
             replay_dst_trials: 128,
             replay_dst_steps: 12,
+            disable_v06_cegar: false,
         }
     }
 }
@@ -327,6 +336,39 @@ fn sanitize_ident(raw: &str) -> String {
     }
 }
 
+fn target_builtin_prefix(v_id: &str) -> Option<&'static str> {
+    let base = v_id.strip_prefix("CONCURRENT_").unwrap_or(v_id);
+    if base == "INV_TEARDOWN_CLEAN" {
+        Some("INV_TEARDOWN_CLEAN")
+    } else if base == "TERMINAL_RESURRECTION" {
+        Some("TERMINAL_RESURRECTION")
+    } else if base.starts_with("INV_CANCEL_SAFE_") {
+        Some("INV_CANCEL_SAFE")
+    } else {
+        None
+    }
+}
+
+fn returned_closure_base(source_name: &str) -> Option<&str> {
+    if let Some(base) = source_name.strip_suffix("::<closure>")
+        && !base.is_empty()
+    {
+        return Some(base);
+    }
+    if let Some(base) = source_name.strip_suffix("_ret")
+        && !base.is_empty()
+    {
+        return Some(base);
+    }
+    if let Some((head, tail)) = source_name.rsplit_once("_ret_")
+        && !head.is_empty()
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(head);
+    }
+    None
+}
+
 fn escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -372,7 +414,11 @@ pub fn is_standalone_rust_source(src: &str) -> bool {
     true
 }
 
-fn rust_arg_candidates(param: &ExtractedParam, enums: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+fn rust_arg_candidates(
+    param: &ExtractedParam,
+    enums: &BTreeMap<String, Vec<String>>,
+    disable_v06: bool,
+) -> Vec<String> {
     let ty = param.ty.trim();
     let base = ty
         .split('<')
@@ -399,8 +445,32 @@ fn rust_arg_candidates(param: &ExtractedParam, enums: &BTreeMap<String, Vec<Stri
         "&str" | "&'static str" => vec!["\"\"".to_string(), "\"ilvm\"".to_string()],
         "String" => vec!["String::new()".to_string(), "String::from(\"ilvm\")".to_string()],
         "&[u8]" => vec!["b\"\"".to_string(), "b\"ilvm\"".to_string()],
-        _ if base == "Option" => vec!["None".to_string()],
+        _ if !disable_v06 && base == "Duration" => {
+            vec![
+                "std::time::Duration::from_millis(1)".to_string(),
+                "std::time::Duration::ZERO".to_string(),
+            ]
+        }
+        _ if !disable_v06 && base == "PathBuf" => {
+            vec!["std::path::PathBuf::new()".to_string()]
+        }
+        _ if !disable_v06 && (ty == "&Path" || ty == "&std::path::Path") => {
+            vec!["std::path::Path::new(\"\")".to_string()]
+        }
+        _ if base == "Option" => {
+            if disable_v06 {
+                vec!["None".to_string()]
+            } else {
+                vec!["None".to_string(), "Some(Default::default())".to_string()]
+            }
+        }
         _ if base == "Vec" => vec!["Vec::new()".to_string()],
+        _ if !disable_v06 && base == "Arc" => {
+            vec!["std::sync::Arc::new(Default::default())".to_string()]
+        }
+        _ if !disable_v06 && base == "Box" => {
+            vec!["Box::new(Default::default())".to_string()]
+        }
         _ if base == "HashMap" || base == "BTreeMap" || base == "HashSet" || base == "BTreeSet" => {
             vec!["Default::default()".to_string()]
         }
@@ -408,7 +478,7 @@ fn rust_arg_candidates(param: &ExtractedParam, enums: &BTreeMap<String, Vec<Stri
     }
 }
 
-fn rust_ctor_expr(fsm: &ExtractedFsm) -> String {
+fn rust_ctor_expr(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
     match fsm.ctor_name.as_deref() {
         Some("default") => format!("<{} as Default>::default()", fsm.type_name),
         Some(cname) => {
@@ -416,15 +486,88 @@ fn rust_ctor_expr(fsm: &ExtractedFsm) -> String {
                 .ctor_params
                 .iter()
                 .map(|p| {
-                    rust_arg_candidates(p, &fsm.enums)
+                    rust_arg_candidates(p, &fsm.enums, opts.disable_v06_cegar)
                         .into_iter()
                         .next()
                         .unwrap_or_else(|| "Default::default()".to_string())
                 })
                 .collect();
-            format!("{}::{}({})", fsm.type_name, cname, args.join(", "))
+            let raw = format!("{}::{}({})", fsm.type_name, cname, args.join(", "));
+            if opts.disable_v06_cegar {
+                raw
+            } else {
+                match detect_rust_ctor_wrap(&opts.source_text, &fsm.type_name, cname) {
+                    RustCtorWrap::Direct => raw,
+                    RustCtorWrap::Result | RustCtorWrap::Option => {
+                        format!("{raw}.expect(\"ilvm ctor\")")
+                    }
+                }
+            }
         }
-        None => format!("<{} as Default>::default()", fsm.type_name),
+        None => {
+            if !opts.disable_v06_cegar
+                && !fsm.is_default_constructible
+                && let Some(fb) = detect_rust_fallback_ctor(&opts.source_text, &fsm.type_name)
+            {
+                let args: Vec<String> = fb
+                    .param_tys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| {
+                        let p = ExtractedParam {
+                            name: format!("p{i}"),
+                            ty: ty.clone(),
+                            has_default: false,
+                        };
+                        rust_arg_candidates(&p, &fsm.enums, opts.disable_v06_cegar)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "Default::default()".to_string())
+                    })
+                    .collect();
+                let raw = format!("{}::{}({})", fsm.type_name, fb.name, args.join(", "));
+                match fb.wrap {
+                    RustCtorWrap::Direct => raw,
+                    RustCtorWrap::Result | RustCtorWrap::Option => {
+                        format!("{raw}.expect(\"ilvm ctor\")")
+                    }
+                }
+            } else {
+                format!("<{} as Default>::default()", fsm.type_name)
+            }
+        }
+    }
+}
+
+fn rust_field_bool_expr(fld: &ExtractedField) -> Option<String> {
+    let fname = &fld.source_name;
+    match &fld.domain {
+        ExtractedFieldDomain::Bool if fld.is_atomic_bool => {
+            Some(format!("sut.{fname}.load(std::sync::atomic::Ordering::Relaxed)"))
+        }
+        ExtractedFieldDomain::Bool => Some(format!("sut.{fname}")),
+        ExtractedFieldDomain::Presence => Some(format!("sut.{fname}.is_some()")),
+        ExtractedFieldDomain::Occupancy => Some(format!("!sut.{fname}.is_empty()")),
+        ExtractedFieldDomain::Enum { .. } => None,
+    }
+}
+
+fn rust_field_enum_expr(fld: &ExtractedField) -> Option<String> {
+    let fname = &fld.source_name;
+    if let ExtractedFieldDomain::Enum {
+        enum_name,
+        variants,
+    } = &fld.domain
+    {
+        let mut arms = String::new();
+        for v in variants {
+            let _ = write!(arms, "{enum_name}::{v} => \"{v}\", ");
+        }
+        Some(format!(
+            "(match &sut.{fname} {{ {arms}#[allow(unreachable_patterns)] _ => \"?\" }})"
+        ))
+    } else {
+        None
     }
 }
 
@@ -468,6 +611,18 @@ fn rust_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm) {
     let _ = writeln!(out, "    pub struct __IlvmControlSnapshot {{");
     let _ = writeln!(out, "        pub summary: String,");
     let _ = writeln!(out, "        pub active_resources: Vec<&'static str>,");
+    let _ = writeln!(out, "        pub bools: Vec<(&'static str, bool)>,");
+    let _ = writeln!(out, "        pub enums: Vec<(&'static str, &'static str)>,");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    impl __IlvmControlSnapshot {{");
+    let _ = writeln!(out, "        #[allow(dead_code)]");
+    let _ = writeln!(out, "        pub fn get_bool(&self, k: &str) -> bool {{");
+    let _ = writeln!(out, "            self.bools.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or(false)");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        #[allow(dead_code)]");
+    let _ = writeln!(out, "        pub fn get_enum(&self, k: &str) -> &'static str {{");
+    let _ = writeln!(out, "            self.enums.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or(\"\")");
+    let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -476,6 +631,8 @@ fn rust_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm) {
         fsm.type_name
     );
     let _ = writeln!(out, "        let mut parts: Vec<String> = Vec::new();");
+    let _ = writeln!(out, "        let mut bools: Vec<(&'static str, bool)> = Vec::new();");
+    let _ = writeln!(out, "        let mut enums: Vec<(&'static str, &'static str)> = Vec::new();");
     for fld in &fsm.fields {
         let proj = rust_field_projection_expr(fld);
         let _ = writeln!(
@@ -483,6 +640,11 @@ fn rust_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm) {
             "        parts.push(format!(\"{}={{}}\", {}));",
             fld.ilvm_name, proj
         );
+        if let Some(bexpr) = rust_field_bool_expr(fld) {
+            let _ = writeln!(out, "        bools.push(({:?}, {bexpr}));", fld.ilvm_name);
+        } else if let Some(eexpr) = rust_field_enum_expr(fld) {
+            let _ = writeln!(out, "        enums.push(({:?}, {eexpr}));", fld.ilvm_name);
+        }
     }
     let _ = writeln!(out, "        let mut active_resources: Vec<&'static str> = Vec::new();");
     for fld in &fsm.fields {
@@ -497,6 +659,8 @@ fn rust_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm) {
     let _ = writeln!(out, "        __IlvmControlSnapshot {{");
     let _ = writeln!(out, "            summary: parts.join(\",\"),");
     let _ = writeln!(out, "            active_resources,");
+    let _ = writeln!(out, "            bools,");
+    let _ = writeln!(out, "            enums,");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
@@ -589,10 +753,16 @@ fn rust_call_invocation(
     flow: &ExtractedFlow,
     arg_exprs: &[String],
     cancel: bool,
+    disable_v06: bool,
 ) -> (String, bool) {
     let args = arg_exprs.join(", ");
     if flow.is_drop {
         return ("drop(sut);".to_string(), true);
+    }
+    if !disable_v06 && flow.source_name.contains("::") {
+        // Delegated outer-wrapper method (e.g. `Outer::method` operating via Mutex<Inner>):
+        // cannot be invoked directly as `sut.Outer::method(...)`; mark unobserved cleanly.
+        return ("let __step_fault = true; /* wrapper-delegated method */".to_string(), false);
     }
     let call = format!("sut.{}({args})", flow.source_name);
     if flow.is_async {
@@ -701,7 +871,7 @@ fn emit_rust_repro(
     let mut runner_calls = Vec::new();
     if trace_violations.is_empty() {
         let _ = writeln!(body, "    pub fn repro_smoke_initial_invariants_run() {{");
-        let _ = writeln!(body, "        let sut = {};", rust_ctor_expr(fsm));
+        let _ = writeln!(body, "        let sut = {};", rust_ctor_expr(fsm, opts));
         let _ = writeln!(body, "        let snap = __ilvm_project_state(&sut);");
         let _ = writeln!(
             body,
@@ -716,6 +886,26 @@ fn emit_rust_repro(
             let calls = parse_violation_calls(fsm, &v.trace);
             let fn_name = format!("repro_{}_{}", idx + 1, sanitize_ident(&v.id));
             runner_calls.push(format!("{fn_name}_run"));
+            let has_uninvocable_wrapper = !opts.disable_v06_cegar
+                && calls.iter().any(|s| s.flow.source_name.contains("::"));
+            let target_invs: Vec<(String, String, String)> = if opts.disable_v06_cegar {
+                Vec::new()
+            } else {
+                resolve_violation_invariant_specs(fsm, &v.id, &v.kind)
+                    .into_iter()
+                    .filter_map(|(id, expr)| {
+                        compile_inv_expr(&expr, fsm, Language::Rust)
+                            .map(|compiled| (id, expr, compiled))
+                    })
+                    .collect()
+            };
+            let is_user_inv_case = !opts.disable_v06_cegar
+                && is_user_or_fault_invariant_case(fsm, &v.id, &v.kind);
+            let cancel_safe_fld = if opts.disable_v06_cegar {
+                None
+            } else {
+                resolve_cancel_safe_field(fsm, &v.id)
+            };
 
             let _ = writeln!(
                 body,
@@ -723,11 +913,57 @@ fn emit_rust_repro(
                 v.kind, v.confidence, v.id, v.message
             );
             let _ = writeln!(body, "    pub fn {fn_name}_verdict() -> (&'static str, String) {{");
+            if has_uninvocable_wrapper {
+                let _ = writeln!(
+                    body,
+                    "        return (\"UNOBSERVED\", \"trace invokes wrapper-delegated method requiring outer owner\".to_string());"
+                );
+                let _ = writeln!(body, "    }}");
+                let _ = writeln!(body);
+                let _ = writeln!(body, "    pub fn {fn_name}_run() {{");
+                let _ = writeln!(body, "        let (verdict, detail) = {fn_name}_verdict();");
+                let _ = writeln!(
+                    body,
+                    "        println!(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict={{verdict}} detail={{detail}}\");",
+                    escape_str(&v.id),
+                    escape_str(&v.kind),
+                    escape_str(&v.confidence)
+                );
+                let _ = writeln!(body, "    }}");
+                let _ = writeln!(body);
+                let _ = writeln!(body, "    #[test]");
+                let _ = writeln!(body, "    pub fn {fn_name}() {{ {fn_name}_run(); }}");
+                let _ = writeln!(body);
+                continue;
+            }
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                let _ = writeln!(
+                    body,
+                    "        let mut __matched_step = [false; {}];",
+                    calls.len()
+                );
+            }
             // Try up to 4 argument-variant combinations so SYMBOLIC external guards are exercised concretely.
             let _ = writeln!(body, "        for __variant in 0usize..4usize {{");
-            let _ = writeln!(body, "            let mut sut = {};", rust_ctor_expr(fsm));
+            let _ = writeln!(body, "            let mut sut = {};", rust_ctor_expr(fsm, opts));
             let _ = writeln!(body, "            let mut __prev = __ilvm_project_state(&sut);");
             let _ = writeln!(body, "            let mut __torn_down = false;");
+            if !target_invs.is_empty() {
+                let _ = writeln!(body, "            {{");
+                let _ = writeln!(body, "                let curr = &__prev;");
+                let _ = writeln!(body, "                let __torn_down_now = false;");
+                for (inv_id, inv_expr, compiled) in &target_invs {
+                    let _ = writeln!(body, "                if !({compiled}) {{");
+                    let _ = writeln!(
+                        body,
+                        "                    return (\"CONFIRMED_REAL_BUG\", format!(\"init violates {}: {} (state: {{}})\", curr.summary));",
+                        escape_str(inv_id),
+                        escape_str(inv_expr)
+                    );
+                    let _ = writeln!(body, "                }}");
+                }
+                let _ = writeln!(body, "            }}");
+            }
             let mut moved = false;
             for (sidx, step) in calls.iter().enumerate() {
                 if moved {
@@ -738,7 +974,7 @@ fn emit_rust_repro(
                     .params
                     .iter()
                     .map(|p| {
-                        let cands = rust_arg_candidates(p, &fsm.enums);
+                        let cands = rust_arg_candidates(p, &fsm.enums, opts.disable_v06_cegar);
                         if cands.len() <= 1 {
                             cands
                                 .into_iter()
@@ -756,7 +992,12 @@ fn emit_rust_repro(
                         }
                     })
                     .collect();
-                let (invoc, consumes) = rust_call_invocation(step.flow, &arg_exprs, step.wants_cancel());
+                let (invoc, consumes) = rust_call_invocation(
+                    step.flow,
+                    &arg_exprs,
+                    step.wants_cancel(),
+                    opts.disable_v06_cegar,
+                );
                 let _ = writeln!(
                     body,
                     "            // Step {}: `{}` (abstract hint: `{}` | want_cancel={} want_err={})",
@@ -782,18 +1023,82 @@ fn emit_rust_repro(
                     moved = true;
                 } else {
                     let _ = writeln!(body, "            let __curr = __ilvm_project_state(&sut);");
-                    let _ = writeln!(
-                        body,
-                        "            if let Some(__err) = __ilvm_check_step_invariants(&__prev, &__curr, __torn_down, {}, __step_fault) {{",
-                        step.flow.is_teardown
-                    );
-                    let _ = writeln!(
-                        body,
-                        "                return (\"CONFIRMED_REAL_BUG\", format!(\"step {} `{}`: {{__err}}\"));",
-                        sidx + 1,
-                        step.flow.source_name
-                    );
-                    let _ = writeln!(body, "            }}");
+                    if !opts.disable_v06_cegar
+                        && let Some(match_expr) = compile_expected_state_match_expr(
+                            &step.expected_state_summary,
+                            fsm,
+                            Language::Rust,
+                        )
+                    {
+                        let _ = writeln!(
+                            body,
+                            "            if {match_expr} {{ __matched_step[{sidx}] = true; }}"
+                        );
+                    }
+                    if is_user_inv_case {
+                        let _ = writeln!(body, "            {{");
+                        let _ = writeln!(body, "                let curr = &__curr;");
+                        let _ = writeln!(
+                            body,
+                            "                let __torn_down_now = __torn_down || {};",
+                            step.flow.is_teardown
+                        );
+                        for (inv_id, inv_expr, compiled) in &target_invs {
+                            let _ = writeln!(body, "                if !({compiled}) {{");
+                            let _ = writeln!(
+                                body,
+                                "                    return (\"CONFIRMED_REAL_BUG\", format!(\"step {} `{}`: {} violated: {} (state: {{}})\", curr.summary));",
+                                sidx + 1,
+                                escape_str(&step.flow.source_name),
+                                escape_str(inv_id),
+                                escape_str(inv_expr)
+                            );
+                            let _ = writeln!(body, "                }}");
+                        }
+                        let _ = writeln!(body, "            }}");
+                    } else {
+                        let _ = writeln!(
+                            body,
+                            "            if let Some(__err) = __ilvm_check_step_invariants(&__prev, &__curr, __torn_down, {}, __step_fault) {{",
+                            step.flow.is_teardown
+                        );
+                        if !opts.disable_v06_cegar
+                            && let Some(req) = target_builtin_prefix(&v.id)
+                        {
+                            let _ = writeln!(body, "                if __err.starts_with({req:?}) {{");
+                            let _ = writeln!(
+                                body,
+                                "                    return (\"CONFIRMED_REAL_BUG\", format!(\"step {} `{}`: {{__err}}\"));",
+                                sidx + 1,
+                                step.flow.source_name
+                            );
+                            let _ = writeln!(body, "                }}");
+                        } else {
+                            let _ = writeln!(
+                                body,
+                                "                return (\"CONFIRMED_REAL_BUG\", format!(\"step {} `{}`: {{__err}}\"));",
+                                sidx + 1,
+                                step.flow.source_name
+                            );
+                        }
+                        let _ = writeln!(body, "            }}");
+                        if let Some(cf) = cancel_safe_fld {
+                            let _ = writeln!(
+                                body,
+                                "            if __step_fault && !{} && !__prev.get_bool({:?}) && __curr.get_bool({:?}) {{",
+                                step.flow.is_teardown, cf.ilvm_name, cf.ilvm_name
+                            );
+                            let _ = writeln!(
+                                body,
+                                "                return (\"CONFIRMED_REAL_BUG\", format!(\"step {} `{}`: {} violated: field `{}` remained set after fault/cancel (state: {{}})\", __curr.summary));",
+                                sidx + 1,
+                                escape_str(&step.flow.source_name),
+                                escape_str(&v.id),
+                                escape_str(&cf.ilvm_name)
+                            );
+                            let _ = writeln!(body, "            }}");
+                        }
+                    }
                     if step.flow.is_teardown {
                         let _ = writeln!(body, "            __torn_down = true;");
                     }
@@ -801,6 +1106,20 @@ fn emit_rust_repro(
                 }
             }
             let _ = writeln!(body, "        }}");
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                let mut sym_checks = String::new();
+                for (sidx, step) in calls.iter().enumerate() {
+                    if !step.flow.ext_params.is_empty() {
+                        let _ = writeln!(
+                            sym_checks,
+                            "        if !__matched_step[{sidx}] {{ return (\"SPURIOUS_ABSTRACT_PATH\", \"All concrete variants satisfied invariants (refuted_step={} flow={})\".to_string()); }}",
+                            sidx + 1,
+                            escape_str(&step.flow.ilvm_name)
+                        );
+                    }
+                }
+                body.push_str(&sym_checks);
+            }
             let _ = writeln!(
                 body,
                 "        (\"SPURIOUS_ABSTRACT_PATH\", \"All concrete variants satisfied invariants (data-plane guard blocked abstract path)\".to_string())"
@@ -905,7 +1224,7 @@ fn emit_rust_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
         let max_variants = fl
             .params
             .iter()
-            .map(|p| rust_arg_candidates(p, &fsm.enums).len())
+            .map(|p| rust_arg_candidates(p, &fsm.enums, opts.disable_v06_cegar).len())
             .max()
             .unwrap_or(1)
             .min(3);
@@ -914,11 +1233,12 @@ fn emit_rust_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
                 .params
                 .iter()
                 .map(|p| {
-                    let cands = rust_arg_candidates(p, &fsm.enums);
+                    let cands = rust_arg_candidates(p, &fsm.enums, opts.disable_v06_cegar);
                     cands[vidx % cands.len()].clone()
                 })
                 .collect();
-            let (code, consumes) = rust_call_invocation(fl, &arg_exprs, false);
+            let (code, consumes) =
+                rust_call_invocation(fl, &arg_exprs, false, opts.disable_v06_cegar);
             let label = if arg_exprs.is_empty() {
                 format!("{}()", fl.source_name)
             } else {
@@ -931,7 +1251,8 @@ fn emit_rust_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
                 code,
             });
             if fl.is_async && vidx == 0 {
-                let (cancel_code, c_consumes) = rust_call_invocation(fl, &arg_exprs, true);
+                let (cancel_code, c_consumes) =
+                    rust_call_invocation(fl, &arg_exprs, true, opts.disable_v06_cegar);
                 actions.push(RustActionSpec {
                     label: format!("{}({}) [CANCEL@await]", fl.source_name, arg_exprs.join(", ")),
                     is_teardown: fl.is_teardown,
@@ -967,7 +1288,7 @@ fn emit_rust_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
         body,
         "    fn execute_prefix(seq: &[usize]) -> Result<(String, usize), (Vec<String>, String)> {{"
     );
-    let _ = writeln!(body, "        let mut sut = {};", rust_ctor_expr(fsm));
+    let _ = writeln!(body, "        let mut sut = {};", rust_ctor_expr(fsm, opts));
     let _ = writeln!(body, "        let mut prev = __ilvm_project_state(&sut);");
     let _ = writeln!(body, "        let mut torn_down = false;");
     let _ = writeln!(body, "        let mut trace: Vec<String> = vec![format!(\"Init => {{}}\", prev.summary)];");
@@ -1338,6 +1659,47 @@ fn js_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
+    let is_factory = fsm.ctor_name.as_deref() == Some("ts_factory");
+    let abs_methods = if opts.disable_v06_cegar || is_factory {
+        None
+    } else {
+        detect_ts_abstract_methods(&opts.source_text, &fsm.type_name)
+    };
+    let ctor_ident = if let Some(ref methods) = abs_methods {
+        let _ = writeln!(out, "class __IlvmConcreteTarget extends TargetClass {{");
+        for m in methods {
+            let _ = writeln!(out, "  {m}() {{ return undefined; }}");
+        }
+        let _ = writeln!(out, "}}");
+        "__IlvmConcreteTarget"
+    } else {
+        "TargetClass"
+    };
+    if !opts.disable_v06_cegar {
+        let _ = writeln!(out, "function __ilvmDiStub() {{");
+        let _ = writeln!(out, "  const fn = function() {{ return __ilvmDiStub(); }};");
+        let _ = writeln!(out, "  return new Proxy(fn, {{");
+        let _ = writeln!(out, "    get(_t, prop) {{");
+        let _ = writeln!(out, "      if (prop === 'then' || prop === 'catch' || prop === 'finally' || typeof prop === 'symbol') return undefined;");
+        let _ = writeln!(out, "      if (prop === 'length' || prop === 'size') return 0;");
+        let _ = writeln!(out, "      if (prop === 'toString') return () => '[ilvm-di-stub]';");
+        let _ = writeln!(out, "      if (prop === 'valueOf') return () => 0;");
+        let _ = writeln!(out, "      return __ilvmDiStub();");
+        let _ = writeln!(out, "    }},");
+        let _ = writeln!(out, "  }});");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "async function __ilvmAwaitBounded(val, ms = 250) {{");
+        let _ = writeln!(out, "  if (!val || typeof val.then !== 'function') return val;");
+        let _ = writeln!(out, "  let tid;");
+        let _ = writeln!(out, "  const timer = new Promise((_, rej) => {{");
+        let _ = writeln!(out, "    tid = setTimeout(() => rej(new Error('ILVM_STEP_TIMEOUT')), ms);");
+        let _ = writeln!(out, "    if (tid && typeof tid.unref === 'function') tid.unref();");
+        let _ = writeln!(out, "  }});");
+        let _ = writeln!(out, "  try {{ return await Promise.race([val, timer]); }} finally {{ clearTimeout(tid); }}");
+        let _ = writeln!(out, "}}");
+    }
+    let _ = writeln!(out);
+
     let ctor_args: Vec<String> = fsm
         .ctor_params
         .iter()
@@ -1348,12 +1710,38 @@ fn js_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
                 .unwrap_or_else(|| "undefined".to_string())
         })
         .collect();
-    let is_factory = fsm.ctor_name.as_deref() == Some("ts_factory");
+    let ctor_di_args: Vec<String> = fsm
+        .ctor_params
+        .iter()
+        .map(|p| {
+            let first = js_arg_candidates(p)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "undefined".to_string());
+            if first == "{}" || first == "undefined" {
+                "__ilvmDiStub()".to_string()
+            } else {
+                first
+            }
+        })
+        .collect();
     let _ = writeln!(out, "function makeSut() {{");
     if is_factory {
-        let _ = writeln!(out, "  return TargetClass({});", ctor_args.join(", "));
+        if opts.disable_v06_cegar {
+            let _ = writeln!(out, "  return {ctor_ident}({});", ctor_args.join(", "));
+        } else {
+            let _ = writeln!(out, "  try {{ return {ctor_ident}({}); }} catch (_e) {{", ctor_args.join(", "));
+            let _ = writeln!(out, "    if (_e instanceof TypeError) return {ctor_ident}({});", ctor_di_args.join(", "));
+            let _ = writeln!(out, "    throw _e;");
+            let _ = writeln!(out, "  }}");
+        }
+    } else if opts.disable_v06_cegar {
+        let _ = writeln!(out, "  return new {ctor_ident}({});", ctor_args.join(", "));
     } else {
-        let _ = writeln!(out, "  return new TargetClass({});", ctor_args.join(", "));
+        let _ = writeln!(out, "  try {{ return new {ctor_ident}({}); }} catch (_e) {{", ctor_args.join(", "));
+        let _ = writeln!(out, "    if (_e instanceof TypeError) return new {ctor_ident}({});", ctor_di_args.join(", "));
+        let _ = writeln!(out, "    throw _e;");
+        let _ = writeln!(out, "  }}");
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -1361,36 +1749,60 @@ fn js_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
     let _ = writeln!(out, "function projectState(sut) {{");
     let _ = writeln!(out, "  const parts = [];");
     let _ = writeln!(out, "  const activeResources = [];");
+    let _ = writeln!(out, "  const fields = {{}};");
     for fld in &fsm.fields {
         let read = js_prop_read_expr(&fld.source_name);
         match &fld.domain {
             ExtractedFieldDomain::Bool => {
-                let _ = writeln!(out, "  {{ const v = Boolean({read}); parts.push(\"{}=\" + v); }}", fld.ilvm_name);
+                let _ = writeln!(
+                    out,
+                    "  {{ const v = Boolean({read}); fields[{:?}] = v; parts.push(\"{}=\" + v); }}",
+                    fld.ilvm_name, fld.ilvm_name
+                );
             }
             ExtractedFieldDomain::Presence => {
-                let _ = writeln!(out, "  {{ const v = ({read}) != null; parts.push(\"{}=\" + v);", fld.ilvm_name);
+                let _ = writeln!(
+                    out,
+                    "  {{ const __raw = {read}; const v = __raw != null; fields[{:?}] = v; parts.push(\"{}=\" + v);",
+                    fld.ilvm_name, fld.ilvm_name
+                );
                 if fld.is_resource {
-                    let _ = writeln!(out, "     if (v) activeResources.push(\"{}\");", escape_str(&fld.source_name));
+                    if opts.disable_v06_cegar {
+                        let _ = writeln!(out, "     if (v) activeResources.push(\"{}\");", escape_str(&fld.source_name));
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "     const __act = v && (__raw instanceof Map || __raw instanceof Set ? __raw.size > 0 : (Array.isArray(__raw) ? __raw.length > 0 : true)); if (__act) activeResources.push(\"{}\");",
+                            escape_str(&fld.source_name)
+                        );
+                    }
                 }
                 let _ = writeln!(out, "  }}");
             }
             ExtractedFieldDomain::Occupancy => {
                 let _ = writeln!(
                     out,
-                    "  {{ const raw = {read}; const v = raw != null && ((typeof raw.size === 'number' ? raw.size : (typeof raw.length === 'number' ? raw.length : Object.keys(raw).length)) > 0); parts.push(\"{}=\" + v);",
-                    fld.ilvm_name
+                    "  {{ const raw = {read}; const v = raw != null && ((typeof raw.size === 'number' ? raw.size : (typeof raw.length === 'number' ? raw.length : Object.keys(raw).length)) > 0); fields[{:?}] = v; parts.push(\"{}=\" + v);",
+                    fld.ilvm_name, fld.ilvm_name
                 );
                 if fld.is_resource {
                     let _ = writeln!(out, "     if (v) activeResources.push(\"{}\");", escape_str(&fld.source_name));
                 }
                 let _ = writeln!(out, "  }}");
             }
-            ExtractedFieldDomain::Enum { .. } => {
-                let _ = writeln!(out, "  {{ const v = String({read}); parts.push(\"{}=\" + v); }}", fld.ilvm_name);
+            ExtractedFieldDomain::Enum { variants, .. } => {
+                let vlist: Vec<String> = variants.iter().map(|v| format!("{v:?}")).collect();
+                let _ = writeln!(
+                    out,
+                    "  {{ const raw = {read}; const __vars = [{}]; const v = (typeof raw === 'number' && raw >= 0 && raw < __vars.length) ? __vars[raw] : String(raw); fields[{:?}] = v; parts.push(\"{}=\" + v); }}",
+                    vlist.join(", "),
+                    fld.ilvm_name,
+                    fld.ilvm_name
+                );
             }
         }
     }
-    let _ = writeln!(out, "  return {{ summary: parts.join(','), activeResources }};");
+    let _ = writeln!(out, "  return {{ summary: parts.join(','), activeResources, fields }};");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -1465,11 +1877,56 @@ fn emit_js_repro(
     for (idx, v) in trace_violations.iter().enumerate() {
         let calls = parse_violation_calls(fsm, &v.trace);
         let fn_name = format!("repro_{}_{}", idx + 1, sanitize_ident(&v.id));
+        let target_invs: Vec<(String, String, String)> = if opts.disable_v06_cegar {
+            Vec::new()
+        } else {
+            resolve_violation_invariant_specs(fsm, &v.id, &v.kind)
+                .into_iter()
+                .filter_map(|(id, expr)| {
+                    compile_inv_expr(&expr, fsm, Language::TypeScript)
+                        .map(|compiled| (id, expr, compiled))
+                })
+                .collect()
+        };
+        let is_user_inv_case =
+            !opts.disable_v06_cegar && is_user_or_fault_invariant_case(fsm, &v.id, &v.kind);
+        let cancel_safe_fld = if opts.disable_v06_cegar {
+            None
+        } else {
+            resolve_cancel_safe_field(fsm, &v.id)
+        };
         let _ = writeln!(out, "async function {fn_name}() {{");
+        if !opts.disable_v06_cegar && !calls.is_empty() {
+            let _ = writeln!(out, "  const matchedStep = new Array({}).fill(false);", calls.len());
+        }
         let _ = writeln!(out, "  for (let variant = 0; variant < 4; variant++) {{");
-        let _ = writeln!(out, "    const sut = makeSut();");
+        if opts.disable_v06_cegar {
+            let _ = writeln!(out, "    const sut = makeSut();");
+        } else {
+            let _ = writeln!(out, "    let sut;");
+            let _ = writeln!(out, "    try {{ sut = makeSut(); }} catch (_ce) {{");
+            let _ = writeln!(out, "      return {{ verdict: 'UNOBSERVED', detail: `constructor failed: ${{_ce && _ce.message ? _ce.message : _ce}}` }};");
+            let _ = writeln!(out, "    }}");
+        }
         let _ = writeln!(out, "    let prev = projectState(sut);");
         let _ = writeln!(out, "    let tornDown = false;");
+        if !opts.disable_v06_cegar {
+            let _ = writeln!(out, "    const returnedClosures = Object.create(null);");
+        }
+        if !target_invs.is_empty() {
+            let _ = writeln!(out, "    {{ const curr = prev; const currTornDown = false;");
+            for (inv_id, inv_expr, compiled) in &target_invs {
+                let _ = writeln!(out, "      if (!({compiled})) {{");
+                let _ = writeln!(
+                    out,
+                    "        return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `init violates {}: {} (state: ${{curr.summary}})` }};",
+                    escape_str(inv_id),
+                    escape_str(inv_expr)
+                );
+                let _ = writeln!(out, "      }}");
+            }
+            let _ = writeln!(out, "    }}");
+        }
         for (sidx, step) in calls.iter().enumerate() {
             let arg_exprs: Vec<String> = step
                 .flow
@@ -1485,7 +1942,6 @@ fn emit_js_repro(
                 })
                 .collect();
             let args = arg_exprs.join(", ");
-            let await_kw = if step.flow.is_async { "await " } else { "" };
             let _ = writeln!(
                 out,
                 "    {{ // Step {}: `{}` (want_cancel={} want_err={})",
@@ -1496,11 +1952,44 @@ fn emit_js_repro(
             );
             let _ = writeln!(out, "      let stepFault = false;");
             let _ = writeln!(out, "      try {{");
-            let _ = writeln!(
-                out,
-                "        {await_kw}sut[\"{}\"]({args});",
-                escape_str(&step.flow.source_name)
-            );
+            if opts.disable_v06_cegar {
+                if step.flow.is_async {
+                    let _ = writeln!(
+                        out,
+                        "        await sut[\"{}\"]({args});",
+                        escape_str(&step.flow.source_name)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        sut[\"{}\"]({args});",
+                        escape_str(&step.flow.source_name)
+                    );
+                }
+            } else {
+                let sname = escape_str(&step.flow.source_name);
+                let call_expr = if step.flow.is_async {
+                    format!("await __ilvmAwaitBounded(sut[\"{sname}\"]({args}))")
+                } else {
+                    format!("sut[\"{sname}\"]({args})")
+                };
+                if let Some(base) = returned_closure_base(&step.flow.source_name) {
+                    let base_esc = escape_str(base);
+                    let _ = writeln!(out, "        if (typeof sut[\"{sname}\"] === 'function') {{");
+                    let _ = writeln!(out, "          const __r = {call_expr}; if (typeof __r === 'function') returnedClosures[\"{sname}\"] = __r;");
+                    let _ = writeln!(out, "        }} else if (typeof returnedClosures[\"{base_esc}\"] === 'function') {{");
+                    let _ = writeln!(out, "          await __ilvmAwaitBounded(returnedClosures[\"{base_esc}\"]({args}));");
+                    let _ = writeln!(out, "        }} else {{");
+                    let _ = writeln!(out, "          return {{ verdict: 'UNOBSERVED', detail: \"returned closure '{sname}' unavailable on target instance\" }};");
+                    let _ = writeln!(out, "        }}");
+                } else {
+                    let _ = writeln!(out, "        if (typeof sut[\"{sname}\"] !== 'function') {{");
+                    let _ = writeln!(out, "          return {{ verdict: 'UNOBSERVED', detail: \"method '{sname}' not callable on target instance\" }};");
+                    let _ = writeln!(out, "        }}");
+                    let _ = writeln!(out, "        const __r = {call_expr};");
+                    let _ = writeln!(out, "        if (typeof __r === 'function') returnedClosures[\"{sname}\"] = __r;");
+                }
+            }
             let _ = writeln!(out, "      }} catch (_err) {{");
             let _ = writeln!(out, "        if (_err && (_err.name === 'AssertionError' || _err.code === 'ERR_ASSERTION')) {{");
             let _ = writeln!(out, "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}' assertion failed: ${{_err.message}}` }};", sidx + 1, escape_str(&step.flow.source_name));
@@ -1508,19 +1997,70 @@ fn emit_js_repro(
             let _ = writeln!(out, "        stepFault = true;");
             let _ = writeln!(out, "      }}");
             let _ = writeln!(out, "      const curr = projectState(sut);");
-            let _ = writeln!(
-                out,
-                "      const err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
-                step.flow.is_teardown
-            );
-            let _ = writeln!(out, "      if (err) {{");
-            let _ = writeln!(
-                out,
-                "        return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': ${{err}}` }};",
-                sidx + 1,
-                escape_str(&step.flow.source_name)
-            );
-            let _ = writeln!(out, "      }}");
+            if !opts.disable_v06_cegar
+                && let Some(match_expr) = compile_expected_state_match_expr(
+                    &step.expected_state_summary,
+                    fsm,
+                    Language::TypeScript,
+                )
+            {
+                let _ = writeln!(out, "      if ({match_expr}) matchedStep[{sidx}] = true;");
+            }
+            if is_user_inv_case {
+                let _ = writeln!(
+                    out,
+                    "      const currTornDown = tornDown || {};",
+                    step.flow.is_teardown
+                );
+                for (inv_id, inv_expr, compiled) in &target_invs {
+                    let _ = writeln!(out, "      if (!({compiled})) {{");
+                    let _ = writeln!(
+                        out,
+                        "        return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': {} violated: {} (state: ${{curr.summary}})` }};",
+                        sidx + 1,
+                        escape_str(&step.flow.source_name),
+                        escape_str(inv_id),
+                        escape_str(inv_expr)
+                    );
+                    let _ = writeln!(out, "      }}");
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "      const err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
+                    step.flow.is_teardown
+                );
+                if !opts.disable_v06_cegar
+                    && let Some(req) = target_builtin_prefix(&v.id)
+                {
+                    let _ = writeln!(out, "      if (err && err.startsWith({req:?})) {{");
+                } else {
+                    let _ = writeln!(out, "      if (err) {{");
+                }
+                let _ = writeln!(
+                    out,
+                    "        return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': ${{err}}` }};",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name)
+                );
+                let _ = writeln!(out, "      }}");
+                if let Some(cf) = cancel_safe_fld {
+                    let _ = writeln!(
+                        out,
+                        "      if (stepFault && !{} && !prev.fields[{:?}] && curr.fields[{:?}]) {{",
+                        step.flow.is_teardown, cf.ilvm_name, cf.ilvm_name
+                    );
+                    let _ = writeln!(
+                        out,
+                        "        return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': {} violated: field '{}' remained set after fault/cancel (state: ${{curr.summary}})` }};",
+                        sidx + 1,
+                        escape_str(&step.flow.source_name),
+                        escape_str(&v.id),
+                        escape_str(&cf.ilvm_name)
+                    );
+                    let _ = writeln!(out, "      }}");
+                }
+            }
             if step.flow.is_teardown {
                 let _ = writeln!(out, "      tornDown = true;");
             }
@@ -1528,6 +2068,18 @@ fn emit_js_repro(
             let _ = writeln!(out, "    }}");
         }
         let _ = writeln!(out, "  }}");
+        if !opts.disable_v06_cegar && !calls.is_empty() {
+            for (sidx, step) in calls.iter().enumerate() {
+                if !step.flow.ext_params.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "  if (!matchedStep[{sidx}]) return {{ verdict: 'SPURIOUS_ABSTRACT_PATH', detail: 'All concrete variants satisfied invariants (refuted_step={} flow={})' }};",
+                        sidx + 1,
+                        escape_str(&step.flow.ilvm_name)
+                    );
+                }
+            }
+        }
         let _ = writeln!(
             out,
             "  return {{ verdict: 'SPURIOUS_ABSTRACT_PATH', detail: 'All concrete variants satisfied invariants' }};"
@@ -1545,6 +2097,9 @@ fn emit_js_repro(
         );
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
+    }
+    if !opts.disable_v06_cegar {
+        let _ = writeln!(out, "process.exit(0);");
     }
     out
 }
@@ -1604,6 +2159,37 @@ fn emit_ts_vitest_repro(
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
+    let is_factory = fsm.ctor_name.as_deref() == Some("ts_factory");
+    let abs_methods = if opts.disable_v06_cegar || is_factory {
+        None
+    } else {
+        detect_ts_abstract_methods(&opts.source_text, &fsm.type_name)
+    };
+    let ctor_ident = if let Some(ref methods) = abs_methods {
+        let _ = writeln!(out, "class __IlvmConcreteTarget extends TargetClass {{");
+        for m in methods {
+            let _ = writeln!(out, "  {m}(): any {{ return undefined; }}");
+        }
+        let _ = writeln!(out, "}}");
+        "__IlvmConcreteTarget"
+    } else {
+        "TargetClass"
+    };
+    if !opts.disable_v06_cegar {
+        let _ = writeln!(out, "function __ilvmDiStub(): any {{");
+        let _ = writeln!(out, "  const fn = function() {{ return __ilvmDiStub(); }};");
+        let _ = writeln!(out, "  return new Proxy(fn, {{");
+        let _ = writeln!(out, "    get(_t, prop) {{");
+        let _ = writeln!(out, "      if (prop === 'then' || prop === 'catch' || prop === 'finally' || typeof prop === 'symbol') return undefined;");
+        let _ = writeln!(out, "      if (prop === 'length' || prop === 'size') return 0;");
+        let _ = writeln!(out, "      if (prop === 'toString') return () => '[ilvm-di-stub]';");
+        let _ = writeln!(out, "      if (prop === 'valueOf') return () => 0;");
+        let _ = writeln!(out, "      return __ilvmDiStub();");
+        let _ = writeln!(out, "    }},");
+        let _ = writeln!(out, "  }});");
+        let _ = writeln!(out, "}}");
+    }
+
     let ctor_args: Vec<String> = fsm
         .ctor_params
         .iter()
@@ -1614,50 +2200,88 @@ fn emit_ts_vitest_repro(
                 .unwrap_or_else(|| "undefined".to_string())
         })
         .collect();
-    let is_factory = fsm.ctor_name.as_deref() == Some("ts_factory");
+    let ctor_di_args: Vec<String> = fsm
+        .ctor_params
+        .iter()
+        .map(|p| {
+            let first = js_arg_candidates(p)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "undefined".to_string());
+            if first == "{}" || first == "undefined" {
+                "__ilvmDiStub()".to_string()
+            } else {
+                first
+            }
+        })
+        .collect();
     let _ = writeln!(out, "function makeSut(): any {{");
     if is_factory {
-        let _ = writeln!(out, "  return TargetClass({});", ctor_args.join(", "));
+        if opts.disable_v06_cegar {
+            let _ = writeln!(out, "  return {ctor_ident}({});", ctor_args.join(", "));
+        } else {
+            let _ = writeln!(out, "  try {{ return {ctor_ident}({}); }} catch (_e) {{", ctor_args.join(", "));
+            let _ = writeln!(out, "    if (_e instanceof TypeError) return {ctor_ident}({});", ctor_di_args.join(", "));
+            let _ = writeln!(out, "    throw _e;");
+            let _ = writeln!(out, "  }}");
+        }
+    } else if opts.disable_v06_cegar {
+        let _ = writeln!(out, "  return new {ctor_ident}({});", ctor_args.join(", "));
     } else {
-        let _ = writeln!(out, "  return new TargetClass({});", ctor_args.join(", "));
+        let _ = writeln!(out, "  try {{ return new {ctor_ident}({}); }} catch (_e) {{", ctor_args.join(", "));
+        let _ = writeln!(out, "    if (_e instanceof TypeError) return new {ctor_ident}({});", ctor_di_args.join(", "));
+        let _ = writeln!(out, "    throw _e;");
+        let _ = writeln!(out, "  }}");
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "interface ProjectedState {{ summary: string; activeResources: string[]; }}");
+    let _ = writeln!(
+        out,
+        "interface ProjectedState {{ summary: string; activeResources: string[]; fields: Record<string, any>; }}"
+    );
     let _ = writeln!(out, "function projectState(sut: any): ProjectedState {{");
     let _ = writeln!(out, "  const parts: string[] = [];");
     let _ = writeln!(out, "  const activeResources: string[] = [];");
+    let _ = writeln!(out, "  const fields: Record<string, any> = {{}};");
     for fld in &fsm.fields {
         let read = js_prop_read_expr(&fld.source_name);
         match &fld.domain {
             ExtractedFieldDomain::Bool => {
                 let _ = writeln!(
                     out,
-                    "  {{ const v = Boolean({read}); parts.push(\"{}=\" + v); }}",
-                    fld.ilvm_name
+                    "  {{ const v = Boolean({read}); fields[{:?}] = v; parts.push(\"{}=\" + v); }}",
+                    fld.ilvm_name, fld.ilvm_name
                 );
             }
             ExtractedFieldDomain::Presence => {
                 let _ = writeln!(
                     out,
-                    "  {{ const v = ({read}) != null; parts.push(\"{}=\" + v);",
-                    fld.ilvm_name
+                    "  {{ const __raw = {read}; const v = __raw != null; fields[{:?}] = v; parts.push(\"{}=\" + v);",
+                    fld.ilvm_name, fld.ilvm_name
                 );
                 if fld.is_resource {
-                    let _ = writeln!(
-                        out,
-                        "     if (v) activeResources.push(\"{}\");",
-                        escape_str(&fld.source_name)
-                    );
+                    if opts.disable_v06_cegar {
+                        let _ = writeln!(
+                            out,
+                            "     if (v) activeResources.push(\"{}\");",
+                            escape_str(&fld.source_name)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "     const __act = v && (__raw instanceof Map || __raw instanceof Set ? __raw.size > 0 : (Array.isArray(__raw) ? __raw.length > 0 : true)); if (__act) activeResources.push(\"{}\");",
+                            escape_str(&fld.source_name)
+                        );
+                    }
                 }
                 let _ = writeln!(out, "  }}");
             }
             ExtractedFieldDomain::Occupancy => {
                 let _ = writeln!(
                     out,
-                    "  {{ const raw = {read}; const v = raw != null && ((typeof raw.size === 'number' ? raw.size : (typeof raw.length === 'number' ? raw.length : Object.keys(raw).length)) > 0); parts.push(\"{}=\" + v);",
-                    fld.ilvm_name
+                    "  {{ const raw = {read}; const v = raw != null && ((typeof raw.size === 'number' ? raw.size : (typeof raw.length === 'number' ? raw.length : Object.keys(raw).length)) > 0); fields[{:?}] = v; parts.push(\"{}=\" + v);",
+                    fld.ilvm_name, fld.ilvm_name
                 );
                 if fld.is_resource {
                     let _ = writeln!(
@@ -1668,16 +2292,19 @@ fn emit_ts_vitest_repro(
                 }
                 let _ = writeln!(out, "  }}");
             }
-            ExtractedFieldDomain::Enum { .. } => {
+            ExtractedFieldDomain::Enum { variants, .. } => {
+                let vlist: Vec<String> = variants.iter().map(|v| format!("{v:?}")).collect();
                 let _ = writeln!(
                     out,
-                    "  {{ const v = String({read}); parts.push(\"{}=\" + v); }}",
+                    "  {{ const raw = {read}; const __vars = [{}]; const v = (typeof raw === 'number' && raw >= 0 && raw < __vars.length) ? __vars[raw] : String(raw); fields[{:?}] = v; parts.push(\"{}=\" + v); }}",
+                    vlist.join(", "),
+                    fld.ilvm_name,
                     fld.ilvm_name
                 );
             }
         }
     }
-    let _ = writeln!(out, "  return {{ summary: parts.join(','), activeResources }};");
+    let _ = writeln!(out, "  return {{ summary: parts.join(','), activeResources, fields }};");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -1744,14 +2371,63 @@ fn emit_ts_vitest_repro(
         for (idx, v) in trace_violations.iter().enumerate() {
             let calls = parse_violation_calls(fsm, &v.trace);
             let fn_name = format!("repro_{}_{}", idx + 1, sanitize_ident(&v.id));
+            let target_invs: Vec<(String, String, String)> = if opts.disable_v06_cegar {
+                Vec::new()
+            } else {
+                resolve_violation_invariant_specs(fsm, &v.id, &v.kind)
+                    .into_iter()
+                    .filter_map(|(id, expr)| {
+                        compile_inv_expr(&expr, fsm, Language::TypeScript)
+                            .map(|compiled| (id, expr, compiled))
+                    })
+                    .collect()
+            };
+            let is_user_inv_case = !opts.disable_v06_cegar
+                && is_user_or_fault_invariant_case(fsm, &v.id, &v.kind);
+            let cancel_safe_fld = if opts.disable_v06_cegar {
+                None
+            } else {
+                resolve_cancel_safe_field(fsm, &v.id)
+            };
             let _ = writeln!(
                 out,
                 "  async function {fn_name}(): Promise<{{ verdict: string; detail: string }}> {{"
             );
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    const matchedStep: boolean[] = new Array({}).fill(false);",
+                    calls.len()
+                );
+            }
             let _ = writeln!(out, "    for (let variant = 0; variant < 4; variant++) {{");
-            let _ = writeln!(out, "      const sut = makeSut();");
+            if opts.disable_v06_cegar {
+                let _ = writeln!(out, "      const sut = makeSut();");
+            } else {
+                let _ = writeln!(out, "      let sut: any;");
+                let _ = writeln!(out, "      try {{ sut = makeSut(); }} catch (_ce: any) {{");
+                let _ = writeln!(out, "        return {{ verdict: 'UNOBSERVED', detail: `constructor failed: ${{_ce && _ce.message ? _ce.message : _ce}}` }};");
+                let _ = writeln!(out, "      }}");
+            }
             let _ = writeln!(out, "      let prev = projectState(sut);");
             let _ = writeln!(out, "      let tornDown = false;");
+            if !opts.disable_v06_cegar {
+                let _ = writeln!(out, "      const returnedClosures: Record<string, any> = Object.create(null);");
+            }
+            if !target_invs.is_empty() {
+                let _ = writeln!(out, "      {{ const curr = prev; const currTornDown = false;");
+                for (inv_id, inv_expr, compiled) in &target_invs {
+                    let _ = writeln!(out, "        if (!({compiled})) {{");
+                    let _ = writeln!(
+                        out,
+                        "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `init violates {}: {} (state: ${{curr.summary}})` }};",
+                        escape_str(inv_id),
+                        escape_str(inv_expr)
+                    );
+                    let _ = writeln!(out, "        }}");
+                }
+                let _ = writeln!(out, "      }}");
+            }
             for (sidx, step) in calls.iter().enumerate() {
                 let arg_exprs: Vec<String> = step
                     .flow
@@ -1778,11 +2454,31 @@ fn emit_ts_vitest_repro(
                 );
                 let _ = writeln!(out, "        let stepFault = false;");
                 let _ = writeln!(out, "        try {{");
-                let _ = writeln!(
-                    out,
-                    "          {await_kw}sut[\"{}\"]({args});",
-                    escape_str(&step.flow.source_name)
-                );
+                if opts.disable_v06_cegar {
+                    let _ = writeln!(
+                        out,
+                        "          {await_kw}sut[\"{}\"]({args});",
+                        escape_str(&step.flow.source_name)
+                    );
+                } else {
+                    let sname = escape_str(&step.flow.source_name);
+                    if let Some(base) = returned_closure_base(&step.flow.source_name) {
+                        let base_esc = escape_str(base);
+                        let _ = writeln!(out, "          if (typeof sut[\"{sname}\"] === 'function') {{");
+                        let _ = writeln!(out, "            const __r = {await_kw}sut[\"{sname}\"]({args}); if (typeof __r === 'function') returnedClosures[\"{sname}\"] = __r;");
+                        let _ = writeln!(out, "          }} else if (typeof returnedClosures[\"{base_esc}\"] === 'function') {{");
+                        let _ = writeln!(out, "            await returnedClosures[\"{base_esc}\"]({args});");
+                        let _ = writeln!(out, "          }} else {{");
+                        let _ = writeln!(out, "            return {{ verdict: 'UNOBSERVED', detail: \"returned closure '{sname}' unavailable on target instance\" }};");
+                        let _ = writeln!(out, "          }}");
+                    } else {
+                        let _ = writeln!(out, "          if (typeof sut[\"{sname}\"] !== 'function') {{");
+                        let _ = writeln!(out, "            return {{ verdict: 'UNOBSERVED', detail: \"method '{sname}' not callable on target instance\" }};");
+                        let _ = writeln!(out, "          }}");
+                        let _ = writeln!(out, "          const __r = {await_kw}sut[\"{sname}\"]({args});");
+                        let _ = writeln!(out, "          if (typeof __r === 'function') returnedClosures[\"{sname}\"] = __r;");
+                    }
+                }
                 let _ = writeln!(out, "        }} catch (_err: any) {{");
                 let _ = writeln!(out, "          if (_err && (_err.name === 'AssertionError' || _err.code === 'ERR_ASSERTION')) {{");
                 let _ = writeln!(
@@ -1795,19 +2491,70 @@ fn emit_ts_vitest_repro(
                 let _ = writeln!(out, "          stepFault = true;");
                 let _ = writeln!(out, "        }}");
                 let _ = writeln!(out, "        const curr = projectState(sut);");
-                let _ = writeln!(
-                    out,
-                    "        const err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
-                    step.flow.is_teardown
-                );
-                let _ = writeln!(out, "        if (err) {{");
-                let _ = writeln!(
-                    out,
-                    "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': ${{err}}` }};",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
-                let _ = writeln!(out, "        }}");
+                if !opts.disable_v06_cegar
+                    && let Some(match_expr) = compile_expected_state_match_expr(
+                        &step.expected_state_summary,
+                        fsm,
+                        Language::TypeScript,
+                    )
+                {
+                    let _ = writeln!(out, "        if ({match_expr}) matchedStep[{sidx}] = true;");
+                }
+                if is_user_inv_case {
+                    let _ = writeln!(
+                        out,
+                        "        const currTornDown = tornDown || {};",
+                        step.flow.is_teardown
+                    );
+                    for (inv_id, inv_expr, compiled) in &target_invs {
+                        let _ = writeln!(out, "        if (!({compiled})) {{");
+                        let _ = writeln!(
+                            out,
+                            "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': {} violated: {} (state: ${{curr.summary}})` }};",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name),
+                            escape_str(inv_id),
+                            escape_str(inv_expr)
+                        );
+                        let _ = writeln!(out, "        }}");
+                    }
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        const err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
+                        step.flow.is_teardown
+                    );
+                    if !opts.disable_v06_cegar
+                        && let Some(req) = target_builtin_prefix(&v.id)
+                    {
+                        let _ = writeln!(out, "        if (err && err.startsWith({req:?})) {{");
+                    } else {
+                        let _ = writeln!(out, "        if (err) {{");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': ${{err}}` }};",
+                        sidx + 1,
+                        escape_str(&step.flow.source_name)
+                    );
+                    let _ = writeln!(out, "        }}");
+                    if let Some(cf) = cancel_safe_fld {
+                        let _ = writeln!(
+                            out,
+                            "        if (stepFault && !{} && !prev.fields[{:?}] && curr.fields[{:?}]) {{",
+                            step.flow.is_teardown, cf.ilvm_name, cf.ilvm_name
+                        );
+                        let _ = writeln!(
+                            out,
+                            "          return {{ verdict: 'CONFIRMED_REAL_BUG', detail: `step {} '{}': {} violated: field '{}' remained set after fault/cancel (state: ${{curr.summary}})` }};",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name),
+                            escape_str(&v.id),
+                            escape_str(&cf.ilvm_name)
+                        );
+                        let _ = writeln!(out, "        }}");
+                    }
+                }
                 if step.flow.is_teardown {
                     let _ = writeln!(out, "        tornDown = true;");
                 }
@@ -1815,6 +2562,18 @@ fn emit_ts_vitest_repro(
                 let _ = writeln!(out, "      }}");
             }
             let _ = writeln!(out, "    }}");
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                for (sidx, step) in calls.iter().enumerate() {
+                    if !step.flow.ext_params.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "    if (!matchedStep[{sidx}]) return {{ verdict: 'SPURIOUS_ABSTRACT_PATH', detail: 'All concrete variants satisfied invariants (refuted_step={} flow={})' }};",
+                            sidx + 1,
+                            escape_str(&step.flow.ilvm_name)
+                        );
+                    }
+                }
+            }
             let _ = writeln!(
                 out,
                 "    return {{ verdict: 'SPURIOUS_ABSTRACT_PATH', detail: 'All concrete variants satisfied invariants' }};"
@@ -2064,8 +2823,44 @@ fn py_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
                 .unwrap_or_else(|| "None".to_string())
         })
         .collect();
+    let ctor_di_args: Vec<String> = fsm
+        .ctor_params
+        .iter()
+        .filter(|p| !p.has_default)
+        .map(|p| {
+            let first = py_arg_candidates(p)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "None".to_string());
+            if first == "None" {
+                "_IlvmDiStub()".to_string()
+            } else {
+                first
+            }
+        })
+        .collect();
+    if !opts.disable_v06_cegar {
+        let _ = writeln!(out, "class _IlvmDiStub:");
+        let _ = writeln!(out, "    def __getattr__(self, _name): return _IlvmDiStub()");
+        let _ = writeln!(out, "    def __call__(self, *a, **kw): return _IlvmDiStub()");
+        let _ = writeln!(out, "    def __bool__(self): return False");
+        let _ = writeln!(out, "    def __len__(self): return 0");
+        let _ = writeln!(out, "    def __iter__(self): return iter(())");
+        let _ = writeln!(out, "    def __enter__(self): return self");
+        let _ = writeln!(out, "    def __exit__(self, *a): return False");
+        let _ = writeln!(out, "    async def __aenter__(self): return self");
+        let _ = writeln!(out, "    async def __aexit__(self, *a): return False");
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "def make_sut():");
-    let _ = writeln!(out, "    return TargetClass({})", ctor_args.join(", "));
+    if opts.disable_v06_cegar || ctor_di_args == ctor_args {
+        let _ = writeln!(out, "    return TargetClass({})", ctor_args.join(", "));
+    } else {
+        let _ = writeln!(out, "    try:");
+        let _ = writeln!(out, "        return TargetClass({})", ctor_args.join(", "));
+        let _ = writeln!(out, "    except (TypeError, AttributeError, ValueError):");
+        let _ = writeln!(out, "        return TargetClass({})", ctor_di_args.join(", "));
+    }
     let _ = writeln!(out);
 
     let _ = writeln!(out, "async def _run_and_cancel(coro):");
@@ -2104,11 +2899,18 @@ fn py_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
             ExtractedFieldDomain::Presence => {
                 let _ = writeln!(
                     out,
-                    "    _v = getattr(sut, '{sname}', None) is not None"
+                    "    _raw = getattr(sut, '{sname}', None); _v = _raw is not None"
                 );
                 let _ = writeln!(out, "    parts.append(f\"{ilvm}={{_v}}\")", ilvm = fld.ilvm_name);
                 if fld.is_resource {
-                    let _ = writeln!(out, "    if _v: active_resources.append('{sname}')");
+                    if opts.disable_v06_cegar {
+                        let _ = writeln!(out, "    if _v: active_resources.append('{sname}')");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    if _v and (len(_raw) > 0 if isinstance(_raw, (dict, list, set, tuple, deque)) else True): active_resources.append('{sname}')"
+                        );
+                    }
                 }
             }
             ExtractedFieldDomain::Occupancy => {
@@ -2131,6 +2933,43 @@ fn py_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
         }
     }
     let _ = writeln!(out, "    return ','.join(parts), active_resources");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "def project_fields(sut):");
+    let _ = writeln!(out, "    out = {{}}");
+    for fld in &fsm.fields {
+        let sname = escape_str(&fld.source_name);
+        match &fld.domain {
+            ExtractedFieldDomain::Bool => {
+                let _ = writeln!(
+                    out,
+                    "    out[{:?}] = bool(getattr(sut, '{sname}', False))",
+                    fld.ilvm_name
+                );
+            }
+            ExtractedFieldDomain::Presence => {
+                let _ = writeln!(
+                    out,
+                    "    out[{:?}] = getattr(sut, '{sname}', None) is not None",
+                    fld.ilvm_name
+                );
+            }
+            ExtractedFieldDomain::Occupancy => {
+                let _ = writeln!(
+                    out,
+                    "    out[{:?}] = bool(getattr(sut, '{sname}', None))",
+                    fld.ilvm_name
+                );
+            }
+            ExtractedFieldDomain::Enum { .. } => {
+                let _ = writeln!(
+                    out,
+                    "    _ev = getattr(sut, '{sname}', None); out[{:?}] = getattr(_ev, 'name', str(_ev))",
+                    fld.ilvm_name
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "    return out");
     let _ = writeln!(out);
 
     let _ = writeln!(
@@ -2212,12 +3051,59 @@ fn emit_py_repro(
             let calls = parse_violation_calls(fsm, &v.trace);
             let fn_name = format!("test_repro_{}_{}", idx + 1, sanitize_ident(&v.id));
             test_fns.push(fn_name.clone());
+            let target_invs: Vec<(String, String, String)> = if opts.disable_v06_cegar {
+                Vec::new()
+            } else {
+                resolve_violation_invariant_specs(fsm, &v.id, &v.kind)
+                    .into_iter()
+                    .filter_map(|(id, expr)| {
+                        compile_inv_expr(&expr, fsm, Language::Python)
+                            .map(|compiled| (id, expr, compiled))
+                    })
+                    .collect()
+            };
+            let is_user_inv_case = !opts.disable_v06_cegar
+                && is_user_or_fault_invariant_case(fsm, &v.id, &v.kind);
+            let cancel_safe_fld = if opts.disable_v06_cegar {
+                None
+            } else {
+                resolve_cancel_safe_field(fsm, &v.id)
+            };
 
             let _ = writeln!(out, "async def _{fn_name}_async():");
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                let _ = writeln!(out, "    matched_step = [False] * {}", calls.len());
+            }
             let _ = writeln!(out, "    for variant in range(4):");
-            let _ = writeln!(out, "        sut = make_sut()");
+            if opts.disable_v06_cegar {
+                let _ = writeln!(out, "        sut = make_sut()");
+            } else {
+                let _ = writeln!(out, "        try:");
+                let _ = writeln!(out, "            sut = make_sut()");
+                let _ = writeln!(out, "        except BaseException as _ce:");
+                let _ = writeln!(out, "            return 'UNOBSERVED', f'constructor failed: {{_ce}}'");
+            }
             let _ = writeln!(out, "        prev_fp, prev_res = project_state(sut)");
+            if !opts.disable_v06_cegar {
+                let _ = writeln!(out, "        prev_fields = project_fields(sut)");
+            }
             let _ = writeln!(out, "        torn_down = False");
+            if !opts.disable_v06_cegar {
+                let _ = writeln!(out, "        returned_closures = {{}}");
+            }
+            if !target_invs.is_empty() {
+                let _ = writeln!(out, "        curr_fields = prev_fields");
+                let _ = writeln!(out, "        curr_torn_down = False");
+                for (inv_id, inv_expr, compiled) in &target_invs {
+                    let _ = writeln!(out, "        if not ({compiled}):");
+                    let _ = writeln!(
+                        out,
+                        "            return 'CONFIRMED_REAL_BUG', f'init violates {}: {} (state: {{prev_fp}})'",
+                        escape_str(inv_id),
+                        escape_str(inv_expr)
+                    );
+                }
+            }
             for (sidx, step) in calls.iter().enumerate() {
                 let arg_exprs: Vec<String> = step
                     .flow
@@ -2253,11 +3139,25 @@ fn emit_py_repro(
                     );
                 } else if step.flow.is_async {
                     let _ = writeln!(out, "        try:");
-                    let _ = writeln!(
-                        out,
-                        "            await getattr(sut, '{}')({args})",
-                        escape_str(&step.flow.source_name)
-                    );
+                    if opts.disable_v06_cegar {
+                        let _ = writeln!(
+                            out,
+                            "            await getattr(sut, '{}')({args})",
+                            escape_str(&step.flow.source_name)
+                        );
+                    } else {
+                        let sname = escape_str(&step.flow.source_name);
+                        let _ = writeln!(out, "            _fn = getattr(sut, '{sname}', None)");
+                        let _ = writeln!(out, "            if not callable(_fn): return 'UNOBSERVED', \"method '{sname}' not callable on target instance\"");
+                        let _ = writeln!(
+                            out,
+                            "            _r = await asyncio.wait_for(_fn({args}), timeout=0.25)"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "            if callable(_r): returned_closures['{sname}'] = _r"
+                        );
+                    }
                     let _ = writeln!(out, "        except AssertionError as _ae:");
                     let _ = writeln!(
                         out,
@@ -2269,11 +3169,31 @@ fn emit_py_repro(
                     let _ = writeln!(out, "            step_fault = True");
                 } else {
                     let _ = writeln!(out, "        try:");
-                    let _ = writeln!(
-                        out,
-                        "            getattr(sut, '{}')({args})",
-                        escape_str(&step.flow.source_name)
-                    );
+                    if opts.disable_v06_cegar {
+                        let _ = writeln!(
+                            out,
+                            "            getattr(sut, '{}')({args})",
+                            escape_str(&step.flow.source_name)
+                        );
+                    } else {
+                        let sname = escape_str(&step.flow.source_name);
+                        if let Some(base) = returned_closure_base(&step.flow.source_name) {
+                            let base_esc = escape_str(base);
+                            let _ = writeln!(out, "            _fn = getattr(sut, '{sname}', None)");
+                            let _ = writeln!(out, "            if callable(_fn):");
+                            let _ = writeln!(out, "                _r = _fn({args})");
+                            let _ = writeln!(out, "                if callable(_r): returned_closures['{sname}'] = _r");
+                            let _ = writeln!(out, "            elif callable(returned_closures.get('{base_esc}')):");
+                            let _ = writeln!(out, "                returned_closures['{base_esc}']({args})");
+                            let _ = writeln!(out, "            else:");
+                            let _ = writeln!(out, "                return 'UNOBSERVED', \"returned closure '{sname}' unavailable on target instance\"");
+                        } else {
+                            let _ = writeln!(out, "            _fn = getattr(sut, '{sname}', None)");
+                            let _ = writeln!(out, "            if not callable(_fn): return 'UNOBSERVED', \"method '{sname}' not callable on target instance\"");
+                            let _ = writeln!(out, "            _r = _fn({args})");
+                            let _ = writeln!(out, "            if callable(_r): returned_closures['{sname}'] = _r");
+                        }
+                    }
                     let _ = writeln!(out, "        except AssertionError as _ae:");
                     let _ = writeln!(
                         out,
@@ -2285,22 +3205,89 @@ fn emit_py_repro(
                     let _ = writeln!(out, "            step_fault = True");
                 }
                 let _ = writeln!(out, "        curr_fp, curr_res = project_state(sut)");
-                let _ = writeln!(
-                    out,
-                    "        err = check_step_invariants(prev_fp, prev_res, curr_fp, curr_res, torn_down, {}, step_fault)",
-                    if step.flow.is_teardown { "True" } else { "False" }
-                );
-                let _ = writeln!(out, "        if err:");
-                let _ = writeln!(
-                    out,
-                    "            return 'CONFIRMED_REAL_BUG', f'step {} `{}`: {{err}}'",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
+                if !opts.disable_v06_cegar {
+                    let _ = writeln!(out, "        curr_fields = project_fields(sut)");
+                    if let Some(match_expr) = compile_expected_state_match_expr(
+                        &step.expected_state_summary,
+                        fsm,
+                        Language::Python,
+                    ) {
+                        let _ = writeln!(out, "        if {match_expr}: matched_step[{sidx}] = True");
+                    }
+                }
+                if is_user_inv_case {
+                    let _ = writeln!(
+                        out,
+                        "        curr_torn_down = torn_down or {}",
+                        if step.flow.is_teardown { "True" } else { "False" }
+                    );
+                    for (inv_id, inv_expr, compiled) in &target_invs {
+                        let _ = writeln!(out, "        if not ({compiled}):");
+                        let _ = writeln!(
+                            out,
+                            "            return 'CONFIRMED_REAL_BUG', f'step {} `{}`: {} violated: {} (state: {{curr_fp}})'",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name),
+                            escape_str(inv_id),
+                            escape_str(inv_expr)
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        err = check_step_invariants(prev_fp, prev_res, curr_fp, curr_res, torn_down, {}, step_fault)",
+                        if step.flow.is_teardown { "True" } else { "False" }
+                    );
+                    if !opts.disable_v06_cegar
+                        && let Some(req) = target_builtin_prefix(&v.id)
+                    {
+                        let _ = writeln!(out, "        if err and err.startswith({req:?}):");
+                    } else {
+                        let _ = writeln!(out, "        if err:");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "            return 'CONFIRMED_REAL_BUG', f'step {} `{}`: {{err}}'",
+                        sidx + 1,
+                        escape_str(&step.flow.source_name)
+                    );
+                    if let Some(cf) = cancel_safe_fld {
+                        let _ = writeln!(
+                            out,
+                            "        if step_fault and not {} and not prev_fields.get({:?}, False) and curr_fields.get({:?}, False):",
+                            if step.flow.is_teardown { "True" } else { "False" },
+                            cf.ilvm_name,
+                            cf.ilvm_name
+                        );
+                        let _ = writeln!(
+                            out,
+                            "            return 'CONFIRMED_REAL_BUG', f'step {} `{}`: {} violated: field `{}` remained set after fault/cancel (state: {{curr_fp}})'",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name),
+                            escape_str(&v.id),
+                            escape_str(&cf.ilvm_name)
+                        );
+                    }
+                }
                 if step.flow.is_teardown {
                     let _ = writeln!(out, "        torn_down = True");
                 }
                 let _ = writeln!(out, "        prev_fp, prev_res = curr_fp, curr_res");
+                if !opts.disable_v06_cegar {
+                    let _ = writeln!(out, "        prev_fields = curr_fields");
+                }
+            }
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                for (sidx, step) in calls.iter().enumerate() {
+                    if !step.flow.ext_params.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "    if not matched_step[{sidx}]: return 'SPURIOUS_ABSTRACT_PATH', 'All concrete variants satisfied invariants (refuted_step={} flow={})'",
+                            sidx + 1,
+                            escape_str(&step.flow.ilvm_name)
+                        );
+                    }
+                }
             }
             let _ = writeln!(
                 out,
@@ -2547,7 +3534,20 @@ fn go_arg_candidates(param: &ExtractedParam, want_cancel: bool) -> Vec<String> {
     }
 }
 
-fn go_ctor_expr(fsm: &ExtractedFsm) -> String {
+fn go_variant_arg_expr(param: &ExtractedParam, want_cancel: bool, disable_v06: bool) -> String {
+    let cands = go_arg_candidates(param, want_cancel);
+    if disable_v06 || cands.len() <= 1 {
+        return cands
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "nil".to_string());
+    }
+    let ty = param.ty.trim();
+    format!("[]{ty}{{{}}}[variant%{}]", cands.join(", "), cands.len())
+}
+
+fn go_ctor_body(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
+    let mut s = String::new();
     if let Some(ref cname) = fsm.ctor_name {
         let args: Vec<String> = fsm
             .ctor_params
@@ -2559,10 +3559,42 @@ fn go_ctor_expr(fsm: &ExtractedFsm) -> String {
                     .unwrap_or_else(|| "nil".to_string())
             })
             .collect();
-        format!("{cname}({})", args.join(", "))
+        let call = format!("{cname}({})", args.join(", "));
+        if opts.disable_v06_cegar {
+            let _ = writeln!(s, "\treturn {call}");
+            return s;
+        }
+        let info = detect_go_return_info(&opts.source_text, &fsm.type_name, cname, false);
+        let _ = writeln!(s, "\tvar res *{}", fsm.type_name);
+        let _ = writeln!(s, "\tdefer func() {{");
+        let _ = writeln!(s, "\t\tif r := recover(); r != nil || res == nil {{");
+        let _ = writeln!(s, "\t\t\tres = &{}{{}}", fsm.type_name);
+        let _ = writeln!(s, "\t\t}}");
+        let _ = writeln!(s, "\t}}()");
+        match info {
+            Some(ri) if ri.num_returns >= 2 => {
+                let blanks = vec!["_"; ri.num_returns - 1].join(", ");
+                if ri.first_is_ptr {
+                    let _ = writeln!(s, "\tv, {blanks} := {call}");
+                    let _ = writeln!(s, "\tres = v");
+                } else {
+                    let _ = writeln!(s, "\tv, {blanks} := {call}");
+                    let _ = writeln!(s, "\tres = &v");
+                }
+            }
+            Some(ri) if ri.num_returns == 1 && !ri.first_is_ptr => {
+                let _ = writeln!(s, "\tv := {call}");
+                let _ = writeln!(s, "\tres = &v");
+            }
+            _ => {
+                let _ = writeln!(s, "\tres = {call}");
+            }
+        }
+        let _ = writeln!(s, "\treturn res");
     } else {
-        format!("&{}{{}}", fsm.type_name)
+        let _ = writeln!(s, "\treturn &{}{{}}", fsm.type_name);
     }
+    s
 }
 
 fn go_field_projection_expr(fld: &ExtractedField) -> String {
@@ -2625,7 +3657,7 @@ fn go_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
     }
 
     let _ = writeln!(out, "func ilvmMakeSut_{}() *{} {{", fsm.module_name, fsm.type_name);
-    let _ = writeln!(out, "\treturn {}", go_ctor_expr(fsm));
+    out.push_str(&go_ctor_body(fsm, opts));
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -2652,6 +3684,25 @@ fn go_emit_common_runtime(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmit
     }
     let _ = writeln!(out, "\treturn strings.Join(parts, \",\"), activeRes");
     let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "func ilvmProjectFields_{}(sut *{}) map[string]string {{",
+        fsm.module_name, fsm.type_name
+    );
+    let _ = writeln!(out, "\tout := map[string]string{{}}");
+    for fld in &fsm.fields {
+        let _ = writeln!(
+            out,
+            "\tout[{:?}] = {}",
+            fld.ilvm_name,
+            go_field_projection_expr(fld)
+        );
+    }
+    let _ = writeln!(out, "\treturn out");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "var _ = ilvmProjectFields_{}", fsm.module_name);
     let _ = writeln!(out);
 
     let _ = writeln!(
@@ -2717,6 +3768,24 @@ fn emit_go_repro(
     } else {
         for (idx, v) in trace_violations.iter().enumerate() {
             let calls = parse_violation_calls(fsm, &v.trace);
+            let target_invs: Vec<(String, String, String)> = if opts.disable_v06_cegar {
+                Vec::new()
+            } else {
+                resolve_violation_invariant_specs(fsm, &v.id, &v.kind)
+                    .into_iter()
+                    .filter_map(|(id, expr)| {
+                        compile_inv_expr(&expr, fsm, Language::Go)
+                            .map(|compiled| (id, expr, compiled))
+                    })
+                    .collect()
+            };
+            let is_user_inv_case = !opts.disable_v06_cegar
+                && is_user_or_fault_invariant_case(fsm, &v.id, &v.kind);
+            let cancel_safe_fld = if opts.disable_v06_cegar {
+                None
+            } else {
+                resolve_cancel_safe_field(fsm, &v.id)
+            };
             let _ = writeln!(out, "\t// Case {}: [{}] {}", idx + 1, v.id, v.message);
             let _ = writeln!(out, "\tfunc() {{");
             let _ = writeln!(out, "\t\tverdict := \"SPURIOUS_ABSTRACT_PATH\"");
@@ -2724,24 +3793,45 @@ fn emit_go_repro(
                 out,
                 "\t\tdetail := \"All concrete variants satisfied invariants\""
             );
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                let _ = writeln!(out, "\t\tmatchedStep := make([]bool, {})", calls.len());
+                let _ = writeln!(out, "\t\t_ = matchedStep");
+            }
             let _ = writeln!(out, "\t\tfor variant := 0; variant < 4; variant++ {{");
             let _ = writeln!(out, "\t\t\t_ = variant");
             let _ = writeln!(out, "\t\t\tsut := ilvmMakeSut_{}()", fsm.module_name);
             let _ = writeln!(out, "\t\t\tprevFp, prevRes := ilvmProjectState_{}(sut)", fsm.module_name);
+            if !opts.disable_v06_cegar {
+                let _ = writeln!(out, "\t\t\tprevFields := ilvmProjectFields_{}(sut)", fsm.module_name);
+                let _ = writeln!(out, "\t\t\t_ = prevFields");
+            }
             let _ = writeln!(out, "\t\t\ttornDown := false");
             let _ = writeln!(out, "\t\t\tconfirmed := false");
+            if !target_invs.is_empty() {
+                let _ = writeln!(out, "\t\t\t{{");
+                let _ = writeln!(out, "\t\t\t\tcurrFields := prevFields");
+                let _ = writeln!(out, "\t\t\t\tcurrTornDown := false");
+                let _ = writeln!(out, "\t\t\t\t_ = currFields; _ = currTornDown");
+                for (inv_id, inv_expr, compiled) in &target_invs {
+                    let _ = writeln!(out, "\t\t\t\tif !confirmed && !({compiled}) {{");
+                    let _ = writeln!(out, "\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\t\tdetail = fmt.Sprintf(\"init violates {}: {} (state: %s)\", prevFp)",
+                        escape_str(inv_id),
+                        escape_str(inv_expr)
+                    );
+                    let _ = writeln!(out, "\t\t\t\t\tconfirmed = true");
+                    let _ = writeln!(out, "\t\t\t\t}}");
+                }
+                let _ = writeln!(out, "\t\t\t}}");
+            }
             for (sidx, step) in calls.iter().enumerate() {
                 let args: Vec<String> = step
                     .flow
                     .params
                     .iter()
-                    .map(|p| {
-                        let cands = go_arg_candidates(p, step.wants_cancel());
-                        cands
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "nil".to_string())
-                    })
+                    .map(|p| go_variant_arg_expr(p, step.wants_cancel(), opts.disable_v06_cegar))
                     .collect();
                 let _ = writeln!(out, "\t\t\tif !confirmed {{");
                 let _ = writeln!(out, "\t\t\t\tstepFault := false");
@@ -2751,20 +3841,71 @@ fn emit_go_repro(
                 let _ = writeln!(out, "\t\t\t\t\tdefer func() {{");
                 let _ = writeln!(out, "\t\t\t\t\t\tif r := recover(); r != nil {{ panicked = true; panicVal = r }}");
                 let _ = writeln!(out, "\t\t\t\t\t}}()");
-                if step.flow.returns_result {
-                    let _ = writeln!(
-                        out,
-                        "\t\t\t\t\tif err := sut.{}({}); err != nil {{ stepFault = true }}",
-                        step.flow.source_name,
-                        args.join(", ")
-                    );
+                let ret_info = if opts.disable_v06_cegar {
+                    None
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "\t\t\t\t\tsut.{}({})",
-                        step.flow.source_name,
-                        args.join(", ")
-                    );
+                    detect_go_return_info(&opts.source_text, &fsm.type_name, &step.flow.source_name, true)
+                };
+                match ret_info {
+                    Some(ri) if ri.num_returns == 0 => {
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\tsut.{}({})",
+                            step.flow.source_name,
+                            args.join(", ")
+                        );
+                    }
+                    Some(ri) if ri.num_returns == 1 && ri.last_is_error => {
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\tif err := sut.{}({}); err != nil {{ stepFault = true }}",
+                            step.flow.source_name,
+                            args.join(", ")
+                        );
+                    }
+                    Some(ri) if ri.num_returns == 1 => {
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\t_ = sut.{}({})",
+                            step.flow.source_name,
+                            args.join(", ")
+                        );
+                    }
+                    Some(ri) if ri.num_returns >= 2 && ri.last_is_error => {
+                        let blanks = vec!["_"; ri.num_returns - 1].join(", ");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\tif {blanks}, err := sut.{}({}); err != nil {{ stepFault = true }}",
+                            step.flow.source_name,
+                            args.join(", ")
+                        );
+                    }
+                    Some(ri) if ri.num_returns >= 2 => {
+                        let blanks = vec!["_"; ri.num_returns].join(", ");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\t{blanks} = sut.{}({})",
+                            step.flow.source_name,
+                            args.join(", ")
+                        );
+                    }
+                    _ => {
+                        if step.flow.returns_result {
+                            let _ = writeln!(
+                                out,
+                                "\t\t\t\t\tif err := sut.{}({}); err != nil {{ stepFault = true }}",
+                                step.flow.source_name,
+                                args.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "\t\t\t\t\tsut.{}({})",
+                                step.flow.source_name,
+                                args.join(", ")
+                            );
+                        }
+                    }
                 }
                 let _ = writeln!(out, "\t\t\t\t}}()");
                 let _ = writeln!(out, "\t\t\t\tif panicked {{");
@@ -2782,30 +3923,130 @@ fn emit_go_repro(
                     "\t\t\t\t\tcurrFp, currRes := ilvmProjectState_{}(sut)",
                     fsm.module_name
                 );
-                let _ = writeln!(
-                    out,
-                    "\t\t\t\t\tif invErr := ilvmCheckStepInvariants_{}(prevFp, prevRes, currFp, currRes, tornDown, {}, stepFault); invErr != \"\" {{",
-                    fsm.module_name,
-                    if step.flow.is_teardown { "true" } else { "false" }
-                );
-                let _ = writeln!(out, "\t\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
-                let _ = writeln!(
-                    out,
-                    "\t\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}`: %s\", invErr)",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
-                let _ = writeln!(out, "\t\t\t\t\t\tconfirmed = true");
-                let _ = writeln!(out, "\t\t\t\t\t}}");
+                if !opts.disable_v06_cegar {
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\t\tcurrFields := ilvmProjectFields_{}(sut)",
+                        fsm.module_name
+                    );
+                    let _ = writeln!(out, "\t\t\t\t\t_ = currFields");
+                    if let Some(match_expr) = compile_expected_state_match_expr(
+                        &step.expected_state_summary,
+                        fsm,
+                        Language::Go,
+                    ) {
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\tif {match_expr} {{ matchedStep[{sidx}] = true }}"
+                        );
+                    }
+                }
+                if is_user_inv_case {
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\t\tcurrTornDown := tornDown || {}",
+                        if step.flow.is_teardown { "true" } else { "false" }
+                    );
+                    let _ = writeln!(out, "\t\t\t\t\t_ = currTornDown; _ = prevFp; _ = prevRes; _ = currRes; _ = stepFault");
+                    for (inv_id, inv_expr, compiled) in &target_invs {
+                        let _ = writeln!(out, "\t\t\t\t\tif !confirmed && !({compiled}) {{");
+                        let _ = writeln!(out, "\t\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}`: {} violated: {} (state: %s)\", currFp)",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name),
+                            escape_str(inv_id),
+                            escape_str(inv_expr)
+                        );
+                        let _ = writeln!(out, "\t\t\t\t\t\tconfirmed = true");
+                        let _ = writeln!(out, "\t\t\t\t\t}}");
+                    }
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\t\tif invErr := ilvmCheckStepInvariants_{}(prevFp, prevRes, currFp, currRes, tornDown, {}, stepFault); invErr != \"\" {{",
+                        fsm.module_name,
+                        if step.flow.is_teardown { "true" } else { "false" }
+                    );
+                    if !opts.disable_v06_cegar
+                        && let Some(req) = target_builtin_prefix(&v.id)
+                    {
+                        let _ = writeln!(out, "\t\t\t\t\t\tif strings.HasPrefix(invErr, {req:?}) {{");
+                        let _ = writeln!(out, "\t\t\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}`: %s\", invErr)",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name)
+                        );
+                        let _ = writeln!(out, "\t\t\t\t\t\t\tconfirmed = true");
+                        let _ = writeln!(out, "\t\t\t\t\t\t}}");
+                    } else {
+                        let _ = writeln!(out, "\t\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}`: %s\", invErr)",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name)
+                        );
+                        let _ = writeln!(out, "\t\t\t\t\t\tconfirmed = true");
+                    }
+                    let _ = writeln!(out, "\t\t\t\t\t}}");
+                    if let Some(cf) = cancel_safe_fld {
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\tif !confirmed && stepFault && !{} && prevFields[{:?}] != \"true\" && currFields[{:?}] == \"true\" {{",
+                            if step.flow.is_teardown { "true" } else { "false" },
+                            cf.ilvm_name,
+                            cf.ilvm_name
+                        );
+                        let _ = writeln!(out, "\t\t\t\t\t\tverdict = \"CONFIRMED_REAL_BUG\"");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\t\t\tdetail = fmt.Sprintf(\"step {} `{}`: {} violated: field `{}` remained set after fault/cancel (state: %s)\", currFp)",
+                            sidx + 1,
+                            escape_str(&step.flow.source_name),
+                            escape_str(&v.id),
+                            escape_str(&cf.ilvm_name)
+                        );
+                        let _ = writeln!(out, "\t\t\t\t\t\tconfirmed = true");
+                        let _ = writeln!(out, "\t\t\t\t\t}}");
+                    }
+                }
                 if step.flow.is_teardown {
                     let _ = writeln!(out, "\t\t\t\t\ttornDown = true");
                 }
                 let _ = writeln!(out, "\t\t\t\t\tprevFp, prevRes = currFp, currRes");
+                if !opts.disable_v06_cegar {
+                    let _ = writeln!(out, "\t\t\t\t\tprevFields = currFields");
+                }
                 let _ = writeln!(out, "\t\t\t\t}}");
                 let _ = writeln!(out, "\t\t\t}}");
             }
             let _ = writeln!(out, "\t\t\tif confirmed {{ break }}");
             let _ = writeln!(out, "\t\t}}");
+            if !opts.disable_v06_cegar && !calls.is_empty() {
+                let _ = writeln!(out, "\t\tif verdict == \"SPURIOUS_ABSTRACT_PATH\" {{");
+                let mut first = true;
+                for (sidx, step) in calls.iter().enumerate() {
+                    if !step.flow.ext_params.is_empty() {
+                        let kw = if first { "if" } else { "} else if" };
+                        first = false;
+                        let _ = writeln!(out, "\t\t\t{kw} !matchedStep[{sidx}] {{");
+                        let _ = writeln!(
+                            out,
+                            "\t\t\t\tdetail = \"All concrete variants satisfied invariants (refuted_step={} flow={})\"",
+                            sidx + 1,
+                            escape_str(&step.flow.ilvm_name)
+                        );
+                    }
+                }
+                if !first {
+                    let _ = writeln!(out, "\t\t\t}}");
+                }
+                let _ = writeln!(out, "\t\t}}");
+            }
             let _ = writeln!(
                 out,
                 "\t\tfmt.Printf(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=%s detail=%s\\n\", verdict, detail)",
@@ -3024,6 +4265,22 @@ fn java_arg_candidates(param: &ExtractedParam) -> Vec<String> {
     }
 }
 
+fn java_variant_arg_expr(param: &ExtractedParam, disable_v06: bool) -> String {
+    let cands = java_arg_candidates(param);
+    if disable_v06 || cands.len() <= 1 {
+        return cands
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "null".to_string());
+    }
+    let n = cands.len();
+    let mut expr = cands[n - 1].clone();
+    for idx in (0..n - 1).rev() {
+        expr = format!("(variant % {n} == {idx} ? {} : {expr})", cands[idx]);
+    }
+    expr
+}
+
 fn java_ctor_expr(fsm: &ExtractedFsm) -> String {
     if fsm.is_default_constructible || fsm.ctor_params.is_empty() {
         format!("new {}()", fsm.type_name)
@@ -3047,15 +4304,72 @@ fn java_emit_common_runtime(out: &mut String, _fsm: &ExtractedFsm, opts: &ReproE
         let _ = writeln!(out, "package {pkg};");
         let _ = writeln!(out);
     }
+    let _ = writeln!(out, "import java.lang.reflect.Array;");
+    let _ = writeln!(out, "import java.lang.reflect.Constructor;");
     let _ = writeln!(out, "import java.lang.reflect.Field;");
+    let _ = writeln!(out, "import java.lang.reflect.Proxy;");
     let _ = writeln!(out, "import java.util.*;");
     let _ = writeln!(out, "import java.util.concurrent.atomic.*;");
     let _ = writeln!(out);
 }
 
-fn java_emit_projection_methods(out: &mut String, fsm: &ExtractedFsm) {
+fn java_emit_projection_methods(out: &mut String, fsm: &ExtractedFsm, opts: &ReproEmitOptions) {
+    if !opts.disable_v06_cegar {
+        let _ = writeln!(out, "    private static Object makeDiArg(Class<?> t) {{");
+        let _ = writeln!(out, "        if (t == boolean.class || t == Boolean.class) return false;");
+        let _ = writeln!(out, "        if (t == int.class || t == Integer.class) return 1;");
+        let _ = writeln!(out, "        if (t == long.class || t == Long.class) return 1L;");
+        let _ = writeln!(out, "        if (t == double.class || t == Double.class) return 1.0;");
+        let _ = writeln!(out, "        if (t == float.class || t == Float.class) return 1.0f;");
+        let _ = writeln!(out, "        if (t == short.class || t == Short.class) return (short) 1;");
+        let _ = writeln!(out, "        if (t == byte.class || t == Byte.class) return (byte) 1;");
+        let _ = writeln!(out, "        if (t == char.class || t == Character.class) return 'a';");
+        let _ = writeln!(out, "        if (t == String.class) return \"ilvm\";");
+        let _ = writeln!(out, "        if (t == Optional.class) return Optional.empty();");
+        let _ = writeln!(out, "        if (List.class.isAssignableFrom(t)) return new ArrayList<>();");
+        let _ = writeln!(out, "        if (Map.class.isAssignableFrom(t)) return new HashMap<>();");
+        let _ = writeln!(out, "        if (Set.class.isAssignableFrom(t)) return new HashSet<>();");
+        let _ = writeln!(out, "        if (t.isInterface()) {{");
+        let _ = writeln!(out, "            return Proxy.newProxyInstance(t.getClassLoader(), new Class<?>[]{{ t }}, (proxy, method, args) -> {{");
+        let _ = writeln!(out, "                Class<?> rt = method.getReturnType();");
+        let _ = writeln!(out, "                if (rt == void.class) return null;");
+        let _ = writeln!(out, "                if (rt == boolean.class) return false;");
+        let _ = writeln!(out, "                if (rt == int.class) return 0;");
+        let _ = writeln!(out, "                if (rt == long.class) return 0L;");
+        let _ = writeln!(out, "                if (rt == double.class) return 0.0;");
+        let _ = writeln!(out, "                if (rt == float.class) return 0.0f;");
+        let _ = writeln!(out, "                if (rt == short.class) return (short) 0;");
+        let _ = writeln!(out, "                if (rt == byte.class) return (byte) 0;");
+        let _ = writeln!(out, "                if (rt == char.class) return '\\0';");
+        let _ = writeln!(out, "                if (rt == String.class) return \"\";");
+        let _ = writeln!(out, "                if (rt == Optional.class) return Optional.empty();");
+        let _ = writeln!(out, "                if (rt.isInterface()) return makeDiArg(rt);");
+        let _ = writeln!(out, "                return null;");
+        let _ = writeln!(out, "            }});");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        return null;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "    private static {} makeSut() throws Exception {{", fsm.type_name);
-    let _ = writeln!(out, "        return {};", java_ctor_expr(fsm));
+    if opts.disable_v06_cegar || fsm.ctor_params.is_empty() {
+        let _ = writeln!(out, "        return {};", java_ctor_expr(fsm));
+    } else {
+        let _ = writeln!(out, "        try {{");
+        let _ = writeln!(out, "            return {};", java_ctor_expr(fsm));
+        let _ = writeln!(out, "        }} catch (NullPointerException | IllegalArgumentException ex) {{");
+        let _ = writeln!(out, "            for (Constructor<?> c : {}.class.getDeclaredConstructors()) {{", fsm.type_name);
+        let _ = writeln!(out, "                try {{");
+        let _ = writeln!(out, "                    c.setAccessible(true);");
+        let _ = writeln!(out, "                    Class<?>[] pts = c.getParameterTypes();");
+        let _ = writeln!(out, "                    Object[] args = new Object[pts.length];");
+        let _ = writeln!(out, "                    for (int i = 0; i < pts.length; i++) args[i] = makeDiArg(pts[i]);");
+        let _ = writeln!(out, "                    return ({}) c.newInstance(args);", fsm.type_name);
+        let _ = writeln!(out, "                }} catch (Throwable ignored) {{}}");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "            throw ex;");
+        let _ = writeln!(out, "        }}");
+    }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
     let _ = writeln!(out, "    private static Object readField(Object obj, String name) {{");
@@ -3076,37 +4390,60 @@ fn java_emit_projection_methods(out: &mut String, fsm: &ExtractedFsm) {
     let _ = writeln!(out);
     let _ = writeln!(out, "    private static boolean isResourceActive(Object v) {{");
     let _ = writeln!(out, "        if (v == null) return false;");
+    let _ = writeln!(out, "        if (v instanceof Boolean) return (Boolean) v;");
     let _ = writeln!(out, "        if (v instanceof Collection<?>) return !((Collection<?>) v).isEmpty();");
     let _ = writeln!(out, "        if (v instanceof Map<?, ?>) return !((Map<?, ?>) v).isEmpty();");
     let _ = writeln!(out, "        if (v instanceof Optional<?>) return ((Optional<?>) v).isPresent();");
     let _ = writeln!(out, "        if (v instanceof AtomicBoolean) return ((AtomicBoolean) v).get();");
+    let _ = writeln!(out, "        if (v instanceof AtomicReference<?>) return ((AtomicReference<?>) v).get() != null;");
+    let _ = writeln!(out, "        if (v.getClass().isArray()) return Array.getLength(v) > 0;");
     let _ = writeln!(out, "        return true;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
     let _ = writeln!(out, "    private static final class Projected {{");
     let _ = writeln!(out, "        final String fp;");
     let _ = writeln!(out, "        final int activeRes;");
-    let _ = writeln!(out, "        Projected(String fp, int activeRes) {{ this.fp = fp; this.activeRes = activeRes; }}");
+    let _ = writeln!(out, "        final Map<String, Boolean> bools;");
+    let _ = writeln!(out, "        final Map<String, String> enums;");
+    let _ = writeln!(out, "        Projected(String fp, int activeRes, Map<String, Boolean> bools, Map<String, String> enums) {{");
+    let _ = writeln!(out, "            this.fp = fp; this.activeRes = activeRes; this.bools = bools; this.enums = enums;");
+    let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
     let _ = writeln!(out, "    private static Projected projectState(Object sut) {{");
     let _ = writeln!(out, "        StringBuilder sb = new StringBuilder();");
     let _ = writeln!(out, "        int activeRes = 0;");
+    let _ = writeln!(out, "        Map<String, Boolean> bools = new HashMap<>();");
+    let _ = writeln!(out, "        Map<String, String> enums = new HashMap<>();");
     for (idx, fld) in fsm.fields.iter().enumerate() {
         let sep = if idx > 0 { "," } else { "" };
-        let _ = writeln!(
-            out,
-            "        {{ Object v = readField(sut, {:?}); boolean act = isResourceActive(v); sb.append({:?}).append(v instanceof AtomicBoolean ? ((AtomicBoolean) v).get() : v); {} }}",
-            fld.source_name,
-            format!("{sep}{}=", fld.ilvm_name),
-            if fld.is_resource {
-                "if (act) activeRes++;"
-            } else {
-                ""
+        let res_inc = if fld.is_resource {
+            "if (act) activeRes++;"
+        } else {
+            ""
+        };
+        match &fld.domain {
+            ExtractedFieldDomain::Enum { .. } => {
+                let _ = writeln!(
+                    out,
+                    "        {{ Object v = readField(sut, {:?}); String es = (v == null ? \"null\" : (v instanceof Enum<?> ? ((Enum<?>) v).name() : String.valueOf(v))); enums.put({:?}, es); sb.append({:?}).append(es); }}",
+                    fld.source_name,
+                    fld.ilvm_name,
+                    format!("{sep}{}=", fld.ilvm_name)
+                );
             }
-        );
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "        {{ Object v = readField(sut, {:?}); boolean act = isResourceActive(v); bools.put({:?}, act); sb.append({:?}).append(act); {res_inc} }}",
+                    fld.source_name,
+                    fld.ilvm_name,
+                    format!("{sep}{}=", fld.ilvm_name)
+                );
+            }
+        }
     }
-    let _ = writeln!(out, "        return new Projected(sb.toString(), activeRes);");
+    let _ = writeln!(out, "        return new Projected(sb.toString(), activeRes, bools, enums);");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -3130,6 +4467,217 @@ fn java_emit_projection_methods(out: &mut String, fsm: &ExtractedFsm) {
     let _ = writeln!(out);
 }
 
+fn emit_java_case_body(
+    out: &mut String,
+    indent: &str,
+    fsm: &ExtractedFsm,
+    v: &ReproViolationPlan,
+    opts: &ReproEmitOptions,
+) {
+    let calls = parse_violation_calls(fsm, &v.trace);
+    let target_invs: Vec<(String, String, String)> = if opts.disable_v06_cegar {
+        Vec::new()
+    } else {
+        resolve_violation_invariant_specs(fsm, &v.id, &v.kind)
+            .into_iter()
+            .filter_map(|(id, expr)| {
+                compile_inv_expr(&expr, fsm, Language::Java).map(|compiled| (id, expr, compiled))
+            })
+            .collect()
+    };
+    let is_user_inv_case =
+        !opts.disable_v06_cegar && is_user_or_fault_invariant_case(fsm, &v.id, &v.kind);
+    let cancel_safe_fld = if opts.disable_v06_cegar {
+        None
+    } else {
+        resolve_cancel_safe_field(fsm, &v.id)
+    };
+    let _ = writeln!(out, "{indent}String verdict = \"SPURIOUS_ABSTRACT_PATH\";");
+    let _ = writeln!(
+        out,
+        "{indent}String detail = \"All concrete variants satisfied invariants\";"
+    );
+    if !opts.disable_v06_cegar && !calls.is_empty() {
+        let _ = writeln!(out, "{indent}boolean[] matchedStep = new boolean[{}];", calls.len());
+    }
+    let _ = writeln!(out, "{indent}for (int variant = 0; variant < 4; variant++) {{");
+    if opts.disable_v06_cegar {
+        let _ = writeln!(out, "{indent}    {} sut = makeSut();", fsm.type_name);
+    } else {
+        let _ = writeln!(out, "{indent}    {} sut;", fsm.type_name);
+        let _ = writeln!(out, "{indent}    try {{ sut = makeSut(); }} catch (Throwable ce) {{");
+        let _ = writeln!(out, "{indent}        verdict = \"UNOBSERVED\";");
+        let _ = writeln!(out, "{indent}        detail = \"constructor failed: \" + ce;");
+        let _ = writeln!(out, "{indent}        break;");
+        let _ = writeln!(out, "{indent}    }}");
+    }
+    let _ = writeln!(out, "{indent}    Projected prev = projectState(sut);");
+    let _ = writeln!(out, "{indent}    boolean tornDown = false;");
+    let _ = writeln!(out, "{indent}    boolean confirmed = false;");
+    if !target_invs.is_empty() {
+        let _ = writeln!(out, "{indent}    {{");
+        let _ = writeln!(out, "{indent}        Projected curr = prev;");
+        let _ = writeln!(out, "{indent}        boolean currTornDown = false;");
+        for (inv_id, inv_expr, compiled) in &target_invs {
+            let _ = writeln!(out, "{indent}        if (!confirmed && !({compiled})) {{");
+            let _ = writeln!(out, "{indent}            verdict = \"CONFIRMED_REAL_BUG\";");
+            let _ = writeln!(
+                out,
+                "{indent}            detail = \"init violates {}: {} (state: \" + curr.fp + \")\";",
+                escape_str(inv_id),
+                escape_str(inv_expr)
+            );
+            let _ = writeln!(out, "{indent}            confirmed = true;");
+            let _ = writeln!(out, "{indent}        }}");
+        }
+        let _ = writeln!(out, "{indent}    }}");
+    }
+    for (sidx, step) in calls.iter().enumerate() {
+        let args: Vec<String> = step
+            .flow
+            .params
+            .iter()
+            .map(|p| java_variant_arg_expr(p, opts.disable_v06_cegar))
+            .collect();
+        let _ = writeln!(out, "{indent}    if (!confirmed) {{");
+        let _ = writeln!(out, "{indent}        boolean stepFault = false;");
+        if step.wants_cancel() {
+            let _ = writeln!(out, "{indent}        Thread.currentThread().interrupt();");
+        }
+        let _ = writeln!(out, "{indent}        try {{");
+        let _ = writeln!(
+            out,
+            "{indent}            sut.{}({});",
+            step.flow.source_name,
+            args.join(", ")
+        );
+        let _ = writeln!(out, "{indent}        }} catch (AssertionError ae) {{");
+        let _ = writeln!(out, "{indent}            verdict = \"CONFIRMED_REAL_BUG\";");
+        let _ = writeln!(
+            out,
+            "{indent}            detail = \"step {} `{}` assertion failed: \" + ae.getMessage();",
+            sidx + 1,
+            escape_str(&step.flow.source_name)
+        );
+        let _ = writeln!(out, "{indent}            confirmed = true;");
+        let _ = writeln!(out, "{indent}        }} catch (Throwable th) {{");
+        let _ = writeln!(out, "{indent}            stepFault = true;");
+        let _ = writeln!(out, "{indent}        }} finally {{");
+        let _ = writeln!(out, "{indent}            Thread.interrupted();");
+        let _ = writeln!(out, "{indent}        }}");
+        let _ = writeln!(out, "{indent}        if (!confirmed) {{");
+        let _ = writeln!(out, "{indent}            Projected curr = projectState(sut);");
+        if !opts.disable_v06_cegar
+            && let Some(match_expr) = compile_expected_state_match_expr(
+                &step.expected_state_summary,
+                fsm,
+                Language::Java,
+            )
+        {
+            let _ = writeln!(out, "{indent}            if ({match_expr}) matchedStep[{sidx}] = true;");
+        }
+        if is_user_inv_case {
+            let _ = writeln!(
+                out,
+                "{indent}            boolean currTornDown = tornDown || {};",
+                if step.flow.is_teardown { "true" } else { "false" }
+            );
+            for (inv_id, inv_expr, compiled) in &target_invs {
+                let _ = writeln!(out, "{indent}            if (!confirmed && !({compiled})) {{");
+                let _ = writeln!(out, "{indent}                verdict = \"CONFIRMED_REAL_BUG\";");
+                let _ = writeln!(
+                    out,
+                    "{indent}                detail = \"step {} `{}`: {} violated: {} (state: \" + curr.fp + \")\";",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name),
+                    escape_str(inv_id),
+                    escape_str(inv_expr)
+                );
+                let _ = writeln!(out, "{indent}                confirmed = true;");
+                let _ = writeln!(out, "{indent}            }}");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "{indent}            String err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
+                if step.flow.is_teardown { "true" } else { "false" }
+            );
+            if !opts.disable_v06_cegar
+                && let Some(req) = target_builtin_prefix(&v.id)
+            {
+                let _ = writeln!(out, "{indent}            if (err != null && err.startsWith({req:?})) {{");
+            } else {
+                let _ = writeln!(out, "{indent}            if (err != null) {{");
+            }
+            let _ = writeln!(out, "{indent}                verdict = \"CONFIRMED_REAL_BUG\";");
+            let _ = writeln!(
+                out,
+                "{indent}                detail = \"step {} `{}`: \" + err;",
+                sidx + 1,
+                escape_str(&step.flow.source_name)
+            );
+            let _ = writeln!(out, "{indent}                confirmed = true;");
+            let _ = writeln!(out, "{indent}            }}");
+            if let Some(cf) = cancel_safe_fld {
+                let _ = writeln!(
+                    out,
+                    "{indent}            if (!confirmed && stepFault && !{} && !Boolean.TRUE.equals(prev.bools.get({:?})) && Boolean.TRUE.equals(curr.bools.get({:?}))) {{",
+                    if step.flow.is_teardown { "true" } else { "false" },
+                    cf.ilvm_name,
+                    cf.ilvm_name
+                );
+                let _ = writeln!(out, "{indent}                verdict = \"CONFIRMED_REAL_BUG\";");
+                let _ = writeln!(
+                    out,
+                    "{indent}                detail = \"step {} `{}`: {} violated: field `{}` remained set after fault/cancel (state: \" + curr.fp + \")\";",
+                    sidx + 1,
+                    escape_str(&step.flow.source_name),
+                    escape_str(&v.id),
+                    escape_str(&cf.ilvm_name)
+                );
+                let _ = writeln!(out, "{indent}                confirmed = true;");
+                let _ = writeln!(out, "{indent}            }}");
+            }
+        }
+        if step.flow.is_teardown {
+            let _ = writeln!(out, "{indent}            tornDown = true;");
+        }
+        let _ = writeln!(out, "{indent}            prev = curr;");
+        let _ = writeln!(out, "{indent}        }}");
+        let _ = writeln!(out, "{indent}    }}");
+    }
+    let _ = writeln!(out, "{indent}    if (confirmed) break;");
+    let _ = writeln!(out, "{indent}}}");
+    if !opts.disable_v06_cegar && !calls.is_empty() {
+        let _ = writeln!(out, "{indent}if (\"SPURIOUS_ABSTRACT_PATH\".equals(verdict)) {{");
+        let mut first = true;
+        for (sidx, step) in calls.iter().enumerate() {
+            if !step.flow.ext_params.is_empty() {
+                let kw = if first { "if" } else { "} else if" };
+                first = false;
+                let _ = writeln!(out, "{indent}    {kw} (!matchedStep[{sidx}]) {{");
+                let _ = writeln!(
+                    out,
+                    "{indent}        detail = \"All concrete variants satisfied invariants (refuted_step={} flow={})\";",
+                    sidx + 1,
+                    escape_str(&step.flow.ilvm_name)
+                );
+            }
+        }
+        if !first {
+            let _ = writeln!(out, "{indent}    }}");
+        }
+        let _ = writeln!(out, "{indent}}}");
+    }
+    let _ = writeln!(
+        out,
+        "{indent}System.out.println(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=\" + verdict + \" detail=\" + detail);",
+        escape_str(&v.id),
+        escape_str(&v.kind),
+        escape_str(&v.confidence)
+    );
+}
+
 fn emit_java_repro(
     fsm: &ExtractedFsm,
     violations: &[ReproViolationPlan],
@@ -3147,7 +4695,7 @@ fn emit_java_repro(
     );
     java_emit_common_runtime(&mut out, fsm, opts);
     let _ = writeln!(out, "public final class Repro{} {{", fsm.type_name);
-    java_emit_projection_methods(&mut out, fsm);
+    java_emit_projection_methods(&mut out, fsm, opts);
 
     let trace_violations: Vec<&ReproViolationPlan> = violations
         .iter()
@@ -3164,90 +4712,9 @@ fn emit_java_repro(
         );
     } else {
         for (idx, v) in trace_violations.iter().enumerate() {
-            let calls = parse_violation_calls(fsm, &v.trace);
             let _ = writeln!(out, "        // Case {}: [{}] {}", idx + 1, v.id, v.message);
             let _ = writeln!(out, "        {{");
-            let _ = writeln!(out, "            String verdict = \"SPURIOUS_ABSTRACT_PATH\";");
-            let _ = writeln!(
-                out,
-                "            String detail = \"All concrete variants satisfied invariants\";"
-            );
-            let _ = writeln!(out, "            for (int variant = 0; variant < 4; variant++) {{");
-            let _ = writeln!(out, "                {} sut = makeSut();", fsm.type_name);
-            let _ = writeln!(out, "                Projected prev = projectState(sut);");
-            let _ = writeln!(out, "                boolean tornDown = false;");
-            let _ = writeln!(out, "                boolean confirmed = false;");
-            for (sidx, step) in calls.iter().enumerate() {
-                let args: Vec<String> = step
-                    .flow
-                    .params
-                    .iter()
-                    .map(|p| {
-                        java_arg_candidates(p)
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "null".to_string())
-                    })
-                    .collect();
-                let _ = writeln!(out, "                if (!confirmed) {{");
-                let _ = writeln!(out, "                    boolean stepFault = false;");
-                if step.wants_cancel() {
-                    let _ = writeln!(out, "                    Thread.currentThread().interrupt();");
-                }
-                let _ = writeln!(out, "                    try {{");
-                let _ = writeln!(
-                    out,
-                    "                        sut.{}({});",
-                    step.flow.source_name,
-                    args.join(", ")
-                );
-                let _ = writeln!(out, "                    }} catch (AssertionError ae) {{");
-                let _ = writeln!(out, "                        verdict = \"CONFIRMED_REAL_BUG\";");
-                let _ = writeln!(
-                    out,
-                    "                        detail = \"step {} `{}` assertion failed: \" + ae.getMessage();",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
-                let _ = writeln!(out, "                        confirmed = true;");
-                let _ = writeln!(out, "                    }} catch (Throwable th) {{");
-                let _ = writeln!(out, "                        stepFault = true;");
-                let _ = writeln!(out, "                    }} finally {{");
-                let _ = writeln!(out, "                        Thread.interrupted();");
-                let _ = writeln!(out, "                    }}");
-                let _ = writeln!(out, "                    if (!confirmed) {{");
-                let _ = writeln!(out, "                        Projected curr = projectState(sut);");
-                let _ = writeln!(
-                    out,
-                    "                        String err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
-                    if step.flow.is_teardown { "true" } else { "false" }
-                );
-                let _ = writeln!(out, "                        if (err != null) {{");
-                let _ = writeln!(out, "                            verdict = \"CONFIRMED_REAL_BUG\";");
-                let _ = writeln!(
-                    out,
-                    "                            detail = \"step {} `{}`: \" + err;",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
-                let _ = writeln!(out, "                            confirmed = true;");
-                let _ = writeln!(out, "                        }}");
-                if step.flow.is_teardown {
-                    let _ = writeln!(out, "                        tornDown = true;");
-                }
-                let _ = writeln!(out, "                        prev = curr;");
-                let _ = writeln!(out, "                    }}");
-                let _ = writeln!(out, "                }}");
-            }
-            let _ = writeln!(out, "                if (confirmed) break;");
-            let _ = writeln!(out, "            }}");
-            let _ = writeln!(
-                out,
-                "            System.out.println(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=\" + verdict + \" detail=\" + detail);",
-                escape_str(&v.id),
-                escape_str(&v.kind),
-                escape_str(&v.confidence)
-            );
+            emit_java_case_body(&mut out, "            ", fsm, v, opts);
             let _ = writeln!(out, "        }}");
         }
     }
@@ -3276,7 +4743,7 @@ fn emit_java_junit_repro(
     let _ = writeln!(out, "import org.junit.jupiter.api.Test;");
     let _ = writeln!(out);
     let _ = writeln!(out, "public final class IlvmRepro{}Test {{", fsm.type_name);
-    java_emit_projection_methods(&mut out, fsm);
+    java_emit_projection_methods(&mut out, fsm, opts);
 
     let trace_violations: Vec<&ReproViolationPlan> = violations
         .iter()
@@ -3295,92 +4762,11 @@ fn emit_java_junit_repro(
         let _ = writeln!(out, "    }}");
     } else {
         for (idx, v) in trace_violations.iter().enumerate() {
-            let calls = parse_violation_calls(fsm, &v.trace);
             let test_name = format!("repro_{}_{}", idx + 1, sanitize_ident(&v.id));
             let _ = writeln!(out, "    @Test");
             let _ = writeln!(out, "    void {test_name}() throws Exception {{");
             let _ = writeln!(out, "        // Case {}: [{}] {}", idx + 1, v.id, v.message);
-            let _ = writeln!(out, "        String verdict = \"SPURIOUS_ABSTRACT_PATH\";");
-            let _ = writeln!(
-                out,
-                "        String detail = \"All concrete variants satisfied invariants\";"
-            );
-            let _ = writeln!(out, "        for (int variant = 0; variant < 4; variant++) {{");
-            let _ = writeln!(out, "            {} sut = makeSut();", fsm.type_name);
-            let _ = writeln!(out, "            Projected prev = projectState(sut);");
-            let _ = writeln!(out, "            boolean tornDown = false;");
-            let _ = writeln!(out, "            boolean confirmed = false;");
-            for (sidx, step) in calls.iter().enumerate() {
-                let args: Vec<String> = step
-                    .flow
-                    .params
-                    .iter()
-                    .map(|p| {
-                        java_arg_candidates(p)
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| "null".to_string())
-                    })
-                    .collect();
-                let _ = writeln!(out, "            if (!confirmed) {{");
-                let _ = writeln!(out, "                boolean stepFault = false;");
-                if step.wants_cancel() {
-                    let _ = writeln!(out, "                Thread.currentThread().interrupt();");
-                }
-                let _ = writeln!(out, "                try {{");
-                let _ = writeln!(
-                    out,
-                    "                    sut.{}({});",
-                    step.flow.source_name,
-                    args.join(", ")
-                );
-                let _ = writeln!(out, "                }} catch (AssertionError ae) {{");
-                let _ = writeln!(out, "                    verdict = \"CONFIRMED_REAL_BUG\";");
-                let _ = writeln!(
-                    out,
-                    "                    detail = \"step {} `{}` assertion failed: \" + ae.getMessage();",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
-                let _ = writeln!(out, "                    confirmed = true;");
-                let _ = writeln!(out, "                }} catch (Throwable th) {{");
-                let _ = writeln!(out, "                    stepFault = true;");
-                let _ = writeln!(out, "                }} finally {{");
-                let _ = writeln!(out, "                    Thread.interrupted();");
-                let _ = writeln!(out, "                }}");
-                let _ = writeln!(out, "                if (!confirmed) {{");
-                let _ = writeln!(out, "                    Projected curr = projectState(sut);");
-                let _ = writeln!(
-                    out,
-                    "                    String err = checkStepInvariants(prev, curr, tornDown, {}, stepFault);",
-                    if step.flow.is_teardown { "true" } else { "false" }
-                );
-                let _ = writeln!(out, "                    if (err != null) {{");
-                let _ = writeln!(out, "                        verdict = \"CONFIRMED_REAL_BUG\";");
-                let _ = writeln!(
-                    out,
-                    "                        detail = \"step {} `{}`: \" + err;",
-                    sidx + 1,
-                    escape_str(&step.flow.source_name)
-                );
-                let _ = writeln!(out, "                        confirmed = true;");
-                let _ = writeln!(out, "                    }}");
-                if step.flow.is_teardown {
-                    let _ = writeln!(out, "                    tornDown = true;");
-                }
-                let _ = writeln!(out, "                    prev = curr;");
-                let _ = writeln!(out, "                }}");
-                let _ = writeln!(out, "            }}");
-            }
-            let _ = writeln!(out, "            if (confirmed) break;");
-            let _ = writeln!(out, "        }}");
-            let _ = writeln!(
-                out,
-                "        System.out.println(\"ILVM_CEGAR_VERDICT case={} kind={} confidence={} verdict=\" + verdict + \" detail=\" + detail);",
-                escape_str(&v.id),
-                escape_str(&v.kind),
-                escape_str(&v.confidence)
-            );
+            emit_java_case_body(&mut out, "        ", fsm, v, opts);
             let _ = writeln!(out, "    }}");
             let _ = writeln!(out);
         }
@@ -3402,7 +4788,7 @@ fn emit_java_replay(fsm: &ExtractedFsm, opts: &ReproEmitOptions) -> String {
     );
     java_emit_common_runtime(&mut out, fsm, opts);
     let _ = writeln!(out, "public final class Replay{} {{", fsm.type_name);
-    java_emit_projection_methods(&mut out, fsm);
+    java_emit_projection_methods(&mut out, fsm, opts);
 
     let n_actions = fsm.flows.len();
     let _ = writeln!(out, "    private static long splitMixState = {}L;", opts.replay_seed as i64);
