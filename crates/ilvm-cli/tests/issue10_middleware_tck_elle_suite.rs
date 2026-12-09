@@ -1045,3 +1045,180 @@ fn test_issue10_jepsen_elle_jsonl_trace_consistency_audit() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_issue10_third_party_hardening_elle_tail_gnonadj_nemesis_and_cas_linearizability() {
+    let tmp = std::env::temp_dir().join(format!("ilvm_issue10_tp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Elle VLDB 2020 paper example (omitted `f` field + Unobserved-Write tail inference)
+    //    AND `:process "nemesis"` fault-injection event skipped cleanly!
+    let paper = tmp.join("elle_paper_nemesis.jsonl");
+    fs::write(
+        &paper,
+        r#"{"index":0,"type":"info","f":"leave","process":"nemesis","value":"n1"}
+{"index":1,"type":"ok","value":[["append",253,1],["append",253,3],["append",253,4],["append",255,2],["append",255,3],["append",255,4],["append",255,5],["append",256,1],["append",256,2]]}
+{"index":3,"type":"ok","value":[["append",255,8],["r",253,[1,3,4]]]}
+{"index":5,"type":"ok","value":[["append",256,4],["r",255,[2,3,4,5,8]],["r",256,[1,2,4]],["r",253,[1,3,4]]]}
+{"index":7,"type":"ok","value":[["append",250,10],["r",253,[1,3,4]],["r",255,[2,3,4,5]],["append",256,3]]}
+"#,
+    )
+    .unwrap();
+    let paper_out = run_ilvm(&[
+        "trace",
+        "consistency",
+        paper.to_str().unwrap(),
+        "--model",
+        "si",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        !paper_out.status.success(),
+        "Elle paper-example MUST fail SI via unobserved-write tail inference:\n{}{}",
+        String::from_utf8_lossy(&paper_out.stdout),
+        String::from_utf8_lossy(&paper_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&paper_out.stdout).contains("\"anomaly\": \"G-SI\""));
+
+    // 2. Strict `G-nonadjacent` SI cycle (2 non-adjacent `rw` edges separated by `wr`/`ww` edges):
+    //    T1 -wr(a)-> T2 -rw(b)-> T3 -wr(c)-> T4 -rw(d)-> T1  => FORBIDDEN under SI!
+    let g_nonadj = tmp.join("g_nonadjacent.jsonl");
+    fs::write(
+        &g_nonadj,
+        r#"{"index":1,"process":0,"type":"ok","f":"txn","value":[["append","a",1],["append","d",1]]}
+{"index":2,"process":1,"type":"ok","f":"txn","value":[["r","a",[1]],["r","b",[]]]}
+{"index":3,"process":2,"type":"ok","f":"txn","value":[["append","b",1],["append","c",1]]}
+{"index":4,"process":3,"type":"ok","f":"txn","value":[["r","c",[1]],["r","d",[]]]}
+"#,
+    )
+    .unwrap();
+    let gna_rc = run_ilvm(&[
+        "trace",
+        "consistency",
+        g_nonadj.to_str().unwrap(),
+        "--model",
+        "rc",
+        "--format",
+        "json",
+    ]);
+    assert!(gna_rc.status.success(), "G-nonadjacent must pass RC");
+    let gna_si = run_ilvm(&[
+        "trace",
+        "consistency",
+        g_nonadj.to_str().unwrap(),
+        "--model",
+        "si",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        !gna_si.status.success(),
+        "G-nonadjacent (2 non-adjacent rw edges) MUST fail SI:\n{}",
+        String::from_utf8_lossy(&gna_si.stdout)
+    );
+    assert!(String::from_utf8_lossy(&gna_si.stdout).contains("\"anomaly\": \"G-SI\""));
+
+    // 3. `rw-register` internal non-repeatable read (`INTERNAL`) + intra-tx WFR version order
+    let rw_internal = tmp.join("rw_internal.jsonl");
+    fs::write(
+        &rw_internal,
+        r#"{"index":1,"process":0,"type":"ok","f":"txn","value":[["r","x",1],["r","x",2]]}
+"#,
+    )
+    .unwrap();
+    let rwi_out = run_ilvm(&[
+        "trace",
+        "consistency",
+        rw_internal.to_str().unwrap(),
+        "--model",
+        "si",
+        "--format",
+        "json",
+    ]);
+    assert!(!rwi_out.status.success());
+    assert!(String::from_utf8_lossy(&rwi_out.stdout).contains("\"anomaly\": \"INTERNAL\""));
+
+    let rw_wfr = tmp.join("rw_wfr.jsonl");
+    fs::write(
+        &rw_wfr,
+        r#"{"index":1,"process":0,"type":"ok","f":"txn","value":[["r","y",1],["w","x",1],["w","y",2]]}
+{"index":2,"process":1,"type":"ok","f":"txn","value":[["r","x",1],["r","y",1]]}
+"#,
+    )
+    .unwrap();
+    let wfr_out = run_ilvm(&[
+        "trace",
+        "consistency",
+        rw_wfr.to_str().unwrap(),
+        "--model",
+        "si",
+        "--format",
+        "json",
+    ]);
+    assert!(!wfr_out.status.success(), "rw WFR G-single must fail SI");
+    assert!(String::from_utf8_lossy(&wfr_out.stdout).contains("\"anomaly\": \"G-SI\""));
+
+    // 4. Jepsen KV `:cas [from, to]` + `:fail` + unreturned `:info` Linearizability
+    let cas_ok = tmp.join("jepsen_cas_ok.jsonl");
+    fs::write(
+        &cas_ok,
+        r#"{"init":{"_reg":"null"}}
+{"index":0,"time":0,"process":0,"type":"invoke","f":"write","value":1}
+{"index":1,"time":1,"process":1,"type":"invoke","f":"cas","value":[1,2]}
+{"index":2,"time":2,"process":2,"type":"invoke","f":"cas","value":[1,3]}
+{"index":3,"time":3,"process":0,"type":"ok","f":"write","value":1}
+{"index":4,"time":4,"process":1,"type":"ok","f":"cas","value":[1,2]}
+{"index":5,"time":5,"process":2,"type":"fail","f":"cas","value":[1,3]}
+{"index":6,"time":6,"process":3,"type":"invoke","f":"write","value":9}
+{"index":7,"time":7,"process":4,"type":"invoke","f":"read","value":null}
+{"index":8,"time":8,"process":4,"type":"ok","f":"read","value":9}
+"#,
+    )
+    .unwrap();
+    let cas_ok_out = run_ilvm(&[
+        "trace",
+        "consistency",
+        cas_ok.to_str().unwrap(),
+        "--model",
+        "linearizable",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        cas_ok_out.status.success(),
+        "valid CAS + unreturned write observed by read MUST linearize:\n{}",
+        String::from_utf8_lossy(&cas_ok_out.stdout)
+    );
+
+    let cas_bad = tmp.join("jepsen_cas_bad.jsonl");
+    fs::write(
+        &cas_bad,
+        r#"{"init":{"_reg":"null"}}
+{"index":0,"time":0,"process":0,"type":"invoke","f":"write","value":1}
+{"index":1,"time":1,"process":0,"type":"ok","f":"write","value":1}
+{"index":2,"time":2,"process":1,"type":"invoke","f":"cas","value":[1,2]}
+{"index":3,"time":3,"process":2,"type":"invoke","f":"cas","value":[1,3]}
+{"index":4,"time":4,"process":1,"type":"ok","f":"cas","value":[1,2]}
+{"index":5,"time":5,"process":2,"type":"ok","f":"cas","value":[1,3]}
+"#,
+    )
+    .unwrap();
+    let cas_bad_out = run_ilvm(&[
+        "trace",
+        "consistency",
+        cas_bad.to_str().unwrap(),
+        "--model",
+        "linearizable",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        !cas_bad_out.status.success(),
+        "double-succeeding CAS from same value MUST fail linearizability!"
+    );
+    assert!(String::from_utf8_lossy(&cas_bad_out.stdout).contains("NON_LINEARIZABLE"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

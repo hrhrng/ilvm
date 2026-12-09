@@ -1,0 +1,68 @@
+{
+  "issue": 10,
+  "title": "Third-Party Public Consistency Benchmark Evaluation (Elle VLDB 2020 + Hermitage DDIA + Porcupine/Jepsen etcd 102 Logs)",
+  "before_commit": "fcedf13",
+  "after_upgrades": [
+    "Jepsen :nemesis & omitted-f Elle txn parser compatibility",
+    "Elle Unobserved-Write Tail Rule (VLDB 2020 Sec 3.2) + O(sum |L|) linear prefix-fork check",
+    "Strict Adya/Cerone-Gotsman G-nonadjacent SI cycle detection on 2V state graph",
+    "Iterative O(V + E) Tarjan SCC condensation + bounded shortest-cycle BFS",
+    "Intra-transaction INTERNAL consistency (RYW at RC+, non-repeatable read at SI+) + intra-tx WFR version order",
+    "Linearizable CAS [from, to] register + fail/info/unreturned-op semantics + Greedy Non-Mutating Reduction"
+  ],
+  "summary_before_vs_after": [
+    {
+      "benchmark": "ept/hermitage (DDIA 40-cell RU/RC/SI/SER)",
+      "total": 40,
+      "before_recall_pct": 100.0,
+      "after_recall_pct": 100.0,
+      "before_precision_pct": 100.0,
+      "after_precision_pct": 100.0,
+      "before_specificity_pct": 100.0,
+      "after_specificity_pct": 100.0,
+      "after_counts": { "tp": 21, "fn": 0, "fp": 0, "tn": 19 }
+    },
+    {
+      "benchmark": "jepsen-io/elle list-append official (21 cases)",
+      "total": 21,
+      "before_recall_pct": 91.7,
+      "after_recall_pct": 100.0,
+      "before_precision_pct": 100.0,
+      "after_precision_pct": 100.0,
+      "before_specificity_pct": 100.0,
+      "after_specificity_pct": 100.0,
+      "after_counts": { "tp": 12, "fn": 0, "fp": 0, "tn": 9 }
+    },
+    {
+      "benchmark": "jepsen-io/elle rw-register official (12 cases)",
+      "total": 12,
+      "before_recall_pct": 75.0,
+      "after_recall_pct": 100.0,
+      "before_precision_pct": 100.0,
+      "after_precision_pct": 100.0,
+      "before_specificity_pct": 100.0,
+      "after_specificity_pct": 100.0,
+      "after_counts": { "tp": 8, "fn": 0, "fp": 0, "tn": 4 }
+    },
+    {
+      "benchmark": "jepsen-io/elle real paper/prod .edn histories (SI/SER exact)",
+      "total": 5,
+      "before_matched": "2/5 (1 parse crash, 1 timeout >10s, 1 missed)",
+      "after_matched": "5/5 exact under SI/SER (huge-scc.edn is valid SER; only violates Strict-SER via rt edges)",
+      "small_slow_scc_358k_lines_before_ms": ">10000 (timeout)",
+      "small_slow_scc_358k_lines_after_ms": 610.02,
+      "huge_scc_20k_lines_after_ms": 60.21
+    },
+    {
+      "benchmark": "anishathalye/porcupine Jepsen etcd logs (102 real logs)",
+      "total": 102,
+      "before_in_scope": "0/102 (101 CAS unsupported, 1 empty)",
+      "after_recall_pct": 100.0,
+      "after_precision_pct": 100.0,
+      "after_specificity_pct": 100.0,
+      "after_counts": { "tp": 79, "fn": 0, "fp": 0, "tn": 23, "timeouts": 0, "errors": 0 },
+      "avg_ms": 2.46,
+      "max_ms": 4.94
+    }
+  ]
+}
