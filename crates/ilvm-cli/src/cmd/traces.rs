@@ -1,12 +1,165 @@
 use std::fs;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use ilvm_core::checker::CheckConfig;
+use ilvm_core::trace_ingest::{IngestConfig, IngestFormat, IngestTarget, ingest_production_traces};
 use ilvm_core::{
-    trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
+    compile_source, trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
     validate_trace_from_source,
 };
 use super::read_src;
+
+pub(crate) fn cmd_trace_ingest(args: &[String]) -> ExitCode {
+    let Some(input_path) = args.first() else {
+        eprintln!(
+            "usage: ilvm trace ingest <input.json|jsonl> [--format auto|otel|log] [--target auto|trace|shadow|consistency] [--spec <spec.ilvm>] [--secret-field <name> ...] [--out <out.jsonl>] [--stats-json]"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let mut cfg = IngestConfig::default();
+    let mut spec_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut stats_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some(f) = IngestFormat::parse(v)
+                {
+                    cfg.format = f;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --format requires auto | otel | log");
+                return ExitCode::FAILURE;
+            }
+            "--target" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Some(t) = IngestTarget::parse(v)
+                {
+                    cfg.target = t;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --target requires auto | trace | shadow | consistency");
+                return ExitCode::FAILURE;
+            }
+            "--spec" => {
+                if let Some(p) = args.get(i + 1) {
+                    spec_path = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --spec requires a `.ilvm` file path");
+                return ExitCode::FAILURE;
+            }
+            "--secret-field" => {
+                if let Some(f) = args.get(i + 1) {
+                    cfg.secret_fields.insert(f.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --secret-field requires a field name");
+                return ExitCode::FAILURE;
+            }
+            "--out" => {
+                if let Some(p) = args.get(i + 1) {
+                    out_path = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --out requires an output file path");
+                return ExitCode::FAILURE;
+            }
+            "--stats-json" => {
+                stats_json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown `ilvm trace ingest` option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(sp) = &spec_path {
+        let Ok(spec_src) = read_src(sp) else {
+            return ExitCode::FAILURE;
+        };
+        let ir = match compile_source(&spec_src) {
+            Ok(ir) => ir,
+            Err(diags) => {
+                for d in diags {
+                    eprintln!("{d}");
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        cfg = cfg.with_spec_secrets(&ir);
+    }
+
+    let Ok(raw_input) = read_src(input_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    let t0 = Instant::now();
+    let rep = match ingest_production_traces(&raw_input, &cfg) {
+        Ok(r) => r,
+        Err(d) => {
+            eprintln!("{d}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let events_per_sec = (rep.events_out as f64) / elapsed_secs.max(1e-6);
+
+    if let Some(dest) = &out_path {
+        if let Err(e) = fs::write(dest, &rep.jsonl) {
+            eprintln!("error: failed to write '{dest}': {e}");
+            return ExitCode::FAILURE;
+        }
+        if stats_json {
+            println!(
+                "{{\"format\":\"{}\",\"target\":\"{}\",\"events_in\":{},\"events_out\":{},\"secret_values_redacted\":{},\"wall_ms\":{:.3},\"events_per_sec\":{:.1}}}",
+                rep.format_detected,
+                rep.target_detected,
+                rep.events_in,
+                rep.events_out,
+                rep.secret_values_redacted,
+                elapsed_secs * 1000.0,
+                events_per_sec
+            );
+        } else {
+            println!(
+                "OK trace ingest [{} -> {}]: {} -> {} events ({} secret values redacted, {:.1} ev/s) -> {dest}",
+                rep.format_detected,
+                rep.target_detected,
+                rep.events_in,
+                rep.events_out,
+                rep.secret_values_redacted,
+                events_per_sec
+            );
+        }
+    } else if stats_json {
+        println!(
+            "{{\"format\":\"{}\",\"target\":\"{}\",\"events_in\":{},\"events_out\":{},\"secret_values_redacted\":{},\"wall_ms\":{:.3},\"events_per_sec\":{:.1}}}",
+            rep.format_detected,
+            rep.target_detected,
+            rep.events_in,
+            rep.events_out,
+            rep.secret_values_redacted,
+            elapsed_secs * 1000.0,
+            events_per_sec
+        );
+    } else {
+        print!("{}", rep.jsonl);
+    }
+    ExitCode::SUCCESS
+}
 
 pub(crate) fn cmd_trace_check(args: &[String]) -> ExitCode {
     if args.len() < 2 {

@@ -1401,6 +1401,23 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         let _ = writeln!(out);
         let _ = writeln!(
             out,
+            "    /// Return the currently parked `@checkpoint` label, or `None` when Idle."
+        );
+        let _ = writeln!(out, "    pub fn current_checkpoint(&self) -> Option<&'static str> {{");
+        let _ = writeln!(out, "        match &self.active_frame {{");
+        for (_, cp) in ir.all_checkpoints() {
+            let _ = writeln!(
+                out,
+                "            Some(CheckpointFrame::V{}_{} {{ .. }}) => Some(\"{}\"),",
+                ir.version, cp.variant_name, cp.label
+            );
+        }
+        let _ = writeln!(out, "            None => None,");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
             "    /// Zero-PII Shadow RV Probe (`--shadow-probe`): steps `observe()` and returns a"
         );
         let _ = writeln!(
@@ -1441,7 +1458,7 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         );
         let _ = writeln!(
             out,
-            "        Ok(format!(\"{{\\\"request_id\\\":\\\"{{}}\\\",\\\"kind\\\":\\\"checkpoint\\\",\\\"checkpoint\\\":\\\"{{}}\\\",\\\"outcome\\\":\\\"{{}}\\\",\\\"features\\\":[{{}}],\\\"digest\\\":{{\\\"piece\\\":\\\"state\\\",\\\"len\\\":{{}},\\\"hash\\\":\\\"{{:016x}}\\\",\\\"shape\\\":\\\"redacted_state\\\"}}}}\", request_id.replace('\"', \"\\\\\\\"\"), cp, outcome, feats.join(\",\"), state_dbg.len(), hash))"
+            "        Ok(format!(\"{{{{\\\"request_id\\\":\\\"{{}}\\\",\\\"kind\\\":\\\"checkpoint\\\",\\\"checkpoint\\\":\\\"{{}}\\\",\\\"outcome\\\":\\\"{{}}\\\",\\\"features\\\":[{{}}],\\\"digest\\\":{{{{\\\"piece\\\":\\\"state\\\",\\\"len\\\":{{}},\\\"hash\\\":\\\"{{:016x}}\\\",\\\"shape\\\":\\\"redacted_state\\\"}}}}}}}}\", request_id.replace('\"', \"\\\\\\\"\"), cp, outcome, feats.join(\",\"), state_dbg.len(), hash))"
         );
         let _ = writeln!(out, "    }}");
     }

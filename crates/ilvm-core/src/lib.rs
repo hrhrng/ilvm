@@ -26,6 +26,7 @@ pub mod mutate;
 pub mod parser;
 pub mod trace_check;
 pub mod trace_diff;
+pub mod trace_ingest;
 pub mod trace_mine;
 pub mod traces;
 pub mod tv;

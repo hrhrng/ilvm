@@ -45,8 +45,8 @@ use ilvm_scan::subtype::{ScopeMatcher, find_types_matching_scope};
 use crate::{
     cmd_build, cmd_check, cmd_cluster_check, cmd_compose, cmd_diff, cmd_fsm_check, cmd_fsm_extract,
     cmd_fsm_scan, cmd_grammar, cmd_hyper_check, cmd_inspect, cmd_ledger_check, cmd_mutate,
-    cmd_test_harness, cmd_trace_check, cmd_trace_coverage, cmd_trace_mine, cmd_traces,
-    cmd_validate, load_workspace_sources, read_src,
+    cmd_test_harness, cmd_trace_check, cmd_trace_coverage, cmd_trace_ingest, cmd_trace_mine,
+    cmd_traces, cmd_validate, load_workspace_sources, read_src,
 };
 
 // ---------------------------------------------------------------------------
@@ -270,11 +270,12 @@ pub(crate) fn cmd_unified_trace(args: &[String]) -> ExitCode {
         "cov" | "coverage" => cmd_trace_coverage(&args[1..]),
         "mine" => cmd_trace_mine(&args[1..]),
         "diff" => cmd_trace_diff(&args[1..]),
+        "ingest" => cmd_trace_ingest(&args[1..]),
         "consistency" | "check-consistency" => cmd_trace_consistency(&args[1..]),
         "export" => cmd_traces(&args[1..]),
         other => {
             eprintln!(
-                "error: unknown `ilvm trace` subcommand '{other}' (expected check | cov | mine | diff | consistency | export)"
+                "error: unknown `ilvm trace` subcommand '{other}' (expected check | cov | mine | diff | ingest | consistency | export)"
             );
             ExitCode::FAILURE
         }

@@ -21,7 +21,9 @@ pub(crate) use cmd::smt::cmd_smt;
 pub(crate) use cmd::spec_check::{
     cmd_check, cmd_diff, cmd_ledger_check, cmd_mutate, cmd_validate,
 };
-pub(crate) use cmd::traces::{cmd_trace_check, cmd_trace_coverage, cmd_trace_mine, cmd_traces};
+pub(crate) use cmd::traces::{
+    cmd_trace_check, cmd_trace_coverage, cmd_trace_ingest, cmd_trace_mine, cmd_traces,
+};
 pub(crate) use cmd::{cmd_grammar, load_workspace_sources, read_src};
 
 fn main() -> ExitCode {
@@ -79,17 +81,19 @@ fn print_usage() {
          \n\
          6 ORTHOGONAL CORE COMMANDS (zero-TLA+, zero-JVM; Rust/TS/Python/Go/Java + .ilvm):\n\
            ilvm check   <target>   Single-target verification (auto-dispatches .ilvm, cluster, compiled ledger.ilvm, invariants.md, or source code)\n\
-                                   [--static | --mutate | --shadow-safe | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json|sarif]\n\
+                                   [--static | --smt [--mode bmc|kinduction --depth K --solver z3|cvc5] | --mutate | --shadow-safe | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json|sarif]\n\
            ilvm diff    <a> [b]    Relational comparison: rolling upgrade (v1.ilvm v2.ilvm [--bidirectional]), tamper-resistant PR gate (--base <ref> [--ledger <l.ilvm>] [--format text|json|seam|sarif]), same/cross-language parity (<left> <right> --mode bisim|refine [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]), or --parity-manifest / --sync\n\
            ilvm trace   <subcmd>   Formal Runtime Verification lifecycle:\n\
-                                     check <spec.ilvm> <actual.jsonl>\n\
-                                     cov   <spec.ilvm> <t1.jsonl> [...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
-                                     mine  <t1.jsonl> [...] [--spec <s.ilvm>] [--out-graph <g.mmd>] [--emit-ilvm <f.ilvm>]\n\
-                                     diff  <old.jsonl> <new.jsonl> [--spec <s.ilvm>] [--ledger <l.ilvm>] [--baseline-old <bo> --baseline-new <bn>] [--export-cex <dir>] [--format text|json]\n\
+                                     ingest <input.json|jsonl> [--format auto|otel|log] [--target auto|trace|shadow|consistency] [--spec <s.ilvm>] [--out <o.jsonl>]\n\
+                                     check  <spec.ilvm> <actual.jsonl>\n\
+                                     cov    <spec.ilvm> <t1.jsonl> [...] [--min-checkpoint-pct N] [--min-outcome-pct N]\n\
+                                     mine   <t1.jsonl> [...] [--spec <s.ilvm>] [--out-graph <g.mmd>] [--emit-ilvm <f.ilvm>]\n\
+                                     diff   <old.jsonl> <new.jsonl> [--spec <s.ilvm>] [--ledger <l.ilvm>] [--baseline-old <bo> --baseline-new <bn>] [--export-cex <dir>] [--format text|json]\n\
+                                     consistency <history.jsonl> --model ryw|mr|mw|wfr|causal|sequential|linearizable|rc|si|serializable\n\
                                      export <spec.ilvm> [--out <file.json>]\n\
            ilvm extract <target>   Reverse projection from source code or JSONL logs into valid .ilvm [--type <T>] [--scaffold <T>] [--out <f.ilvm>]\n\
            ilvm build   <target>   Forward verified codegen, TCK harnesses, diagrams & rendered ledger views:\n\
-                                   --emit rust,ts,go,java,quint,tla,lean,mermaid,traces,harness,markdown [--adapter react,effect] [--layout single|fvdd] [--no-std] [--shadow-probe] [--run] [--out <dir>]\n\
+                                   --emit rust,ts,go,java,quint,tla,lean,smt,mermaid,traces,harness,markdown [--adapter react,effect] [--layout single|fvdd] [--no-std] [--shadow-probe] [--run] [--out <dir>]\n\
            ilvm inspect <target>   Read-only FlowIR / compiled ledger inspection, or `ilvm inspect --grammar` (<400-token LLM card)\n\
          \n\
          LEGACY ALIASES (100% preserved for existing CI scripts):\n\

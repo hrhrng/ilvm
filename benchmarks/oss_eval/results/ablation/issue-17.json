@@ -1,0 +1,41 @@
+{
+  "issue": 17,
+  "title": "Production Trace Bridge: OpenTelemetry (OTLP JSON) & Structured Log Adapters + Live observe() Probes",
+  "otel_otlp_20k_benchmark": {
+    "format": "otel",
+    "target": "shadow",
+    "events_in": 20000,
+    "events_out": 20000,
+    "secret_values_redacted": 20000,
+    "wall_ms": 90.22,
+    "events_per_sec": 221681.2,
+    "raw_pii_leaks": 0,
+    "secret_redaction_rate_pct": 100.0
+  },
+  "structured_log_20k_benchmark": {
+    "format": "structured_log",
+    "target": "shadow",
+    "events_in": 20000,
+    "events_out": 20000,
+    "secret_values_redacted": 20000,
+    "wall_ms": 33.091,
+    "events_per_sec": 604397.7,
+    "raw_pii_leaks": 0,
+    "secret_redaction_rate_pct": 100.0
+  },
+  "live_observe_probe_overhead": {
+    "step_into_ns_per_step": 6.91,
+    "observe_ns_per_step": 6.23,
+    "delta_ns_per_step": -0.68,
+    "steps_measured": 200000,
+    "spec": "examples/frontend_checkout_flow.ilvm"
+  },
+  "downstream_pipeline_verified": [
+    "ilvm trace check",
+    "ilvm trace cov (--min-checkpoint-pct 100)",
+    "ilvm trace mine (--spec)",
+    "ilvm trace diff (50 live diverging requests -> 1 canonical fingerprint, 0 PII)",
+    "ilvm trace consistency (--model linearizable, NON_LINEARIZABLE witness caught)"
+  ],
+  "shadow_probe_codegen_bug_fixed": "Fixed unescaped format braces and added Machine::current_checkpoint() in emit/rust.rs for --shadow-probe while preserving byte-for-byte zero drift on INV-ILVM-24 / INV-ILVM-43."
+}
