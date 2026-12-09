@@ -3267,6 +3267,10 @@ def run_pillar9_minimal_tcb_frontier(
     lean_bin: str,
     workers: int = 4,
     lean_timeout_s: int = 480,
+    export_bundle_dir: Path | None = None,
+    require_sandbox: bool = False,
+    tcb_fuzz_count: int = 0,
+    tcb_fuzz_seed: int = 20260409,
 ) -> dict:
     """
     Pillar 9: Minimal-TCB Pareto Frontier (Official Lean 4.36.0 + 6 Independent Proof Kernels):
@@ -3617,71 +3621,100 @@ def run_pillar9_minimal_tcb_frontier(
             ex.map(lambda j: verify_lean_theorems(j[0], j[1], j[2], j[3], j[4]), lean_jobs)
         )
 
-    # --- Run 9c 6-Kernel Independent Paranoid Proof Attestation (5 families + 2 tampered negatives) ---
+    # --- Run 9c 6-Kernel Independent Paranoid Proof Attestation (5 families + offline .ndjson re-check + tampered negatives) ---
     attest_specs = [
         (
+            "single_frame_safety",
             "9c-1 Single-Frame Unbounded Safety (6-Kernel Paranoid)",
             saved_proofs["9c_single_frame_safety"],
             ["SandboxMigrateV1.unbounded_safety"],
             True,
         ),
         (
+            "param_raft_quorum",
             "9c-2 ∀N Majority-Quorum Raft Election Safety (6-Kernel Paranoid)",
             saved_proofs["9c_param_raft_quorum"],
-            ["DistributedLeaderLeaseV1Param.param_raft_election_safety"],
+            ["DistributedLeaderLeaseClusterParamV1.unbounded_param_cluster_safety"],
             True,
         ),
         (
+            "unbounded_liveness",
             "9c-3 Unbounded WF/SF Liveness Ranking Proof (6-Kernel Paranoid)",
             saved_proofs["9c_unbounded_liveness"],
-            ["LivenessRetryOkV1.unbounded_liveness_live_eventually_done"],
+            ["LivenessRetryOkV1.unbounded_liveness_LIVE_FINISH"],
             True,
         ),
         (
+            "real_source_rust_tv",
             "9c-4 Pillar 9a Real-Source Rust TV Bisimulation (6-Kernel Paranoid)",
             saved_proofs["9a_sandbox_rust_tv"],
             [f"SandboxMigrateV1.{t}" for t in tv_theorems],
             True,
         ),
         (
+            "certified_cps_lowering",
             "9c-5 Pillar 9b Event-Labeled Certified CPS Lowering (6-Kernel Paranoid)",
             saved_proofs["9b_sandbox_lowering"],
             [f"SandboxMigrateV1.{t}" for t in lowering_theorems],
             True,
         ),
         (
+            "neg_sorry",
             "9c-NEG1 Tampered `sorry` proof rejected by 6-Kernel Attestation",
             "namespace BadSorry\ntheorem fake_safety : 1 = 2 := by sorry\nend BadSorry\n",
             ["BadSorry.fake_safety"],
             False,
         ),
         (
+            "neg_axiom",
             "9c-NEG2 Forged custom `axiom` rejected by 6-Kernel Attestation",
             "namespace BadAx\naxiom forged_backdoor : 1 = 2\ntheorem fake_safety : 1 = 2 := forged_backdoor\nend BadAx\n",
             ["BadAx.fake_safety"],
             False,
         ),
+        (
+            "neg_missing_theorem",
+            "9c-NEG4 Nonexistent theorem name rejected fail-closed (no 0-decl vacuity)",
+            saved_proofs["9c_single_frame_safety"],
+            ["SandboxMigrateV1.nonexistent_phantom_theorem"],
+            False,
+        ),
     ]
 
-    def run_attest_case(item: tuple[str, str, list[str], bool]) -> dict:
-        label, src_text, thms, expect_ok = item
+    proofs_dir: Path | None = None
+    if export_bundle_dir is not None:
+        proofs_dir = export_bundle_dir / "proofs"
+        proofs_dir.mkdir(parents=True, exist_ok=True)
+
+    def run_attest_case(item: tuple[str, str, str, list[str], bool]) -> dict:
+        slug, label, src_text, thms, expect_ok = item
         t0 = time.perf_counter()
+        export_target: Path | None = (
+            proofs_dir / f"{slug}.ndjson"
+            if (proofs_dir is not None and expect_ok)
+            else None
+        )
         with tempfile.TemporaryDirectory(prefix="ilvm_p9c_") as td:
             fp = Path(td) / "proof.lean"
             fp.write_text(src_text)
+            cmd = [
+                str(ilvm_bin),
+                "attest-lean",
+                str(fp),
+                "--theorems",
+                ",".join(thms),
+                "--paranoid",
+                "--lean-bin",
+                lean_bin,
+                "--format",
+                "json",
+            ]
+            if require_sandbox:
+                cmd.append("--require-sandbox")
+            if export_target is not None:
+                cmd.extend(["--export-out", str(export_target)])
             p = subprocess.run(
-                [
-                    str(ilvm_bin),
-                    "attest-lean",
-                    str(fp),
-                    "--theorems",
-                    ",".join(thms),
-                    "--paranoid",
-                    "--lean-bin",
-                    lean_bin,
-                    "--format",
-                    "json",
-                ],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=lean_timeout_s,
@@ -3692,25 +3725,33 @@ def run_pillar9_minimal_tcb_frontier(
             meta = json.loads(p.stdout)
         except Exception:
             meta = {"passed": False, "error": (p.stdout + "\n" + p.stderr).strip()[:300]}
+        sandboxed = bool(meta.get("sandboxed", False))
         attested = (
             p.returncode == 0
             and bool(meta.get("passed"))
             and int(meta.get("kernels_count", 0)) >= 6
+            and int(meta.get("declarations_checked", 0)) > 0
             and len(meta.get("forbidden_axioms", [])) == 0
+            and (sandboxed or not require_sandbox)
+            and (export_target is None or export_target.is_file())
         )
         passed = attested if expect_ok else (not attested and p.returncode != 0)
         return {
+            "slug": slug,
             "label": label,
             "subpillar": "9c_6kernel_attestation",
             "expect_proved": expect_ok,
             "passed": passed,
             "proved": attested,
+            "sandboxed": sandboxed,
             "theorems": thms,
             "kernels_count": int(meta.get("kernels_count", 0)),
             "kernels_accepted": meta.get("kernels_accepted", []),
             "axioms": meta.get("axioms", []),
             "forbidden_axioms": meta.get("forbidden_axioms", []),
             "export_bytes": int(meta.get("export_bytes", 0)),
+            "export_sha256": meta.get("export_sha256"),
+            "export_file": str(export_target) if (export_target and export_target.is_file()) else None,
             "seconds": sec,
             "err": "" if passed else str(meta.get("error") or p.stderr.strip()[:240]),
         }
@@ -3719,7 +3760,381 @@ def run_pillar9_minimal_tcb_frontier(
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 2)) as ex:
         results_9c = list(ex.map(run_attest_case, attest_specs))
 
-    results = results_9ab + results_9c
+    # Decoupled offline `.ndjson` proof-bundle re-verification + tampered `.ndjson` rejection + zero-ILVM script
+    export_bundle_meta: dict | None = None
+    results_9c_offline: list[dict] = []
+    if export_bundle_dir is not None and proofs_dir is not None:
+        exported_cases = [
+            r for r in results_9c if r["expect_proved"] and r.get("export_file")
+        ]
+
+        def run_offline_export_case(rec: dict) -> dict:
+            ef = Path(rec["export_file"])
+            t0 = time.perf_counter()
+            cmd = [
+                str(ilvm_bin),
+                "attest-lean",
+                "--from-export",
+                str(ef),
+                "--paranoid",
+                "--lean-bin",
+                lean_bin,
+                "--format",
+                "json",
+            ]
+            if require_sandbox:
+                cmd.append("--require-sandbox")
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=lean_timeout_s)
+            sec = round(time.perf_counter() - t0, 2)
+            try:
+                meta = json.loads(p.stdout)
+            except Exception:
+                meta = {"passed": False, "error": (p.stdout + "\n" + p.stderr).strip()[:300]}
+            sandboxed = bool(meta.get("sandboxed", False))
+            ok = (
+                p.returncode == 0
+                and bool(meta.get("passed"))
+                and meta.get("mode") == "from_export"
+                and int(meta.get("compile_ms", -1)) == 0
+                and int(meta.get("export_ms", -1)) == 0
+                and int(meta.get("kernels_count", 0)) >= 6
+                and int(meta.get("declarations_checked", 0)) > 0
+                and len(meta.get("forbidden_axioms", [])) == 0
+                and meta.get("export_sha256") == rec.get("export_sha256")
+                and (sandboxed or not require_sandbox)
+            )
+            return {
+                "slug": f"offline_{rec['slug']}",
+                "label": f"9c-OFFLINE {ef.name} (Zero-Elaborator 6-Kernel Re-Check)",
+                "subpillar": "9c_offline_export",
+                "expect_proved": True,
+                "passed": ok,
+                "proved": ok,
+                "sandboxed": sandboxed,
+                "theorems": [],
+                "kernels_count": int(meta.get("kernels_count", 0)),
+                "kernels_accepted": meta.get("kernels_accepted", []),
+                "axioms": meta.get("axioms", []),
+                "forbidden_axioms": meta.get("forbidden_axioms", []),
+                "export_bytes": int(meta.get("export_bytes", 0)),
+                "export_sha256": meta.get("export_sha256"),
+                "seconds": sec,
+                "err": "" if ok else str(meta.get("error") or p.stderr.strip()[:240]),
+            }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 2)) as ex:
+            results_9c_offline = list(ex.map(run_offline_export_case, exported_cases))
+
+        # 9c-NEG3: Tampered `.ndjson` proof cone MUST be rejected fail-closed!
+        if exported_cases:
+            src_ndjson = Path(exported_cases[0]["export_file"])
+            t0 = time.perf_counter()
+            with tempfile.TemporaryDirectory(prefix="ilvm_p9_tamper_") as td:
+                tampered_fp = Path(td) / "tampered_export.ndjson"
+                tampered_fp.write_text(
+                    src_ndjson.read_text()
+                    + '\n{"axiom":{"name":1,"type":0,"levelParams":[]}}\n'
+                )
+                cmd = [
+                    str(ilvm_bin),
+                    "attest-lean",
+                    "--from-export",
+                    str(tampered_fp),
+                    "--paranoid",
+                    "--lean-bin",
+                    lean_bin,
+                    "--format",
+                    "json",
+                ]
+                if require_sandbox:
+                    cmd.append("--require-sandbox")
+                pt = subprocess.run(cmd, capture_output=True, text=True, timeout=lean_timeout_s)
+            sec = round(time.perf_counter() - t0, 2)
+            try:
+                tmeta = json.loads(pt.stdout)
+            except Exception:
+                tmeta = {"passed": False, "error": (pt.stdout + "\n" + pt.stderr).strip()[:240]}
+            rejected = (pt.returncode != 0) and (not bool(tmeta.get("passed", False)))
+            results_9c.append({
+                "slug": "neg_tampered_ndjson",
+                "label": "9c-NEG3 Tampered `.ndjson` proof cone rejected fail-closed",
+                "subpillar": "9c_6kernel_attestation",
+                "expect_proved": False,
+                "passed": rejected,
+                "proved": not rejected,
+                "sandboxed": bool(tmeta.get("sandboxed", False)),
+                "theorems": [],
+                "kernels_count": int(tmeta.get("kernels_count", 0)),
+                "kernels_accepted": tmeta.get("kernels_accepted", []),
+                "axioms": tmeta.get("axioms", []),
+                "forbidden_axioms": tmeta.get("forbidden_axioms", []),
+                "export_bytes": int(tmeta.get("export_bytes", 0)),
+                "seconds": sec,
+                "err": "" if rejected else "ANTI-VACUITY FAILURE: tampered .ndjson was not rejected!",
+            })
+
+        # Emit PROOF_BUNDLE_SHA256SUMS.txt & zero-ILVM standalone `verify_proof_bundle.sh`
+        bundle_files: list[dict] = []
+        sha_lines: list[str] = []
+        for ndf in sorted(proofs_dir.glob("*.ndjson")):
+            dig = sha256_file(ndf)
+            rel = f"proofs/{ndf.name}"
+            sha_lines.append(f"{dig}  {rel}")
+            bundle_files.append({
+                "path": rel,
+                "bytes": ndf.stat().st_size,
+                "sha256": dig,
+            })
+        (export_bundle_dir / "PROOF_BUNDLE_SHA256SUMS.txt").write_text("\n".join(sha_lines) + "\n")
+        verify_script = export_bundle_dir / "verify_proof_bundle.sh"
+        verify_script.write_text(
+            "#!/usr/bin/env bash\n"
+            "# Standalone zero-ILVM verifier for archived ILVM Lean 4 proof cones (.ndjson).\n"
+            "# Requires ONLY `sha256sum` (or `shasum -a 256`) and Official Lean 4.36+ `lake check`.\n"
+            "set -euo pipefail\n"
+            "DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+            "cd \"$DIR\"\n"
+            "if command -v sha256sum >/dev/null 2>&1; then\n"
+            "  sha256sum -c PROOF_BUNDLE_SHA256SUMS.txt\n"
+            "else\n"
+            "  shasum -a 256 -c PROOF_BUNDLE_SHA256SUMS.txt\n"
+            "fi\n"
+            "LAKE_BIN=\"${LAKE_BIN:-$(command -v lake || echo \"$HOME/.elan/bin/lake\")}\"\n"
+            "EXTRA_FLAGS=()\n"
+            "if [ \"${ILVM_ALLOW_UNSANDBOXED:-0}\" = \"1\" ]; then\n"
+            "  EXTRA_FLAGS+=(--inadvisably-no-sandbox)\n"
+            "fi\n"
+            "for f in proofs/*.ndjson; do\n"
+            "  echo \"=== Independent 6-kernel verification: $f ===\"\n"
+            "  grep -q '\"thm\":' \"$f\" || { echo \"FAIL: $f contains 0 theorem declarations\" >&2; exit 1; }\n"
+            "  out=$(\"$LAKE_BIN\" check --from-export=\"$f\" --paranoid \"${EXTRA_FLAGS[@]}\" 2>&1)\n"
+            "  printf '%s\\n' \"$out\"\n"
+            "  if printf '%s\\n' \"$out\" | grep -qE 'checked 0 declarations|accepted 0 declarations'; then\n"
+            "    echo \"FAIL: vacuous 0-declaration verification on $f\" >&2\n"
+            "    exit 1\n"
+            "  fi\n"
+            "done\n"
+            "echo \"OK: All archived ILVM proof cones verified independently with 0 ILVM code executed.\"\n"
+        )
+        verify_script.chmod(0o755)
+        export_bundle_meta = {
+            "dir": str(export_bundle_dir),
+            "files": bundle_files,
+            "offline_reverified": sum(1 for r in results_9c_offline if r["passed"]),
+            "offline_total": len(results_9c_offline),
+            "require_sandbox": require_sandbox,
+        }
+
+    # --- Run 9d Csmith-Style Randomized .ilvm Compiler/Emitter TV & Lowering Fuzzer ---
+    results_9d: list[dict] = []
+    fuzz_meta: dict | None = None
+    if tcb_fuzz_count > 0:
+        per_fam = max(1, tcb_fuzz_count // 6)
+        raw_corpus = generate_fuzz_corpus(tcb_fuzz_seed, max(80, per_fam * 6 * 5))
+        fuzz_specs: list[tuple[str, str, str]] = []
+        fam_counts: dict[str, int] = {}
+        with tempfile.TemporaryDirectory(prefix="ilvm_p9d_pick_") as td:
+            tdp = Path(td)
+            for sp in raw_corpus:
+                if fam_counts.get(sp.family, 0) >= per_fam:
+                    continue
+                pf = tdp / f"{sp.case_id}.ilvm"
+                pf.write_text(sp.src)
+                cp = subprocess.run(
+                    [str(ilvm_bin), "check", str(pf), "--max-u64", "2", "--format", "json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                try:
+                    jd = json.loads(cp.stdout)
+                except Exception:
+                    continue
+                if jd.get("status") == "OK" and jd.get("states_explored", 9999) <= 150:
+                    if jd.get("u64_bound_clipped", False):
+                        cp6 = subprocess.run(
+                            [str(ilvm_bin), "check", str(pf), "--max-u64", "6", "--format", "json"],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        try:
+                            if json.loads(cp6.stdout).get("status") != "OK":
+                                continue
+                        except Exception:
+                            continue
+                    fam_counts[sp.family] = fam_counts.get(sp.family, 0) + 1
+                    fuzz_specs.append((sp.case_id, sp.family, sp.src))
+
+        # Always include a `guarded_by(mu)` Lock-Set kernel spec in the compiler fuzzer!
+        guarded_fuzz_src = (
+            "module fuzz_guarded_lock version 1\n"
+            "state Vault {\n"
+            "  mu: bool = false,\n"
+            "  guarded_by(mu) balance: u64 = 0,\n"
+            "}\n"
+            "effects {\n"
+            "  mutating flush() -> ();\n"
+            "}\n"
+            "invariant INV_BAL \"balance bounded\" {\n"
+            "  balance <= 3\n"
+            "}\n"
+            "flow deposit() requires mu == false && balance < 3 {\n"
+            "  mu = true;\n"
+            "  balance = balance + 1;\n"
+            "  @cp_flush\n"
+            "  perform flush() on {\n"
+            "    Rejected | Ambiguous => {\n"
+            "      mu = false;\n"
+            "      return Err(\"flush_err\");\n"
+            "    }\n"
+            "  };\n"
+            "  mu = false;\n"
+            "  return Ok();\n"
+            "}\n"
+        )
+        fuzz_specs.append(("GUARD-001", "F_guarded_by", guarded_fuzz_src))
+        fam_counts["F_guarded_by"] = 1
+
+        fuzz_jobs: list[tuple[str, str, str, list[str], bool]] = []
+        with tempfile.TemporaryDirectory(prefix="ilvm_p9d_gen_") as td:
+            tdp = Path(td)
+            for cid, fam, src in fuzz_specs:
+                pf = tdp / f"{cid}.ilvm"
+                pf.write_text(src)
+                ldir = tdp / f"low_{cid}"
+                pl = subprocess.run(
+                    [str(ilvm_bin), "check", str(pf), "--emit-lean-lowering", str(ldir)],
+                    capture_output=True,
+                    text=True,
+                )
+                if pl.returncode != 0:
+                    results_9d.append({
+                        "label": f"9d-LOW {cid} ({fam})",
+                        "subpillar": "9d_compiler_tv_fuzzer",
+                        "kind": "lowering",
+                        "expect_proved": True,
+                        "passed": False,
+                        "proved": False,
+                        "theorems": lowering_theorems,
+                        "seconds": 0.0,
+                        "err": f"lowering emit failed: {pl.stderr.strip()[:200]}",
+                    })
+                else:
+                    lsrc = next(ldir.glob("*_lowering.lean")).read_text()
+                    fuzz_jobs.append((
+                        f"9d-LOW {cid} ({fam})",
+                        "9d_compiler_tv_fuzzer",
+                        lsrc,
+                        lowering_theorems,
+                        True,
+                    ))
+
+                gdir = tdp / f"gen_{cid}"
+                pb = subprocess.run(
+                    [str(ilvm_bin), "build", str(pf), "--emit", "rust,ts,go,java", "--out", str(gdir)],
+                    capture_output=True,
+                    text=True,
+                )
+                if pb.returncode != 0:
+                    results_9d.append({
+                        "label": f"9d-TV {cid} ({fam}) build",
+                        "subpillar": "9d_compiler_tv_fuzzer",
+                        "kind": "tv",
+                        "expect_proved": True,
+                        "passed": False,
+                        "proved": False,
+                        "theorems": tv_theorems,
+                        "seconds": 0.0,
+                        "err": f"ilvm build failed: {pb.stderr.strip()[:200]}",
+                    })
+                    continue
+
+                for lg, ext in lang_specs:
+                    matches = sorted(gdir.glob(f"*.{ext}"))
+                    if not matches:
+                        results_9d.append({
+                            "label": f"9d-TV {cid}.{ext} ({fam})",
+                            "subpillar": "9d_compiler_tv_fuzzer",
+                            "kind": "tv",
+                            "expect_proved": True,
+                            "passed": False,
+                            "proved": False,
+                            "theorems": tv_theorems,
+                            "seconds": 0.0,
+                            "err": f"missing emitted .{ext}",
+                        })
+                        continue
+                    tvd = tdp / f"tv_{cid}_{lg}"
+                    pt = subprocess.run(
+                        [
+                            str(ilvm_bin),
+                            "tv-check",
+                            str(pf),
+                            "--target-file",
+                            str(matches[0]),
+                            "--emit-lean",
+                            str(tvd),
+                            "--format",
+                            "json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if pt.returncode != 0:
+                        results_9d.append({
+                            "label": f"9d-TV {cid}.{ext} ({fam})",
+                            "subpillar": "9d_compiler_tv_fuzzer",
+                            "kind": "tv",
+                            "expect_proved": True,
+                            "passed": False,
+                            "proved": False,
+                            "theorems": tv_theorems,
+                            "seconds": 0.0,
+                            "err": f"tv-check failed: {pt.stderr.strip()[:200]}",
+                        })
+                        continue
+                    tsrc = Path(json.loads(pt.stdout)["lean_file"]).read_text()
+                    thms = [
+                        "tv_init_refines",
+                        "tv_execStep_sound",
+                        "tv_execStep_complete",
+                        "tv_compiled_exec_safety",
+                    ]
+                    if "theorem tv_invariants_exact" in tsrc:
+                        thms.insert(1, "tv_invariants_exact")
+                    fuzz_jobs.append((
+                        f"9d-TV {cid}.{ext} ({fam} {lg.upper()})",
+                        "9d_compiler_tv_fuzzer",
+                        tsrc,
+                        thms,
+                        True,
+                    ))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 4)) as ex:
+            ran_9d = list(
+                ex.map(lambda j: verify_lean_theorems(j[0], j[1], j[2], j[3], j[4]), fuzz_jobs)
+            )
+        for r in ran_9d:
+            r["kind"] = "lowering" if r["label"].startswith("9d-LOW ") else "tv"
+            results_9d.append(r)
+
+        tv_9d = [r for r in results_9d if r.get("kind") == "tv"]
+        low_9d = [r for r in results_9d if r.get("kind") == "lowering"]
+        fuzz_meta = {
+            "seed": tcb_fuzz_seed,
+            "specs_fuzzed": len(fuzz_specs),
+            "families": fam_counts,
+            "tv_proved": sum(1 for r in tv_9d if r["passed"]),
+            "tv_total": len(tv_9d),
+            "lowering_proved": sum(1 for r in low_9d if r["passed"]),
+            "lowering_total": len(low_9d),
+            "proved": sum(1 for r in results_9d if r["passed"]),
+            "total": len(results_9d),
+            "theorems_verified": sum(len(r["theorems"]) for r in results_9d if r["passed"]),
+        }
+
+    results = results_9ab + results_9c + results_9c_offline + results_9d
 
     def summarize(sp: str) -> dict:
         sub = [r for r in results if r["subpillar"] == sp]
@@ -3738,6 +4153,10 @@ def run_pillar9_minimal_tcb_frontier(
     s9c = summarize("9c_6kernel_attestation")
     s9c["kernels_per_proof"] = 6
     s9c["kernels"] = ["Lean paranoid", "lean4lean", "nanoda", "con-leche", "con-ron", "Lean default"]
+    s9c["sandboxed_required"] = require_sandbox
+    s9c["sandboxed_count"] = sum(1 for r in results_9c if r["expect_proved"] and r.get("sandboxed"))
+    s9c["offline_export_reverified"] = sum(1 for r in results_9c_offline if r["passed"])
+    s9c["offline_export_total"] = len(results_9c_offline)
     pos_all = [r for r in results if r["expect_proved"]]
     neg_all = [r for r in results if not r["expect_proved"]]
     return {
@@ -3745,6 +4164,8 @@ def run_pillar9_minimal_tcb_frontier(
         "real_source_tv": s9a,
         "certified_lowering": s9b,
         "multi_kernel_attestation": s9c,
+        "export_bundle": export_bundle_meta,
+        "compiler_tv_fuzzer": fuzz_meta,
         "proved": sum(1 for r in pos_all if r["passed"]),
         "total": len(pos_all),
         "theorems_verified": sum(len(r["theorems"]) for r in pos_all if r["passed"]),
@@ -3767,7 +4188,11 @@ def main() -> int:
     ap.add_argument("--run-lean", action="store_true", help="Run Pillar 6 (Unbounded Lean 4 zero-sorry proof closure)")
     ap.add_argument("--run-third-party", action="store_true", help="Run Pillar 7 (Verbatim official tlaplus/Examples 4-way benchmark)")
     ap.add_argument("--run-ceilings", action="store_true", help="Run Pillar 8 (Lean 4 Theoretical Ceilings: ∀N param cluster, unbounded WF/SF liveness, CompCert BitVec64 refinement)")
-    ap.add_argument("--run-minimal-tcb", action="store_true", help="Run Pillar 9 (Minimal-TCB Frontier: 9a 4-lang real-source TV, 9b certified CPS lowering, 9c 6-kernel paranoid attestation)")
+    ap.add_argument("--run-minimal-tcb", action="store_true", help="Run Pillar 9 (Minimal-TCB Frontier: 9a 4-lang real-source TV, 9b certified CPS lowering, 9c 6-kernel paranoid attestation, 9d compiler TV/lowering fuzzer)")
+    ap.add_argument("--export-bundle-dir", type=str, default=None, help="Directory to archive standalone .ndjson proof cones, PROOF_BUNDLE_SHA256SUMS.txt, and zero-ILVM verify_proof_bundle.sh")
+    ap.add_argument("--require-sandbox", action="store_true", help="Enforce Linux bwrap sandboxing for 6-kernel lake check attestation (fail-closed if unavailable)")
+    ap.add_argument("--tcb-fuzz-count", type=int, default=0, help="Number of randomized F1-F6 .ilvm specs for Pillar 9d compiler TV & certified lowering fuzzer (plus guarded_by spec)")
+    ap.add_argument("--tcb-fuzz-seed", type=int, default=20260409, help="Deterministic PRNG seed for Pillar 9d compiler TV & lowering fuzzer")
     ap.add_argument("--third-party-langs", type=str, default="rust,ts,go,java", help="Languages for Pillar 7 4-lang TCK closure (or 'none')")
     ap.add_argument("--lean-per-family", type=int, default=6, help="Random passing specs per family for Pillar 6 Lean 4")
     ap.add_argument("--lean-timeout", type=int, default=480, help="Per-proof timeout in seconds for heavy Lean 4 proofs")
@@ -4168,21 +4593,30 @@ def main() -> int:
             "(9a 4-Lang Real-Source TV, 9b Certified CPS Lowering, 9c 6-Kernel Paranoid Attestation) ==="
         )
         p9 = run_pillar9_minimal_tcb_frontier(
-            ilvm_bin, lean_bin_p9, workers=args.workers, lean_timeout_s=args.lean_timeout
+            ilvm_bin,
+            lean_bin_p9,
+            workers=args.workers,
+            lean_timeout_s=args.lean_timeout,
+            export_bundle_dir=Path(args.export_bundle_dir) if args.export_bundle_dir else None,
+            require_sandbox=args.require_sandbox,
+            tcb_fuzz_count=args.tcb_fuzz_count,
+            tcb_fuzz_seed=args.tcb_fuzz_seed,
         )
         print(f"  Lean Version              : {p9['lean_version']}")
         for r in p9["cases"]:
             tag = "PASS" if r["passed"] else "FAIL!"
             kind = "PROVED" if r["expect_proved"] else "REJECT"
             k_extra = f" [{r['kernels_count']}/6 kernels]" if "kernels_count" in r else ""
+            sb_extra = " [bwrap]" if r.get("sandboxed") else ""
             print(
-                f"  [{tag:5s}] ({kind:6s}) {r['label']:68s} | {r['seconds']:5.2f}s{k_extra}"
+                f"  [{tag:5s}] ({kind:6s}) {r['label']:68s} | {r['seconds']:5.2f}s{k_extra}{sb_extra}"
             )
             if not r["passed"]:
                 print(f"           ERR: {r.get('err', '')}")
         s9a = p9["real_source_tv"]
         s9b = p9["certified_lowering"]
         s9c = p9["multi_kernel_attestation"]
+        s9d = p9.get("compiler_tv_fuzzer")
         print(
             f"  9a 4-Lang Real-Source TV  : {s9a['proved']}/{s9a['total']} ZERO-SORRY ({s9a['theorems_verified']} thms), "
             f"Neg {s9a['negatives_rejected']}/{s9a['negatives_total']} REJECTED"
@@ -4193,8 +4627,15 @@ def main() -> int:
         )
         print(
             f"  9c 6-Kernel Attestation   : {s9c['proved']}/{s9c['total']} x 6 KERNELS ({s9c['theorems_verified']} thms), "
+            f"bwrap={s9c['sandboxed_count']}/{s9c['total']}, offline={s9c['offline_export_reverified']}/{s9c['offline_export_total']}, "
             f"Neg {s9c['negatives_rejected']}/{s9c['negatives_total']} REJECTED"
         )
+        if s9d is not None:
+            print(
+                f"  9d Compiler TV/Low Fuzzer : {s9d['specs_fuzzed']} random specs (seed={s9d['seed']}) -> "
+                f"TV {s9d['tv_proved']}/{s9d['tv_total']} (4 langs) + Lowering {s9d['lowering_proved']}/{s9d['lowering_total']} "
+                f"({s9d['theorems_verified']} thms ZERO-SORRY)"
+            )
         print(
             f"  Pillar 9 Total            : {p9['proved']}/{p9['total']} ZERO-SORRY ({p9['theorems_verified']} thms), "
             f"Neg {p9['negatives_rejected']}/{p9['negatives_total']} REJECTED\n"
@@ -4325,6 +4766,8 @@ def main() -> int:
                 "real_source_tv": p9["real_source_tv"],
                 "certified_lowering": p9["certified_lowering"],
                 "multi_kernel_attestation": p9["multi_kernel_attestation"],
+                "export_bundle": p9.get("export_bundle"),
+                "compiler_tv_fuzzer": p9.get("compiler_tv_fuzzer"),
                 "proved": p9["proved"],
                 "total": p9["total"],
                 "theorems_verified": p9["theorems_verified"],

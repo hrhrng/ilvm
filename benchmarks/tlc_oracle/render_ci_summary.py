@@ -167,23 +167,64 @@ def main() -> int:
 
         p9 = data.get("pillar9_minimal_tcb_summary")
         if p9:
-            ok = (
-                p9["proved"] == p9["total"]
-                and p9["negatives_rejected"] == p9["negatives_total"]
-            )
-            all_ok &= ok
             s9a = p9["real_source_tv"]
             s9b = p9["certified_lowering"]
             s9c = p9["multi_kernel_attestation"]
+            s9d = p9.get("compiler_tv_fuzzer")
+            eb = p9.get("export_bundle")
+            sb_ok = (
+                True
+                if not s9c.get("sandboxed_required", False)
+                else (s9c.get("sandboxed_count", 0) == s9c["total"])
+            )
+            off_ok = (
+                True
+                if eb is None
+                else (
+                    eb.get("offline_reverified", 0) == eb.get("offline_total", 0)
+                    and eb.get("offline_total", 0) >= s9c["total"]
+                )
+            )
+            fuzz_ok = True if s9d is None else (s9d["proved"] == s9d["total"] and s9d["total"] > 0)
+            ok = (
+                p9["proved"] == p9["total"]
+                and p9["negatives_rejected"] == p9["negatives_total"]
+                and sb_ok
+                and off_ok
+                and fuzz_ok
+            )
+            all_ok &= ok
             lver = p9.get("lean_version", "").split(",")[0].replace("Lean (version ", "v")
+            sb_str = (
+                f", bwrap {s9c.get('sandboxed_count', 0)}/{s9c['total']}"
+                if s9c.get("sandboxed_required", False) or s9c.get("sandboxed_count", 0) > 0
+                else ""
+            )
+            off_str = (
+                f", offline `.ndjson` {eb['offline_reverified']}/{eb['offline_total']}"
+                if eb is not None
+                else ""
+            )
+            fuzz_str = (
+                f"; 9d Randomized Compiler Fuzzer ({s9d['specs_fuzzed']} specs) "
+                f"TV {s9d['tv_proved']}/{s9d['tv_total']} + Lowering {s9d['lowering_proved']}/{s9d['lowering_total']}"
+                if s9d is not None
+                else ""
+            )
             rows.append(
                 f"| Pillar 9 · Minimal-TCB Frontier (`{lver}` + 6 Kernels) | "
                 f"9a 4-Lang Real-Source TV {s9a['proved']}/{s9a['total']} (neg {s9a['negatives_rejected']}/{s9a['negatives_total']}); "
                 f"9b Certified CPS Lowering {s9b['proved']}/{s9b['total']} (neg {s9b['negatives_rejected']}/{s9b['negatives_total']}); "
-                f"9c 6-Kernel Attestation {s9c['proved']}/{s9c['total']}×6 (neg {s9c['negatives_rejected']}/{s9c['negatives_total']}); "
+                f"9c 6-Kernel Attestation {s9c['proved']}/{s9c['total']}×6{sb_str}{off_str} (neg {s9c['negatives_rejected']}/{s9c['negatives_total']}){fuzz_str}; "
                 f"**{p9['theorems_verified']} theorems ZERO-`sorryAx`** | "
                 f"{'PASS' if ok else 'FAIL'} |"
             )
+
+    # Also include standalone `.ndjson` proof cones & bundle verifier in the top-level SHA256SUMS!
+    for extra_ext in ("*.ndjson", "PROOF_BUNDLE_SHA256SUMS.txt", "verify_proof_bundle.sh"):
+        for ef in sorted(args.artifacts_dir.rglob(extra_ext)):
+            rel = ef.relative_to(args.artifacts_dir)
+            sha_lines.append(f"{sha256_file(ef)}  {rel}")
 
     md = [
         "# ILVM 9-Pillar Minimal-TCB Formal Trust Gate — Auditable CI Summary",

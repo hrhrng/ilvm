@@ -1511,6 +1511,17 @@ fn lift_java_expr_mapped(
                     return q;
                 }
             }
+            if (mname == "ilvmSub" || mname == "ilvmSubU64") && args.len() == 2 {
+                return TvExpr::BinOp {
+                    op: TvBinOp::Sub,
+                    lhs: Box::new(lift_java_expr_mapped(
+                        args[0], bytes, schema, locals, aliases, None,
+                    )),
+                    rhs: Box::new(lift_java_expr_mapped(
+                        args[1], bytes, schema, locals, aliases, None,
+                    )),
+                };
+            }
             if mname == "ilvmSetOf" {
                 let enum_name = match type_hint {
                     Some(TypeExpr::Set(inner)) => match inner.as_ref() {

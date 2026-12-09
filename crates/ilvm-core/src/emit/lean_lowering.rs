@@ -881,12 +881,129 @@ fn collect_sites_in_stmts(
     }
 }
 
+/// Collect raw AST state-field reads from an expression (pure AST, zero consultation of `lower.rs`).
+fn collect_ast_expr_reads(
+    expr: &ast::Expr,
+    locals: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        ast::Expr::Ident(name) => {
+            if !locals.contains_key(name) {
+                out.insert(name.clone());
+            }
+        }
+        ast::Expr::Unary { expr, .. }
+        | ast::Expr::Some(expr)
+        | ast::Expr::Secret(expr) => collect_ast_expr_reads(expr, locals, out),
+        ast::Expr::Binary { left, right, .. } => {
+            collect_ast_expr_reads(left, locals, out);
+            collect_ast_expr_reads(right, locals, out);
+        }
+        ast::Expr::FieldAccess { receiver, .. } => collect_ast_expr_reads(receiver, locals, out),
+        ast::Expr::FnCall { args, .. } => {
+            for a in args {
+                collect_ast_expr_reads(a, locals, out);
+            }
+        }
+        ast::Expr::MethodCall { receiver, args, .. } => {
+            collect_ast_expr_reads(receiver, locals, out);
+            for a in args {
+                collect_ast_expr_reads(a, locals, out);
+            }
+        }
+        ast::Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_ast_expr_reads(cond, locals, out);
+            collect_ast_expr_reads(then_expr, locals, out);
+            collect_ast_expr_reads(else_expr, locals, out);
+        }
+        ast::Expr::SetLit(xs) => {
+            for x in xs {
+                collect_ast_expr_reads(x, locals, out);
+            }
+        }
+        ast::Expr::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_ast_expr_reads(k, locals, out);
+                collect_ast_expr_reads(v, locals, out);
+            }
+        }
+        ast::Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_ast_expr_reads(v, locals, out);
+            }
+        }
+        ast::Expr::Quantifier {
+            var, domain, body, ..
+        } => {
+            if let ast::QuantifierDomain::Expr(de) = domain {
+                collect_ast_expr_reads(de, locals, out);
+            }
+            let mut inner = locals.clone();
+            inner.insert(var.clone(), var.clone());
+            collect_ast_expr_reads(body, &inner, out);
+        }
+        ast::Expr::Bool(_)
+        | ast::Expr::U64(_)
+        | ast::Expr::Str(_)
+        | ast::Expr::Unit
+        | ast::Expr::None
+        | ast::Expr::Opaque(_)
+        | ast::Expr::EnumVariant { .. } => {}
+    }
+}
+
+fn stmt_touched_fields(stmt: &Stmt, locals: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut touched = BTreeSet::new();
+    match stmt {
+        Stmt::Let { expr, .. } => collect_ast_expr_reads(expr, locals, &mut touched),
+        Stmt::Assign { field, expr, .. }
+        | Stmt::SetInsert { field, expr, .. }
+        | Stmt::SetRemove { field, expr, .. } => {
+            touched.insert(field.clone());
+            collect_ast_expr_reads(expr, locals, &mut touched);
+        }
+        Stmt::MapInsert {
+            field, key, value, ..
+        } => {
+            touched.insert(field.clone());
+            collect_ast_expr_reads(key, locals, &mut touched);
+            collect_ast_expr_reads(value, locals, &mut touched);
+        }
+        Stmt::If { cond, .. } => collect_ast_expr_reads(cond, locals, &mut touched),
+        Stmt::Perform { args, .. } => {
+            for a in args {
+                collect_ast_expr_reads(a, locals, &mut touched);
+            }
+        }
+        Stmt::Quorum { branches, .. } => {
+            for b in branches {
+                for a in &b.args {
+                    collect_ast_expr_reads(a, locals, &mut touched);
+                }
+            }
+        }
+        Stmt::Return {
+            value: ReturnValue::OkExpr(e),
+            ..
+        } => collect_ast_expr_reads(e, locals, &mut touched),
+        Stmt::Return { .. } => {}
+    }
+    touched
+}
+
 /// Direct surface-AST symbolic stepper (walks raw `ast::Stmt` WITHOUT `lower.rs`!).
+#[allow(clippy::too_many_arguments)]
 fn eval_ast_stmts(
     stmts: &[Stmt],
     tail: &[Stmt],
     ir_types: &IrModule,
     type_env: Option<&TypeEnv>,
+    ast_guarded: &BTreeMap<String, (String, String)>,
     mut env: LeanEnv,
     guards: Vec<String>,
 ) -> Vec<LeanPath> {
@@ -895,6 +1012,51 @@ fn eval_ast_stmts(
         let mut combined_tail = Vec::with_capacity(rest_in_block.len() + tail.len());
         combined_tail.extend_from_slice(rest_in_block);
         combined_tail.extend_from_slice(tail);
+
+        // Eraser `guarded_by(lock)` AST check expansion (purely from `ast.state.fields`):
+        if !ast_guarded.is_empty() {
+            let touched = stmt_touched_fields(stmt, &env.locals);
+            let checks: Vec<(String, String)> = touched
+                .iter()
+                .filter_map(|f| ast_guarded.get(f).cloned())
+                .collect();
+            if !checks.is_empty() {
+                let mut states = vec![(env, guards)];
+                for (lock_name, latch_name) in checks {
+                    let mut next_states = Vec::with_capacity(states.len() * 2);
+                    for (cur_env, cur_guards) in states {
+                        let lock_expr = ast::Expr::Unary {
+                            op: ast::UnaryOp::Not,
+                            expr: Box::new(ast::Expr::Ident(lock_name.clone())),
+                        };
+                        let c_prop = emit_lean_prop_expr(&lock_expr, ir_types, &cur_env);
+                        let mut g_then = cur_guards.clone();
+                        g_then.push(c_prop.clone());
+                        let mut e_then = cur_env.clone();
+                        e_then.fields.insert(latch_name.clone(), "true".to_string());
+                        next_states.push((e_then, g_then));
+
+                        let mut g_else = cur_guards;
+                        g_else.push(format!("¬ ({c_prop})"));
+                        next_states.push((cur_env, g_else));
+                    }
+                    states = next_states;
+                }
+                let mut out = Vec::new();
+                for (st_env, st_guards) in states {
+                    out.extend(eval_ast_stmt_after_checks(
+                        stmt,
+                        &combined_tail,
+                        ir_types,
+                        type_env,
+                        ast_guarded,
+                        st_env,
+                        st_guards,
+                    ));
+                }
+                return out;
+            }
+        }
 
         match stmt {
             Stmt::Let { name, expr, span } => {
@@ -981,6 +1143,7 @@ fn eval_ast_stmts(
                     &combined_tail,
                     ir_types,
                     type_env,
+                    ast_guarded,
                     env.clone(),
                     g_then,
                 ));
@@ -989,6 +1152,7 @@ fn eval_ast_stmts(
                     &combined_tail,
                     ir_types,
                     type_env,
+                    ast_guarded,
                     env,
                     g_else,
                 ));
@@ -1050,7 +1214,7 @@ fn eval_ast_stmts(
     }
 
     if !tail.is_empty() {
-        return eval_ast_stmts(tail, &[], ir_types, type_env, env, guards);
+        return eval_ast_stmts(tail, &[], ir_types, type_env, ast_guarded, env, guards);
     }
 
     vec![LeanPath {
@@ -1058,6 +1222,172 @@ fn eval_ast_stmts(
         fields: env.fields,
         parked: None,
     }]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_ast_stmt_after_checks(
+    stmt: &Stmt,
+    combined_tail: &[Stmt],
+    ir_types: &IrModule,
+    type_env: Option<&TypeEnv>,
+    ast_guarded: &BTreeMap<String, (String, String)>,
+    mut env: LeanEnv,
+    guards: Vec<String>,
+) -> Vec<LeanPath> {
+    match stmt {
+        Stmt::Let { name, expr, span } => {
+            let lty = type_env.and_then(|te| infer_expr(expr, te, &env.local_types, None, *span).ok());
+            let val = emit_lean_val_expr(expr, ir_types, &env, lty.as_ref());
+            env.locals.insert(name.clone(), val);
+            if let Some(t) = lty {
+                env.local_types.insert(name.clone(), t);
+            }
+            eval_ast_stmts(combined_tail, &[], ir_types, type_env, ast_guarded, env, guards)
+        }
+        Stmt::Assign { field, expr, .. } => {
+            let fty = env.field_types.get(field).cloned();
+            let val = emit_lean_val_expr(expr, ir_types, &env, fty.as_ref());
+            env.fields.insert(field.clone(), val);
+            eval_ast_stmts(combined_tail, &[], ir_types, type_env, ast_guarded, env, guards)
+        }
+        Stmt::SetInsert { field, expr, .. } => {
+            if let Some(TypeExpr::Set(inner)) = env.field_types.get(field).cloned()
+                && let TypeExpr::Named(en) = inner.as_ref()
+            {
+                let cur = env
+                    .fields
+                    .get(field)
+                    .cloned()
+                    .unwrap_or_else(|| format!("__s.{}", lean_ident(field)));
+                let el = emit_lean_val_expr(expr, ir_types, &env, Some(inner.as_ref()));
+                env.fields
+                    .insert(field.clone(), format!("(Set_{en}.insert {cur} {el})"));
+            }
+            eval_ast_stmts(combined_tail, &[], ir_types, type_env, ast_guarded, env, guards)
+        }
+        Stmt::SetRemove { field, expr, .. } => {
+            if let Some(TypeExpr::Set(inner)) = env.field_types.get(field).cloned()
+                && let TypeExpr::Named(en) = inner.as_ref()
+            {
+                let cur = env
+                    .fields
+                    .get(field)
+                    .cloned()
+                    .unwrap_or_else(|| format!("__s.{}", lean_ident(field)));
+                let el = emit_lean_val_expr(expr, ir_types, &env, Some(inner.as_ref()));
+                env.fields
+                    .insert(field.clone(), format!("(Set_{en}.remove {cur} {el})"));
+            }
+            eval_ast_stmts(combined_tail, &[], ir_types, type_env, ast_guarded, env, guards)
+        }
+        Stmt::MapInsert {
+            field, key, value, ..
+        } => {
+            if let Some(TypeExpr::Map(kty, vty)) = env.field_types.get(field).cloned()
+                && let TypeExpr::Named(kn) = kty.as_ref()
+            {
+                let mn = map_struct_name(kn, &vty);
+                let cur = env
+                    .fields
+                    .get(field)
+                    .cloned()
+                    .unwrap_or_else(|| format!("__s.{}", lean_ident(field)));
+                let rk = emit_lean_val_expr(key, ir_types, &env, Some(&kty));
+                let rv = emit_lean_val_expr(value, ir_types, &env, Some(&vty));
+                env.fields
+                    .insert(field.clone(), format!("({mn}.insert {cur} {rk} {rv})"));
+            }
+            eval_ast_stmts(combined_tail, &[], ir_types, type_env, ast_guarded, env, guards)
+        }
+        Stmt::Return { .. } => vec![LeanPath {
+            guards,
+            fields: env.fields,
+            parked: None,
+        }],
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            let c_prop = emit_lean_prop_expr(cond, ir_types, &env);
+            let mut g_then = guards.clone();
+            g_then.push(c_prop.clone());
+            let mut g_else = guards;
+            g_else.push(format!("¬ ({c_prop})"));
+            let mut out = Vec::new();
+            out.extend(eval_ast_stmts(
+                then_body,
+                combined_tail,
+                ir_types,
+                type_env,
+                ast_guarded,
+                env.clone(),
+                g_then,
+            ));
+            out.extend(eval_ast_stmts(
+                else_body,
+                combined_tail,
+                ir_types,
+                type_env,
+                ast_guarded,
+                env,
+                g_else,
+            ));
+            out
+        }
+        Stmt::Perform {
+            label,
+            effect,
+            args,
+            ..
+        } => {
+            let eff_params: Vec<TypeExpr> = ir_types
+                .effects
+                .get(effect)
+                .map(|e| e.params.iter().map(|p| p.ty.clone()).collect())
+                .unwrap_or_default();
+            let pending_args: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(ai, a)| emit_lean_val_expr(a, ir_types, &env, eff_params.get(ai)))
+                .collect();
+            let locals: Vec<(String, String)> = env
+                .locals
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            vec![LeanPath {
+                guards,
+                fields: env.fields,
+                parked: Some(LeanParked {
+                    label: label.clone(),
+                    locals,
+                    pending_args,
+                    quorum_len: 0,
+                }),
+            }]
+        }
+        Stmt::Quorum {
+            label, branches, ..
+        } => {
+            let locals: Vec<(String, String)> = env
+                .locals
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            vec![LeanPath {
+                guards,
+                fields: env.fields,
+                parked: Some(LeanParked {
+                    label: label.clone(),
+                    locals,
+                    pending_args: Vec::new(),
+                    quorum_len: branches.len(),
+                }),
+            }]
+        }
+    }
 }
 
 fn render_next_ast_kont(parked: &Option<LeanParked>) -> (String, String) {
@@ -1092,6 +1422,18 @@ fn build_ast_step_ctors(
 ) -> Vec<LeanCtorRecord> {
     let effects_by_name: BTreeMap<&str, &EffectDecl> =
         ast.effects.iter().map(|e| (e.name.as_str(), e)).collect();
+    let ast_guarded: BTreeMap<String, (String, String)> = ast
+        .state
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let lock = f.guarded_by.as_ref()?;
+            Some((
+                f.name.clone(),
+                (lock.clone(), format!("__lock_guard_viol_{}", f.name)),
+            ))
+        })
+        .collect();
     let mut ctors = Vec::new();
     let mut used = BTreeSet::new();
     let mut fresh = |base: String| -> String {
@@ -1108,6 +1450,67 @@ fn build_ast_step_ctors(
         }
     };
 
+    // 0. Lease `@clock` drift transitions (purely from `ast.state.fields` + `sites`)
+    for sf in &ast.state.fields {
+        if sf.lease
+            && let TypeExpr::Named(en) = &sf.ty
+        {
+            let fid = lean_ident(&sf.name);
+            for (from_v, to_v) in [
+                ("Valid", "Uncertain"),
+                ("Valid", "Expired"),
+                ("Uncertain", "Expired"),
+            ] {
+                let mut konts_all = vec![(
+                    "Idle".to_string(),
+                    Vec::<(String, String)>::new(),
+                    "AstKont.Idle".to_string(),
+                )];
+                for site in sites {
+                    let mut fbinders: Vec<(String, String)> = Vec::new();
+                    for (ln, lty) in &site.live_locals {
+                        fbinders.push((lean_ident(ln), lean_type(lty, ir_types)));
+                    }
+                    if let Some(qlen) = site.quorum_len {
+                        for bi in 0..qlen {
+                            fbinders.push((format!("q_{bi}"), "QStatus".to_string()));
+                        }
+                    } else {
+                        for (ai, aty) in site.pending_arg_types.iter().enumerate() {
+                            fbinders.push((format!("parg_{ai}"), lean_type(aty, ir_types)));
+                        }
+                    }
+                    let farg_names: Vec<String> = fbinders.iter().map(|(n, _)| n.clone()).collect();
+                    let kexpr = if farg_names.is_empty() {
+                        format!("AstKont.Suspend_{}", site.label)
+                    } else {
+                        format!("(AstKont.Suspend_{} {})", site.label, farg_names.join(" "))
+                    };
+                    konts_all.push((site.label.clone(), fbinders, kexpr));
+                }
+                for (kname, fbinders, kexpr) in konts_all {
+                    let mut binders = vec![("__s".to_string(), ir_types.state_name.clone())];
+                    let farg_names: Vec<String> = fbinders.iter().map(|(n, _)| n.clone()).collect();
+                    binders.extend(fbinders);
+                    ctors.push(LeanCtorRecord {
+                        name: fresh(format!(
+                            "ast_clock_{}_{from_v}_to_{to_v}_{kname}",
+                            sf.name
+                        )),
+                        src_frame: kname.clone(),
+                        dst_frame: kname,
+                        binders,
+                        premises: vec![format!("__s.{fid} = {en}.{from_v}")],
+                        next_state_expr: format!("{{ __s with {fid} := {en}.{to_v} }}"),
+                        next_frame_expr: kexpr,
+                        src_state_var: "__s".to_string(),
+                        src_frame_args: farg_names,
+                    });
+                }
+            }
+        }
+    }
+
     // 1. Flow entries (purely from `ast.flows`)
     for flow in &ast.flows {
         let mut env = LeanEnv::for_state(ir_types, "__s");
@@ -1122,7 +1525,7 @@ fn build_ast_step_ctors(
         if let Some(req) = &flow.requires {
             init_guards.push(emit_lean_prop_expr(req, ir_types, &env));
         }
-        let paths = eval_ast_stmts(&flow.body, &[], ir_types, type_env, env, init_guards);
+        let paths = eval_ast_stmts(&flow.body, &[], ir_types, type_env, &ast_guarded, env, init_guards);
         for (pi, path) in paths.into_iter().enumerate() {
             let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
             ctors.push(LeanCtorRecord {
@@ -1169,7 +1572,7 @@ fn build_ast_step_ctors(
         for intr in ast.interrupts.iter().filter(|i| i.checkpoint == site.label) {
             let mut binders = vec![("__s".to_string(), ir_types.state_name.clone())];
             binders.extend(fbinders.clone());
-            let paths = eval_ast_stmts(&intr.body, &[], ir_types, type_env, make_site_env(), Vec::new());
+            let paths = eval_ast_stmts(&intr.body, &[], ir_types, type_env, &ast_guarded, make_site_env(), Vec::new());
             for (pi, path) in paths.into_iter().enumerate() {
                 let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                 ctors.push(LeanCtorRecord {
@@ -1253,9 +1656,9 @@ fn build_ast_step_ctors(
                     if new_st == "QStatus.Ok" {
                         let met_guards = vec![pend_prem.clone(), format!("({ok_cnt}) ≥ {k_req}")];
                         let met_paths = if let Some(arm) = met_arm {
-                            eval_ast_stmts(&arm.body, &site.tail_stmts, ir_types, type_env, env_after.clone(), met_guards)
+                            eval_ast_stmts(&arm.body, &site.tail_stmts, ir_types, type_env, &ast_guarded, env_after.clone(), met_guards)
                         } else {
-                            eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, env_after.clone(), met_guards)
+                            eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, &ast_guarded, env_after.clone(), met_guards)
                         };
                         for (pi, path) in met_paths.into_iter().enumerate() {
                             let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
@@ -1282,7 +1685,7 @@ fn build_ast_step_ctors(
                             format!("({amb_cnt}) > 0"),
                         ];
                         let amb_body: &[Stmt] = amb_arm.map(|a| a.body.as_slice()).unwrap_or(&[]);
-                        let amb_paths = eval_ast_stmts(amb_body, &[], ir_types, type_env, env_after.clone(), failamb_guards);
+                        let amb_paths = eval_ast_stmts(amb_body, &[], ir_types, type_env, &ast_guarded, env_after.clone(), failamb_guards);
                         for (pi, path) in amb_paths.into_iter().enumerate() {
                             let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                             ctors.push(LeanCtorRecord {
@@ -1308,7 +1711,7 @@ fn build_ast_step_ctors(
                             format!("({amb_cnt}) = 0"),
                         ];
                         let fail_body: &[Stmt] = fail_arm.map(|a| a.body.as_slice()).unwrap_or(&[]);
-                        let fail_paths = eval_ast_stmts(fail_body, &[], ir_types, type_env, env_after.clone(), failrej_guards);
+                        let fail_paths = eval_ast_stmts(fail_body, &[], ir_types, type_env, &ast_guarded, env_after.clone(), failrej_guards);
                         for (pi, path) in fail_paths.into_iter().enumerate() {
                             let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                             ctors.push(LeanCtorRecord {
@@ -1405,7 +1808,7 @@ fn build_ast_step_ctors(
                     env_ok.local_types.insert(bname.clone(), bty.clone());
                 }
             }
-            let paths = eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, env_ok, Vec::new());
+            let paths = eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, &ast_guarded, env_ok, Vec::new());
             for (pi, path) in paths.into_iter().enumerate() {
                 let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                 ctors.push(LeanCtorRecord {
@@ -1440,7 +1843,7 @@ fn build_ast_step_ctors(
                         env_idemp.local_types.insert(bname.clone(), bty.clone());
                     }
                 }
-                let paths = eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, env_idemp, Vec::new());
+                let paths = eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, &ast_guarded, env_idemp, Vec::new());
                 for (pi, path) in paths.into_iter().enumerate() {
                     let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                     ctors.push(LeanCtorRecord {
@@ -1470,7 +1873,7 @@ fn build_ast_step_ctors(
             binders.push((rv.clone(), lean_type(bty, ir_types)));
             env_st.locals.insert(bname.clone(), rv);
             env_st.local_types.insert(bname.clone(), bty.clone());
-            let paths = eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, env_st, Vec::new());
+            let paths = eval_ast_stmts(&site.tail_stmts, &[], ir_types, type_env, &ast_guarded, env_st, Vec::new());
             for (pi, path) in paths.into_iter().enumerate() {
                 let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                 ctors.push(LeanCtorRecord {
@@ -1504,7 +1907,7 @@ fn build_ast_step_ctors(
                 .find(|h| h.pattern.covers_rejected())
                 .map(|a| a.body.as_slice())
                 .unwrap_or(&[]);
-            let paths = eval_ast_stmts(rej_body, &[], ir_types, type_env, env_rej, Vec::new());
+            let paths = eval_ast_stmts(rej_body, &[], ir_types, type_env, &ast_guarded, env_rej, Vec::new());
             for (pi, path) in paths.into_iter().enumerate() {
                 let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                 ctors.push(LeanCtorRecord {
@@ -1531,7 +1934,7 @@ fn build_ast_step_ctors(
         {
             let mut binders = vec![("__s".to_string(), ir_types.state_name.clone())];
             binders.extend(fbinders.clone());
-            let paths = eval_ast_stmts(amb_body, &[], ir_types, type_env, make_site_env(), Vec::new());
+            let paths = eval_ast_stmts(amb_body, &[], ir_types, type_env, &ast_guarded, make_site_env(), Vec::new());
             for (pi, path) in paths.into_iter().enumerate() {
                 let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                 ctors.push(LeanCtorRecord {
@@ -1553,7 +1956,7 @@ fn build_ast_step_ctors(
             let mut binders = vec![("__s".to_string(), ir_types.state_name.clone())];
             binders.extend(fbinders.clone());
             let env_amb1 = apply_effect_lean(ir_types, eff, &pargs, make_site_env());
-            let paths = eval_ast_stmts(amb_body, &[], ir_types, type_env, env_amb1.clone(), Vec::new());
+            let paths = eval_ast_stmts(amb_body, &[], ir_types, type_env, &ast_guarded, env_amb1.clone(), Vec::new());
             for (pi, path) in paths.into_iter().enumerate() {
                 let (dst_k, next_kont_expr) = render_next_ast_kont(&path.parked);
                 ctors.push(LeanCtorRecord {

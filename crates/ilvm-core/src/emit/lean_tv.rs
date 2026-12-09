@@ -1444,6 +1444,12 @@ enum TvInputKind {
         branch_idx: usize,
         outcome_tag: String, // "ok" | "rej" | "amb" | "amb_applied"
     },
+    LeaseClockDrift {
+        field_name: String,
+        enum_name: String,
+        from_variant: String,
+        to_variant: String,
+    },
 }
 
 fn strip_branch_suffix(name: &str) -> String {
@@ -1509,6 +1515,30 @@ fn build_tv_inputs(ir: &IrModule, ctors: &[LeanCtorRecord]) -> Vec<TvInputSpec> 
 }
 
 fn classify_ctor_kind(ir: &IrModule, c: &LeanCtorRecord, base_key: &str) -> TvInputKind {
+    // 0. Lease `@clock` drift environment transitions: `clock_<field>_<from>_to_<to>_<frame>`
+    if let Some(rest) = base_key.strip_prefix("clock_") {
+        for sf in &ir.fields {
+            if sf.lease
+                && let TypeExpr::Named(en) = &sf.ty
+                && let Some(after_field) = rest.strip_prefix(&format!("{}_", sf.name))
+            {
+                for (from_v, to_v) in [
+                    ("Valid", "Uncertain"),
+                    ("Valid", "Expired"),
+                    ("Uncertain", "Expired"),
+                ] {
+                    if after_field.starts_with(&format!("{from_v}_to_{to_v}_")) {
+                        return TvInputKind::LeaseClockDrift {
+                            field_name: sf.name.clone(),
+                            enum_name: en.clone(),
+                            from_variant: from_v.to_string(),
+                            to_variant: to_v.to_string(),
+                        };
+                    }
+                }
+            }
+        }
+    }
     // 1. Flow start: `flow_<name>`
     if let Some(rest) = base_key.strip_prefix("flow_") {
         for fl in &ir.flows {
@@ -1721,13 +1751,22 @@ fn build_tv_exec_arm_body(
             };
 
             if farm.requires_idle {
-                format!(
-                    "match cm.frame with\n\
-                     | CheckpointFrame.Idle =>\n\
-                     \x20 let __cs := cm.state\n\
-                     \x20 {body_expr}\n\
-                     | _ => TvStepResult.Rejected \"flow_in_progress\""
-                )
+                if ir.all_checkpoints().is_empty() {
+                    format!(
+                        "match cm.frame with\n\
+                         | CheckpointFrame.Idle =>\n\
+                         \x20 let __cs := cm.state\n\
+                         \x20 {body_expr}"
+                    )
+                } else {
+                    format!(
+                        "match cm.frame with\n\
+                         | CheckpointFrame.Idle =>\n\
+                         \x20 let __cs := cm.state\n\
+                         \x20 {body_expr}\n\
+                         | _ => TvStepResult.Rejected \"flow_in_progress\""
+                    )
+                }
             } else {
                 // Target code FORGOT `if active_frame.is_some()` check!
                 // Faithful TV: runs on ANY frame (even non-Idle), which causes Lean 4 to REJECT
@@ -2076,6 +2115,39 @@ fn build_tv_exec_arm_body(
                  | _ => TvStepResult.Rejected \"wrong_frame\""
             )
         }
+
+        TvInputKind::LeaseClockDrift {
+            field_name,
+            enum_name,
+            from_variant,
+            to_variant,
+        } => {
+            if !extracted.initial_fields.contains_key(field_name) {
+                return format!("TvStepResult.Rejected \"tv_missing_lease_field_{field_name}\"");
+            }
+            let fid = lean_ident(field_name);
+            let body = format!(
+                "if (__cs.{fid} = {enum_name}.{from_variant}) then\n\
+                 \x20 TvStepResult.Ok {{ state := {{ __cs with {fid} := {enum_name}.{to_variant} }}, frame := {src_fpat} }}\n\
+                 else TvStepResult.Rejected \"lease_clock_guard_failed\""
+            );
+            if ir.all_checkpoints().is_empty() {
+                format!(
+                    "match cm.frame with\n\
+                     | {src_fpat} =>\n\
+                     \x20 let __cs := cm.state\n\
+                     \x20 {body}"
+                )
+            } else {
+                format!(
+                    "match cm.frame with\n\
+                     | {src_fpat} =>\n\
+                     \x20 let __cs := cm.state\n\
+                     \x20 {body}\n\
+                     | _ => TvStepResult.Rejected \"wrong_frame\""
+                )
+            }
+        }
     }
 }
 
@@ -2085,6 +2157,20 @@ fn find_matching_resume_arm<'a>(
     outcome_tag: &str,
     effect_name: &str,
 ) -> Option<&'a TvResumeArm> {
+    if outcome_tag == "stale" {
+        if let Some(arm) = arms.iter().find(|ra| {
+            ra.checkpoint_label == cp_label
+                && matches!(&ra.outcome, TvOutcomeKind::StaleRead { .. })
+        }) {
+            return Some(arm);
+        }
+        // In all 4 emitted runtimes, a `readonly stale_allowed` effect delivers stale
+        // values over the same `EffectOk` continuation arm as a fresh read.
+        return arms.iter().find(|ra| {
+            ra.checkpoint_label == cp_label
+                && matches!(&ra.outcome, TvOutcomeKind::EffectOk { effect_name: en, .. } if en == effect_name)
+        });
+    }
     arms.iter().find(|ra| {
         if ra.checkpoint_label != cp_label {
             return false;
@@ -2097,7 +2183,6 @@ fn find_matching_resume_arm<'a>(
                     | TvOutcomeKind::Rejected { effect_name: Some(_), .. }
             ),
             "amb" | "amb0" | "amb1" | "amb_applied" => matches!(&ra.outcome, TvOutcomeKind::Ambiguous),
-            "stale" => matches!(&ra.outcome, TvOutcomeKind::StaleRead { .. }),
             "cancel" | "cancel1" => matches!(&ra.outcome, TvOutcomeKind::Cancel),
             _ => false,
         }
@@ -2214,7 +2299,7 @@ fn emit_tv_bisimulation_proofs(
              \x20 simp only [tvCheckInvariants, SafetyInv, {inv_csv}, {simp_csv},\n\
              \x20            Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',\n\
              \x20            decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, bne_iff_ne]\n\
-             \x20 constructor <;> intro h <;> grind\n",
+             \x20 try (constructor <;> intro h <;> grind)\n",
             extracted.language.pascal_name()
         );
     }
@@ -2357,15 +2442,15 @@ fn emit_tv_bisimulation_proofs(
                     let _ = writeln!(out, "    by_cases hq_p : (q_{branch_idx} = QStatus.Pending)");
                     let _ = writeln!(out, "    · rw [ite_eq_left_of_eq_true _ _ (eq_true hq_p)] at hex");
                     let _ = writeln!(out, "      by_cases hq_met : (({ok_cnt_expr}) ≥ {k_req})");
-                    let _ = writeln!(out, "      · rw [ite_eq_left_of_eq_true _ _ (eq_true hq_met)] at hex; repeat (split at hex)");
+                    let _ = writeln!(out, "      · rw [ite_eq_left_of_eq_true _ _ (eq_true hq_met)] at hex; repeat (any_goals split at hex)");
                     emit_leaf(out, "        ", true);
                     let _ = writeln!(out, "      · rw [ite_eq_right_of_eq_false _ _ (eq_false hq_met)] at hex");
                     let _ = writeln!(out, "        by_cases hq_dead : (({ok_cnt_expr}) + ({pend_cnt_expr}) < {k_req})");
                     let _ = writeln!(out, "        · rw [ite_eq_left_of_eq_true _ _ (eq_true hq_dead)] at hex");
                     let _ = writeln!(out, "          by_cases hq_amb : (({amb_cnt_expr}) > 0)");
-                    let _ = writeln!(out, "          · rw [ite_eq_left_of_eq_true _ _ (eq_true hq_amb)] at hex; repeat (split at hex)");
+                    let _ = writeln!(out, "          · rw [ite_eq_left_of_eq_true _ _ (eq_true hq_amb)] at hex; repeat (any_goals split at hex)");
                     emit_leaf(out, "            ", true);
-                    let _ = writeln!(out, "          · rw [ite_eq_right_of_eq_false _ _ (eq_false hq_amb)] at hex; repeat (split at hex)");
+                    let _ = writeln!(out, "          · rw [ite_eq_right_of_eq_false _ _ (eq_false hq_amb)] at hex; repeat (any_goals split at hex)");
                     emit_leaf(out, "            ", true);
                     let _ = writeln!(out, "        · rw [ite_eq_right_of_eq_false _ _ (eq_false hq_dead)] at hex");
                     emit_leaf(out, "          ", true);
@@ -2383,7 +2468,7 @@ fn emit_tv_bisimulation_proofs(
             let _ = writeln!(out, "  cases __fr with");
             let _ = writeln!(out, "  | _ =>");
             let _ = writeln!(out, "    try (dsimp only at hex)");
-            let _ = writeln!(out, "    repeat (split at hex)");
+            let _ = writeln!(out, "    repeat (any_goals split at hex)");
             emit_leaf(out, "    ", false);
             let _ = writeln!(out);
         }
@@ -2558,21 +2643,25 @@ fn emit_tv_bisimulation_proofs(
                     }
                     let _ = writeln!(
                         out,
-                        "    repeat (split <;> first | (refine ⟨_, rfl, ?_⟩; simp_all [{simp_csv}]; try omega; try grind) | (exfalso; try simp_all [{simp_csv}]; try omega; try grind))\n\
-                         \x20   try (refine ⟨_, rfl, ?_⟩; simp_all [{simp_csv}]; try omega; try grind)"
+                        "    repeat (any_goals split)\n\
+                         \x20   all_goals solve\n\
+                         \x20   | (refine ⟨_, rfl, ?_⟩; (try simp_all [{simp_csv}]); (try omega); (try grind))\n\
+                         \x20   | (exfalso; (try simp only [{simp_csv}] at *); (try omega); (try grind))"
                     );
                 }
             } else {
                 let _ = writeln!(
                     out,
-                    "    refine ⟨_, rfl, ?_⟩; simp_all [{simp_csv}]; try omega; try grind"
+                    "    refine ⟨_, rfl, ?_⟩; (try simp_all [{simp_csv}]); (try omega); (try grind)"
                 );
             }
         } else {
             let _ = writeln!(
                 out,
-                "    repeat (split <;> first | (refine ⟨_, rfl, ?_⟩; simp_all [{simp_csv}]; try omega; try grind) | (exfalso; try simp_all [{simp_csv}]; try omega; try grind))\n\
-                 \x20   try (refine ⟨_, rfl, ?_⟩; simp_all [{simp_csv}]; try omega; try grind)"
+                "    repeat (any_goals split)\n\
+                 \x20   all_goals solve\n\
+                 \x20   | (refine ⟨_, rfl, ?_⟩; (try simp_all [{simp_csv}]); (try omega); (try grind))\n\
+                 \x20   | (exfalso; (try simp only [{simp_csv}] at *); (try omega); (try grind))"
             );
         }
     }

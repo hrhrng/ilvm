@@ -103,6 +103,8 @@ fn pillar9_cli_tv_check_and_lowering_and_6kernel_attestation() {
     // 4. If Lean 4.36+ is installed, run 6-kernel paranoid attestation + tampered negatives!
     if let Some(lean_bin) = find_lean() {
         // 4a. Attest Pillar 9a Real-Source Rust TV proof across ALL 6 independent kernels
+        // AND persist its standalone `.ndjson` proof cone (`--export-out`).
+        let tv_export = tmp.join("sandbox_rust_tv.ndjson");
         let att_tv = Command::new(&ilvm)
             .args([
                 "attest-lean",
@@ -110,6 +112,8 @@ fn pillar9_cli_tv_check_and_lowering_and_6kernel_attestation() {
                 "--theorems",
                 "SandboxMigrateV1.tv_compiled_exec_safety,SandboxMigrateV1.tv_execStep_sound,SandboxMigrateV1.tv_execStep_complete,SandboxMigrateV1.tv_invariants_exact,SandboxMigrateV1.tv_init_refines",
                 "--paranoid",
+                "--export-out",
+                tv_export.to_str().unwrap(),
                 "--lean-bin",
                 &lean_bin,
                 "--format",
@@ -124,12 +128,139 @@ fn pillar9_cli_tv_check_and_lowering_and_6kernel_attestation() {
             String::from_utf8_lossy(&att_tv.stderr)
         );
         assert!(att_tv_s.contains("\"passed\": true"));
+        assert!(att_tv_s.contains("\"mode\": \"compile_and_export\""));
         assert!(att_tv_s.contains("\"kernels_count\": 6"));
         assert!(att_tv_s.contains("\"lean4lean\""));
         assert!(att_tv_s.contains("\"nanoda\""));
         assert!(att_tv_s.contains("\"con-leche\""));
         assert!(att_tv_s.contains("\"con-ron\""));
         assert!(att_tv_s.contains("\"forbidden_axioms\": []"));
+        assert!(tv_export.is_file(), "expected --export-out .ndjson file to be persisted");
+
+        // 4a-offline. Decoupled verification from archived `.ndjson` ONLY (no `.lean` file!)
+        let att_offline = Command::new(&ilvm)
+            .args([
+                "attest-lean",
+                "--from-export",
+                tv_export.to_str().unwrap(),
+                "--paranoid",
+                "--lean-bin",
+                &lean_bin,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let att_offline_s = String::from_utf8_lossy(&att_offline.stdout);
+        assert!(
+            att_offline.status.success(),
+            "decoupled --from-export 6-kernel attestation failed:\n{att_offline_s}\n{}",
+            String::from_utf8_lossy(&att_offline.stderr)
+        );
+        assert!(att_offline_s.contains("\"mode\": \"from_export\""));
+        assert!(att_offline_s.contains("\"passed\": true"));
+        assert!(att_offline_s.contains("\"kernels_count\": 6"));
+        assert!(att_offline_s.contains("\"compile_ms\": 0"));
+        assert!(att_offline_s.contains("\"export_ms\": 0"));
+
+        // 4a-tamper. Anti-vacuity negative #3: tampered `.ndjson` proof cone MUST be REJECTED!
+        let tampered_export = tmp.join("tampered_tv.ndjson");
+        let raw_ndjson = std::fs::read_to_string(&tv_export).unwrap();
+        std::fs::write(
+            &tampered_export,
+            format!("{raw_ndjson}\n{{\"axiom\":{{\"name\":1,\"type\":0,\"levelParams\":[]}}}}\n"),
+        )
+        .unwrap();
+        let att_tampered = Command::new(&ilvm)
+            .args([
+                "attest-lean",
+                "--from-export",
+                tampered_export.to_str().unwrap(),
+                "--paranoid",
+                "--lean-bin",
+                &lean_bin,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let att_tampered_s = String::from_utf8_lossy(&att_tampered.stdout);
+        assert!(
+            !att_tampered.status.success(),
+            "ANTI-VACUITY FAILURE: `ilvm attest-lean --from-export --paranoid` MUST reject tampered .ndjson! Output: {att_tampered_s}"
+        );
+        assert!(att_tampered_s.contains("\"passed\": false"));
+
+        // 4a-empty. Anti-vacuity negative #4: header-only 0-declaration `.ndjson` AND missing
+        // theorem name MUST BOTH be REJECTED fail-closed (D27 anti-vacuity hardening)!
+        let empty_export = tmp.join("empty_header_only.ndjson");
+        std::fs::write(
+            &empty_export,
+            "{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}\n",
+        )
+        .unwrap();
+        let att_empty = Command::new(&ilvm)
+            .args([
+                "attest-lean",
+                "--from-export",
+                empty_export.to_str().unwrap(),
+                "--paranoid",
+                "--lean-bin",
+                &lean_bin,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !att_empty.status.success(),
+            "ANTI-VACUITY FAILURE: header-only 0-declaration .ndjson MUST be rejected! Output: {}",
+            String::from_utf8_lossy(&att_empty.stdout)
+        );
+
+        let att_missing = Command::new(&ilvm)
+            .args([
+                "attest-lean",
+                tv_lean.to_str().unwrap(),
+                "--theorems",
+                "SandboxMigrateV1.phantom_nonexistent_theorem",
+                "--paranoid",
+                "--lean-bin",
+                &lean_bin,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !att_missing.status.success(),
+            "ANTI-VACUITY FAILURE: missing theorem name MUST be rejected fail-closed! Output: {}",
+            String::from_utf8_lossy(&att_missing.stdout)
+        );
+
+        // 4a-sandbox. Verify `--require-sandbox` fails closed when bwrap is unavailable via COMPARATOR_BWRAP!
+        let att_req_sb = Command::new(&ilvm)
+            .env("COMPARATOR_BWRAP", "/nonexistent_bwrap_binary_for_test")
+            .args([
+                "attest-lean",
+                "--from-export",
+                tv_export.to_str().unwrap(),
+                "--paranoid",
+                "--require-sandbox",
+                "--lean-bin",
+                &lean_bin,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let att_req_sb_s = String::from_utf8_lossy(&att_req_sb.stdout);
+        assert!(
+            !att_req_sb.status.success(),
+            "FAIL-CLOSED FAILURE: `--require-sandbox` MUST fail when bwrap is unavailable! Output: {att_req_sb_s}"
+        );
+        assert!(att_req_sb_s.contains("\"sandboxed\": false"));
+        assert!(att_req_sb_s.contains("\"require_sandbox\": true"));
 
         // 4b. Attest Pillar 9b Certified CPS Lowering proof across ALL 6 independent kernels
         let att_low = Command::new(&ilvm)
@@ -217,6 +348,172 @@ fn pillar9_cli_tv_check_and_lowering_and_6kernel_attestation() {
             att_ax_s.contains("BadAx.forged_backdoor"),
             "expected BadAx.forged_backdoor in forbidden axioms report: {att_ax_s}"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pillar9_fuzzer_regression_lease_stale_sub_guarded_by_all_4_langs() {
+    let ilvm = ilvm_bin();
+    let tmp = std::env::temp_dir().join(format!("ilvm_p9_fuzz_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Exercises D15 (zero-cp), D16 (single inv), D17/D24 (nested if), D18/D19 (lease clock),
+    // D20 (guarded_by lowering), D22 (Go/Java ilvmSub), D23 (stale_allowed)!
+    let cases: &[(&str, &str)] = &[
+        (
+            "lease_stale_sub",
+            r#"module lease_stale_sub version 1
+type LeaseState = enum { Valid, Uncertain, Expired }
+state S {
+  lease ls: LeaseState = Valid,
+  cnt: u64 = 1,
+  flag: bool = false,
+}
+effects {
+  readonly stale_allowed peek(b: bool) -> bool;
+}
+invariant INV_CNT "cnt bounded" { cnt <= 2 }
+flow dec_and_peek() requires ls == Valid && cnt >= 1 {
+  cnt = cnt - 1;
+  @cp_peek
+  let rv = perform peek(flag) on {
+    Rejected | Ambiguous => { return Err("peek_err"); }
+  };
+  if rv == true {
+    if ls == Valid {
+      flag = true;
+    } else {
+      flag = false;
+    }
+  }
+  return Ok();
+}
+"#,
+        ),
+        (
+            "guarded_lock_bank",
+            r#"module guarded_lock_bank version 1
+state Vault {
+  mu: bool = false,
+  guarded_by(mu) balance: u64 = 0,
+}
+effects {
+  mutating flush() -> ();
+}
+invariant INV_BAL "balance bounded" { balance <= 2 }
+flow deposit() requires mu == false && balance < 2 {
+  mu = true;
+  balance = balance + 1;
+  @cp_flush
+  perform flush() on {
+    Rejected | Ambiguous => {
+      mu = false;
+      return Err("flush_err");
+    }
+  };
+  mu = false;
+  return Ok();
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let sp = tmp.join(format!("{name}.ilvm"));
+        std::fs::write(&sp, src).unwrap();
+
+        let low_dir = tmp.join(format!("low_{name}"));
+        let st_low = Command::new(&ilvm)
+            .args([
+                "check",
+                sp.to_str().unwrap(),
+                "--emit-lean-lowering",
+                low_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st_low.status.success(),
+            "lowering emit failed for {name}: {}",
+            String::from_utf8_lossy(&st_low.stderr)
+        );
+        let low_lean = std::fs::read_dir(&low_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with("_lowering.lean"))
+            .expect("missing lowering lean file");
+
+        let gen_dir = tmp.join(format!("gen_{name}"));
+        let st_bld = Command::new(&ilvm)
+            .args([
+                "build",
+                sp.to_str().unwrap(),
+                "--emit",
+                "rust,ts,go,java",
+                "--out",
+                gen_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st_bld.status.success(),
+            "4-lang build failed for {name}: {}",
+            String::from_utf8_lossy(&st_bld.stderr)
+        );
+
+        let mut lean_files = vec![low_lean];
+        for (lang, ext) in [("rust", "rs"), ("ts", "ts"), ("go", "go"), ("java", "java")] {
+            let tfile = std::fs::read_dir(&gen_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some(ext))
+                .expect("missing emitted target file");
+            let tv_dir = tmp.join(format!("tv_{name}_{lang}"));
+            let st_tv = Command::new(&ilvm)
+                .args([
+                    "tv-check",
+                    sp.to_str().unwrap(),
+                    "--target-file",
+                    tfile.to_str().unwrap(),
+                    "--emit-lean",
+                    tv_dir.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                st_tv.status.success(),
+                "tv-check failed for {name}.{ext}: {}",
+                String::from_utf8_lossy(&st_tv.stderr)
+            );
+            let tv_lean = std::fs::read_dir(&tv_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("lean"))
+                .expect("missing TV lean file");
+            lean_files.push(tv_lean);
+        }
+
+        if let Some(lean_bin) = find_lean() {
+            for lf in &lean_files {
+                let lp = Command::new(&lean_bin).arg(lf).output().unwrap();
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&lp.stdout),
+                    String::from_utf8_lossy(&lp.stderr)
+                );
+                assert!(
+                    lp.status.success() && !combined.contains("sorryAx"),
+                    "Lean 4 proof failed for {}:\n{combined}",
+                    lf.display()
+                );
+            }
+        }
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

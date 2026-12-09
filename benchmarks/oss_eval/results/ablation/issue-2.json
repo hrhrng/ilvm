@@ -1,0 +1,107 @@
+{
+  "issue": 2,
+  "title": "[Formal][TCB] Sandboxed Standalone Proof-Export Bundle & Randomized Compiler TV/Lowering Fuzzer",
+  "baseline_version": "v0.7.0",
+  "lean_version": "Lean (version 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+  "before_v0_7_0": {
+    "ci_bwrap_sandboxed": false,
+    "standalone_ndjson_export_cli": false,
+    "offline_zero_elaborator_recheck": false,
+    "tampered_ndjson_negative_rejected": false,
+    "zero_decl_vacuous_export_rejected": false,
+    "pillar9c_real_nonempty_cones": "3/5 (9c-2 param_raft_quorum and 9c-3 unbounded_liveness silently exported 0 declarations due to upstream leanexport panic exiting 0 on stale theorem names!)",
+    "randomized_compiler_tv_fuzzer_specs": 0,
+    "randomized_compiler_tv_fuzzer_first_dry_run_pass_rate": "12/60 (20.0%) on seed=20260409 F1-F6"
+  },
+  "after_issue_2": {
+    "ci_bwrap_sandboxed_enforced": true,
+    "cli_flags_added": [
+      "ilvm attest-lean --export-out <path.ndjson>",
+      "ilvm attest-lean --from-export <path.ndjson>",
+      "ilvm attest-lean --require-sandbox"
+    ],
+    "offline_zero_ilvm_verifier_script": "ci-artifacts/proof-bundle/verify_proof_bundle.sh + PROOF_BUNDLE_SHA256SUMS.txt (archived 90 days in ilvm-formal-trust-audit-bundle)",
+    "pillar9_local_verified": {
+      "real_source_tv_9a": "16/16 proved (80 thms), 6/6 mutations rejected",
+      "certified_lowering_9b": "5/5 proved (20 thms), 3/3 faults rejected",
+      "multi_kernel_attestation_9c": "5/5 x 6 kernels proved (12 thms, ALL 5 distinct non-empty cones >1,400 declarations each), 5/5 offline --from-export re-verified (compile_ms=0, export_ms=0), 4/4 anti-vacuity negatives rejected (sorry, forged axiom, tampered .ndjson, missing/0-decl theorem)",
+      "compiler_tv_fuzzer_9d_seed_20260409": {
+        "specs_fuzzed": 13,
+        "families": {
+          "F1_stateful_faults": 2,
+          "F2_quorum": 2,
+          "F3_primitives": 2,
+          "F4_liveness": 2,
+          "F5_concurrency_por": 2,
+          "F6_wild_ast_graph": 2,
+          "F_guarded_by": 1
+        },
+        "tv_4lang_proved": "52/52 (Rust/TS/Go/Java)",
+        "certified_lowering_proved": "13/13",
+        "total_proved": "65/65 (304 theorems ZERO-sorryAx)"
+      },
+      "compiler_tv_fuzzer_stress_seed_20260410": {
+        "specs_fuzzed": 24,
+        "families": {
+          "F1_stateful_faults": 4,
+          "F2_quorum": 4,
+          "F3_primitives": 4,
+          "F4_liveness": 4,
+          "F5_concurrency_por": 4,
+          "F6_wild_ast_graph": 4
+        },
+        "tv_4lang_proved": "96/96 (Rust/TS/Go/Java)",
+        "certified_lowering_proved": "24/24",
+        "total_proved": "120/120 (ZERO-sorryAx)"
+      },
+      "pillar9_total_proved": "96/96 (416 theorems ZERO-sorryAx)",
+      "pillar9_negatives_rejected": "13/13"
+    },
+    "proof_bundle_cones": [
+      {
+        "path": "proofs/single_frame_safety.ndjson",
+        "theorem": "SandboxMigrateV1.unbounded_safety",
+        "bytes": 5158518,
+        "sha256": "cef5f9df1061be18d904955ede364269fa11d8c4be5512b1975974f4196ab330"
+      },
+      {
+        "path": "proofs/param_raft_quorum.ndjson",
+        "theorem": "DistributedLeaderLeaseClusterParamV1.unbounded_param_cluster_safety",
+        "bytes": 6426464,
+        "sha256": "569a6d9f39858401dd02f28133d46bad8c4a22b210226f7898d07cadd18ec3f6"
+      },
+      {
+        "path": "proofs/unbounded_liveness.ndjson",
+        "theorem": "LivenessRetryOkV1.unbounded_liveness_LIVE_FINISH",
+        "bytes": 4367445,
+        "sha256": "e75fd67eb4740e23dd32067abcd7eb2b08103c14617b0b268a7a2811cc6c31fb"
+      },
+      {
+        "path": "proofs/real_source_rust_tv.ndjson",
+        "theorem": "SandboxMigrateV1.tv_* (5 theorems)",
+        "bytes": 15389029,
+        "sha256": "ce02ebdd68b137286dfcecabf260413571d2f5e564f1346d4ba13ac866348910"
+      },
+      {
+        "path": "proofs/certified_cps_lowering.ndjson",
+        "theorem": "SandboxMigrateV1.{lowering_*,ast_unbounded_safety} (4 theorems)",
+        "bytes": 6416927,
+        "sha256": "2e2a6815df54cc108aba8c284292bd70b71fd51d46293015e7159967bd3317bb"
+      }
+    ],
+    "discrepancies_discovered_and_fixed": [
+      "D15: lean_tv.rs redundant `_ =>` wildcard match arm on zero-checkpoint modules (F4)",
+      "D16: lean_tv.rs `tv_invariants_exact` `No goals to be solved` when `simp only` closes trivial invariant iff (F6)",
+      "D17: lean_tv.rs `repeat (split <;> first | ... | exfalso)` committing prematurely to `exfalso` on nested `if` branches (F1, F4)",
+      "D18: lean_lowering.rs missing pure-AST `lease` `@clock` drift transitions in `AstStep` (F3, F6)",
+      "D19: lean_tv.rs missing `TvInputKind::LeaseClockDrift` environment wall-clock transitions (F3, F6)",
+      "D20: lean_lowering.rs missing pure-AST `guarded_by(mu)` Lock-Set check expansion (F_guarded_by)",
+      "D22: go_tv.rs (`ilvmSubU64` vs emitted `ilvmSub`) & java_tv.rs (missing `ilvmSub` parser) breaking Go/Java saturating subtraction TV (F6)",
+      "D23: lean_tv.rs `stale_allowed` resume arm routing to emitted `EffectOk` continuation (F3, F6)",
+      "D24: lean_tv.rs Lean 4 `try a; try b` grammar precedence swallowing `grind` + `simp_all` erasing hypotheses on `exfalso` branches (F1)",
+      "D25: go_tv.rs `selector_expression` missing PascalCase struct field normalization via `schema.structs` (F6 Go-only)",
+      "D26: lean_tv.rs `repeat split` stopping on branch 1 instead of `repeat (any_goals split)` when nested `if` lies in `else` branch (F6)",
+      "D27: CRITICAL anti-vacuity fix — upstream `leanexport` panicked to stderr yet exited 0 emitting 0-declaration header-only `.ndjson` on stale theorem names (`9c-2`, `9c-3`); fixed both theorem names and added 4-layer fail-closed checks in `ilvm attest-lean` & `verify_proof_bundle.sh`"
+    ]
+  }
+}

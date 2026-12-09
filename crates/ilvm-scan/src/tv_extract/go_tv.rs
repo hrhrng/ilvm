@@ -1012,11 +1012,23 @@ fn lift_go_expr(
                 n.child_by_field_name("operand"),
                 n.child_by_field_name("field"),
             ) {
+                let raw_fld = txt(fld, bytes).trim();
+                let resolved = schema
+                    .resolve_field(raw_fld)
+                    .or_else(|| {
+                        schema.structs.values().find_map(|fs| {
+                            fs.iter()
+                                .find(|f| {
+                                    ilvm_core::ir::to_pascal_case(f) == raw_fld
+                                        || f.as_str() == raw_fld
+                                })
+                                .cloned()
+                        })
+                    })
+                    .unwrap_or_else(|| raw_fld.to_string());
                 return TvExpr::FieldAccess {
                     base: Box::new(lift_go_expr(op, bytes, schema, locals, None)),
-                    field: schema
-                        .resolve_field(txt(fld, bytes).trim())
-                        .unwrap_or_else(|| txt(fld, bytes).trim().to_string()),
+                    field: resolved,
                 };
             }
             TvExpr::Unrecognized(txt(n, bytes).to_string())
@@ -1175,7 +1187,7 @@ fn lift_go_expr(
             {
                 return q;
             }
-            if fn_t == "ilvmSubU64" && args.len() == 2 {
+            if (fn_t == "ilvmSub" || fn_t == "ilvmSubU64") && args.len() == 2 {
                 return TvExpr::BinOp {
                     op: TvBinOp::Sub,
                     lhs: Box::new(lift_go_expr(args[0], bytes, schema, locals, None)),
