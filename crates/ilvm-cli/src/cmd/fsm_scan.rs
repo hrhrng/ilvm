@@ -1,15 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ilvm_core::compile_source;
-use ilvm_core::contract_diff::canonical_fingerprint;
+use ilvm_core::contract_diff::{canonical_fingerprint, fnv1a_hex};
 use ilvm_core::fsm_scan::{format_fsm_scan_json, scan_rust_files};
 use ilvm_scan::extract::{
     extract_fsm_from_sources_with_options, extract_multi_object_fsm_with_options,
     inject_cli_invariants,
 };
-use ilvm_scan::model::{FindingKind, ScanOptions, Severity};
+use ilvm_scan::model::{AstFinding, AstScanReport, FindingKind, Language, ScanOptions, Severity};
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::scan_sources_with_options;
 use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
@@ -38,6 +39,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
     let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
     let mut disable_sync_fsm = env_disable_sync_primitive_fsm();
+    let mut cache_path: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -131,6 +133,15 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 disable_sync_fsm = true;
                 i += 1;
             }
+            "--cache" => {
+                if let Some(p) = args.get(i + 1) {
+                    cache_path = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --cache requires a cache file path");
+                return ExitCode::FAILURE;
+            }
             other => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -193,21 +204,31 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             loaded.push((rel, content, is_core));
         }
 
-        let ast_input = loaded
-            .iter()
-            .filter(|(_, _, is_core)| !*is_core)
-            .map(|(p, s, _)| (p.as_str(), s.as_str()));
-        let mut ast_report = scan_sources_with_options(
-            ast_input,
-            ScanOptions {
-                audit_outer_enums: core_canon.is_some(),
-                heuristic_audit: false,
-                disable_v06_extractor_semantics: env_disable_v06_extractor(),
-                disable_v06_go_java_precision: disable_v06_go_java,
-                disable_v06_frontend_lifecycle: disable_v06_frontend,
-                disable_sync_primitive_fsm: disable_sync_fsm,
-            },
-        );
+        let scan_opts = ScanOptions {
+            audit_outer_enums: core_canon.is_some(),
+            heuristic_audit: false,
+            disable_v06_extractor_semantics: env_disable_v06_extractor(),
+            disable_v06_go_java_precision: disable_v06_go_java,
+            disable_v06_frontend_lifecycle: disable_v06_frontend,
+            disable_sync_primitive_fsm: disable_sync_fsm,
+        };
+        let mut ast_report = if let Some(cpath) = &cache_path
+            && scaffold_type.is_none()
+            && core_canon.is_none()
+        {
+            let non_core: Vec<(&str, &str)> = loaded
+                .iter()
+                .filter(|(_, _, is_core)| !*is_core)
+                .map(|(p, s, _)| (p.as_str(), s.as_str()))
+                .collect();
+            scan_with_incremental_cache(&non_core, scan_opts, cpath)
+        } else {
+            let ast_input = loaded
+                .iter()
+                .filter(|(_, _, is_core)| !*is_core)
+                .map(|(p, s, _)| (p.as_str(), s.as_str()));
+            scan_sources_with_options(ast_input, scan_opts)
+        };
         if min_score > 0 {
             ast_report
                 .findings
@@ -945,5 +966,346 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         print!("{}", fsm.ilvm_source);
     }
     ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Content-Hashed Incremental Monorepo Scan Cache (Issue #18)
+// ---------------------------------------------------------------------------
+
+struct CachedFileEntry {
+    hash: String,
+    lang: Option<Language>,
+    parse_error: bool,
+    findings: Vec<AstFinding>,
+}
+
+fn cache_options_fingerprint(opts: ScanOptions) -> String {
+    let raw = format!(
+        "v1:{}:{}:{}:{}:{}:{}:{}",
+        env!("CARGO_PKG_VERSION"),
+        opts.audit_outer_enums as u8,
+        opts.heuristic_audit as u8,
+        opts.disable_v06_extractor_semantics as u8,
+        opts.disable_v06_go_java_precision as u8,
+        opts.disable_v06_frontend_lifecycle as u8,
+        opts.disable_sync_primitive_fsm as u8,
+    );
+    fnv1a_hex(&raw)
+}
+
+fn esc_tsv(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unesc_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_lang_tag(s: &str) -> Option<Language> {
+    match s {
+        "rust" => Some(Language::Rust),
+        "typescript" => Some(Language::TypeScript),
+        "python" => Some(Language::Python),
+        "go" => Some(Language::Go),
+        "java" => Some(Language::Java),
+        _ => None,
+    }
+}
+
+fn parse_finding_kind(s: &str) -> Option<FindingKind> {
+    match s {
+        "IMPLICIT_FSM" => Some(FindingKind::ImplicitFsm),
+        "ASYMMETRIC_CLEANUP" => Some(FindingKind::AsymmetricCleanup),
+        "MISSING_TEARDOWN_CLEANUP" => Some(FindingKind::MissingTeardownCleanup),
+        "EARLY_RETURN_STATE_TEAR" => Some(FindingKind::EarlyReturnStateTear),
+        "ASYNC_AWAIT_CANCEL_UNSAFE" => Some(FindingKind::AsyncAwaitCancelUnsafe),
+        "SYNC_PRIMITIVE_HAZARD" => Some(FindingKind::SyncPrimitiveHazard),
+        "OUTER_STATEFUL_ENUM" => Some(FindingKind::OuterStatefulEnum),
+        _ => None,
+    }
+}
+
+fn load_scan_cache(path: &PathBuf, expected_fp: &str) -> BTreeMap<String, CachedFileEntry> {
+    let mut map: BTreeMap<String, CachedFileEntry> = BTreeMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    let mut lines = raw.lines();
+    let Some(header) = lines.next() else {
+        return map;
+    };
+    if header != format!("ILVM_SCAN_CACHE_V1\t{expected_fp}") {
+        return map;
+    }
+    for line in lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        match cols.first().copied() {
+            Some("F") if cols.len() == 5 => {
+                let rel = unesc_tsv(cols[1]);
+                map.insert(
+                    rel,
+                    CachedFileEntry {
+                        hash: cols[2].to_string(),
+                        lang: parse_lang_tag(cols[3]),
+                        parse_error: cols[4] == "1",
+                        findings: Vec::new(),
+                    },
+                );
+            }
+            Some("D") if cols.len() == 13 => {
+                let rel = unesc_tsv(cols[1]);
+                let Some(kind) = parse_finding_kind(cols[2]) else {
+                    continue;
+                };
+                let severity = if cols[3] == "HIGH" {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
+                let Some(language) = parse_lang_tag(cols[4]) else {
+                    continue;
+                };
+                let line_no = cols[5].parse::<usize>().unwrap_or(1);
+                let type_name = unesc_tsv(cols[6]);
+                let method_name = if cols[7].is_empty() {
+                    None
+                } else {
+                    Some(unesc_tsv(cols[7]))
+                };
+                let caller_scope = if cols[8].is_empty() {
+                    None
+                } else {
+                    Some(unesc_tsv(cols[8]))
+                };
+                let patterns: Vec<String> = if cols[9].is_empty() {
+                    Vec::new()
+                } else {
+                    cols[9].split(',').map(unesc_tsv).collect()
+                };
+                let fields: Vec<String> = if cols[10].is_empty() {
+                    Vec::new()
+                } else {
+                    cols[10].split(',').map(unesc_tsv).collect()
+                };
+                let summary = unesc_tsv(cols[11]);
+                let fix_hint = unesc_tsv(cols[12]);
+                if let Some(entry) = map.get_mut(&rel) {
+                    entry.findings.push(AstFinding {
+                        kind,
+                        severity,
+                        patterns,
+                        language,
+                        file: rel,
+                        line: line_no,
+                        type_name,
+                        method_name,
+                        caller_scope,
+                        fields,
+                        summary,
+                        fix_hint,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn save_scan_cache(path: &PathBuf, fp: &str, entries: &BTreeMap<String, CachedFileEntry>) {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "ILVM_SCAN_CACHE_V1\t{fp}");
+    for (rel, entry) in entries {
+        let lang_str = entry.lang.map(|l| l.as_str()).unwrap_or("other");
+        let _ = writeln!(
+            out,
+            "F\t{}\t{}\t{}\t{}",
+            esc_tsv(rel),
+            entry.hash,
+            lang_str,
+            u8::from(entry.parse_error)
+        );
+        for f in &entry.findings {
+            let pats = f
+                .patterns
+                .iter()
+                .map(|p| esc_tsv(p))
+                .collect::<Vec<_>>()
+                .join(",");
+            let flds = f
+                .fields
+                .iter()
+                .map(|p| esc_tsv(p))
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = writeln!(
+                out,
+                "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                esc_tsv(rel),
+                f.kind.as_str(),
+                f.severity.as_str(),
+                f.language.as_str(),
+                f.line,
+                esc_tsv(&f.type_name),
+                f.method_name.as_deref().map(esc_tsv).unwrap_or_default(),
+                f.caller_scope.as_deref().map(esc_tsv).unwrap_or_default(),
+                pats,
+                flds,
+                esc_tsv(&f.summary),
+                esc_tsv(&f.fix_hint),
+            );
+        }
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, out);
+}
+
+fn file_dir_key(rel: &str) -> &str {
+    match rel.rfind('/') {
+        Some(idx) => &rel[..idx],
+        None => "",
+    }
+}
+
+fn scan_with_incremental_cache(
+    files: &[(&str, &str)],
+    opts: ScanOptions,
+    cache_path: &PathBuf,
+) -> AstScanReport {
+    let fp = cache_options_fingerprint(opts);
+    let old_cache = load_scan_cache(cache_path, &fp);
+
+    let mut cur_hashes: BTreeMap<&str, String> = BTreeMap::new();
+    let mut dirty_files: BTreeSet<&str> = BTreeSet::new();
+    let mut dirty_go_dirs: BTreeSet<&str> = BTreeSet::new();
+
+    for &(rel, content) in files {
+        let h = fnv1a_hex(content);
+        let is_hit = old_cache.get(rel).is_some_and(|e| e.hash == h);
+        if !is_hit {
+            dirty_files.insert(rel);
+            if rel.ends_with(".go") {
+                dirty_go_dirs.insert(file_dir_key(rel));
+            }
+        }
+        cur_hashes.insert(rel, h);
+    }
+
+    // Preserve Go split-receiver package soundness: if any `.go` file in a directory changed
+    // (or disappeared), rescan sibling `.go` files in that directory together.
+    for old_rel in old_cache.keys() {
+        if old_rel.ends_with(".go") && !cur_hashes.contains_key(old_rel.as_str()) {
+            dirty_go_dirs.insert(file_dir_key(old_rel));
+        }
+    }
+    if !dirty_go_dirs.is_empty() {
+        for &(rel, _) in files {
+            if rel.ends_with(".go") && dirty_go_dirs.contains(file_dir_key(rel)) {
+                dirty_files.insert(rel);
+            }
+        }
+    }
+
+    let dirty_inputs: Vec<(&str, &str)> = files
+        .iter()
+        .copied()
+        .filter(|(rel, _)| dirty_files.contains(rel))
+        .collect();
+
+    let delta_report = if dirty_inputs.is_empty() {
+        AstScanReport::default()
+    } else {
+        scan_sources_with_options(dirty_inputs.iter().copied(), opts)
+    };
+
+    let mut delta_findings_by_file: BTreeMap<String, Vec<AstFinding>> = BTreeMap::new();
+    for f in delta_report.findings {
+        delta_findings_by_file
+            .entry(f.file.clone())
+            .or_default()
+            .push(f);
+    }
+    let delta_parse_err_files: BTreeSet<String> = delta_report
+        .parse_errors
+        .iter()
+        .map(|s| s.split(':').next().unwrap_or(s.as_str()).to_string())
+        .collect();
+
+    let mut new_cache: BTreeMap<String, CachedFileEntry> = BTreeMap::new();
+    let mut merged = AstScanReport::default();
+
+    for &(rel, _) in files {
+        let h = cur_hashes[rel].clone();
+        let entry = if dirty_files.contains(rel) {
+            let lang = ilvm_scan::detect_language(rel);
+            let pe = delta_parse_err_files.contains(rel);
+            let fds = delta_findings_by_file.remove(rel).unwrap_or_default();
+            CachedFileEntry {
+                hash: h,
+                lang,
+                parse_error: pe,
+                findings: fds,
+            }
+        } else if let Some(hit) = old_cache.get(rel) {
+            CachedFileEntry {
+                hash: hit.hash.clone(),
+                lang: hit.lang,
+                parse_error: hit.parse_error,
+                findings: hit.findings.clone(),
+            }
+        } else {
+            continue;
+        };
+
+        if let Some(l) = entry.lang {
+            merged.files_scanned += 1;
+            match l {
+                Language::Rust => merged.rust_files += 1,
+                Language::TypeScript => merged.ts_files += 1,
+                Language::Python => merged.py_files += 1,
+                Language::Go => merged.go_files += 1,
+                Language::Java => merged.java_files += 1,
+            }
+        }
+        if entry.parse_error {
+            merged
+                .parse_errors
+                .push(format!("{rel}: cached parse error"));
+        }
+        merged.findings.extend(entry.findings.iter().cloned());
+        new_cache.insert(rel.to_string(), entry);
+    }
+
+    merged.findings.sort();
+    merged.findings.dedup();
+    save_scan_cache(cache_path, &fp, &new_cache);
+    merged
 }
 

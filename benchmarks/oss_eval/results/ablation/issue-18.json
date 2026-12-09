@@ -1,0 +1,227 @@
+{
+  "issue": 18,
+  "title": "Monorepo Incremental Indexing, Compact Deterministic BFS, Real Z3/cvc5 SMT-LIB 2.6 Backend & Zero-Alloc Perf Gate",
+  "ablation_flags": [
+    "CheckConfig::compact_table (false vs true)",
+    "ilvm fsm-scan --cache <file> (cold uncached vs warm incremental)",
+    "ilvm smt --mode bmc|kinduction --solver z3|cvc5 (bounded BFS vs unbounded Z3 SMT)"
+  ],
+  "monorepo_10k_incremental_scan": {
+    "cold_uncached": {
+      "files_scanned": 10008,
+      "finding_count": 0,
+      "parse_errors": 0,
+      "wall_seconds": 0.527,
+      "files_per_sec": 19001.4,
+      "peak_rss_mb": 126.95
+    },
+    "cold_cached": {
+      "files_scanned": 10008,
+      "finding_count": 0,
+      "parse_errors": 0,
+      "wall_seconds": 0.5,
+      "files_per_sec": 20019.6,
+      "peak_rss_mb": 131.41
+    },
+    "warm_0edit_incremental": {
+      "files_scanned": 10008,
+      "finding_count": 0,
+      "parse_errors": 0,
+      "wall_seconds": 0.19,
+      "files_per_sec": 52655.1,
+      "peak_rss_mb": 14.17
+    },
+    "warm_1edit_incremental": {
+      "files_scanned": 10008,
+      "finding_count": 1,
+      "parse_errors": 0,
+      "wall_seconds": 0.177,
+      "files_per_sec": 56523.5,
+      "peak_rss_mb": 16.33
+    },
+    "full_after_1edit_parity": {
+      "files_scanned": 10008,
+      "finding_count": 1,
+      "parse_errors": 0,
+      "wall_seconds": 0.454,
+      "files_per_sec": 22031.1,
+      "peak_rss_mb": 130.62
+    },
+    "speedup_1edit_vs_cold": 2.98
+  },
+  "compact_bfs_ablation": {
+    "specs": [
+      "examples/sandbox_migrate_v1.ilvm",
+      "spec/diff_gate.ilvm",
+      "examples/codex_agent_harness.ilvm",
+      "examples/minio_ec_quorum_heal.ilvm"
+    ],
+    "max_u64_bound": 6,
+    "states_explored": 2776,
+    "edges_explored": 12898,
+    "exact_bfs_parity": true,
+    "legacy_btree_off": {
+      "wall_ms": 75.51,
+      "states_per_sec": 36762
+    },
+    "compact_table_on": {
+      "wall_ms": 31.63,
+      "states_per_sec": 87755
+    },
+    "speedup_factor": 2.39
+  },
+  "real_z3_smt_verification": {
+    "solver": "Z3 version 5.5.0 - 64 bit",
+    "deep_unbounded_u64_bug": {
+      "bounded_bfs_max_u64_4": "clipped_missed (u64_bound_clipped=true, violation=None)",
+      "live_z3_bmc_depth_2": "COUNTEREXAMPLE_FOUND (unbounded Int catches used > 500 in 1 step)"
+    },
+    "flagship_specs": {
+      "examples/sandbox_migrate_v1.ilvm": {
+        "module": "sandbox_migrate",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 0.71,
+        "solve_ms": 37.15,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "spec/cegar_verifier.ilvm": {
+        "module": "cegar_verifier",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 0.28,
+        "solve_ms": 8.09,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "spec/diff_gate.ilvm": {
+        "module": "diff_gate",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 1.06,
+        "solve_ms": 41.55,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "examples/frontend_checkout_flow.ilvm": {
+        "module": "frontend_checkout_flow",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 0.41,
+        "solve_ms": 13.91,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "examples/distributed_leader_lease.ilvm": {
+        "module": "distributed_leader_lease",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 0.12,
+        "solve_ms": 6.4,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "examples/minio_ec_quorum_heal.ilvm": {
+        "module": "minio_ec_quorum_heal",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 18.6,
+        "solve_ms": 22.89,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "examples/quorum_ec_write.ilvm": {
+        "module": "quorum_ec_write",
+        "version": 1,
+        "mode": "kinduction",
+        "solver": "z3",
+        "status": "PROVED_UNBOUNDED",
+        "verdicts": [
+          "unsat",
+          "unsat"
+        ],
+        "emit_ms": 5.64,
+        "solve_ms": 9.4,
+        "detail": "base case UNSAT + 4-inductive step UNSAT: mathematically proved for ALL steps t >= 0 and ALL unbounded u64!"
+      },
+      "examples/codex_agent_harness.ilvm": {
+        "module": "codex_agent_harness",
+        "version": 1,
+        "mode": "bmc",
+        "solver": "z3",
+        "status": "SAFE_BOUNDED",
+        "verdicts": [
+          "unsat"
+        ],
+        "emit_ms": 0.19,
+        "solve_ms": 64.81,
+        "detail": "no invariant or monotonicity violation within depth 8 (unbounded u64)"
+      },
+      "examples/sandbox_migrate_v1_buggy.ilvm": {
+        "module": "sandbox_migrate_buggy",
+        "version": 1,
+        "mode": "bmc",
+        "solver": "z3",
+        "status": "COUNTEREXAMPLE_FOUND",
+        "verdicts": [
+          "sat"
+        ],
+        "emit_ms": 0.13,
+        "solve_ms": 21.16,
+        "detail": "real SMT counterexample found within depth 6"
+      },
+      "examples/stale_read_buggy.ilvm": {
+        "module": "stale_read_buggy",
+        "version": 1,
+        "mode": "bmc",
+        "solver": "z3",
+        "status": "COUNTEREXAMPLE_FOUND",
+        "verdicts": [
+          "sat"
+        ],
+        "emit_ms": 0.1,
+        "solve_ms": 7.11,
+        "detail": "real SMT counterexample found within depth 6"
+      }
+    }
+  },
+  "generated_rust_core_perf_gate": {
+    "steps": 1000000,
+    "effects": 800000,
+    "heap_allocs": 0,
+    "ns_per_step": 1.92,
+    "budget_ns_per_step": 50.0,
+    "passed": true
+  }
+}

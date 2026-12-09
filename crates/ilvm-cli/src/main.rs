@@ -17,6 +17,7 @@ pub(crate) use cmd::cegar::{
 pub(crate) use cmd::distributed::{cmd_cluster_check, cmd_compose, cmd_hyper_check};
 pub(crate) use cmd::fsm_check::cmd_fsm_check;
 pub(crate) use cmd::fsm_scan::{cmd_fsm_extract, cmd_fsm_scan};
+pub(crate) use cmd::smt::cmd_smt;
 pub(crate) use cmd::spec_check::{
     cmd_check, cmd_diff, cmd_ledger_check, cmd_mutate, cmd_validate,
 };
@@ -44,6 +45,7 @@ fn main() -> ExitCode {
         "inspect" => v05_cli::cmd_unified_inspect(&args[1..]),
         "tv-check" => pillar9_cli::cmd_tv_check(&args[1..]),
         "attest-lean" => pillar9_cli::cmd_attest_lean(&args[1..]),
+        "smt" => cmd_smt(&args[1..]),
         "lsp" => lsp::cmd_lsp(&args[1..]),
         // 100% Backward-Compatible Legacy Subcommand Aliases
         "validate" => cmd_validate(&args[1..]),

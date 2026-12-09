@@ -207,9 +207,48 @@ jobs:
           path: ci-artifacts/*.json
           retention-days: 30
 
+  smt-z3-and-perf-gate:
+    name: "5. Real Z3 SMT-LIB 2.6 Unbounded k-Induction & Zero-Alloc Perf Gate (#18)"
+    needs: workspace-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: ilvm-release-linux
+      - run: chmod +x target/release/ilvm && sha256sum -c ilvm_binary.sha256
+
+      - name: Install real Z3 SMT solver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq z3
+          z3 --version
+
+      - name: Verify flagship specs via live Z3 k-induction & BMC
+        run: |
+          set -euo pipefail
+          for spec in \
+            examples/sandbox_migrate_v1.ilvm \
+            spec/cegar_verifier.ilvm \
+            spec/diff_gate.ilvm \
+            examples/frontend_checkout_flow.ilvm \
+            examples/distributed_leader_lease.ilvm \
+            examples/minio_ec_quorum_heal.ilvm \
+            examples/quorum_ec_write.ilvm; do
+            ./target/release/ilvm smt "$spec" --mode kinduction --depth 4
+          done
+          ./target/release/ilvm smt examples/codex_agent_harness.ilvm --mode bmc --depth 8
+          ! ./target/release/ilvm smt examples/sandbox_migrate_v1_buggy.ilvm --mode bmc --depth 6
+          ! ./target/release/ilvm smt examples/stale_read_buggy.ilvm --mode bmc --depth 6
+
+      - name: Run Z3 + CompactStateTable + Incremental Cache + Zero-Alloc <50ns/step Perf Gate
+        run: cargo test -p ilvm-cli --test smt_solver_and_perf_suite -- --nocapture
+
   audit-bundle-and-summary:
-    name: "5. SHA-256 Audit Bundle & GitHub Step Summary"
-    needs: [workspace-gates, tlc-cross-oracle, four-language-execution, lean4-unbounded-proofs]
+    name: "6. SHA-256 Audit Bundle & GitHub Step Summary"
+    needs: [workspace-gates, tlc-cross-oracle, four-language-execution, lean4-unbounded-proofs, smt-z3-and-perf-gate]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

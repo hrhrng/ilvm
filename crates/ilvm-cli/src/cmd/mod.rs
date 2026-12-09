@@ -6,6 +6,7 @@ pub(crate) mod fsm_diff;
 pub(crate) mod fsm_scan;
 pub(crate) mod replay;
 pub(crate) mod sarif;
+pub(crate) mod smt;
 pub(crate) mod spec_check;
 pub(crate) mod traces;
 

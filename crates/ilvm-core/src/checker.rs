@@ -202,6 +202,10 @@ pub struct CheckConfig {
     pub dst_swarm: bool,
     /// Default fairness mode for `eventually` liveness properties without an explicit per-property modifier.
     pub fairness: FairnessMode,
+    /// Use O(1) deterministic FNV-1a open-addressing `CompactStateTable` (single `MachineState` copy
+    /// per reachable state, integer parent/queue indices) instead of 3x `BTreeSet`/`BTreeMap` copies.
+    /// Default = `true`; toggle `false` for controlled Issue #18 BFS scalability ablation.
+    pub compact_table: bool,
 }
 
 impl Default for CheckConfig {
@@ -216,6 +220,7 @@ impl Default for CheckConfig {
             dst_max_steps: 32,
             dst_swarm: false,
             fairness: FairnessMode::Strong,
+            compact_table: true,
         }
     }
 }
@@ -495,6 +500,120 @@ pub(crate) fn json_esc(s: &str) -> String {
     out
 }
 
+/// Deterministic 64-bit FNV-1a hasher (zero deps, zero `RandomState`, 100% pure-core clean).
+struct DetFnvHasher(u64);
+
+impl DetFnvHasher {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn hash_state(st: &MachineState) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = Self::new();
+        st.hash(&mut h);
+        h.finish()
+    }
+}
+
+impl std::hash::Hasher for DetFnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// Pure, zero-dependency, deterministic O(1) open-addressing state index referencing a single
+/// canonical `Vec<MachineState>` arena (eliminates 5 redundant `MachineState` clones per state).
+struct CompactStateTable {
+    slots: Vec<Option<(u64, usize)>>,
+    len: usize,
+}
+
+impl CompactStateTable {
+    fn with_capacity(cap: usize) -> Self {
+        let size = cap.next_power_of_two().max(64);
+        Self {
+            slots: vec![None; size],
+            len: 0,
+        }
+    }
+
+    fn get(&self, states: &[MachineState], target: &MachineState, hash: u64) -> Option<usize> {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            match self.slots[idx] {
+                None => return None,
+                Some((h, state_idx)) => {
+                    if h == hash && &states[state_idx] == target {
+                        return Some(state_idx);
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, hash: u64, state_idx: usize) {
+        if (self.len + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        while self.slots[idx].is_some() {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = Some((hash, state_idx));
+        self.len += 1;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_slots = vec![None; new_cap];
+        for slot in &self.slots {
+            if let Some((h, state_idx)) = *slot {
+                let mut idx = (h as usize) & mask;
+                while new_slots[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = Some((h, state_idx));
+            }
+        }
+        self.slots = new_slots;
+    }
+}
+
+fn reconstruct_trace_indexed(
+    states: &[MachineState],
+    parents: &[(Option<usize>, String)],
+    mut cur: usize,
+) -> Vec<TraceStep> {
+    let mut rev = Vec::new();
+    loop {
+        let (prev, ev) = &parents[cur];
+        rev.push(TraceStep {
+            event: ev.clone(),
+            state_summary: states[cur].format_summary(),
+        });
+        match *prev {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    rev.reverse();
+    rev
+}
+
 pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Diagnostic> {
     let init = build_initial_state(ir)?;
 
@@ -520,6 +639,10 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
             truncated: false,
             u64_bound_clipped: false,
         });
+    }
+
+    if cfg.compact_table {
+        return check_module_compact(ir, cfg, init);
     }
 
     let mut visited: BTreeSet<MachineState> = BTreeSet::new();
@@ -679,6 +802,182 @@ pub fn check_module(ir: &IrModule, cfg: &CheckConfig) -> Result<CheckReport, Dia
 
     Ok(CheckReport {
         states_explored: visited.len(),
+        edges_explored,
+        reachable_checkpoints,
+        reachable_outcomes,
+        reachable_states,
+        violation: dst_violation,
+        liveness_violation,
+        dst_runs,
+        dst_steps,
+        truncated,
+        u64_bound_clipped,
+    })
+}
+
+fn check_module_compact(
+    ir: &IrModule,
+    cfg: &CheckConfig,
+    init: MachineState,
+) -> Result<CheckReport, Diagnostic> {
+    let mut table = CompactStateTable::with_capacity(cfg.max_states.min(1024));
+    let mut parents_idx: Vec<(Option<usize>, String)> = Vec::new();
+    let mut adj: Vec<Vec<(String, usize)>> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut reachable_checkpoints = BTreeSet::new();
+    let mut reachable_outcomes = BTreeSet::new();
+    let mut reachable_states: Vec<MachineState> = Vec::new();
+    let mut edges_explored = 0usize;
+    let mut truncated = false;
+    let mut u64_bound_clipped = false;
+
+    let init_hash = DetFnvHasher::hash_state(&init);
+    reachable_states.push(init);
+    parents_idx.push((None, "Init".to_string()));
+    adj.push(Vec::new());
+    table.insert(init_hash, 0);
+    queue.push_back(0);
+
+    let footprints = if cfg.concurrent_por && cfg.max_concurrent_frames > 1 {
+        Some(ConcurrencyFootprints::compute(ir))
+    } else {
+        None
+    };
+
+    while let Some(u_idx) = queue.pop_front() {
+        for frame in &reachable_states[u_idx].active_frames {
+            reachable_checkpoints.insert(frame.checkpoint.clone());
+        }
+
+        if reachable_states.len() >= cfg.max_states {
+            truncated = true;
+            break;
+        }
+
+        let transitions = next_transitions_inner(
+            ir,
+            &reachable_states[u_idx],
+            cfg,
+            footprints.as_ref(),
+            true,
+            true,
+            &mut u64_bound_clipped,
+        )?;
+        for (event, outcome_tag, _, next_state) in transitions {
+            edges_explored += 1;
+            if let Some((cp_label, tag)) = outcome_tag {
+                reachable_outcomes.insert((cp_label, tag));
+            }
+
+            if let Some(mono_violation) =
+                check_monotonicity(ir, &reachable_states[u_idx], &next_state)
+            {
+                let mut trace = reconstruct_trace_indexed(&reachable_states, &parents_idx, u_idx);
+                trace.push(TraceStep {
+                    event,
+                    state_summary: next_state.format_summary(),
+                });
+                return Ok(CheckReport {
+                    states_explored: reachable_states.len(),
+                    edges_explored,
+                    reachable_checkpoints,
+                    reachable_outcomes,
+                    reachable_states,
+                    violation: Some(Counterexample {
+                        invariant_id: "CALM_MONOTONIC".to_string(),
+                        business_description: mono_violation,
+                        trace,
+                        violating_state: next_state,
+                    }),
+                    liveness_violation: None,
+                    dst_runs: 0,
+                    dst_steps: 0,
+                    truncated: false,
+                    u64_bound_clipped,
+                });
+            }
+
+            if let Some((inv_id, desc)) = check_all_invariants(ir, &next_state)? {
+                let mut trace = reconstruct_trace_indexed(&reachable_states, &parents_idx, u_idx);
+                trace.push(TraceStep {
+                    event,
+                    state_summary: next_state.format_summary(),
+                });
+                return Ok(CheckReport {
+                    states_explored: reachable_states.len(),
+                    edges_explored,
+                    reachable_checkpoints,
+                    reachable_outcomes,
+                    reachable_states,
+                    violation: Some(Counterexample {
+                        invariant_id: inv_id,
+                        business_description: desc,
+                        trace,
+                        violating_state: next_state,
+                    }),
+                    liveness_violation: None,
+                    dst_runs: 0,
+                    dst_steps: 0,
+                    truncated: false,
+                    u64_bound_clipped,
+                });
+            }
+
+            let h = DetFnvHasher::hash_state(&next_state);
+            let v_idx_opt = if let Some(existing) = table.get(&reachable_states, &next_state, h) {
+                Some(existing)
+            } else if reachable_states.len() < cfg.max_states {
+                let new_idx = reachable_states.len();
+                reachable_states.push(next_state);
+                parents_idx.push((Some(u_idx), event.clone()));
+                adj.push(Vec::new());
+                table.insert(h, new_idx);
+                queue.push_back(new_idx);
+                Some(new_idx)
+            } else {
+                truncated = true;
+                None
+            };
+            if let Some(v_idx) = v_idx_opt {
+                adj[u_idx].push((event, v_idx));
+            }
+        }
+    }
+
+    let liveness_violation = if !truncated && !ir.liveness.is_empty() {
+        let mut parents: BTreeMap<MachineState, (Option<MachineState>, String)> = BTreeMap::new();
+        for (idx, (prev_idx, ev)) in parents_idx.iter().enumerate() {
+            parents.insert(
+                reachable_states[idx].clone(),
+                (prev_idx.map(|p| reachable_states[p].clone()), ev.clone()),
+            );
+        }
+        crate::liveness::check_liveness_properties(
+            ir,
+            &reachable_states,
+            &adj,
+            &parents,
+            cfg.fairness,
+        )?
+    } else {
+        None
+    };
+
+    let mut dst_runs = 0usize;
+    let mut dst_steps = 0usize;
+    let mut dst_violation = None;
+    if liveness_violation.is_none()
+        && let Some(seed) = cfg.dst_seed
+    {
+        let init_ref = &reachable_states[0];
+        let (runs, steps, found) = run_seeded_dst(ir, init_ref, cfg, seed)?;
+        dst_runs = runs;
+        dst_steps = steps;
+        dst_violation = found;
+    }
+
+    Ok(CheckReport {
+        states_explored: reachable_states.len(),
         edges_explored,
         reachable_checkpoints,
         reachable_outcomes,

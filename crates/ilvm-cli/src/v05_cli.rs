@@ -84,6 +84,9 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
         if is_ledger_ilvm_source(&src) {
             return cmd_check_compiled_ledger(args);
         }
+        if args.iter().any(|a| a == "--smt") {
+            return crate::cmd_smt(args);
+        }
         if args.iter().any(|a| a == "--static") {
             return cmd_validate(std::slice::from_ref(target));
         }
