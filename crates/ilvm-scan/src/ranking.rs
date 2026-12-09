@@ -40,6 +40,24 @@ pub fn compute_signal_score(finding: &AstFinding) -> u16 {
                 86
             }
         }
+        FindingKind::SyncPrimitiveHazard => {
+            if has_pattern("go_double_lock")
+                || has_pattern("rust_double_lock")
+                || has_pattern("go_rwlock_upgrade")
+                || has_pattern("rust_rwlock_upgrade")
+                || has_pattern("go_abba_lock_order")
+                || has_pattern("rust_abba_lock_order")
+            {
+                94
+            } else if has_pattern("go_lock_early_return_leak")
+                || has_pattern("rust_sync_lock_across_await")
+                || has_pattern("go_chan_double_close")
+            {
+                90
+            } else {
+                84
+            }
+        }
         FindingKind::EarlyReturnStateTear => {
             if has_pattern("sync_reentrant_arm_after_stop") {
                 95
@@ -97,11 +115,12 @@ pub fn cmp_by_priority(a: &AstFinding, b: &AstFinding) -> Ordering {
     let kind_tie = |k: FindingKind| -> u8 {
         match k {
             FindingKind::AsyncAwaitCancelUnsafe => 0,
-            FindingKind::EarlyReturnStateTear => 1,
-            FindingKind::AsymmetricCleanup => 2,
-            FindingKind::MissingTeardownCleanup => 3,
-            FindingKind::ImplicitFsm => 4,
-            FindingKind::OuterStatefulEnum => 5,
+            FindingKind::SyncPrimitiveHazard => 1,
+            FindingKind::EarlyReturnStateTear => 2,
+            FindingKind::AsymmetricCleanup => 3,
+            FindingKind::MissingTeardownCleanup => 4,
+            FindingKind::ImplicitFsm => 5,
+            FindingKind::OuterStatefulEnum => 6,
         }
     };
     b.signal_score()

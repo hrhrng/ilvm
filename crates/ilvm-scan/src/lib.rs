@@ -14,6 +14,7 @@ pub(crate) mod repro_inv;
 pub mod rust_ast;
 pub mod scaffold;
 pub mod subtype;
+pub mod sync_fsm;
 pub mod ts_ast;
 pub mod ts_closure;
 pub mod ts_pure_fsm;
@@ -55,6 +56,9 @@ pub fn scan_sources_with_options<'a>(
     let mut report = AstScanReport::default();
     if !rust_files.is_empty() {
         rust_ast::scan_rust_workspace(&rust_files, options, &mut report);
+        if options.sync_primitive_fsm_enabled() {
+            sync_fsm::scan_rust_sync_primitives(&rust_files, &mut report);
+        }
     }
     if !ts_files.is_empty() {
         ts_ast::scan_ts_workspace(&ts_files, options, &mut report);
@@ -64,6 +68,9 @@ pub fn scan_sources_with_options<'a>(
     }
     if !go_files.is_empty() {
         go_ast::scan_go_workspace(&go_files, options, &mut report);
+        if options.sync_primitive_fsm_enabled() {
+            sync_fsm::scan_go_sync_primitives(&go_files, &mut report);
+        }
     }
     if !java_files.is_empty() {
         java_ast::scan_java_workspace(&java_files, options, &mut report);

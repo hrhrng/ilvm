@@ -250,6 +250,10 @@ pub fn extract_fsm_from_sources<'a>(
     extract_fsm_from_sources_with_options(files, target_type, ScanOptions::default())
 }
 
+pub(crate) fn sanitize_lower_ident_for_sync(raw: &str, prefix: &str) -> String {
+    util::sanitize_lower_ident(raw, prefix)
+}
+
 /// Extract an abstract `.ilvm` model for `target_type` with explicit Stage-1 [`ScanOptions`]
 /// (e.g. `heuristic_audit: true` widens candidate & field localization for Stage-2 formal BFS).
 pub fn extract_fsm_from_sources_with_options<'a>(
@@ -306,6 +310,7 @@ pub fn extract_fsm_from_sources_with_options<'a>(
         rust_pre_index.as_ref(),
         options.v06_semantics_enabled(),
         options.v06_frontend_lifecycle_enabled(),
+        options.sync_primitive_fsm_enabled(),
     )
 }
 
@@ -377,6 +382,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                         rust_pre_index.as_ref(),
                         options.v06_semantics_enabled(),
                         options.v06_frontend_lifecycle_enabled(),
+                        options.sync_primitive_fsm_enabled(),
                     ) && !fsm.fields.is_empty()
                         && !fsm.flows.is_empty()
                     {
@@ -393,6 +399,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                 rust_pre_index.as_ref(),
                 options.v06_semantics_enabled(),
                 options.v06_frontend_lifecycle_enabled(),
+                options.sync_primitive_fsm_enabled(),
             ) && !fsm.fields.is_empty()
                 && !fsm.flows.is_empty()
             {
@@ -431,6 +438,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                             rust_pre_index.as_ref(),
                             options.v06_semantics_enabled(),
                             options.v06_frontend_lifecycle_enabled(),
+                            options.sync_primitive_fsm_enabled(),
                         )
                         && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                         && !fsm.fields.is_empty()
@@ -518,6 +526,7 @@ pub fn extract_fsms_for_file_from_report<'a>(
             rust_pre_index.as_ref(),
             options.v06_semantics_enabled(),
             options.v06_frontend_lifecycle_enabled(),
+            options.sync_primitive_fsm_enabled(),
         ) && !fsm.fields.is_empty()
             && !fsm.flows.is_empty()
         {
@@ -545,6 +554,7 @@ pub fn extract_fsms_for_file_from_report<'a>(
                         rust_pre_index.as_ref(),
                         options.v06_semantics_enabled(),
                         options.v06_frontend_lifecycle_enabled(),
+                        options.sync_primitive_fsm_enabled(),
                     )
                     && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                     && !fsm.fields.is_empty()
@@ -732,12 +742,15 @@ fn extract_for_matrix(
     rust_pre_index: Option<&RustWorkspacePreIndex>,
     v06_enabled: bool,
     v06_frontend: bool,
+    sync_fsm_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let mut fsm = match matrix.language {
-        Language::Rust => extract_rust_fsm(all_files, matrix, rust_pre_index, v06_enabled)?,
+        Language::Rust => {
+            extract_rust_fsm(all_files, matrix, rust_pre_index, v06_enabled, sync_fsm_enabled)?
+        }
         Language::TypeScript => extract_ts_fsm(all_files, matrix, v06_enabled, v06_frontend)?,
         Language::Python => extract_py_fsm(all_files, matrix, v06_enabled)?,
-        Language::Go => extract_go_fsm(all_files, matrix, v06_enabled)?,
+        Language::Go => extract_go_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
         Language::Java => extract_java_fsm(all_files, matrix, v06_enabled)?,
     };
     demote_reusable_reset_flows(&mut fsm);

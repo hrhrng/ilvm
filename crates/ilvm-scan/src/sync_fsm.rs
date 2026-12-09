@@ -1,0 +1,3140 @@
+//! First-Principles Synchronization Primitive FSM Projection (`Mutex`, `RwLock`, Go `chan`, `sync.Once`).
+//!
+//! Models struct/receiver-owned synchronization primitives directly as finite state machines on
+//! `FlowIR` — with zero new `FlowIR` primitives, zero user-identifier wordlists (100% alpha-invariant),
+//! and zero compiler MIR/SSA dependency:
+//! - `Mutex`: `Unlocked <-> Locked` (Go early-return lock leaks, direct & 1-hop Double-Lock,
+//!   AB-BA lock-order deadlocks via native `--concurrency 2` BFS, and Rust sync lock held across `.await`).
+//! - `RwLock`: `Unlocked | ReadLocked | WriteLocked` (Read->Write / Write->Read / Write->Write
+//!   self-deadlocks, including Rust `match` / `if let` scrutinee temporary-guard lifetimes).
+//! - Go `chan`: `Open -> Closed` (unguarded Double-Close panic respecting `sync.Once`,
+//!   `select { case <-ch: default: close(ch) }`, boolean/atomic/nil guards, and goroutine ownership;
+//!   plus asymmetric Send-on-Closed-Channel).
+//!
+//! Strictly gated behind `ScanOptions::sync_primitive_fsm_enabled()` (`--no-sync-fsm` / `ILVM_SYNC_FSM=0`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use syn::spanned::Spanned;
+use syn::{Block, Expr, ImplItem, Item, Pat, Stmt};
+
+use crate::extract::{
+    AbsCond, AbsStmt, ExtractedField, ExtractedFieldDomain, ExtractedFlow, ExtractedFsm,
+    ExtractedInvariant, InvariantOrigin, sanitize_lower_ident_for_sync as sanitize_lower_ident,
+};
+use crate::go_parser::{GoExpr, GoFile, GoFuncDecl, GoStmt, GoStructDecl, parse_go_file};
+use crate::model::{
+    AstFinding, AstScanReport, AstStateField, FindingKind, Language, Severity, TypeStateMatrix,
+};
+use crate::workspace::{
+    go_base_type_name, go_package_key, normalize_rel_path, rust_same_module_family,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockMode {
+    Exclusive,
+    Shared,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SyncFieldKind {
+    Mutex,
+    RwLock,
+    Channel,
+    Once,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncFieldDecl {
+    pub key: String,
+    pub display_name: String,
+    pub ty: String,
+    pub kind: SyncFieldKind,
+    pub is_embedded: bool,
+    pub is_async_lock: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockOrderEdge {
+    pub outer: String,
+    pub inner: String,
+    pub gate_locks: BTreeSet<String>,
+    pub method: String,
+    pub file: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncHazardRecord {
+    pub pattern: &'static str,
+    pub file: String,
+    pub line: usize,
+    pub method: String,
+    pub fields: Vec<String>,
+    pub summary: String,
+    pub fix_hint: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StructSyncAnalysis {
+    pub type_name: String,
+    pub file: String,
+    pub line: usize,
+    pub sync_fields: BTreeMap<String, SyncFieldDecl>,
+    pub hazards: Vec<SyncHazardRecord>,
+    pub lock_leak_methods: BTreeMap<String, BTreeSet<String>>,
+    pub double_lock_methods: BTreeMap<String, BTreeSet<String>>,
+    pub rwlock_upgrade_methods: BTreeMap<String, BTreeSet<String>>,
+    pub lock_across_await_methods: BTreeMap<String, BTreeSet<String>>,
+    pub lock_order_edges: Vec<LockOrderEdge>,
+    /// Unordered canonical pairs `(A, B)` with `A < B` having both `A->B` and `B->A` edges
+    /// (with disjoint outer gate lock sets).
+    pub abba_pairs: BTreeSet<(String, String)>,
+    /// Closable channels (`chan T` / `chan<- T`) where at least one method calls `close(s.ch)`.
+    pub closable_channels: BTreeSet<String>,
+    /// Methods performing unguarded `close(s.ch)` outside single-owner goroutines.
+    pub unguarded_close_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods performing `s.ch <- v` without a lifecycle/closed guard on a closable channel.
+    pub unguarded_send_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods performing guarded `close(s.ch)` (via `sync.Once`, `select`, bool/atomic/nil guard).
+    pub guarded_close_methods: BTreeMap<String, BTreeSet<String>>,
+    /// True if any method on this struct has a `bool`/atomic/enum closed/stop guard in the same struct.
+    pub has_lifecycle_guard_field: bool,
+    /// All methods that acquire at least one tracked lock or close/send on a tracked channel.
+    pub touching_methods: BTreeMap<String, usize>,
+}
+
+impl StructSyncAnalysis {
+    pub fn has_material_sync_activity(&self) -> bool {
+        !self.hazards.is_empty()
+            || !self.abba_pairs.is_empty()
+            || !self.lock_leak_methods.is_empty()
+            || !self.double_lock_methods.is_empty()
+            || !self.rwlock_upgrade_methods.is_empty()
+            || !self.lock_across_await_methods.is_empty()
+            || !self.unguarded_close_methods.is_empty()
+            || !self.unguarded_send_methods.is_empty()
+    }
+
+    pub fn has_any_closable_chan_or_lock_ops(&self) -> bool {
+        self.has_material_sync_activity()
+            || !self.closable_channels.is_empty()
+            || !self.lock_order_edges.is_empty()
+    }
+}
+
+fn lock_modes_conflict(held: LockMode, acquiring: LockMode) -> Option<&'static str> {
+    match (held, acquiring) {
+        (LockMode::Exclusive, LockMode::Exclusive) => Some("double_lock"),
+        (LockMode::Shared, LockMode::Exclusive) | (LockMode::Exclusive, LockMode::Shared) => {
+            Some("rwlock_upgrade")
+        }
+        (LockMode::Shared, LockMode::Shared) => None,
+    }
+}
+
+fn compute_abba_pairs(edges: &[LockOrderEdge]) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    for e1 in edges {
+        for e2 in edges {
+            if e1.outer == e2.inner
+                && e1.inner == e2.outer
+                && e1.outer < e1.inner
+                && e1.gate_locks.is_disjoint(&e2.gate_locks)
+            {
+                pairs.insert((e1.outer.clone(), e1.inner.clone()));
+            }
+        }
+    }
+    pairs
+}
+
+// ===========================================================================
+// PART A: Go Synchronization Primitive Analyzer (`tree-sitter-go` AST)
+// ===========================================================================
+
+fn classify_go_sync_type(raw_ty: &str) -> Option<SyncFieldKind> {
+    let t = raw_ty.trim().trim_start_matches('*').trim();
+    if t == "sync.Mutex" || t == "Mutex" {
+        return Some(SyncFieldKind::Mutex);
+    }
+    if t == "sync.RWMutex" || t == "RWMutex" {
+        return Some(SyncFieldKind::RwLock);
+    }
+    if t == "sync.Once" || t == "Once" {
+        return Some(SyncFieldKind::Once);
+    }
+    // Closable/sendable channel (`chan T` or `chan<- T`), strictly excluding receive-only `<-chan T`.
+    if (t.starts_with("chan ") || t.starts_with("chan<-")) && !t.starts_with("<-chan") {
+        return Some(SyncFieldKind::Channel);
+    }
+    None
+}
+
+fn go_sync_fields_for_struct(
+    st: &GoStructDecl,
+    pkg_structs: &BTreeMap<String, &GoStructDecl>,
+) -> (BTreeMap<String, SyncFieldDecl>, BTreeSet<String>, bool) {
+    let mut out = BTreeMap::new();
+    let mut wrapper_fields = BTreeSet::new();
+    let mut has_lifecycle_flag = false;
+
+    for f in &st.fields {
+        if let Some(ref fname) = f.name {
+            let trimmed = f.ty.trim();
+            if trimmed == "bool" || trimmed == "atomic.Bool" || trimmed == "*atomic.Bool" {
+                has_lifecycle_flag = true;
+            }
+            if let Some(kind) = classify_go_sync_type(&f.ty) {
+                out.insert(
+                    fname.clone(),
+                    SyncFieldDecl {
+                        key: fname.clone(),
+                        display_name: fname.clone(),
+                        ty: f.ty.clone(),
+                        kind,
+                        is_embedded: false,
+                        is_async_lock: false,
+                    },
+                );
+            } else {
+                let base = go_base_type_name(&f.ty);
+                if base != st.name
+                    && let Some(inner_st) = pkg_structs.get(&base)
+                {
+                    wrapper_fields.insert(fname.clone());
+                    for inf in &inner_st.fields {
+                        if let Some(ref iname) = inf.name
+                            && let Some(kind) = classify_go_sync_type(&inf.ty)
+                        {
+                            out.entry(iname.clone()).or_insert(SyncFieldDecl {
+                                key: iname.clone(),
+                                display_name: format!("{fname}.{iname}"),
+                                ty: inf.ty.clone(),
+                                kind,
+                                is_embedded: false,
+                                is_async_lock: false,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let Some(kind) = classify_go_sync_type(&f.ty) {
+            let key = match kind {
+                SyncFieldKind::Mutex => "__embedded_mutex".to_string(),
+                SyncFieldKind::RwLock => "__embedded_rwmutex".to_string(),
+                SyncFieldKind::Once => "__embedded_once".to_string(),
+                SyncFieldKind::Channel => "__embedded_chan".to_string(),
+            };
+            let display = f.ty.trim().trim_start_matches('*').to_string();
+            out.insert(
+                key.clone(),
+                SyncFieldDecl {
+                    key,
+                    display_name: display,
+                    ty: f.ty.clone(),
+                    kind,
+                    is_embedded: true,
+                    is_async_lock: false,
+                },
+            );
+        }
+    }
+    (out, wrapper_fields, has_lifecycle_flag)
+}
+
+#[derive(Debug, Clone)]
+enum GoSyncOp {
+    Lock(String, LockMode, usize),
+    Unlock(String),
+    CallHelper(String, usize),
+}
+
+#[derive(Debug, Clone, Default)]
+struct GoMethodSyncSummary {
+    /// Locks acquired on entry / main path before any unlock on that lock.
+    entry_locks: BTreeMap<String, LockMode>,
+    /// Locks unlocked on at least one path (direct or deferred).
+    unlocked_any: BTreeSet<String>,
+    /// Methods called from inside a `sync.Once.Do` or guarded `if` in some caller.
+    called_from_guarded_ctx: bool,
+    /// Methods called from an unguarded context in some caller.
+    called_from_unguarded_ctx: bool,
+}
+
+fn go_resolve_sync_target(
+    base: &GoExpr,
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+) -> Option<String> {
+    match base {
+        GoExpr::Ident { name, .. } if name == recv => {
+            if sync_fields.contains_key("__embedded_rwmutex") {
+                Some("__embedded_rwmutex".to_string())
+            } else if sync_fields.contains_key("__embedded_mutex") {
+                Some("__embedded_mutex".to_string())
+            } else {
+                None
+            }
+        }
+        GoExpr::Selector {
+            base: inner, field, ..
+        } => match inner.as_ref() {
+            GoExpr::Ident { name, .. } if name == recv => {
+                if sync_fields.contains_key(field) {
+                    Some(field.clone())
+                } else if field == "Mutex" && sync_fields.contains_key("__embedded_mutex") {
+                    Some("__embedded_mutex".to_string())
+                } else if field == "RWMutex" && sync_fields.contains_key("__embedded_rwmutex") {
+                    Some("__embedded_rwmutex".to_string())
+                } else if field == "Once" && sync_fields.contains_key("__embedded_once") {
+                    Some("__embedded_once".to_string())
+                } else {
+                    None
+                }
+            }
+            GoExpr::Selector {
+                base: root,
+                field: mid,
+                ..
+            } if matches!(root.as_ref(), GoExpr::Ident { name, .. } if name == recv)
+                && wrapper_fields.contains(mid)
+                && sync_fields.contains_key(field) =>
+            {
+                Some(field.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn go_resolve_once_target(
+    base: &GoExpr,
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+) -> Option<String> {
+    match base {
+        GoExpr::Ident { name, .. } if name == recv => {
+            if sync_fields.contains_key("__embedded_once") {
+                Some("__embedded_once".to_string())
+            } else {
+                None
+            }
+        }
+        _ => go_resolve_sync_target(base, recv, sync_fields, wrapper_fields)
+            .filter(|k| sync_fields.get(k).is_some_and(|d| d.kind == SyncFieldKind::Once)),
+    }
+}
+
+fn go_resolve_chan_target(
+    expr: &GoExpr,
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+) -> Option<String> {
+    go_resolve_sync_target(expr, recv, sync_fields, wrapper_fields)
+        .filter(|k| sync_fields.get(k).is_some_and(|d| d.kind == SyncFieldKind::Channel))
+}
+
+fn go_classify_lock_call(
+    callee: &GoExpr,
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+) -> Option<(String, bool, LockMode)> {
+    // Returns `(lock_key, is_acquire, mode)`.
+    let GoExpr::Selector { base, field, .. } = callee else {
+        return None;
+    };
+    let (is_acquire, mode) = match field.as_str() {
+        "Lock" => (true, LockMode::Exclusive),
+        "RLock" => (true, LockMode::Shared),
+        "Unlock" => (false, LockMode::Exclusive),
+        "RUnlock" => (false, LockMode::Shared),
+        _ => return None,
+    };
+    let target = go_resolve_sync_target(base, recv, sync_fields, wrapper_fields)?;
+    let decl = sync_fields.get(&target)?;
+    if matches!(decl.kind, SyncFieldKind::Mutex | SyncFieldKind::RwLock) {
+        Some((target, is_acquire, mode))
+    } else {
+        None
+    }
+}
+
+fn go_classify_trylock_call(
+    expr: &GoExpr,
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+) -> Option<(String, LockMode, bool)> {
+    // Returns `(lock_key, mode, negated)`.
+    match expr {
+        GoExpr::Unary { op, expr: inner, .. } if op == "!" => {
+            go_classify_trylock_call(inner, recv, sync_fields, wrapper_fields)
+                .map(|(k, m, neg)| (k, m, !neg))
+        }
+        GoExpr::Call { callee, .. } => {
+            let GoExpr::Selector { base, field, .. } = callee.as_ref() else {
+                return None;
+            };
+            let mode = match field.as_str() {
+                "TryLock" => LockMode::Exclusive,
+                "TryRLock" => LockMode::Shared,
+                _ => return None,
+            };
+            let target = go_resolve_sync_target(base, recv, sync_fields, wrapper_fields)?;
+            let decl = sync_fields.get(&target)?;
+            if matches!(decl.kind, SyncFieldKind::Mutex | SyncFieldKind::RwLock) {
+                Some((target, mode, false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn go_cond_mentions_recv_state_or_chan(
+    expr: &GoExpr,
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+) -> bool {
+    match expr {
+        GoExpr::Selector { base, field, .. } => {
+            if matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == recv) {
+                // Any receiver field check (`s.closed`, `s.state`, `s.ch != nil`, `s.stopped`)
+                // counts as a structural state guard — excluding bare lock calls.
+                !sync_fields
+                    .get(field)
+                    .is_some_and(|d| matches!(d.kind, SyncFieldKind::Mutex | SyncFieldKind::RwLock))
+            } else {
+                go_cond_mentions_recv_state_or_chan(base, recv, sync_fields)
+            }
+        }
+        GoExpr::Call { callee, args, .. } => {
+            // `s.closed.CompareAndSwap(...)`, `s.closed.Swap(...)`, `s.closed.Load()`, `s.isClosed()`
+            if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                && matches!(
+                    field.as_str(),
+                    "CompareAndSwap" | "Swap" | "Load" | "TryLock" | "TryRLock"
+                )
+                && go_cond_mentions_recv_state_or_chan(base, recv, sync_fields)
+            {
+                return true;
+            }
+            if let GoExpr::Selector { base, .. } = callee.as_ref()
+                && matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == recv)
+            {
+                return true;
+            }
+            args.iter()
+                .any(|a| go_cond_mentions_recv_state_or_chan(a, recv, sync_fields))
+        }
+        GoExpr::Unary { expr: inner, .. } => {
+            go_cond_mentions_recv_state_or_chan(inner, recv, sync_fields)
+        }
+        GoExpr::Binary { left, right, .. } => {
+            go_cond_mentions_recv_state_or_chan(left, recv, sync_fields)
+                || go_cond_mentions_recv_state_or_chan(right, recv, sync_fields)
+        }
+        _ => false,
+    }
+}
+
+fn collect_go_method_summary_stmts(
+    stmts: &[GoStmt],
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+    top_level: bool,
+    unlocked_so_far: &mut BTreeSet<String>,
+    summary: &mut GoMethodSyncSummary,
+) {
+    for st in stmts {
+        match st {
+            GoStmt::Block { stmts, .. } => {
+                collect_go_method_summary_stmts(
+                    stmts,
+                    recv,
+                    sync_fields,
+                    wrapper_fields,
+                    top_level,
+                    unlocked_so_far,
+                    summary,
+                );
+            }
+            GoStmt::GoSpawn { .. } => {
+                // Separate goroutine: never part of synchronous caller lock acquisition.
+            }
+            GoStmt::Defer {
+                call: GoExpr::Call { callee, .. },
+                ..
+            } => {
+                if let GoExpr::FuncLit { body, .. } = callee.as_ref() {
+                    collect_go_method_summary_stmts(
+                        body,
+                        recv,
+                        sync_fields,
+                        wrapper_fields,
+                        false,
+                        unlocked_so_far,
+                        summary,
+                    );
+                } else if let Some((k, is_acq, _)) =
+                    go_classify_lock_call(callee, recv, sync_fields, wrapper_fields)
+                    && !is_acq
+                {
+                    summary.unlocked_any.insert(k);
+                }
+            }
+            GoStmt::Expr {
+                expr: GoExpr::Call { callee, args, .. },
+                ..
+            } => {
+                if let Some((k, is_acq, mode)) =
+                    go_classify_lock_call(callee, recv, sync_fields, wrapper_fields)
+                {
+                    if is_acq {
+                        if top_level && !unlocked_so_far.contains(&k) {
+                            summary.entry_locks.entry(k).or_insert(mode);
+                        }
+                    } else {
+                        unlocked_so_far.insert(k.clone());
+                        summary.unlocked_any.insert(k);
+                    }
+                } else if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                    && field == "Do"
+                    && go_resolve_once_target(base, recv, sync_fields, wrapper_fields).is_some()
+                    && let Some(GoExpr::FuncLit { body, .. }) = args.first()
+                {
+                    collect_go_method_summary_stmts(
+                        body,
+                        recv,
+                        sync_fields,
+                        wrapper_fields,
+                        false,
+                        unlocked_so_far,
+                        summary,
+                    );
+                }
+            }
+            GoStmt::If {
+                init,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(ist) = init {
+                    collect_go_method_summary_stmts(
+                        std::slice::from_ref(ist.as_ref()),
+                        recv,
+                        sync_fields,
+                        wrapper_fields,
+                        false,
+                        unlocked_so_far,
+                        summary,
+                    );
+                }
+                let mut u1 = unlocked_so_far.clone();
+                collect_go_method_summary_stmts(
+                    then_body,
+                    recv,
+                    sync_fields,
+                    wrapper_fields,
+                    false,
+                    &mut u1,
+                    summary,
+                );
+                let mut u2 = unlocked_so_far.clone();
+                collect_go_method_summary_stmts(
+                    else_body,
+                    recv,
+                    sync_fields,
+                    wrapper_fields,
+                    false,
+                    &mut u2,
+                    summary,
+                );
+            }
+            GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. } => {
+                for c in cases {
+                    let mut uc = unlocked_so_far.clone();
+                    collect_go_method_summary_stmts(
+                        &c.body,
+                        recv,
+                        sync_fields,
+                        wrapper_fields,
+                        false,
+                        &mut uc,
+                        summary,
+                    );
+                }
+            }
+            GoStmt::For { body, .. } => {
+                let mut uf = unlocked_so_far.clone();
+                collect_go_method_summary_stmts(
+                    body,
+                    recv,
+                    sync_fields,
+                    wrapper_fields,
+                    false,
+                    &mut uf,
+                    summary,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GoChanCloseSite {
+    chan_key: String,
+    method: String,
+    file: String,
+    line: usize,
+    is_guarded: bool,
+    in_loop: bool,
+    same_path_double: bool,
+}
+
+fn go_stmts_has_any_break(stmts: &[GoStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        GoStmt::Branch { kind, .. } => kind == "break",
+        GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+            go_stmts_has_any_break(stmts)
+        }
+        GoStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => go_stmts_has_any_break(then_body) || go_stmts_has_any_break(else_body),
+        GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. } => {
+            cases.iter().any(|c| go_stmts_has_any_break(&c.body))
+        }
+        _ => false,
+    })
+}
+
+struct GoSyncCfgCtx<'a> {
+    type_name: &'a str,
+    file: &'a str,
+    method_name: &'a str,
+    recv: &'a str,
+    sync_fields: &'a BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &'a BTreeSet<String>,
+    method_summaries: &'a BTreeMap<String, GoMethodSyncSummary>,
+    has_any_unlock_in_method: &'a BTreeSet<String>,
+    caller_held_locks: BTreeSet<String>,
+    chan_close_sites: &'a mut Vec<GoChanCloseSite>,
+    analysis: &'a mut StructSyncAnalysis,
+    seen_hazards: &'a mut BTreeSet<(String, String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GoSyncPathState {
+    held: BTreeMap<String, LockMode>,
+    defers: Vec<Vec<GoSyncOp>>,
+    local_unlock_closures: BTreeMap<String, BTreeSet<String>>,
+    closed_on_path: BTreeSet<String>,
+    deferred_close_on_path: BTreeSet<String>,
+    guarded_close: bool,
+    guarded_send: bool,
+    in_loop: bool,
+    in_goroutine: bool,
+    goroutine_defers_close: BTreeSet<String>,
+}
+
+impl GoSyncCfgCtx<'_> {
+    fn display_field(&self, key: &str) -> String {
+        self.sync_fields
+            .get(key)
+            .map(|d| d.display_name.clone())
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    fn record_hazard(
+        &mut self,
+        pattern: &'static str,
+        line: usize,
+        field_key: &str,
+        summary: String,
+        fix_hint: String,
+    ) {
+        let dedup = (
+            pattern.to_string(),
+            self.method_name.to_string(),
+            field_key.to_string(),
+        );
+        if self.seen_hazards.insert(dedup) {
+            self.analysis.hazards.push(SyncHazardRecord {
+                pattern,
+                file: self.file.to_string(),
+                line,
+                method: self.method_name.to_string(),
+                fields: vec![self.display_field(field_key)],
+                summary,
+                fix_hint,
+            });
+        }
+    }
+
+    fn apply_lock_acquire(&mut self, state: &mut GoSyncPathState, key: &str, mode: LockMode, line: usize) {
+        self.analysis
+            .touching_methods
+            .entry(self.method_name.to_string())
+            .or_insert(line);
+        if let Some(&existing_mode) = state.held.get(key) {
+            if let Some(conflict) = lock_modes_conflict(existing_mode, mode) {
+                let disp = self.display_field(key);
+                if conflict == "double_lock" {
+                    self.analysis
+                        .double_lock_methods
+                        .entry(self.method_name.to_string())
+                        .or_default()
+                        .insert(key.to_string());
+                    self.record_hazard(
+                        "go_double_lock",
+                        line,
+                        key,
+                        format!(
+                            "Go `(*{}).{}()` re-acquires `{disp}` while already holding an exclusive lock on `{disp}` (self-deadlock)",
+                            self.type_name, self.method_name
+                        ),
+                        format!("Release `{disp}` before re-acquiring it or extract an unlocked internal helper."),
+                    );
+                } else {
+                    self.analysis
+                        .rwlock_upgrade_methods
+                        .entry(self.method_name.to_string())
+                        .or_default()
+                        .insert(key.to_string());
+                    self.record_hazard(
+                        "go_rwlock_upgrade",
+                        line,
+                        key,
+                        format!(
+                            "Go `(*{}).{}()` acquires conflicting lock mode on RWMutex `{disp}` while already holding `{disp}` (self-deadlock)",
+                            self.type_name, self.method_name
+                        ),
+                        format!("Release the existing RWMutex lock on `{disp}` before upgrading/downgrading."),
+                    );
+                }
+            }
+            return;
+        }
+        // Record directed lock-order edges from all currently held locks to `key`
+        for outer in state.held.keys() {
+            if outer != key {
+                let mut gates = BTreeSet::new();
+                for g in state.held.keys() {
+                    if g != outer && g != key {
+                        gates.insert(g.clone());
+                    }
+                }
+                self.analysis.lock_order_edges.push(LockOrderEdge {
+                    outer: outer.clone(),
+                    inner: key.to_string(),
+                    gate_locks: gates,
+                    method: self.method_name.to_string(),
+                    file: self.file.to_string(),
+                    line,
+                });
+            }
+        }
+        state.held.insert(key.to_string(), mode);
+    }
+
+    fn apply_helper_call(&mut self, state: &GoSyncPathState, helper: &str, line: usize) {
+        if helper == self.method_name || state.held.is_empty() {
+            return;
+        }
+        let Some(hsum) = self.method_summaries.get(helper) else {
+            return;
+        };
+        for (hk, &hmode) in &hsum.entry_locks {
+            if let Some(&existing_mode) = state.held.get(hk) {
+                if let Some(conflict) = lock_modes_conflict(existing_mode, hmode) {
+                    let disp = self.display_field(hk);
+                    if conflict == "double_lock" {
+                        self.analysis
+                            .double_lock_methods
+                            .entry(self.method_name.to_string())
+                            .or_default()
+                            .insert(hk.clone());
+                        self.record_hazard(
+                            "go_double_lock",
+                            line,
+                            hk,
+                            format!(
+                                "Go `(*{}).{}()` calls `{helper}()` while holding `{disp}`, which re-acquires `{disp}` (double-lock deadlock)",
+                                self.type_name, self.method_name
+                            ),
+                            format!("Release `{disp}` before calling `{helper}()` or split `{helper}()` into an unlocked helper."),
+                        );
+                    } else {
+                        self.analysis
+                            .rwlock_upgrade_methods
+                            .entry(self.method_name.to_string())
+                            .or_default()
+                            .insert(hk.clone());
+                        self.record_hazard(
+                            "go_rwlock_upgrade",
+                            line,
+                            hk,
+                            format!(
+                                "Go `(*{}).{}()` calls `{helper}()` while holding RWMutex `{disp}`, causing conflicting lock acquisition (deadlock)",
+                                self.type_name, self.method_name
+                            ),
+                            format!("Release `{disp}` before calling `{helper}()`."),
+                        );
+                    }
+                }
+            } else {
+                for outer in state.held.keys() {
+                    if outer != hk {
+                        let mut gates = BTreeSet::new();
+                        for g in state.held.keys() {
+                            if g != outer && g != hk {
+                                gates.insert(g.clone());
+                            }
+                        }
+                        self.analysis.lock_order_edges.push(LockOrderEdge {
+                            outer: outer.clone(),
+                            inner: hk.clone(),
+                            gate_locks: gates,
+                            method: self.method_name.to_string(),
+                            file: self.file.to_string(),
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_exit_leak(&mut self, state: &GoSyncPathState, exit_line: usize) {
+        if state.held.is_empty() && state.defers.is_empty() {
+            return;
+        }
+        // Replay defers in Go's exact LIFO order on a cloned lock state.
+        let mut exit_state = state.clone();
+        let defers = exit_state.defers.clone();
+        for batch in defers.iter().rev() {
+            for op in batch {
+                match op {
+                    GoSyncOp::Unlock(k) => {
+                        exit_state.held.remove(k);
+                    }
+                    GoSyncOp::Lock(k, m, l) => {
+                        self.apply_lock_acquire(&mut exit_state, k, *m, *l);
+                    }
+                    GoSyncOp::CallHelper(h, l) => {
+                        self.apply_helper_call(&exit_state, h, *l);
+                    }
+                }
+            }
+        }
+        // Only flag leaked locks that ARE unlocked on some other path in this method
+        // (excludes intentional `Lock()` / `Acquire()` wrapper methods AND methods where
+        // the caller passed the lock already held on entry, e.g. Unlock -> work -> Lock!).
+        for held_k in exit_state.held.keys() {
+            if self.has_any_unlock_in_method.contains(held_k)
+                && !self.caller_held_locks.contains(held_k)
+            {
+                let disp = self.display_field(held_k);
+                self.analysis
+                    .lock_leak_methods
+                    .entry(self.method_name.to_string())
+                    .or_default()
+                    .insert(held_k.clone());
+                self.record_hazard(
+                    "go_lock_early_return_leak",
+                    exit_line,
+                    held_k,
+                    format!(
+                        "Go `(*{}).{}()` exits at line {exit_line} while still holding `{disp}` (unlocked on other paths without `defer`)",
+                        self.type_name, self.method_name
+                    ),
+                    format!("Add `defer {}.{disp}.Unlock()` immediately after locking or unlock `{disp}` on this return path.", self.recv),
+                );
+            }
+        }
+    }
+
+    fn collect_defer_ops(&self, stmts: &[GoStmt], out: &mut Vec<GoSyncOp>) {
+        for st in stmts {
+            match st {
+                GoStmt::Block { stmts, .. } => self.collect_defer_ops(stmts, out),
+                GoStmt::Expr {
+                    line,
+                    expr: GoExpr::Call { callee, .. },
+                } => {
+                    if let Some((k, is_acq, mode)) =
+                        go_classify_lock_call(callee, self.recv, self.sync_fields, self.wrapper_fields)
+                    {
+                        if is_acq {
+                            out.push(GoSyncOp::Lock(k, mode, *line));
+                        } else {
+                            out.push(GoSyncOp::Unlock(k));
+                        }
+                    } else if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                        && matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == self.recv)
+                        && self.method_summaries.contains_key(field)
+                    {
+                        out.push(GoSyncOp::CallHelper(field.clone(), *line));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_stmts(&mut self, stmts: &[GoStmt], state: &mut GoSyncPathState) -> bool {
+        // Returns `true` if control flow definitely returned on all paths.
+        for stmt in stmts {
+            match stmt {
+                GoStmt::Block { stmts, .. } => {
+                    if self.walk_stmts(stmts, state) {
+                        return true;
+                    }
+                }
+                GoStmt::GoSpawn { call, .. } => {
+                    // Goroutine runs asynchronously on a fresh stack (no inherited locks/defers).
+                    if let GoExpr::Call { callee, .. } = call
+                        && let GoExpr::FuncLit { body, .. } = callee.as_ref()
+                    {
+                        let mut gstate = GoSyncPathState {
+                            in_goroutine: true,
+                            ..GoSyncPathState::default()
+                        };
+                        self.walk_stmts(body, &mut gstate);
+                    }
+                }
+                GoStmt::Defer { line, call } => {
+                    let mut ops = Vec::new();
+                    if let GoExpr::Call { callee, args, .. } = call {
+                        if let GoExpr::FuncLit { body, .. } = callee.as_ref() {
+                            self.collect_defer_ops(body, &mut ops);
+                        } else if let Some((k, is_acq, mode)) = go_classify_lock_call(
+                            callee,
+                            self.recv,
+                            self.sync_fields,
+                            self.wrapper_fields,
+                        ) {
+                            if is_acq {
+                                ops.push(GoSyncOp::Lock(k, mode, *line));
+                            } else {
+                                ops.push(GoSyncOp::Unlock(k));
+                            }
+                        } else if let GoExpr::Ident { name, .. } = callee.as_ref()
+                            && name == "close"
+                            && let Some(a0) = args.first()
+                            && let Some(ck) = go_resolve_chan_target(
+                                a0,
+                                self.recv,
+                                self.sync_fields,
+                                self.wrapper_fields,
+                            )
+                        {
+                            if state.in_goroutine {
+                                state.goroutine_defers_close.insert(ck);
+                            } else {
+                                let already = state.closed_on_path.contains(&ck)
+                                    || state.deferred_close_on_path.contains(&ck);
+                                state.deferred_close_on_path.insert(ck.clone());
+                                self.handle_chan_close(state, &ck, *line, already);
+                            }
+                        } else if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                            && matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == self.recv)
+                            && self.method_summaries.contains_key(field)
+                        {
+                            ops.push(GoSyncOp::CallHelper(field.clone(), *line));
+                        }
+                    }
+                    if !ops.is_empty() {
+                        state.defers.push(ops);
+                    }
+                }
+                GoStmt::Expr { line, expr } => {
+                    self.walk_expr(expr, *line, state);
+                }
+                GoStmt::ShortVarDecl { line, lhs, rhs } => {
+                    if lhs.len() == 1
+                        && rhs.len() == 1
+                        && let GoExpr::FuncLit { body, .. } = &rhs[0]
+                    {
+                        let mut ops = Vec::new();
+                        self.collect_defer_ops(body, &mut ops);
+                        let unlocks: BTreeSet<String> = ops
+                            .into_iter()
+                            .filter_map(|op| match op {
+                                GoSyncOp::Unlock(k) => Some(k),
+                                _ => None,
+                            })
+                            .collect();
+                        if !unlocks.is_empty() {
+                            state
+                                .local_unlock_closures
+                                .insert(lhs[0].clone(), unlocks);
+                        }
+                    }
+                    for r in rhs {
+                        self.walk_expr(r, *line, state);
+                    }
+                }
+                GoStmt::Assign { line, rhs, .. } => {
+                    for r in rhs {
+                        self.walk_expr(r, *line, state);
+                    }
+                }
+                GoStmt::Send { line, chan, .. } => {
+                    if let Some(ck) =
+                        go_resolve_chan_target(chan, self.recv, self.sync_fields, self.wrapper_fields)
+                    {
+                        self.analysis
+                            .touching_methods
+                            .entry(self.method_name.to_string())
+                            .or_insert(*line);
+                        if !state.in_goroutine && !state.guarded_send {
+                            self.analysis
+                                .unguarded_send_methods
+                                .entry(self.method_name.to_string())
+                                .or_default()
+                                .insert(ck);
+                        }
+                    }
+                }
+                GoStmt::If {
+                    line,
+                    init,
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    if let Some(ist) = init {
+                        self.walk_stmts(std::slice::from_ref(ist.as_ref()), state);
+                    }
+                    // Handle Go 1.18+ `TryLock()` / `!TryLock()` cleanly!
+                    if let Some((lk, lmode, negated)) =
+                        go_classify_trylock_call(cond, self.recv, self.sync_fields, self.wrapper_fields)
+                    {
+                        if !negated {
+                            let mut tstate = state.clone();
+                            self.apply_lock_acquire(&mut tstate, &lk, lmode, *line);
+                            let t_ret = self.walk_stmts(then_body, &mut tstate);
+                            let mut estate = state.clone();
+                            let e_ret = self.walk_stmts(else_body, &mut estate);
+                            if t_ret && e_ret {
+                                return true;
+                            }
+                            continue;
+                        } else {
+                            let mut tstate = state.clone();
+                            let t_ret = self.walk_stmts(then_body, &mut tstate);
+                            if t_ret {
+                                // `if !s.mu.TryLock() { return }` -> lock IS held after the `if`!
+                                self.apply_lock_acquire(state, &lk, lmode, *line);
+                            }
+                            if !else_body.is_empty() {
+                                let mut estate = state.clone();
+                                self.apply_lock_acquire(&mut estate, &lk, lmode, *line);
+                                self.walk_stmts(else_body, &mut estate);
+                            }
+                            continue;
+                        }
+                    }
+
+                    let guards_state = go_cond_mentions_recv_state_or_chan(cond, self.recv, self.sync_fields);
+                    let mut tstate = state.clone();
+                    let mut estate = state.clone();
+                    if guards_state {
+                        tstate.guarded_close = true;
+                        tstate.guarded_send = true;
+                    }
+                    let t_ret = self.walk_stmts(then_body, &mut tstate);
+                    let e_ret = if else_body.is_empty() {
+                        false
+                    } else {
+                        if guards_state {
+                            estate.guarded_close = true;
+                            estate.guarded_send = true;
+                        }
+                        self.walk_stmts(else_body, &mut estate)
+                    };
+
+                    if t_ret && e_ret {
+                        return true;
+                    } else if t_ret && !else_body.is_empty() {
+                        *state = estate;
+                    } else if t_ret && else_body.is_empty() {
+                        if guards_state {
+                            state.guarded_close = true;
+                            state.guarded_send = true;
+                        }
+                    } else if e_ret {
+                        *state = tstate;
+                    } else {
+                        // Conservative lock merge: a lock remains held only if held on BOTH branches.
+                        let intersect: BTreeMap<String, LockMode> = tstate
+                            .held
+                            .iter()
+                            .filter(|(k, _)| estate.held.contains_key(*k))
+                            .map(|(k, v)| (k.clone(), *v))
+                            .collect();
+                        state.held = intersect;
+                    }
+                }
+                GoStmt::Switch { init, cases, .. } => {
+                    if let Some(ist) = init {
+                        self.walk_stmts(std::slice::from_ref(ist.as_ref()), state);
+                    }
+                    for c in cases {
+                        let mut cs = state.clone();
+                        cs.guarded_close = true;
+                        cs.guarded_send = true;
+                        self.walk_stmts(&c.body, &mut cs);
+                    }
+                }
+                GoStmt::Select { cases, .. } => {
+                    // Detect idiomatic Go non-blocking double-close guard:
+                    // `select { case <-s.ch: ... default: close(s.ch) }`
+                    let has_chan_recv_case = cases.iter().any(|c| {
+                        c.comm.as_deref().is_some_and(|st| match st {
+                            GoStmt::Expr { expr, .. } => expr.compact_text().contains("<-"),
+                            GoStmt::ShortVarDecl { rhs, .. } | GoStmt::Assign { rhs, .. } => {
+                                rhs.iter().any(|r| r.compact_text().contains("<-"))
+                            }
+                            _ => false,
+                        })
+                    });
+                    let has_default = cases.iter().any(|c| c.is_default);
+                    for c in cases {
+                        let mut cs = state.clone();
+                        if c.is_default && has_chan_recv_case {
+                            cs.guarded_close = true;
+                        }
+                        if has_chan_recv_case || has_default {
+                            cs.guarded_send = true;
+                        }
+                        if let Some(comm) = &c.comm {
+                            self.walk_stmts(std::slice::from_ref(comm.as_ref()), &mut cs);
+                        }
+                        self.walk_stmts(&c.body, &mut cs);
+                    }
+                }
+                GoStmt::For {
+                    init,
+                    cond,
+                    post,
+                    range_expr,
+                    body,
+                    ..
+                } => {
+                    let mut fs = state.clone();
+                    fs.in_loop = true;
+                    self.walk_stmts(body, &mut fs);
+                    // An infinite `for { ... }` loop with no `break` never falls through past the loop!
+                    if init.is_none()
+                        && cond.is_none()
+                        && post.is_none()
+                        && range_expr.is_none()
+                        && !go_stmts_has_any_break(body)
+                    {
+                        return true;
+                    }
+                }
+                GoStmt::Return { line, .. } => {
+                    self.check_exit_leak(state, *line);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn handle_chan_close(
+        &mut self,
+        state: &mut GoSyncPathState,
+        ck: &str,
+        line: usize,
+        same_path_double: bool,
+    ) {
+        self.analysis
+            .touching_methods
+            .entry(self.method_name.to_string())
+            .or_insert(line);
+        self.analysis.closable_channels.insert(ck.to_string());
+        if state.in_goroutine {
+            return;
+        }
+        let caller_guarded_only = self
+            .method_summaries
+            .get(self.method_name)
+            .is_some_and(|s| s.called_from_guarded_ctx && !s.called_from_unguarded_ctx)
+            && self
+                .method_name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase());
+        let is_guarded = state.guarded_close || caller_guarded_only;
+        self.chan_close_sites.push(GoChanCloseSite {
+            chan_key: ck.to_string(),
+            method: self.method_name.to_string(),
+            file: self.file.to_string(),
+            line,
+            is_guarded,
+            in_loop: state.in_loop,
+            same_path_double,
+        });
+        if is_guarded {
+            self.analysis
+                .guarded_close_methods
+                .entry(self.method_name.to_string())
+                .or_default()
+                .insert(ck.to_string());
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &GoExpr, line: usize, state: &mut GoSyncPathState) {
+        let GoExpr::Call { callee, args, .. } = expr else {
+            return;
+        };
+        // 0. Local unlock closure `doErr(...)` declared in the same function
+        if let GoExpr::Ident { name, .. } = callee.as_ref()
+            && let Some(unlocks) = state.local_unlock_closures.get(name).cloned()
+        {
+            for k in unlocks {
+                if state.held.remove(&k).is_none() {
+                    self.caller_held_locks.insert(k);
+                }
+            }
+        }
+        // 1. Builtin `close(s.ch)`
+        if let GoExpr::Ident { name, .. } = callee.as_ref()
+            && name == "close"
+            && let Some(a0) = args.first()
+            && let Some(ck) = go_resolve_chan_target(a0, self.recv, self.sync_fields, self.wrapper_fields)
+        {
+            let already = state.closed_on_path.contains(&ck)
+                || state.deferred_close_on_path.contains(&ck);
+            state.closed_on_path.insert(ck.clone());
+            self.handle_chan_close(state, &ck, line, already);
+            return;
+        }
+        // 2. Lock / Unlock calls on tracked Mutex / RWMutex fields (named or embedded)
+        if let Some((k, is_acq, mode)) =
+            go_classify_lock_call(callee, self.recv, self.sync_fields, self.wrapper_fields)
+        {
+            if is_acq {
+                self.apply_lock_acquire(state, &k, mode, line);
+            } else if state.held.remove(&k).is_none() {
+                // First op on `k` is Unlock -> lock was held by caller on entry!
+                self.caller_held_locks.insert(k);
+            }
+            return;
+        }
+        // 3. `s.once.Do(func() { ... })`
+        if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+            && field == "Do"
+            && go_resolve_once_target(base, self.recv, self.sync_fields, self.wrapper_fields).is_some()
+        {
+            if let Some(arg0) = args.first() {
+                match arg0 {
+                    GoExpr::FuncLit { body, .. } => {
+                        let mut ostate = state.clone();
+                        ostate.guarded_close = true;
+                        self.walk_stmts(body, &mut ostate);
+                    }
+                    GoExpr::Selector { base: mb, field: mf, .. }
+                        if matches!(mb.as_ref(), GoExpr::Ident { name, .. } if name == self.recv) =>
+                    {
+                        self.apply_helper_call(state, mf, line);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        // 4. Synchronous 1-hop same-receiver method call `s.helper(...)`
+        if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+            && matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == self.recv)
+        {
+            self.apply_helper_call(state, field, line);
+        }
+        for a in args {
+            self.walk_expr(a, line, state);
+        }
+    }
+}
+
+fn mark_go_helper_call_contexts(
+    stmts: &[GoStmt],
+    recv: &str,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    wrapper_fields: &BTreeSet<String>,
+    guarded: bool,
+    summaries: &mut BTreeMap<String, GoMethodSyncSummary>,
+) {
+    for st in stmts {
+        match st {
+            GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+                mark_go_helper_call_contexts(stmts, recv, sync_fields, wrapper_fields, guarded, summaries);
+            }
+            GoStmt::Expr {
+                expr: GoExpr::Call { callee, args, .. },
+                ..
+            } => {
+                if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                    && field == "Do"
+                    && go_resolve_once_target(base, recv, sync_fields, wrapper_fields).is_some()
+                {
+                    for a in args {
+                        match a {
+                            GoExpr::FuncLit { body, .. } => {
+                                mark_go_helper_call_contexts(
+                                    body,
+                                    recv,
+                                    sync_fields,
+                                    wrapper_fields,
+                                    true,
+                                    summaries,
+                                );
+                            }
+                            GoExpr::Selector { base: mb, field: mf, .. }
+                                if matches!(mb.as_ref(), GoExpr::Ident { name, .. } if name == recv) =>
+                            {
+                                if let Some(s) = summaries.get_mut(mf) {
+                                    s.called_from_guarded_ctx = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                    && matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == recv)
+                    && let Some(s) = summaries.get_mut(field)
+                {
+                    if guarded {
+                        s.called_from_guarded_ctx = true;
+                    } else {
+                        s.called_from_unguarded_ctx = true;
+                    }
+                }
+            }
+            GoStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let g = guarded || go_cond_mentions_recv_state_or_chan(cond, recv, sync_fields);
+                mark_go_helper_call_contexts(then_body, recv, sync_fields, wrapper_fields, g, summaries);
+                mark_go_helper_call_contexts(else_body, recv, sync_fields, wrapper_fields, g, summaries);
+            }
+            GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. } => {
+                for c in cases {
+                    mark_go_helper_call_contexts(&c.body, recv, sync_fields, wrapper_fields, true, summaries);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn analyze_go_struct_sync(
+    st: &GoStructDecl,
+    struct_file: &str,
+    pkg_structs: &BTreeMap<String, &GoStructDecl>,
+    methods: &[(String, &GoFuncDecl)],
+) -> StructSyncAnalysis {
+    let (sync_fields, wrapper_fields, has_lifecycle_flag) =
+        go_sync_fields_for_struct(st, pkg_structs);
+    let mut analysis = StructSyncAnalysis {
+        type_name: st.name.clone(),
+        file: struct_file.to_string(),
+        line: st.line,
+        sync_fields: sync_fields.clone(),
+        has_lifecycle_guard_field: has_lifecycle_flag,
+        ..StructSyncAnalysis::default()
+    };
+    if sync_fields.is_empty() || methods.is_empty() {
+        return analysis;
+    }
+
+    // Pass 1: Collect per-method entry lock acquisitions & unlock sets
+    let mut method_summaries: BTreeMap<String, GoMethodSyncSummary> = BTreeMap::new();
+    for (_, func) in methods {
+        let Some(rvar) = func.receiver.as_ref().and_then(|r| r.var_name.as_deref()) else {
+            continue;
+        };
+        let mut summary = GoMethodSyncSummary::default();
+        let mut unlocked_so_far = BTreeSet::new();
+        collect_go_method_summary_stmts(
+            &func.body,
+            rvar,
+            &sync_fields,
+            &wrapper_fields,
+            true,
+            &mut unlocked_so_far,
+            &mut summary,
+        );
+        method_summaries.insert(func.name.clone(), summary);
+    }
+    // Pass 1b: Track whether unexported helpers are exclusively invoked under `sync.Once` / state guards
+    for (_, func) in methods {
+        let Some(rvar) = func.receiver.as_ref().and_then(|r| r.var_name.as_deref()) else {
+            continue;
+        };
+        mark_go_helper_call_contexts(
+            &func.body,
+            rvar,
+            &sync_fields,
+            &wrapper_fields,
+            false,
+            &mut method_summaries,
+        );
+    }
+
+    // Pass 2: Path-sensitive CFG walk for every method
+    let mut seen_hazards = BTreeSet::new();
+    let mut chan_close_sites: Vec<GoChanCloseSite> = Vec::new();
+    for (mfile, func) in methods {
+        let Some(rvar) = func.receiver.as_ref().and_then(|r| r.var_name.as_deref()) else {
+            continue;
+        };
+        let has_any_unlock = method_summaries
+            .get(&func.name)
+            .map(|s| s.unlocked_any.clone())
+            .unwrap_or_default();
+        let mut state = GoSyncPathState::default();
+        let mut ctx = GoSyncCfgCtx {
+            type_name: &st.name,
+            file: mfile,
+            method_name: &func.name,
+            recv: rvar,
+            sync_fields: &sync_fields,
+            wrapper_fields: &wrapper_fields,
+            method_summaries: &method_summaries,
+            has_any_unlock_in_method: &has_any_unlock,
+            caller_held_locks: BTreeSet::new(),
+            chan_close_sites: &mut chan_close_sites,
+            analysis: &mut analysis,
+            seen_hazards: &mut seen_hazards,
+        };
+        let returned = ctx.walk_stmts(&func.body, &mut state);
+        if !returned {
+            ctx.check_exit_leak(&state, func.end_line);
+        }
+    }
+
+    // Evaluate Go Channel Double-Close hazards structurally (zero single-site teardown noise):
+    // Flag unguarded `close(s.ch)` ONLY when there is concrete multi-close risk:
+    //   (a) >= 2 distinct close sites for `ch` across the struct's methods (with >= 1 unguarded),
+    //   (b) same-path double close (`defer close(ch)` + explicit `close(ch)` or sequential closes),
+    //   (c) unguarded `close(ch)` inside a `for` loop body.
+    let mut closes_by_chan: BTreeMap<String, Vec<GoChanCloseSite>> = BTreeMap::new();
+    for site in chan_close_sites {
+        closes_by_chan
+            .entry(site.chan_key.clone())
+            .or_default()
+            .push(site);
+    }
+    let mut has_explicit_close_guard = false;
+    for (ck, sites) in closes_by_chan {
+        if sites.iter().any(|s| s.is_guarded) {
+            has_explicit_close_guard = true;
+        }
+        let distinct_sites: BTreeSet<(&str, usize)> = sites
+            .iter()
+            .map(|s| (s.method.as_str(), s.line))
+            .collect();
+        let multi_site = distinct_sites.len() >= 2;
+        let has_unguarded_risk = sites
+            .iter()
+            .any(|s| !s.is_guarded && (multi_site || s.same_path_double || s.in_loop));
+        if has_unguarded_risk {
+            let disp = analysis
+                .sync_fields
+                .get(&ck)
+                .map(|d| d.display_name.clone())
+                .unwrap_or_else(|| ck.clone());
+            for s in &sites {
+                if !s.is_guarded && (multi_site || s.same_path_double || s.in_loop) {
+                    analysis
+                        .unguarded_close_methods
+                        .entry(s.method.clone())
+                        .or_default()
+                        .insert(ck.clone());
+                    let dedup = (
+                        "go_chan_double_close".to_string(),
+                        s.method.clone(),
+                        ck.clone(),
+                    );
+                    if seen_hazards.insert(dedup) {
+                        let reason = if s.same_path_double {
+                            "closes the same channel twice on one execution path"
+                        } else if s.in_loop {
+                            "calls `close()` inside a loop without a `sync.Once`, `select`, or state guard"
+                        } else {
+                            "closes a multi-site channel without a `sync.Once`, `select`, or state guard"
+                        };
+                        analysis.hazards.push(SyncHazardRecord {
+                            pattern: "go_chan_double_close",
+                            file: s.file.clone(),
+                            line: s.line,
+                            method: s.method.clone(),
+                            fields: vec![disp.clone()],
+                            summary: format!(
+                                "Go `(*{}).{}()` {reason} on `{disp}` (double-close panics at runtime)",
+                                st.name, s.method
+                            ),
+                            fix_hint: format!(
+                                "Guard every `close()` on `{disp}` with `sync.Once`, a closed boolean under lock, or `select {{ case <-{disp}: default: close({disp}) }}`."
+                            ),
+                        });
+                    }
+                }
+            }
+        } else {
+            // Single-shot idiomatic close (1 site, non-loop): still register as guarded close
+            // so `go_chan_send_after_close` tracks channel closure cleanly with 0 FP.
+            for s in &sites {
+                analysis
+                    .guarded_close_methods
+                    .entry(s.method.clone())
+                    .or_default()
+                    .insert(ck.clone());
+            }
+        }
+    }
+
+    // Compute AB-BA lock-order inversion cycles across methods (gate-lock aware)
+    analysis.abba_pairs = compute_abba_pairs(&analysis.lock_order_edges);
+    for (a, b) in &analysis.abba_pairs {
+        let e1 = analysis
+            .lock_order_edges
+            .iter()
+            .find(|e| &e.outer == a && &e.inner == b);
+        let e2 = analysis
+            .lock_order_edges
+            .iter()
+            .find(|e| &e.outer == b && &e.inner == a);
+        if let (Some(e1), Some(e2)) = (e1, e2) {
+            let da = analysis
+                .sync_fields
+                .get(a)
+                .map(|d| d.display_name.as_str())
+                .unwrap_or(a.as_str());
+            let db = analysis
+                .sync_fields
+                .get(b)
+                .map(|d| d.display_name.as_str())
+                .unwrap_or(b.as_str());
+            analysis.hazards.push(SyncHazardRecord {
+                pattern: "go_abba_lock_order",
+                file: e1.file.clone(),
+                line: e1.line,
+                method: format!("{},{}", e1.method, e2.method),
+                fields: vec![da.to_string(), db.to_string()],
+                summary: format!(
+                    "Go struct `{}` acquires locks in opposite orders: `{}()` locks `{da} -> {db}` while `{}()` locks `{db} -> {da}` (AB-BA deadlock)",
+                    st.name, e1.method, e2.method
+                ),
+                fix_hint: format!("Enforce a single global lock acquisition order (`{da}` before `{db}`) across all methods of `{}`.", st.name),
+            });
+        }
+    }
+
+    // Keep unguarded sends ONLY for channels that are actually closed by the struct AND
+    // when the struct maintains a lifecycle guard (avoiding noise on single-owner unguarded APIs).
+    let closable = analysis.closable_channels.clone();
+    let has_guard = analysis.has_lifecycle_guard_field || has_explicit_close_guard;
+    analysis.unguarded_send_methods.retain(|_, chs| {
+        if !has_guard {
+            return false;
+        }
+        chs.retain(|c| closable.contains(c));
+        !chs.is_empty()
+    });
+    for (mname, chs) in &analysis.unguarded_send_methods {
+        for ch in chs {
+            let disp = analysis
+                .sync_fields
+                .get(ch)
+                .map(|d| d.display_name.as_str())
+                .unwrap_or(ch.as_str());
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(st.line);
+            analysis.hazards.push(SyncHazardRecord {
+                pattern: "go_chan_send_after_close",
+                file: struct_file.to_string(),
+                line,
+                method: mname.clone(),
+                fields: vec![disp.to_string()],
+                summary: format!(
+                    "Go `(*{}).{mname}()` sends to closable channel `{disp}` without checking the struct's closed/stop lifecycle guard (send-on-closed panic)",
+                    st.name
+                ),
+                fix_hint: format!("Guard sends on `{disp}` with the struct's lifecycle flag under lock or a `select` on a done channel."),
+            });
+        }
+    }
+
+    analysis
+}
+
+/// Workspace-level Tier 1 AST+CFG pass for Go synchronization primitives.
+pub fn scan_go_sync_primitives(files: &[(&str, &str)], report: &mut AstScanReport) {
+    let mut parsed: Vec<(String, Option<GoFile>)> = Vec::with_capacity(files.len());
+    for &(path, src) in files {
+        parsed.push((path.to_string(), parse_go_file(src).ok()));
+    }
+
+    // Group structs and receiver methods by Go package key
+    type PkgKey = (String, String);
+    type PkgStructs<'a> = BTreeMap<PkgKey, BTreeMap<String, (String, &'a GoStructDecl)>>;
+    type PkgMethods<'a> = BTreeMap<PkgKey, BTreeMap<String, Vec<(String, &'a GoFuncDecl)>>>;
+    let mut pkg_structs: PkgStructs<'_> = BTreeMap::new();
+    let mut pkg_methods: PkgMethods<'_> = BTreeMap::new();
+
+    for (path, gf_opt) in &parsed {
+        let Some(gf) = gf_opt.as_ref() else {
+            continue;
+        };
+        let pkey = go_package_key(path, &gf.package);
+        for st in &gf.structs {
+            pkg_structs
+                .entry(pkey.clone())
+                .or_default()
+                .insert(st.name.clone(), (path.clone(), st));
+        }
+        for func in &gf.funcs {
+            if let Some(ref recv) = func.receiver {
+                pkg_methods
+                    .entry(pkey.clone())
+                    .or_default()
+                    .entry(recv.type_name.clone())
+                    .or_default()
+                    .push((path.clone(), func));
+            }
+        }
+    }
+
+    let existing_matrices: BTreeSet<(String, String)> = report
+        .matrices
+        .iter()
+        .map(|m| (normalize_rel_path(&m.file), m.type_name.clone()))
+        .collect();
+
+    for (pkey, structs) in &pkg_structs {
+        let decl_map: BTreeMap<String, &GoStructDecl> =
+            structs.iter().map(|(k, (_, s))| (k.clone(), *s)).collect();
+        for (sname, (sfile, st)) in structs {
+            let meths = pkg_methods
+                .get(pkey)
+                .and_then(|m| m.get(sname))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let analysis = analyze_go_struct_sync(st, sfile, &decl_map, meths);
+            emit_sync_analysis_to_report(
+                Language::Go,
+                &analysis,
+                &existing_matrices,
+                report,
+            );
+        }
+    }
+}
+
+// ===========================================================================
+// PART B: Rust Synchronization Primitive Analyzer (`syn` AST)
+// ===========================================================================
+
+fn compact_rust_type(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(tp) => {
+            let mut out = String::new();
+            for (i, seg) in tp.path.segments.iter().enumerate() {
+                if i > 0 {
+                    out.push_str("::");
+                }
+                out.push_str(&seg.ident.to_string());
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    out.push('<');
+                    for (j, arg) in ab.args.iter().enumerate() {
+                        if j > 0 {
+                            out.push(',');
+                        }
+                        if let syn::GenericArgument::Type(t) = arg {
+                            out.push_str(&compact_rust_type(t));
+                        }
+                    }
+                    out.push('>');
+                }
+            }
+            out
+        }
+        syn::Type::Reference(tr) => compact_rust_type(&tr.elem),
+        _ => String::new(),
+    }
+}
+
+fn classify_rust_sync_field_type(ty_str: &str) -> Option<(SyncFieldKind, bool)> {
+    // Strip outer wrappers (`Arc<...>`, `Box<...>`, `Option<...>`, `Pin<...>`) while preserving
+    // module path prefixes so we can distinguish `tokio::sync::Mutex` (async-aware) from
+    // `std::sync::Mutex` / `parking_lot::Mutex` (blocking OS mutex).
+    let mut cur = ty_str.trim();
+    loop {
+        let stripped = cur.trim_start_matches('&').trim();
+        let stripped = stripped.strip_prefix("mut ").unwrap_or(stripped).trim();
+        let outer = stripped
+            .split('<')
+            .next()
+            .unwrap_or(stripped)
+            .rsplit("::")
+            .next()
+            .unwrap_or(stripped)
+            .trim();
+        if matches!(outer, "Arc" | "Box" | "Rc" | "Pin" | "Option")
+            && let Some((_, rest)) = stripped.split_once('<')
+            && let Some(inner) = rest.strip_suffix('>')
+        {
+            cur = inner.trim();
+            continue;
+        }
+        cur = stripped;
+        break;
+    }
+    let path_part = cur.split('<').next().unwrap_or(cur).trim();
+    let base = path_part.rsplit("::").next().unwrap_or(path_part).trim();
+    let is_async_lock = path_part.contains("tokio::")
+        || path_part.contains("async_std::")
+        || path_part.contains("futures::")
+        || path_part.contains("smol::");
+    match base {
+        "Mutex" | "ReentrantMutex" => Some((SyncFieldKind::Mutex, is_async_lock)),
+        "RwLock" => Some((SyncFieldKind::RwLock, is_async_lock)),
+        _ => None,
+    }
+}
+
+fn rust_sync_fields_for_struct(st: &syn::ItemStruct) -> BTreeMap<String, SyncFieldDecl> {
+    let mut out = BTreeMap::new();
+    if let syn::Fields::Named(named) = &st.fields {
+        for fld in &named.named {
+            let Some(ident) = &fld.ident else { continue };
+            let fname = ident.to_string();
+            let ty_str = compact_rust_type(&fld.ty);
+            if let Some((kind, is_async_lock)) = classify_rust_sync_field_type(&ty_str) {
+                out.insert(
+                    fname.clone(),
+                    SyncFieldDecl {
+                        key: fname.clone(),
+                        display_name: fname,
+                        ty: ty_str,
+                        kind,
+                        is_embedded: false,
+                        is_async_lock,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Detect whether `expr` directly acquires a tracked lock on `self.<field>`, peeling
+/// `.unwrap()`, `.expect(...)`, `.unwrap_or_else(...)`, `?`, and `.await`!
+/// Returns `(field_key, mode, is_awaited_async_lock, line)`.
+fn rust_expr_lock_acquire(
+    expr: &Expr,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+) -> Option<(String, LockMode, bool, usize)> {
+    match expr {
+        Expr::Paren(p) => rust_expr_lock_acquire(&p.expr, sync_fields),
+        Expr::Group(g) => rust_expr_lock_acquire(&g.expr, sync_fields),
+        Expr::Try(t) => rust_expr_lock_acquire(&t.expr, sync_fields),
+        Expr::Reference(r) => rust_expr_lock_acquire(&r.expr, sync_fields),
+        Expr::Unary(u) => rust_expr_lock_acquire(&u.expr, sync_fields),
+        Expr::Await(a) => rust_expr_lock_acquire(&a.base, sync_fields)
+            .map(|(f, m, _, l)| (f, m, true, l)),
+        Expr::MethodCall(mc) => {
+            let mname = mc.method.to_string();
+            if matches!(
+                mname.as_str(),
+                "unwrap" | "expect" | "unwrap_or_else" | "ok" | "map_err"
+            ) {
+                return rust_expr_lock_acquire(&mc.receiver, sync_fields);
+            }
+            let mode = match mname.as_str() {
+                "lock" | "try_lock" | "write" | "try_write" => LockMode::Exclusive,
+                "read" | "try_read" => LockMode::Shared,
+                _ => return None,
+            };
+            if let Some(fname) = rust_expr_self_field(&mc.receiver)
+                && let Some(decl) = sync_fields.get(&fname)
+            {
+                return Some((fname, mode, decl.is_async_lock, mc.method.span().start().line));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn rust_expr_self_field(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Paren(p) => rust_expr_self_field(&p.expr),
+        Expr::Group(g) => rust_expr_self_field(&g.expr),
+        Expr::Reference(r) => rust_expr_self_field(&r.expr),
+        Expr::Field(ef) => {
+            if let syn::Member::Named(id) = &ef.member
+                && matches!(ef.base.as_ref(), Expr::Path(p) if p.path.is_ident("self"))
+            {
+                return Some(id.to_string());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn rust_is_spawn_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(ec) => {
+            if let Expr::Path(ep) = ec.func.as_ref()
+                && let Some(last) = ep.path.segments.last()
+            {
+                return matches!(
+                    last.ident.to_string().as_str(),
+                    "spawn" | "spawn_blocking" | "spawn_local"
+                );
+            }
+            false
+        }
+        Expr::MethodCall(mc) => matches!(
+            mc.method.to_string().as_str(),
+            "spawn" | "spawn_blocking" | "spawn_local"
+        ),
+        _ => false,
+    }
+}
+
+fn rust_is_drop_var_call(expr: &Expr) -> Option<String> {
+    let Expr::Call(ec) = expr else {
+        return None;
+    };
+    let Expr::Path(ep) = ec.func.as_ref() else {
+        return None;
+    };
+    let is_drop = ep
+        .path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "drop");
+    if !is_drop || ec.args.len() != 1 {
+        return None;
+    }
+    if let Some(Expr::Path(argp)) = ec.args.first()
+        && let Some(id) = argp.path.get_ident()
+    {
+        return Some(id.to_string());
+    }
+    None
+}
+
+fn rust_pat_bound_var(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(pi) => {
+            let s = pi.ident.to_string();
+            // `_` drops immediately in Rust, whereas `_guard` keeps the guard alive until scope exit!
+            if s == "_" { None } else { Some(s) }
+        }
+        Pat::Type(pt) => rust_pat_bound_var(&pt.pat),
+        Pat::Reference(pr) => rust_pat_bound_var(&pr.pat),
+        _ => None,
+    }
+}
+
+fn collect_rust_method_entry_locks_block(
+    block: &Block,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    out: &mut BTreeMap<String, LockMode>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Local(loc) => {
+                if let Some(init) = &loc.init {
+                    collect_rust_entry_locks_expr(&init.expr, sync_fields, out);
+                }
+            }
+            Stmt::Expr(expr, _) => {
+                collect_rust_entry_locks_expr(expr, sync_fields, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_rust_entry_locks_expr(
+    expr: &Expr,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+    out: &mut BTreeMap<String, LockMode>,
+) {
+    if rust_is_spawn_call(expr) {
+        return;
+    }
+    if let Some((f, mode, _, _)) = rust_expr_lock_acquire(expr, sync_fields) {
+        out.entry(f).or_insert(mode);
+        return;
+    }
+    match expr {
+        Expr::Block(b) => collect_rust_method_entry_locks_block(&b.block, sync_fields, out),
+        Expr::MethodCall(mc) => {
+            collect_rust_entry_locks_expr(&mc.receiver, sync_fields, out);
+            for a in &mc.args {
+                collect_rust_entry_locks_expr(a, sync_fields, out);
+            }
+        }
+        Expr::Call(ec) => {
+            for a in &ec.args {
+                collect_rust_entry_locks_expr(a, sync_fields, out);
+            }
+        }
+        Expr::If(eif) => {
+            collect_rust_entry_locks_expr(&eif.cond, sync_fields, out);
+            collect_rust_method_entry_locks_block(&eif.then_branch, sync_fields, out);
+            if let Some((_, eb)) = &eif.else_branch {
+                collect_rust_entry_locks_expr(eb, sync_fields, out);
+            }
+        }
+        Expr::Match(em) => {
+            collect_rust_entry_locks_expr(&em.expr, sync_fields, out);
+            for arm in &em.arms {
+                collect_rust_entry_locks_expr(&arm.body, sync_fields, out);
+            }
+        }
+        Expr::Assign(ea) => {
+            collect_rust_entry_locks_expr(&ea.left, sync_fields, out);
+            collect_rust_entry_locks_expr(&ea.right, sync_fields, out);
+        }
+        Expr::Binary(eb) => {
+            collect_rust_entry_locks_expr(&eb.left, sync_fields, out);
+            collect_rust_entry_locks_expr(&eb.right, sync_fields, out);
+        }
+        Expr::Try(t) => collect_rust_entry_locks_expr(&t.expr, sync_fields, out),
+        Expr::Await(a) => collect_rust_entry_locks_expr(&a.base, sync_fields, out),
+        Expr::Reference(r) => collect_rust_entry_locks_expr(&r.expr, sync_fields, out),
+        Expr::Unary(u) => collect_rust_entry_locks_expr(&u.expr, sync_fields, out),
+        Expr::Paren(p) => collect_rust_entry_locks_expr(&p.expr, sync_fields, out),
+        Expr::Return(r) => {
+            if let Some(e) = &r.expr {
+                collect_rust_entry_locks_expr(e, sync_fields, out);
+            }
+        }
+        Expr::Let(el) => collect_rust_entry_locks_expr(&el.expr, sync_fields, out),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HeldRustGuard {
+    var_name: Option<String>,
+    field: String,
+    mode: LockMode,
+    is_async_lock: bool,
+}
+
+struct RustSyncWalkCtx<'a> {
+    type_name: &'a str,
+    file: &'a str,
+    method_name: &'a str,
+    is_async_fn: bool,
+    sync_fields: &'a BTreeMap<String, SyncFieldDecl>,
+    method_entry_locks: &'a BTreeMap<String, BTreeMap<String, LockMode>>,
+    scope_stack: Vec<Vec<HeldRustGuard>>,
+    analysis: &'a mut StructSyncAnalysis,
+    seen_hazards: &'a mut BTreeSet<(String, String, String)>,
+}
+
+impl RustSyncWalkCtx<'_> {
+    fn active_locks(&self) -> BTreeMap<String, (LockMode, bool)> {
+        let mut out = BTreeMap::new();
+        for scope in &self.scope_stack {
+            for g in scope {
+                out.insert(g.field.clone(), (g.mode, g.is_async_lock));
+            }
+        }
+        out
+    }
+
+    fn drop_var(&mut self, var: &str) {
+        for scope in self.scope_stack.iter_mut().rev() {
+            if let Some(pos) = scope
+                .iter()
+                .rposition(|g| g.var_name.as_deref() == Some(var))
+            {
+                scope.remove(pos);
+                return;
+            }
+        }
+    }
+
+    fn record_hazard(
+        &mut self,
+        pattern: &'static str,
+        line: usize,
+        field_key: &str,
+        summary: String,
+        fix_hint: String,
+    ) {
+        let dedup = (
+            pattern.to_string(),
+            self.method_name.to_string(),
+            field_key.to_string(),
+        );
+        if self.seen_hazards.insert(dedup) {
+            self.analysis.hazards.push(SyncHazardRecord {
+                pattern,
+                file: self.file.to_string(),
+                line,
+                method: self.method_name.to_string(),
+                fields: vec![field_key.to_string()],
+                summary,
+                fix_hint,
+            });
+        }
+    }
+
+    fn check_lock_acquire(&mut self, field: &str, mode: LockMode, line: usize) {
+        self.analysis
+            .touching_methods
+            .entry(self.method_name.to_string())
+            .or_insert(line);
+        let held = self.active_locks();
+        if let Some(&(existing_mode, _)) = held.get(field) {
+            if let Some(conflict) = lock_modes_conflict(existing_mode, mode) {
+                if conflict == "double_lock" {
+                    self.analysis
+                        .double_lock_methods
+                        .entry(self.method_name.to_string())
+                        .or_default()
+                        .insert(field.to_string());
+                    self.record_hazard(
+                        "rust_double_lock",
+                        line,
+                        field,
+                        format!(
+                            "Rust `{}::{}()` re-acquires `self.{field}` while a guard on `self.{field}` is still live in scope (double-lock deadlock)",
+                            self.type_name, self.method_name
+                        ),
+                        format!("Drop the existing lock guard on `self.{field}` (or end its lexical block / `match` scrutinee) before re-locking."),
+                    );
+                } else {
+                    self.analysis
+                        .rwlock_upgrade_methods
+                        .entry(self.method_name.to_string())
+                        .or_default()
+                        .insert(field.to_string());
+                    self.record_hazard(
+                        "rust_rwlock_upgrade",
+                        line,
+                        field,
+                        format!(
+                            "Rust `{}::{}()` acquires conflicting RwLock mode on `self.{field}` while a guard on `self.{field}` is still live in scope (deadlock)",
+                            self.type_name, self.method_name
+                        ),
+                        format!("Drop the existing `RwLock` guard on `self.{field}` before upgrading/downgrading."),
+                    );
+                }
+            }
+            return;
+        }
+        for outer in held.keys() {
+            if outer != field {
+                let mut gates = BTreeSet::new();
+                for g in held.keys() {
+                    if g != outer && g != field {
+                        gates.insert(g.clone());
+                    }
+                }
+                self.analysis.lock_order_edges.push(LockOrderEdge {
+                    outer: outer.clone(),
+                    inner: field.to_string(),
+                    gate_locks: gates,
+                    method: self.method_name.to_string(),
+                    file: self.file.to_string(),
+                    line,
+                });
+            }
+        }
+    }
+
+    fn check_helper_call(&mut self, helper: &str, line: usize) {
+        if helper == self.method_name {
+            return;
+        }
+        let held = self.active_locks();
+        if held.is_empty() {
+            return;
+        }
+        let Some(hlocks) = self.method_entry_locks.get(helper) else {
+            return;
+        };
+        for (hk, &hmode) in hlocks {
+            if let Some(&(existing_mode, _)) = held.get(hk) {
+                if let Some(conflict) = lock_modes_conflict(existing_mode, hmode) {
+                    if conflict == "double_lock" {
+                        self.analysis
+                            .double_lock_methods
+                            .entry(self.method_name.to_string())
+                            .or_default()
+                            .insert(hk.clone());
+                        self.record_hazard(
+                            "rust_double_lock",
+                            line,
+                            hk,
+                            format!(
+                                "Rust `{}::{}()` calls `self.{helper}()` while holding `self.{hk}`, which re-acquires `self.{hk}` (double-lock deadlock)",
+                                self.type_name, self.method_name
+                            ),
+                            format!("Drop the guard on `self.{hk}` before calling `self.{helper}()` or pass the guard to an unlocked helper."),
+                        );
+                    } else {
+                        self.analysis
+                            .rwlock_upgrade_methods
+                            .entry(self.method_name.to_string())
+                            .or_default()
+                            .insert(hk.clone());
+                        self.record_hazard(
+                            "rust_rwlock_upgrade",
+                            line,
+                            hk,
+                            format!(
+                                "Rust `{}::{}()` calls `self.{helper}()` while holding RwLock `self.{hk}`, causing conflicting lock acquisition (deadlock)",
+                                self.type_name, self.method_name
+                            ),
+                            format!("Drop the `RwLock` guard on `self.{hk}` before calling `self.{helper}()`."),
+                        );
+                    }
+                }
+            } else {
+                for outer in held.keys() {
+                    if outer != hk {
+                        let mut gates = BTreeSet::new();
+                        for g in held.keys() {
+                            if g != outer && g != hk {
+                                gates.insert(g.clone());
+                            }
+                        }
+                        self.analysis.lock_order_edges.push(LockOrderEdge {
+                            outer: outer.clone(),
+                            inner: hk.clone(),
+                            gate_locks: gates,
+                            method: self.method_name.to_string(),
+                            file: self.file.to_string(),
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_block(&mut self, block: &Block) {
+        self.scope_stack.push(Vec::new());
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(loc) => {
+                    if let Some(init) = &loc.init {
+                        if let Some((f, mode, is_async_acq, line)) =
+                            rust_expr_lock_acquire(&init.expr, self.sync_fields)
+                        {
+                            self.check_lock_acquire(&f, mode, line);
+                            if let Some(var_name) = rust_pat_bound_var(&loc.pat)
+                                && let Some(top) = self.scope_stack.last_mut()
+                            {
+                                top.push(HeldRustGuard {
+                                    var_name: Some(var_name),
+                                    field: f,
+                                    mode,
+                                    is_async_lock: is_async_acq,
+                                });
+                            }
+                        } else {
+                            self.walk_expr(&init.expr);
+                        }
+                        if let Some((_, div)) = &init.diverge {
+                            self.walk_expr(div);
+                        }
+                    }
+                }
+                Stmt::Expr(expr, _) => {
+                    if let Some(dropped_var) = rust_is_drop_var_call(expr) {
+                        self.drop_var(&dropped_var);
+                    } else {
+                        self.walk_expr(expr);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.scope_stack.pop();
+    }
+
+    fn walk_expr(&mut self, expr: &Expr) {
+        if rust_is_spawn_call(expr) {
+            return;
+        }
+        match expr {
+            Expr::Block(b) => self.walk_block(&b.block),
+            Expr::Async(a) => self.walk_block(&a.block),
+            Expr::Unsafe(u) => self.walk_block(&u.block),
+            Expr::If(eif) => {
+                if let Expr::Let(el) = eif.cond.as_ref() {
+                    // Exact Rust temporary lifetime: lock guard acquired inside `if let` scrutinee
+                    // remains alive for the ENTIRE `then_branch`!
+                    self.scope_stack.push(Vec::new());
+                    if let Some((f, mode, is_async_acq, line)) =
+                        rust_expr_lock_acquire_nested(&el.expr, self.sync_fields)
+                    {
+                        self.check_lock_acquire(&f, mode, line);
+                        if let Some(top) = self.scope_stack.last_mut() {
+                            top.push(HeldRustGuard {
+                                var_name: None,
+                                field: f,
+                                mode,
+                                is_async_lock: is_async_acq,
+                            });
+                        }
+                    } else {
+                        self.walk_expr(&el.expr);
+                    }
+                    self.walk_block(&eif.then_branch);
+                    self.scope_stack.pop();
+                } else {
+                    // Plain boolean `if`: temporaries in condition drop BEFORE `then_branch`!
+                    self.walk_expr(&eif.cond);
+                    self.walk_block(&eif.then_branch);
+                }
+                if let Some((_, eb)) = &eif.else_branch {
+                    self.walk_expr(eb);
+                }
+            }
+            Expr::Match(em) => {
+                // Exact Rust temporary lifetime: lock guard acquired inside `match` scrutinee
+                // remains alive across ALL match arms! (Classic PLDI'20 Rust deadlock!)
+                self.scope_stack.push(Vec::new());
+                if let Some((f, mode, is_async_acq, line)) =
+                    rust_expr_lock_acquire_nested(&em.expr, self.sync_fields)
+                {
+                    self.check_lock_acquire(&f, mode, line);
+                    if let Some(top) = self.scope_stack.last_mut() {
+                        top.push(HeldRustGuard {
+                            var_name: None,
+                            field: f,
+                            mode,
+                            is_async_lock: is_async_acq,
+                        });
+                    }
+                } else {
+                    self.walk_expr(&em.expr);
+                }
+                for arm in &em.arms {
+                    if let Some((_, guard)) = &arm.guard {
+                        self.walk_expr(guard);
+                    }
+                    self.walk_expr(&arm.body);
+                }
+                self.scope_stack.pop();
+            }
+            Expr::While(ew) => {
+                if let Expr::Let(el) = ew.cond.as_ref() {
+                    self.scope_stack.push(Vec::new());
+                    if let Some((f, mode, is_async_acq, line)) =
+                        rust_expr_lock_acquire_nested(&el.expr, self.sync_fields)
+                    {
+                        self.check_lock_acquire(&f, mode, line);
+                        if let Some(top) = self.scope_stack.last_mut() {
+                            top.push(HeldRustGuard {
+                                var_name: None,
+                                field: f,
+                                mode,
+                                is_async_lock: is_async_acq,
+                            });
+                        }
+                    } else {
+                        self.walk_expr(&el.expr);
+                    }
+                    self.walk_block(&ew.body);
+                    self.scope_stack.pop();
+                } else {
+                    self.walk_expr(&ew.cond);
+                    self.walk_block(&ew.body);
+                }
+            }
+            Expr::Loop(el) => self.walk_block(&el.body),
+            Expr::ForLoop(ef) => {
+                self.walk_expr(&ef.expr);
+                self.walk_block(&ef.body);
+            }
+            Expr::Await(ea) => {
+                // If this `.await` IS locking an async mutex (`self.mu.lock().await`), check
+                // lock acquisition rather than falsely reporting lock-across-await on itself.
+                if let Some((f, mode, _, line)) = rust_expr_lock_acquire(expr, self.sync_fields) {
+                    self.check_lock_acquire(&f, mode, line);
+                    return;
+                }
+                self.walk_expr(&ea.base);
+                if self.is_async_fn {
+                    let line = ea.await_token.span.start().line;
+                    let held = self.active_locks();
+                    for (fk, (_, is_async_lock)) in held {
+                        if !is_async_lock {
+                            self.analysis
+                                .lock_across_await_methods
+                                .entry(self.method_name.to_string())
+                                .or_default()
+                                .insert(fk.clone());
+                            self.record_hazard(
+                                "rust_sync_lock_across_await",
+                                line,
+                                &fk,
+                                format!(
+                                    "Rust async `{}::{}()` holds blocking sync lock guard on `self.{fk}` across `.await` at line {line} (executor deadlock hazard)",
+                                    self.type_name, self.method_name
+                                ),
+                                format!("Drop the blocking lock guard on `self.{fk}` before `.await`, or switch to `tokio::sync::Mutex`."),
+                            );
+                        }
+                    }
+                }
+            }
+            Expr::MethodCall(mc) => {
+                if let Some((f, mode, _, line)) = rust_expr_lock_acquire(expr, self.sync_fields) {
+                    self.check_lock_acquire(&f, mode, line);
+                    return;
+                }
+                // Check chained call on a temporary lock: `self.mu.lock().unwrap().foo(arg)`
+                // -> `self.mu` is live while evaluating `arg`!
+                if let Some((f, mode, is_async_acq, line)) =
+                    rust_expr_lock_acquire(&mc.receiver, self.sync_fields)
+                {
+                    self.check_lock_acquire(&f, mode, line);
+                    self.scope_stack.push(vec![HeldRustGuard {
+                        var_name: None,
+                        field: f,
+                        mode,
+                        is_async_lock: is_async_acq,
+                    }]);
+                    for a in &mc.args {
+                        self.walk_expr(a);
+                    }
+                    self.scope_stack.pop();
+                    return;
+                }
+                // Synchronous 1-hop `self.helper(...)` call
+                if matches!(mc.receiver.as_ref(), Expr::Path(p) if p.path.is_ident("self")) {
+                    let hname = mc.method.to_string();
+                    self.check_helper_call(&hname, mc.method.span().start().line);
+                } else {
+                    self.walk_expr(&mc.receiver);
+                }
+                for a in &mc.args {
+                    self.walk_expr(a);
+                }
+            }
+            Expr::Call(ec) => {
+                if let Some(dropped_var) = rust_is_drop_var_call(expr) {
+                    self.drop_var(&dropped_var);
+                    return;
+                }
+                for a in &ec.args {
+                    self.walk_expr(a);
+                }
+            }
+            Expr::Assign(ea) => {
+                self.walk_expr(&ea.left);
+                self.walk_expr(&ea.right);
+            }
+            Expr::Binary(eb) => {
+                self.walk_expr(&eb.left);
+                self.walk_expr(&eb.right);
+            }
+            Expr::Unary(u) => self.walk_expr(&u.expr),
+            Expr::Reference(r) => self.walk_expr(&r.expr),
+            Expr::Paren(p) => self.walk_expr(&p.expr),
+            Expr::Group(g) => self.walk_expr(&g.expr),
+            Expr::Try(t) => self.walk_expr(&t.expr),
+            Expr::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.walk_expr(e);
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elems {
+                    self.walk_expr(e);
+                }
+            }
+            Expr::Array(a) => {
+                for e in &a.elems {
+                    self.walk_expr(e);
+                }
+            }
+            Expr::Index(ix) => {
+                self.walk_expr(&ix.expr);
+                self.walk_expr(&ix.index);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Detect lock acquisition nested inside a `match` / `if let` scrutinee like
+/// `self.mu.lock().unwrap().get(&k)` or `*self.mu.lock().unwrap()`.
+fn rust_expr_lock_acquire_nested(
+    expr: &Expr,
+    sync_fields: &BTreeMap<String, SyncFieldDecl>,
+) -> Option<(String, LockMode, bool, usize)> {
+    if let Some(hit) = rust_expr_lock_acquire(expr, sync_fields) {
+        return Some(hit);
+    }
+    match expr {
+        Expr::MethodCall(mc) => rust_expr_lock_acquire_nested(&mc.receiver, sync_fields),
+        Expr::Field(ef) => rust_expr_lock_acquire_nested(&ef.base, sync_fields),
+        Expr::Index(ix) => rust_expr_lock_acquire_nested(&ix.expr, sync_fields),
+        Expr::Reference(r) => rust_expr_lock_acquire_nested(&r.expr, sync_fields),
+        Expr::Unary(u) => rust_expr_lock_acquire_nested(&u.expr, sync_fields),
+        Expr::Paren(p) => rust_expr_lock_acquire_nested(&p.expr, sync_fields),
+        Expr::Try(t) => rust_expr_lock_acquire_nested(&t.expr, sync_fields),
+        _ => None,
+    }
+}
+
+fn collect_rust_struct_and_impls_in_items<'a>(
+    items: &'a [Item],
+    file: &'a str,
+    structs: &mut Vec<(&'a str, &'a syn::ItemStruct)>,
+    impl_methods: &mut BTreeMap<String, Vec<(&'a str, &'a syn::ImplItemFn)>>,
+) {
+    for item in items {
+        match item {
+            Item::Struct(st) => {
+                structs.push((file, st));
+            }
+            Item::Impl(imp) => {
+                let self_ty = compact_rust_type(&imp.self_ty);
+                let base_self = self_ty
+                    .split('<')
+                    .next()
+                    .unwrap_or(&self_ty)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&self_ty)
+                    .trim()
+                    .to_string();
+                for assoc in &imp.items {
+                    if let ImplItem::Fn(m) = assoc
+                        && m.sig
+                            .inputs
+                            .first()
+                            .is_some_and(|a| matches!(a, syn::FnArg::Receiver(_)))
+                    {
+                        impl_methods.entry(base_self.clone()).or_default().push((file, m));
+                    }
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, sub)) = &m.content {
+                    collect_rust_struct_and_impls_in_items(sub, file, structs, impl_methods);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn analyze_rust_struct_sync(
+    st: &syn::ItemStruct,
+    struct_file: &str,
+    methods: &[(&str, &syn::ImplItemFn)],
+) -> StructSyncAnalysis {
+    let type_name = st.ident.to_string();
+    let line = st.span().start().line;
+    let sync_fields = rust_sync_fields_for_struct(st);
+    let mut analysis = StructSyncAnalysis {
+        type_name: type_name.clone(),
+        file: struct_file.to_string(),
+        line,
+        sync_fields: sync_fields.clone(),
+        ..StructSyncAnalysis::default()
+    };
+    if sync_fields.is_empty() || methods.is_empty() {
+        return analysis;
+    }
+
+    // Pass 1: Entry lock summary for 1-hop `self.helper()` checks
+    let mut method_entry_locks: BTreeMap<String, BTreeMap<String, LockMode>> = BTreeMap::new();
+    for (_, m) in methods {
+        let mut entry = BTreeMap::new();
+        collect_rust_method_entry_locks_block(&m.block, &sync_fields, &mut entry);
+        method_entry_locks.insert(m.sig.ident.to_string(), entry);
+    }
+
+    // Pass 2: Exact lexical RAII walk per method
+    let mut seen_hazards = BTreeSet::new();
+    for &(mfile, m) in methods {
+        let mname = m.sig.ident.to_string();
+        let mut ctx = RustSyncWalkCtx {
+            type_name: &type_name,
+            file: mfile,
+            method_name: &mname,
+            is_async_fn: m.sig.asyncness.is_some(),
+            sync_fields: &sync_fields,
+            method_entry_locks: &method_entry_locks,
+            scope_stack: Vec::new(),
+            analysis: &mut analysis,
+            seen_hazards: &mut seen_hazards,
+        };
+        ctx.walk_block(&m.block);
+    }
+
+    // Compute AB-BA lock-order inversions (gate-lock aware)
+    analysis.abba_pairs = compute_abba_pairs(&analysis.lock_order_edges);
+    for (a, b) in &analysis.abba_pairs {
+        let e1 = analysis
+            .lock_order_edges
+            .iter()
+            .find(|e| &e.outer == a && &e.inner == b);
+        let e2 = analysis
+            .lock_order_edges
+            .iter()
+            .find(|e| &e.outer == b && &e.inner == a);
+        if let (Some(e1), Some(e2)) = (e1, e2) {
+            analysis.hazards.push(SyncHazardRecord {
+                pattern: "rust_abba_lock_order",
+                file: e1.file.clone(),
+                line: e1.line,
+                method: format!("{},{}", e1.method, e2.method),
+                fields: vec![a.clone(), b.clone()],
+                summary: format!(
+                    "Rust struct `{type_name}` acquires locks in opposite orders: `{}()` locks `self.{a} -> self.{b}` while `{}()` locks `self.{b} -> self.{a}` (AB-BA deadlock)",
+                    e1.method, e2.method
+                ),
+                fix_hint: format!("Enforce a single global lock acquisition order (`self.{a}` before `self.{b}`) across all methods of `{type_name}`."),
+            });
+        }
+    }
+
+    analysis
+}
+
+/// Workspace-level Tier 1 AST+CFG pass for Rust synchronization primitives.
+pub fn scan_rust_sync_primitives(files: &[(&str, &str)], report: &mut AstScanReport) {
+    let mut parsed: Vec<(&str, syn::File)> = Vec::new();
+    for &(path, src) in files {
+        if let Ok(f) = syn::parse_file(src) {
+            parsed.push((path, f));
+        }
+    }
+
+    let mut structs: Vec<(&str, &syn::ItemStruct)> = Vec::new();
+    let mut impl_methods: BTreeMap<String, Vec<(&str, &syn::ImplItemFn)>> = BTreeMap::new();
+    for (path, f) in &parsed {
+        collect_rust_struct_and_impls_in_items(&f.items, path, &mut structs, &mut impl_methods);
+    }
+
+    let existing_matrices: BTreeSet<(String, String)> = report
+        .matrices
+        .iter()
+        .map(|m| (normalize_rel_path(&m.file), m.type_name.clone()))
+        .collect();
+
+    for (sfile, st) in structs {
+        let sname = st.ident.to_string();
+        let sfile_norm = normalize_rel_path(sfile);
+        let meths: Vec<(&str, &syn::ImplItemFn)> = impl_methods
+            .get(&sname)
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .filter(|(mf, _)| {
+                        let mn = normalize_rel_path(mf);
+                        mn == sfile_norm || rust_same_module_family(&mn, &sfile_norm)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let analysis = analyze_rust_struct_sync(st, sfile, &meths);
+        emit_sync_analysis_to_report(Language::Rust, &analysis, &existing_matrices, report);
+    }
+}
+
+fn emit_sync_analysis_to_report(
+    lang: Language,
+    analysis: &StructSyncAnalysis,
+    existing_matrices: &BTreeSet<(String, String)>,
+    report: &mut AstScanReport,
+) {
+    for h in &analysis.hazards {
+        report.findings.push(AstFinding {
+            severity: Severity::High,
+            kind: FindingKind::SyncPrimitiveHazard,
+            patterns: vec![h.pattern.to_string()],
+            language: lang,
+            file: h.file.clone(),
+            line: h.line,
+            type_name: analysis.type_name.clone(),
+            method_name: Some(h.method.clone()),
+            caller_scope: None,
+            fields: h.fields.clone(),
+            summary: h.summary.clone(),
+            fix_hint: h.fix_hint.clone(),
+        });
+    }
+
+    // Emit a `TypeStateMatrix` for sync-only structs that have material sync-lifecycle activity
+    // so Tier 2 `fsm-check` & `diff --base --concurrency 2` automatically model-check them!
+    let key = (normalize_rel_path(&analysis.file), analysis.type_name.clone());
+    if analysis.has_material_sync_activity() && !existing_matrices.contains(&key) {
+        let mut state_fields = Vec::new();
+        for (fkey, decl) in &analysis.sync_fields {
+            if matches!(
+                decl.kind,
+                SyncFieldKind::Mutex | SyncFieldKind::RwLock | SyncFieldKind::Channel
+            ) {
+                let kind_str = match decl.kind {
+                    SyncFieldKind::Mutex => "sync_mutex",
+                    SyncFieldKind::RwLock => "sync_rwlock",
+                    SyncFieldKind::Channel => "sync_chan",
+                    SyncFieldKind::Once => continue,
+                };
+                let mut populated = BTreeSet::new();
+                let mut cleared = BTreeSet::new();
+                for m in analysis.touching_methods.keys() {
+                    populated.insert(m.clone());
+                    cleared.insert(m.clone());
+                }
+                if populated.is_empty() {
+                    populated.insert("<sync>".to_string());
+                    cleared.insert("<sync>".to_string());
+                }
+                state_fields.push(AstStateField {
+                    name: fkey.clone(),
+                    ty: decl.ty.clone(),
+                    kind: kind_str.to_string(),
+                    populated_in: populated,
+                    cleared_in: cleared,
+                    read_in: BTreeSet::new(),
+                    guarded_in: BTreeSet::new(),
+                });
+            }
+        }
+        if !state_fields.is_empty() {
+            let bits = state_fields.len().clamp(1, 30) as u32;
+            report.matrices.push(TypeStateMatrix {
+                file: analysis.file.clone(),
+                line: analysis.line,
+                language: lang,
+                type_name: analysis.type_name.clone(),
+                suppressed_clippy_bools: false,
+                has_teardown_method: false,
+                state_fields,
+                methods: Vec::new(),
+                combo_states: 1u64 << bits,
+            });
+        }
+    }
+}
+
+// ===========================================================================
+// PART C: Unified FlowIR Projection (`inject_sync_into_extracted_fsm`)
+// ===========================================================================
+
+fn ensure_sync_field(
+    fsm: &mut ExtractedFsm,
+    ilvm_name: &str,
+    source_name: &str,
+    init_expr: &str,
+) {
+    if !fsm.fields.iter().any(|f| f.ilvm_name == ilvm_name) {
+        fsm.fields.push(ExtractedField {
+            source_name: source_name.to_string(),
+            ilvm_name: ilvm_name.to_string(),
+            domain: ExtractedFieldDomain::Bool,
+            init_expr: init_expr.to_string(),
+            is_resource: false,
+            is_atomic_bool: false,
+        });
+    }
+}
+
+fn abs_stmts_always_return(stmts: &[AbsStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        AbsStmt::ReturnOk | AbsStmt::ReturnErr(_) => true,
+        AbsStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            !else_body.is_empty()
+                && abs_stmts_always_return(then_body)
+                && abs_stmts_always_return(else_body)
+        }
+        AbsStmt::Assign { .. } | AbsStmt::IoCheckpoint { .. } => false,
+    })
+}
+
+fn inject_stmts_before_return(body: &mut Vec<AbsStmt>, mut stmts: Vec<AbsStmt>) {
+    if stmts.is_empty() {
+        return;
+    }
+    if body.is_empty() {
+        *body = stmts;
+        return;
+    }
+    let insert_at = body
+        .iter()
+        .position(|s| match s {
+            AbsStmt::ReturnOk | AbsStmt::ReturnErr(_) => true,
+            AbsStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                !else_body.is_empty()
+                    && abs_stmts_always_return(then_body)
+                    && abs_stmts_always_return(else_body)
+            }
+            AbsStmt::Assign { .. } | AbsStmt::IoCheckpoint { .. } => false,
+        })
+        .unwrap_or(body.len());
+    let tail = body.split_off(insert_at);
+    body.append(&mut stmts);
+    body.extend(tail);
+}
+
+fn ensure_sync_invariant(fsm: &mut ExtractedFsm, id: &str, description: &str, expr: &str) {
+    if !fsm.user_invariants.iter().any(|inv| inv.id == id) {
+        fsm.user_invariants.push(ExtractedInvariant {
+            id: id.to_string(),
+            description: description.to_string(),
+            expr: expr.to_string(),
+            origin: InvariantOrigin::CodeAssertion,
+            line: Some(fsm.line),
+        });
+    }
+}
+
+fn ensure_flow_mut<'a>(
+    fsm: &'a mut ExtractedFsm,
+    method_name: &str,
+    line: usize,
+) -> &'a mut ExtractedFlow {
+    if let Some(pos) = fsm
+        .flows
+        .iter()
+        .position(|f| f.source_name == method_name || f.ilvm_name == sanitize_lower_ident(method_name, "m"))
+    {
+        return &mut fsm.flows[pos];
+    }
+    let mut ilvm_name = sanitize_lower_ident(method_name, "m");
+    let mut suffix = 2usize;
+    while fsm.flows.iter().any(|f| f.ilvm_name == ilvm_name) {
+        ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(method_name, "m"));
+        suffix += 1;
+    }
+    fsm.flows.push(ExtractedFlow {
+        source_name: method_name.to_string(),
+        ilvm_name,
+        line,
+        is_async: false,
+        is_teardown: false,
+        is_drop: false,
+        is_mut_self: true,
+        consumes_self: false,
+        consumes_self_terminally: false,
+        returns_result: false,
+        params: Vec::new(),
+        ext_params: Vec::new(),
+        body: Vec::new(),
+    });
+    fsm.flows.last_mut().expect("just pushed flow")
+}
+
+/// Project discovered synchronization primitive state machines & invariants directly onto an
+/// [`ExtractedFsm`] so `ilvm-core`'s existing BFS + `--concurrency 2` verifies them natively.
+pub(crate) fn inject_sync_into_extracted_fsm(
+    fsm: &mut ExtractedFsm,
+    analysis: &StructSyncAnalysis,
+) {
+    let needs_healthy_sync_scaffold =
+        fsm.fields.is_empty() && !analysis.touching_methods.is_empty();
+    if !analysis.has_any_closable_chan_or_lock_ops() && !needs_healthy_sync_scaffold {
+        return;
+    }
+
+    // 1. AB-BA Lock-Order Deadlock -> Native `--concurrency 2` BFS `@checkpoint` interleaving!
+    // Emitted BEFORE early-return lock leak assignments so an early-return leak on the same
+    // method never masks the `if !lock_<A>` guard of the AB-BA interleaving protocol.
+    for (a, b) in &analysis.abba_pairs {
+        let sa = sanitize_lower_ident(a, "a");
+        let sb = sanitize_lower_ident(b, "b");
+        let lock_a = format!("lock_{sa}");
+        let lock_b = format!("lock_{sb}");
+        let want_ab = format!("want_{sa}_to_{sb}");
+        let want_ba = format!("want_{sb}_to_{sa}");
+        ensure_sync_field(fsm, &lock_a, &format!("<sync:lock:{a}>"), "false");
+        ensure_sync_field(fsm, &lock_b, &format!("<sync:lock:{b}>"), "false");
+        ensure_sync_field(fsm, &want_ab, "<sync:monitor:want>", "false");
+        ensure_sync_field(fsm, &want_ba, "<sync:monitor:want>", "false");
+        let inv_id = format!(
+            "INV_SYNC_NO_ABBA_{}_{}",
+            sa.to_ascii_uppercase(),
+            sb.to_ascii_uppercase()
+        );
+        ensure_sync_invariant(
+            fsm,
+            &inv_id,
+            &format!("Concurrent methods must not deadlock acquiring `{a}` and `{b}` in opposite orders"),
+            &format!("!({want_ab} && {want_ba})"),
+        );
+
+        let e_ab = analysis
+            .lock_order_edges
+            .iter()
+            .find(|e| &e.outer == a && &e.inner == b)
+            .cloned();
+        let e_ba = analysis
+            .lock_order_edges
+            .iter()
+            .find(|e| &e.outer == b && &e.inner == a)
+            .cloned();
+
+        for (edge_opt, first_lock, want_field) in [(e_ab, &lock_a, &want_ab), (e_ba, &lock_b, &want_ba)] {
+            let Some(edge) = edge_opt else { continue };
+            let mut inner_stmts = vec![
+                AbsStmt::Assign {
+                    ilvm_field: first_lock.clone(),
+                    expr: "true".to_string(),
+                },
+                AbsStmt::Assign {
+                    ilvm_field: want_field.clone(),
+                    expr: "true".to_string(),
+                },
+                AbsStmt::IoCheckpoint {
+                    line: edge.line,
+                    reason: format!("sync_lock_wait_{}", edge.inner),
+                    on_error: vec![
+                        AbsStmt::Assign {
+                            ilvm_field: want_field.clone(),
+                            expr: "false".to_string(),
+                        },
+                        AbsStmt::Assign {
+                            ilvm_field: first_lock.clone(),
+                            expr: "false".to_string(),
+                        },
+                        AbsStmt::ReturnErr("sync_wait_abort".to_string()),
+                    ],
+                    on_cancel: vec![
+                        AbsStmt::Assign {
+                            ilvm_field: want_field.clone(),
+                            expr: "false".to_string(),
+                        },
+                        AbsStmt::Assign {
+                            ilvm_field: first_lock.clone(),
+                            expr: "false".to_string(),
+                        },
+                        AbsStmt::ReturnErr("sync_wait_abort".to_string()),
+                    ],
+                },
+                AbsStmt::Assign {
+                    ilvm_field: want_field.clone(),
+                    expr: "false".to_string(),
+                },
+                AbsStmt::Assign {
+                    ilvm_field: first_lock.clone(),
+                    expr: "false".to_string(),
+                },
+            ];
+            let mut guarded = vec![AbsStmt::If {
+                cond: AbsCond::FieldBool {
+                    ilvm_field: first_lock.clone(),
+                    expected: false,
+                },
+                then_body: inner_stmts,
+                else_body: Vec::new(),
+            }];
+            // Wrap in outer gate lock(s) if present so gate-locked code is proved deadlock-free!
+            for gate in &edge.gate_locks {
+                let glock = format!("lock_{}", sanitize_lower_ident(gate, "g"));
+                ensure_sync_field(fsm, &glock, &format!("<sync:lock:{gate}>"), "false");
+                inner_stmts = vec![
+                    AbsStmt::Assign {
+                        ilvm_field: glock.clone(),
+                        expr: "true".to_string(),
+                    },
+                ];
+                inner_stmts.extend(guarded);
+                inner_stmts.push(AbsStmt::Assign {
+                    ilvm_field: glock.clone(),
+                    expr: "false".to_string(),
+                });
+                guarded = vec![AbsStmt::If {
+                    cond: AbsCond::FieldBool {
+                        ilvm_field: glock,
+                        expected: false,
+                    },
+                    then_body: inner_stmts,
+                    else_body: Vec::new(),
+                }];
+            }
+            let fl = ensure_flow_mut(fsm, &edge.method, edge.line);
+            inject_stmts_before_return(&mut fl.body, guarded);
+        }
+    }
+
+    // 2. Go Early-Return Lock Leaks -> `lock_<f>: bool = false` + `INV_SYNC_LOCK_BALANCED_<F>`
+    let mut leaked_locks: BTreeSet<String> = BTreeSet::new();
+    for (mname, locks) in &analysis.lock_leak_methods {
+        let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+        for lk in locks {
+            leaked_locks.insert(lk.clone());
+            let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
+            ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
+            let fl = ensure_flow_mut(fsm, mname, line);
+            inject_stmts_before_return(
+                &mut fl.body,
+                vec![AbsStmt::Assign {
+                    ilvm_field: fname.clone(),
+                    expr: "true".to_string(),
+                }],
+            );
+        }
+    }
+    for lk in &leaked_locks {
+        let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
+        let inv_id = format!("INV_SYNC_LOCK_BALANCED_{}", sanitize_lower_ident(lk, "mu").to_ascii_uppercase());
+        ensure_sync_invariant(
+            fsm,
+            &inv_id,
+            &format!("Lock `{lk}` must be released on all method return paths"),
+            &format!("!{fname}"),
+        );
+    }
+
+    // 3. Double-Lock Deadlock -> `ghost sync_double_lock: bool = false` + `INV_SYNC_NO_DOUBLE_LOCK`
+    if !analysis.double_lock_methods.is_empty() {
+        ensure_sync_field(fsm, "sync_double_lock", "<sync:monitor:double_lock>", "false");
+        ensure_sync_invariant(
+            fsm,
+            "INV_SYNC_NO_DOUBLE_LOCK",
+            "Mutex must never be re-acquired while already held by the same execution frame",
+            "!sync_double_lock",
+        );
+        for (mname, locks) in &analysis.double_lock_methods {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            for lk in locks {
+                let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
+                ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
+            }
+            let fl = ensure_flow_mut(fsm, mname, line);
+            inject_stmts_before_return(
+                &mut fl.body,
+                vec![AbsStmt::Assign {
+                    ilvm_field: "sync_double_lock".to_string(),
+                    expr: "true".to_string(),
+                }],
+            );
+        }
+    }
+
+    // 4. RwLock Upgrade/Conflict Deadlock -> `ghost sync_rwlock_deadlock` + `INV_SYNC_NO_RWLOCK_UPGRADE`
+    if !analysis.rwlock_upgrade_methods.is_empty() {
+        ensure_sync_field(fsm, "sync_rwlock_deadlock", "<sync:monitor:rwlock>", "false");
+        ensure_sync_invariant(
+            fsm,
+            "INV_SYNC_NO_RWLOCK_UPGRADE",
+            "RwLock must never acquire a conflicting lock mode while already held in the same frame",
+            "!sync_rwlock_deadlock",
+        );
+        for (mname, locks) in &analysis.rwlock_upgrade_methods {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            for lk in locks {
+                let fname = format!("lock_{}", sanitize_lower_ident(lk, "rw"));
+                ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
+            }
+            let fl = ensure_flow_mut(fsm, mname, line);
+            inject_stmts_before_return(
+                &mut fl.body,
+                vec![AbsStmt::Assign {
+                    ilvm_field: "sync_rwlock_deadlock".to_string(),
+                    expr: "true".to_string(),
+                }],
+            );
+        }
+    }
+
+    // 5. Rust Sync Lock Held Across `.await` -> `ghost sync_lock_across_await` + `INV_SYNC_LOCK_ACROSS_AWAIT`
+    if !analysis.lock_across_await_methods.is_empty() {
+        ensure_sync_field(
+            fsm,
+            "sync_lock_across_await",
+            "<sync:monitor:lock_await>",
+            "false",
+        );
+        ensure_sync_invariant(
+            fsm,
+            "INV_SYNC_LOCK_ACROSS_AWAIT",
+            "Blocking Mutex/RwLock guard must not be held across an .await suspension point",
+            "!sync_lock_across_await",
+        );
+        for (mname, locks) in &analysis.lock_across_await_methods {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            for lk in locks {
+                let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
+                ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
+            }
+            let fl = ensure_flow_mut(fsm, mname, line);
+            inject_stmts_before_return(
+                &mut fl.body,
+                vec![AbsStmt::Assign {
+                    ilvm_field: "sync_lock_across_await".to_string(),
+                    expr: "true".to_string(),
+                }],
+            );
+        }
+    }
+
+    // 6. Go Channel Double-Close -> `chan_closed_<ch>: bool = false` + `INV_SYNC_NO_DOUBLE_CLOSE`
+    if !analysis.unguarded_close_methods.is_empty() || !analysis.unguarded_send_methods.is_empty() {
+        for ch in &analysis.closable_channels {
+            let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
+            ensure_sync_field(fsm, &cf, &format!("<sync:chan:{ch}>"), "false");
+        }
+    }
+    if !analysis.unguarded_close_methods.is_empty() {
+        ensure_sync_field(fsm, "sync_double_close", "<sync:monitor:double_close>", "false");
+        ensure_sync_invariant(
+            fsm,
+            "INV_SYNC_NO_DOUBLE_CLOSE",
+            "Go channel must never be closed twice (panics at runtime)",
+            "!sync_double_close",
+        );
+        for (mname, chs) in &analysis.unguarded_close_methods {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            let fl = ensure_flow_mut(fsm, mname, line);
+            let mut stmts = Vec::new();
+            for ch in chs {
+                let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
+                stmts.push(AbsStmt::If {
+                    cond: AbsCond::FieldBool {
+                        ilvm_field: cf.clone(),
+                        expected: true,
+                    },
+                    then_body: vec![AbsStmt::Assign {
+                        ilvm_field: "sync_double_close".to_string(),
+                        expr: "true".to_string(),
+                    }],
+                    else_body: Vec::new(),
+                });
+                stmts.push(AbsStmt::Assign {
+                    ilvm_field: cf,
+                    expr: "true".to_string(),
+                });
+            }
+            inject_stmts_before_return(&mut fl.body, stmts);
+        }
+    }
+
+    // Guarded closes set `chan_closed_<ch> = true` under `if !chan_closed_<ch>` (idempotent, 0 FP)
+    // so Send-on-Closed-Channel can still detect unguarded sends after a guarded close!
+    if !analysis.unguarded_send_methods.is_empty() {
+        ensure_sync_field(
+            fsm,
+            "sync_send_closed_chan",
+            "<sync:monitor:send_closed>",
+            "false",
+        );
+        ensure_sync_invariant(
+            fsm,
+            "INV_SYNC_NO_SEND_CLOSED_CHAN",
+            "Go channel must not be sent to after close() (panics at runtime)",
+            "!sync_send_closed_chan",
+        );
+        for (mname, chs) in &analysis.guarded_close_methods {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            let fl = ensure_flow_mut(fsm, mname, line);
+            let mut stmts = Vec::new();
+            for ch in chs {
+                let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
+                stmts.push(AbsStmt::If {
+                    cond: AbsCond::FieldBool {
+                        ilvm_field: cf.clone(),
+                        expected: false,
+                    },
+                    then_body: vec![AbsStmt::Assign {
+                        ilvm_field: cf,
+                        expr: "true".to_string(),
+                    }],
+                    else_body: Vec::new(),
+                });
+            }
+            inject_stmts_before_return(&mut fl.body, stmts);
+        }
+        for (mname, chs) in &analysis.unguarded_send_methods {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            let fl = ensure_flow_mut(fsm, mname, line);
+            let mut stmts = Vec::new();
+            for ch in chs {
+                let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
+                stmts.push(AbsStmt::If {
+                    cond: AbsCond::FieldBool {
+                        ilvm_field: cf,
+                        expected: true,
+                    },
+                    then_body: vec![AbsStmt::Assign {
+                        ilvm_field: "sync_send_closed_chan".to_string(),
+                        expr: "true".to_string(),
+                    }],
+                    else_body: Vec::new(),
+                });
+            }
+            inject_stmts_before_return(&mut fl.body, stmts);
+        }
+    }
+
+    // If the struct had no other extractable finite-state fields (only Mutex/RwLock/chan),
+    // materialize its touched lock/channel ghost state so healthy/fixed versions still extract
+    // cleanly for `ilvm diff <buggy> --base <fixed>` with zero false positives.
+    if fsm.fields.is_empty() && !analysis.touching_methods.is_empty() {
+        for decl in analysis.sync_fields.values() {
+            match decl.kind {
+                SyncFieldKind::Mutex | SyncFieldKind::RwLock => {
+                    let fname = format!("lock_{}", sanitize_lower_ident(&decl.key, "mu"));
+                    ensure_sync_field(fsm, &fname, &format!("<sync:lock:{}>", decl.key), "false");
+                }
+                SyncFieldKind::Channel => {
+                    let cf = format!("chan_closed_{}", sanitize_lower_ident(&decl.key, "ch"));
+                    ensure_sync_field(fsm, &cf, &format!("<sync:chan:{}>", decl.key), "false");
+                }
+                SyncFieldKind::Once => {}
+            }
+        }
+        if fsm.flows.is_empty() {
+            for (mname, &line) in &analysis.touching_methods {
+                let fl = ensure_flow_mut(fsm, mname, line);
+                if fl.body.is_empty() {
+                    fl.body.push(AbsStmt::ReturnOk);
+                }
+            }
+        }
+    }
+}

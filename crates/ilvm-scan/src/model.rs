@@ -71,6 +71,11 @@ pub struct ScanOptions {
     /// `onWatcherCleanup`/`onCleanup` & 1-hop sibling cleanup inlining, and router `signal.aborted`
     /// lowering).
     pub disable_v06_frontend_lifecycle: bool,
+    /// Controlled single-commit ablation switch (`OFF` vs `ON`, Issue `#21`): when `true`
+    /// (`--no-sync-fsm` / `ILVM_SYNC_FSM=0`), disables first-class synchronization primitive
+    /// FSM projection (`Mutex`, `RwLock`, Go `chan`, `sync.Once` -> `FlowIR` & AST CFG radar)
+    /// so controlled `OFF vs ON` ablation snapshots can be regenerated without cross-commit drift.
+    pub disable_sync_primitive_fsm: bool,
 }
 
 impl ScanOptions {
@@ -84,6 +89,10 @@ impl ScanOptions {
 
     pub fn v06_frontend_lifecycle_enabled(self) -> bool {
         !self.disable_v06_frontend_lifecycle
+    }
+
+    pub fn sync_primitive_fsm_enabled(self) -> bool {
+        !self.disable_sync_primitive_fsm
     }
 }
 
@@ -126,6 +135,10 @@ pub enum FindingKind {
     MissingTeardownCleanup,
     EarlyReturnStateTear,
     AsyncAwaitCancelUnsafe,
+    /// Synchronization primitive lifecycle hazard (`Mutex`/`RwLock` early-return leak,
+    /// double-lock, `RwLock` read->write upgrade, AB-BA lock-order inversion, sync lock held
+    /// across `.await`, or Go channel double-close / send-on-closed).
+    SyncPrimitiveHazard,
     /// FVDD boundary governance finding (only emitted when `--core` / `audit_outer_enums` is set).
     OuterStatefulEnum,
 }
@@ -138,6 +151,7 @@ impl FindingKind {
             Self::MissingTeardownCleanup => "MISSING_TEARDOWN_CLEANUP",
             Self::EarlyReturnStateTear => "EARLY_RETURN_STATE_TEAR",
             Self::AsyncAwaitCancelUnsafe => "ASYNC_AWAIT_CANCEL_UNSAFE",
+            Self::SyncPrimitiveHazard => "SYNC_PRIMITIVE_HAZARD",
             Self::OuterStatefulEnum => "OUTER_STATEFUL_ENUM",
         }
     }

@@ -236,6 +236,21 @@ pub(super) fn has_field_assign(stmts: &[AbsStmt]) -> bool {
     })
 }
 
+pub(super) fn contains_checkpoint_matching(stmts: &[AbsStmt], sync_only: bool) -> bool {
+    stmts.iter().any(|s| match s {
+        AbsStmt::IoCheckpoint { reason, .. } => reason.starts_with("sync_") == sync_only,
+        AbsStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            contains_checkpoint_matching(then_body, sync_only)
+                || contains_checkpoint_matching(else_body, sync_only)
+        }
+        _ => false,
+    })
+}
+
 pub(super) fn contains_checkpoint(stmts: &[AbsStmt]) -> bool {
     stmts.iter().any(|s| match s {
         AbsStmt::IoCheckpoint { .. } => true,
@@ -360,6 +375,9 @@ pub(super) fn ends_with_abs_return(stmts: &[AbsStmt]) -> bool {
 pub(super) fn find_paired_transient_fields(fsm: &ExtractedFsm) -> Vec<String> {
     let mut paired = Vec::new();
     for fld in &fsm.fields {
+        if fld.source_name.starts_with("<sync:") {
+            continue;
+        }
         if !matches!(
             fld.domain,
             ExtractedFieldDomain::Bool
@@ -504,9 +522,14 @@ pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             | ExtractedFieldDomain::Occupancy => "bool",
             ExtractedFieldDomain::Enum { enum_name, .. } => enum_name.as_str(),
         };
+        let ghost_prefix = if fld.source_name.starts_with("<sync:") {
+            "ghost "
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "  {}: {} = {}, // src: {}",
+            "  {ghost_prefix}{}: {} = {}, // src: {}",
             fld.ilvm_name, ty, fld.init_expr, fld.source_name
         );
     }
@@ -524,10 +547,20 @@ pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     let _ = writeln!(out, "}}\n");
 
     // 3. Effects
-    let any_io = fsm.flows.iter().any(|f| contains_checkpoint(&f.body));
+    let any_io = fsm
+        .flows
+        .iter()
+        .any(|f| contains_checkpoint_matching(&f.body, false));
+    let any_sync = fsm
+        .flows
+        .iter()
+        .any(|f| contains_checkpoint_matching(&f.body, true));
     let _ = writeln!(out, "effects {{");
     if any_io {
         let _ = writeln!(out, "  mutating io_step() -> ();");
+    }
+    if any_sync {
+        let _ = writeln!(out, "  mutating sync_step() -> ();");
     }
     let _ = writeln!(out, "}}\n");
 
@@ -739,9 +772,14 @@ pub(super) fn render_stmts(
             } => {
                 *cp_counter += 1;
                 let lbl = format!("io_{}_L{}", *cp_counter, line);
+                let eff_name = if reason.starts_with("sync_") {
+                    "sync_step"
+                } else {
+                    "io_step"
+                };
                 let _ = writeln!(out, "{pad}// {reason} @ line {line}");
                 let _ = writeln!(out, "{pad}@{lbl}");
-                let _ = writeln!(out, "{pad}perform io_step() on {{");
+                let _ = writeln!(out, "{pad}perform {eff_name}() on {{");
                 let _ = write!(out, "{pad}  Rejected  => {{ ");
                 render_inline_arm(on_error, "io_err", ends_rust_lifetime, out);
                 let _ = writeln!(out, " }}");

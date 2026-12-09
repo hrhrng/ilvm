@@ -360,4 +360,4 @@ All `--format sarif` commands emit OASIS **SARIF 2.1.0** (`https://json.schemast
 ```
 
 - Automatically resolves or downloads the SHA-256-verified prebuilt single binary for Linux (`x86_64` / `aarch64`), macOS (`arm64` / `x86_64`), or Windows (`x86_64`), runs `ilvm diff --base --format seam`, appends the PR seam review card to `$GITHUB_STEP_SUMMARY`, and optionally emits SARIF 2.1.0.
-- Ablation switches for controlled benchmarking: `--no-extract-v06` (`ILVM_EXTRACT_V06=0`), `--no-cegar-v06` (`ILVM_CEGAR_V06=0`), `--no-replay-guided` (`ILVM_REPLAY_GUIDED=0`), `--no-go-java-v06` (`ILVM_GO_JAVA_V06=0`), and `--no-frontend-v06` (`ILVM_FRONTEND_V06=0`).
+- Ablation switches for controlled benchmarking: `--no-extract-v06` (`ILVM_EXTRACT_V06=0`), `--no-cegar-v06` (`ILVM_CEGAR_V06=0`), `--no-replay-guided` (`ILVM_REPLAY_GUIDED=0`), `--no-go-java-v06` (`ILVM_GO_JAVA_V06=0`), `--no-frontend-v06` (`ILVM_FRONTEND_V06=0`), and `--no-sync-fsm` (`ILVM_SYNC_FSM=0`).

@@ -23,6 +23,7 @@ pub(super) fn extract_rust_fsm(
     matrix: &TypeStateMatrix,
     rust_pre_index: Option<&RustWorkspacePreIndex>,
     v06_enabled: bool,
+    sync_fsm_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     // 1. Reuse workspace-wide enum index (zero cross-crate recall loss) and parse ONLY the
     //    target file + its Rust module family instead of re-parsing the entire workspace per type.
@@ -135,7 +136,55 @@ pub(super) fn extract_rust_fsm(
 
     let mut fields =
         build_extracted_fields(&combined_state_fields, &used_enums, &struct_enum_fields);
-    if fields.is_empty() {
+    let sync_analysis_opt = if sync_fsm_enabled {
+        let mut target_st: Option<&syn::ItemStruct> = None;
+        let mut meths: Vec<(&str, &syn::ImplItemFn)> = Vec::new();
+        for (path, f) in &parsed_files {
+            let p_norm = normalize_rel_path(path);
+            for item in &f.items {
+                match item {
+                    Item::Struct(st)
+                        if p_norm == target_file_norm && st.ident == matrix.type_name =>
+                    {
+                        target_st = Some(st);
+                    }
+                    Item::Impl(imp) => {
+                        let self_ty = compact_rust_type(&imp.self_ty);
+                        let base_self = self_ty
+                            .split('<')
+                            .next()
+                            .unwrap_or(&self_ty)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&self_ty)
+                            .trim();
+                        if base_self == matrix.type_name {
+                            for assoc in &imp.items {
+                                if let ImplItem::Fn(m) = assoc
+                                    && m.sig
+                                        .inputs
+                                        .first()
+                                        .is_some_and(|a| matches!(a, syn::FnArg::Receiver(_)))
+                                {
+                                    meths.push((path, m));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        target_st.map(|st| {
+            crate::sync_fsm::analyze_rust_struct_sync(st, &matrix.file, &meths)
+        })
+    } else {
+        None
+    };
+    let has_sync_fsm = sync_analysis_opt
+        .as_ref()
+        .is_some_and(|a| a.has_any_closable_chan_or_lock_ops());
+    if fields.is_empty() && !has_sync_fsm {
         return Err(format!(
             "type `{}` has no extractable finite state fields",
             matrix.type_name
@@ -305,7 +354,7 @@ pub(super) fn extract_rust_fsm(
 
     flows.truncate(MAX_FLOWS_PER_TYPE);
 
-    Ok(ExtractedFsm {
+    let mut fsm = ExtractedFsm {
         file: matrix.file.clone(),
         line: matrix.line,
         language: Language::Rust,
@@ -323,7 +372,17 @@ pub(super) fn extract_rust_fsm(
         adopted_fields,
         overwritten_presence_fields,
         ilvm_source: String::new(),
-    })
+    };
+    if let Some(ref sa) = sync_analysis_opt {
+        crate::sync_fsm::inject_sync_into_extracted_fsm(&mut fsm, sa);
+    }
+    if fsm.fields.is_empty() {
+        return Err(format!(
+            "type `{}` has no extractable finite state fields",
+            matrix.type_name
+        ));
+    }
+    Ok(fsm)
 }
 
 pub(super) fn collect_rust_outer_wrappers(

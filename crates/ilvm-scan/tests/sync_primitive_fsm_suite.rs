@@ -1,0 +1,564 @@
+use ilvm_core::graph_lint::{GraphLintConfig, GraphLintKind};
+use ilvm_core::lint_graph_source;
+use ilvm_scan::extract::extract_fsm_from_sources_with_options;
+use ilvm_scan::model::{FindingKind, ScanOptions};
+use ilvm_scan::scan_sources_with_options;
+
+fn lint_extracted(
+    file: &str,
+    src: &str,
+    ty: &str,
+    concurrency: usize,
+    opts: ScanOptions,
+) -> (String, Vec<(GraphLintKind, String)>) {
+    let fsm = extract_fsm_from_sources_with_options([(file, src)], ty, opts)
+        .unwrap_or_else(|e| panic!("failed to extract `{ty}` from `{file}`: {e}"));
+    let cfg = GraphLintConfig {
+        max_concurrent_frames: concurrency,
+        ..GraphLintConfig::default()
+    };
+    let (_, analysis) = lint_graph_source(&fsm.ilvm_source, &cfg)
+        .unwrap_or_else(|d| panic!("extracted `.ilvm` for `{ty}` failed validation: {d:?}\n{}", fsm.ilvm_source));
+    let viols = analysis
+        .violations
+        .iter()
+        .map(|v| (v.kind, v.id.clone()))
+        .collect();
+    (fsm.ilvm_source, viols)
+}
+
+#[test]
+fn test_go_sync_lock_leak_double_lock_rwlock_abba_and_chan_paired() {
+    let opts_on = ScanOptions::default();
+    let opts_off = ScanOptions {
+        disable_sync_primitive_fsm: true,
+        ..ScanOptions::default()
+    };
+
+    // 1. Go Early-Return Lock Leak (Buggy vs defer Fixed vs manual-unlock Fixed vs Acquire wrapper)
+    let go_leak_buggy = r#"
+package demo
+import "sync"
+type Store struct {
+    mu sync.Mutex
+    val int
+}
+func (s *Store) Update(bad bool) error {
+    s.mu.Lock()
+    if bad {
+        return errBad
+    }
+    s.val = 1
+    s.mu.Unlock()
+    return nil
+}
+"#;
+    let rep_buggy = scan_sources_with_options([("store.go", go_leak_buggy)], opts_on);
+    assert!(
+        rep_buggy.findings.iter().any(|f| {
+            f.kind == FindingKind::SyncPrimitiveHazard
+                && f.patterns.iter().any(|p| p == "go_lock_early_return_leak")
+        }),
+        "expected go_lock_early_return_leak, got: {:?}",
+        rep_buggy.findings
+    );
+    let rep_off = scan_sources_with_options([("store.go", go_leak_buggy)], opts_off);
+    assert!(
+        !rep_off.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "OFF switch must suppress SyncPrimitiveHazard"
+    );
+    let (_, viols_buggy) = lint_extracted("store.go", go_leak_buggy, "Store", 1, opts_on);
+    assert!(
+        viols_buggy
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id.starts_with("INV_SYNC_LOCK_BALANCED_")),
+        "expected INV_SYNC_LOCK_BALANCED_* violation, got: {viols_buggy:?}"
+    );
+
+    let go_leak_fixed = r#"
+package demo
+import "sync"
+type Store struct {
+    mu sync.Mutex
+    val int
+}
+func (s *Store) UpdateDefer(bad bool) error {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    if bad {
+        return errBad
+    }
+    s.val = 1
+    return nil
+}
+func (s *Store) UpdateManual(bad bool) error {
+    s.mu.Lock()
+    if bad {
+        s.mu.Unlock()
+        return errBad
+    }
+    s.val = 1
+    s.mu.Unlock()
+    return nil
+}
+func (s *Store) Acquire() { s.mu.Lock() }
+func (s *Store) Release() { s.mu.Unlock() }
+"#;
+    let rep_fixed = scan_sources_with_options([("store.go", go_leak_fixed)], opts_on);
+    assert!(
+        !rep_fixed.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "clean defer/manual/wrapper lock code must yield 0 SyncPrimitiveHazard, got: {:?}",
+        rep_fixed.findings
+    );
+
+    // 2. Go 1-Hop Double-Lock vs goroutine spawn clean
+    let go_dlock_buggy = r#"
+package demo
+import "sync"
+type Pool struct {
+    mu sync.Mutex
+}
+func (p *Pool) inner() {
+    p.mu.Lock()
+    defer p.mu.Unlock()
+}
+func (p *Pool) Outer() {
+    p.mu.Lock()
+    defer p.mu.Unlock()
+    p.inner()
+}
+"#;
+    let rep_dl = scan_sources_with_options([("pool.go", go_dlock_buggy)], opts_on);
+    assert!(
+        rep_dl.findings.iter().any(|f| {
+            f.kind == FindingKind::SyncPrimitiveHazard
+                && f.patterns.iter().any(|p| p == "go_double_lock")
+        }),
+        "expected go_double_lock on 1-hop helper, got: {:?}",
+        rep_dl.findings
+    );
+    let (_, viols_dl) = lint_extracted("pool.go", go_dlock_buggy, "Pool", 1, opts_on);
+    assert!(
+        viols_dl
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id == "INV_SYNC_NO_DOUBLE_LOCK"),
+        "expected INV_SYNC_NO_DOUBLE_LOCK, got: {viols_dl:?}"
+    );
+
+    let go_dlock_fixed_goroutine = r#"
+package demo
+import "sync"
+type Pool struct {
+    mu sync.Mutex
+}
+func (p *Pool) inner() {
+    p.mu.Lock()
+    defer p.mu.Unlock()
+}
+func (p *Pool) Outer() {
+    p.mu.Lock()
+    go func() { p.inner() }()
+    p.mu.Unlock()
+}
+"#;
+    let rep_dl_ok = scan_sources_with_options([("pool.go", go_dlock_fixed_goroutine)], opts_on);
+    assert!(
+        !rep_dl_ok.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "async goroutine spawn must not trigger go_double_lock, got: {:?}",
+        rep_dl_ok.findings
+    );
+
+    // 3. Go RWMutex Read->Write Upgrade Deadlock
+    let go_rw_buggy = r#"
+package demo
+import "sync"
+type Table struct {
+    rw sync.RWMutex
+}
+func (t *Table) Promote() {
+    t.rw.RLock()
+    defer t.rw.RUnlock()
+    t.rw.Lock()
+    t.rw.Unlock()
+}
+"#;
+    let (_, viols_rw) = lint_extracted("table.go", go_rw_buggy, "Table", 1, opts_on);
+    assert!(
+        viols_rw
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id == "INV_SYNC_NO_RWLOCK_UPGRADE"),
+        "expected INV_SYNC_NO_RWLOCK_UPGRADE, got: {viols_rw:?}"
+    );
+
+    // 4. Go AB-BA Lock-Order Deadlock proved natively via `--concurrency 2` BFS (and gate-lock safe!)
+    let go_abba_buggy = r#"
+package demo
+import "sync"
+type Pair struct {
+    muA sync.Mutex
+    muB sync.Mutex
+}
+func (p *Pair) LeftToRight() {
+    p.muA.Lock()
+    defer p.muA.Unlock()
+    p.muB.Lock()
+    defer p.muB.Unlock()
+}
+func (p *Pair) RightToLeft() {
+    p.muB.Lock()
+    defer p.muB.Unlock()
+    p.muA.Lock()
+    defer p.muA.Unlock()
+}
+"#;
+    let (_, viols_abba_k1) = lint_extracted("pair.go", go_abba_buggy, "Pair", 1, opts_on);
+    assert!(
+        !viols_abba_k1.iter().any(|(_, id)| id.starts_with("INV_SYNC_NO_ABBA_")),
+        "AB-BA deadlock requires concurrency >= 2, should not trigger at k=1: {viols_abba_k1:?}"
+    );
+    let (_, viols_abba_k2) = lint_extracted("pair.go", go_abba_buggy, "Pair", 2, opts_on);
+    assert!(
+        viols_abba_k2
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id.starts_with("INV_SYNC_NO_ABBA_")),
+        "expected INV_SYNC_NO_ABBA_* at concurrency=2, got: {viols_abba_k2:?}"
+    );
+
+    let go_abba_gate_safe = r#"
+package demo
+import "sync"
+type Pair struct {
+    gate sync.Mutex
+    muA  sync.Mutex
+    muB  sync.Mutex
+}
+func (p *Pair) LeftToRight() {
+    p.gate.Lock()
+    defer p.gate.Unlock()
+    p.muA.Lock()
+    defer p.muA.Unlock()
+    p.muB.Lock()
+    defer p.muB.Unlock()
+}
+func (p *Pair) RightToLeft() {
+    p.gate.Lock()
+    defer p.gate.Unlock()
+    p.muB.Lock()
+    defer p.muB.Unlock()
+    p.muA.Lock()
+    defer p.muA.Unlock()
+}
+"#;
+    let rep_gate_ok = scan_sources_with_options([("pair.go", go_abba_gate_safe)], opts_on);
+    assert!(
+        !rep_gate_ok.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "common outer gate lock must prevent AB-BA hazard, got: {:?}",
+        rep_gate_ok.findings
+    );
+
+    // 5. Go Channel Double-Close (Multi-site Stop+Abort Buggy vs sync.Once / select-default / single-site Fixed)
+    let go_chan_buggy = r#"
+package demo
+type Stopper struct {
+    done chan struct{}
+}
+func (s *Stopper) Stop() {
+    close(s.done)
+}
+func (s *Stopper) Abort() {
+    close(s.done)
+}
+"#;
+    let (_, viols_ch) = lint_extracted("stopper.go", go_chan_buggy, "Stopper", 1, opts_on);
+    assert!(
+        viols_ch
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id == "INV_SYNC_NO_DOUBLE_CLOSE"),
+        "expected INV_SYNC_NO_DOUBLE_CLOSE, got: {viols_ch:?}"
+    );
+
+    // Idiomatic single-site teardown, infinite loop relock, caller-held Unlock->Lock, and local unlock closure must be 0 FP!
+    let go_idioms_safe = r#"
+package demo
+import "sync"
+type Idiomatic struct {
+    mu   sync.Mutex
+    done chan struct{}
+}
+func (s *Idiomatic) Close() {
+    close(s.done)
+}
+func (s *Idiomatic) LoopWait(ready bool) error {
+    s.mu.Lock()
+    for {
+        if ready {
+            s.mu.Unlock()
+            return nil
+        }
+        s.mu.Unlock()
+        s.mu.Lock()
+    }
+}
+func (s *Idiomatic) CallerHeldHelper(bad bool) bool {
+    s.mu.Unlock()
+    if bad {
+        s.mu.Lock()
+        return false
+    }
+    s.mu.Lock()
+    return true
+}
+func (s *Idiomatic) LocalUnlockClosure(bad bool) {
+    s.mu.Lock()
+    release := func() {
+        s.mu.Unlock()
+    }
+    if bad {
+        release()
+        return
+    }
+    s.mu.Unlock()
+}
+"#;
+    let rep_idioms = scan_sources_with_options([("idioms.go", go_idioms_safe)], opts_on);
+    assert!(
+        !rep_idioms.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "idiomatic single-site close / infinite loop / caller-held / closure unlock must be 0 FP, got: {:?}",
+        rep_idioms.findings
+    );
+
+    let go_chan_fixed = r#"
+package demo
+import "sync"
+type Stopper struct {
+    once   sync.Once
+    done   chan struct{}
+    stopCh chan struct{}
+}
+func (s *Stopper) StopOnce() {
+    s.once.Do(func() {
+        close(s.done)
+    })
+}
+func (s *Stopper) StopSelect() {
+    select {
+    case <-s.stopCh:
+    default:
+        close(s.stopCh)
+    }
+}
+"#;
+    let rep_ch_ok = scan_sources_with_options([("stopper.go", go_chan_fixed)], opts_on);
+    assert!(
+        !rep_ch_ok.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "sync.Once and select-default channel closes must be 0 FP, got: {:?}",
+        rep_ch_ok.findings
+    );
+}
+
+#[test]
+fn test_rust_sync_double_lock_match_scrutinee_rwlock_abba_and_await_paired() {
+    let opts_on = ScanOptions::default();
+
+    // 1. Rust `match` scrutinee temporary-guard Double-Lock (classic PLDI'20 bug!)
+    //    vs plain boolean `if` (drops before body) vs `drop(g)` vs `let _ = ...`
+    let rs_buggy = r#"
+use std::sync::Mutex;
+struct Cache {
+    inner: Mutex<Option<u32>>,
+}
+impl Cache {
+    fn refresh(&self) {
+        match *self.inner.lock().unwrap() {
+            Some(_) => {
+                let _g = self.inner.lock().unwrap();
+            }
+            None => {}
+        }
+    }
+}
+"#;
+    let rep_rs = scan_sources_with_options([("cache.rs", rs_buggy)], opts_on);
+    assert!(
+        rep_rs.findings.iter().any(|f| {
+            f.kind == FindingKind::SyncPrimitiveHazard
+                && f.patterns.iter().any(|p| p == "rust_double_lock")
+        }),
+        "expected rust_double_lock on match scrutinee temporary guard, got: {:?}",
+        rep_rs.findings
+    );
+    let (_, viols_rs) = lint_extracted("cache.rs", rs_buggy, "Cache", 1, opts_on);
+    assert!(
+        viols_rs
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id == "INV_SYNC_NO_DOUBLE_LOCK"),
+        "expected INV_SYNC_NO_DOUBLE_LOCK, got: {viols_rs:?}"
+    );
+
+    let rs_clean = r#"
+use std::sync::Mutex;
+struct Cache {
+    inner: Mutex<Option<u32>>,
+}
+impl Cache {
+    fn refresh_safe(&self) {
+        if self.inner.lock().unwrap().is_some() {
+            let g = self.inner.lock().unwrap();
+            drop(g);
+            let _ = self.inner.lock();
+            let _g2 = self.inner.lock().unwrap();
+        }
+    }
+}
+"#;
+    let rep_rs_ok = scan_sources_with_options([("cache.rs", rs_clean)], opts_on);
+    assert!(
+        !rep_rs_ok.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "plain boolean if / drop(g) / let _ = must be 0 FP, got: {:?}",
+        rep_rs_ok.findings
+    );
+
+    // 2. Rust RwLock Read->Write upgrade via 1-hop `self.helper()`
+    let rs_rw_buggy = r#"
+use std::sync::RwLock;
+struct Registry {
+    rw: RwLock<Vec<u32>>,
+}
+impl Registry {
+    fn mutate(&self) {
+        let _w = self.rw.write().unwrap();
+    }
+    fn check_and_mutate(&self) {
+        let _r = self.rw.read().unwrap();
+        self.mutate();
+    }
+}
+"#;
+    let (_, viols_rw) = lint_extracted("reg.rs", rs_rw_buggy, "Registry", 1, opts_on);
+    assert!(
+        viols_rw
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id == "INV_SYNC_NO_RWLOCK_UPGRADE"),
+        "expected INV_SYNC_NO_RWLOCK_UPGRADE, got: {viols_rw:?}"
+    );
+
+    // 3. Rust AB-BA Lock-Order Deadlock via `--concurrency 2` BFS
+    let rs_abba = r#"
+use std::sync::Mutex;
+struct Bank {
+    left: Mutex<u64>,
+    right: Mutex<u64>,
+}
+impl Bank {
+    fn transfer_lr(&self) {
+        let _a = self.left.lock().unwrap();
+        let _b = self.right.lock().unwrap();
+    }
+    fn transfer_rl(&self) {
+        let _b = self.right.lock().unwrap();
+        let _a = self.left.lock().unwrap();
+    }
+}
+"#;
+    let (_, viols_abba) = lint_extracted("bank.rs", rs_abba, "Bank", 2, opts_on);
+    assert!(
+        viols_abba
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id.starts_with("INV_SYNC_NO_ABBA_")),
+        "expected Rust AB-BA INV_SYNC_NO_ABBA_* at concurrency=2, got: {viols_abba:?}"
+    );
+
+    // 4. Rust blocking `std::sync::Mutex` held across `.await` vs `tokio::sync::Mutex` safe
+    let rs_await_buggy = r#"
+use std::sync::Mutex;
+struct Runner {
+    mu: Mutex<u32>,
+}
+impl Runner {
+    async fn work(&self) {
+        let _g = self.mu.lock().unwrap();
+        do_io().await;
+    }
+}
+"#;
+    let (_, viols_aw) = lint_extracted("runner.rs", rs_await_buggy, "Runner", 1, opts_on);
+    assert!(
+        viols_aw
+            .iter()
+            .any(|(k, id)| *k == GraphLintKind::InvariantViolation && id == "INV_SYNC_LOCK_ACROSS_AWAIT"),
+        "expected INV_SYNC_LOCK_ACROSS_AWAIT, got: {viols_aw:?}"
+    );
+
+    let rs_await_safe = r#"
+struct Runner {
+    mu: tokio::sync::Mutex<u32>,
+    std_mu: std::sync::Mutex<u32>,
+}
+impl Runner {
+    async fn work(&self) {
+        let _g = self.mu.lock().await;
+        do_io().await;
+        let sg = self.std_mu.lock().unwrap();
+        drop(sg);
+        do_io().await;
+    }
+}
+"#;
+    let rep_aw_ok = scan_sources_with_options([("runner.rs", rs_await_safe)], opts_on);
+    assert!(
+        !rep_aw_ok.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "tokio::sync::Mutex and dropped std::sync::Mutex before .await must be 0 FP, got: {:?}",
+        rep_aw_ok.findings
+    );
+}
+
+#[test]
+fn test_sync_primitive_fsm_100pct_alpha_invariant() {
+    let opts = ScanOptions::default();
+    let go_alpha = r#"
+package z9
+import "sync"
+type Q7 struct {
+    x1 sync.Mutex
+    x2 sync.Mutex
+    z3 chan struct{}
+}
+func (q *Q7) F1(b bool) error {
+    q.x1.Lock()
+    if b {
+        return e1
+    }
+    q.x2.Lock()
+    q.x2.Unlock()
+    q.x1.Unlock()
+    return nil
+}
+func (q *Q7) F2() {
+    q.x2.Lock()
+    defer q.x2.Unlock()
+    q.x1.Lock()
+    defer q.x1.Unlock()
+}
+func (q *Q7) F3() {
+    close(q.z3)
+}
+func (q *Q7) F4() {
+    close(q.z3)
+}
+"#;
+    let rep = scan_sources_with_options([("q7.go", go_alpha)], opts);
+    let pats: Vec<&str> = rep
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SyncPrimitiveHazard)
+        .flat_map(|f| f.patterns.iter().map(String::as_str))
+        .collect();
+    assert!(pats.contains(&"go_lock_early_return_leak"), "missing leak: {pats:?}");
+    assert!(pats.contains(&"go_abba_lock_order"), "missing abba: {pats:?}");
+    assert!(pats.contains(&"go_chan_double_close"), "missing double_close: {pats:?}");
+
+    let (_, viols) = lint_extracted("q7.go", go_alpha, "Q7", 2, opts);
+    assert!(viols.iter().any(|(_, id)| id.starts_with("INV_SYNC_LOCK_BALANCED_")));
+    assert!(viols.iter().any(|(_, id)| id.starts_with("INV_SYNC_NO_ABBA_")));
+    assert!(viols.iter().any(|(_, id)| id == "INV_SYNC_NO_DOUBLE_CLOSE"));
+}

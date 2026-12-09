@@ -22,6 +22,7 @@ pub(super) fn extract_go_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
     v06_enabled: bool,
+    sync_fsm_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let target_norm = normalize_rel_path(&matrix.file);
     let (_, target_src) = all_files
@@ -121,7 +122,41 @@ pub(super) fn extract_go_fsm(
     }
 
     let mut fields = build_extracted_fields(&matrix.state_fields, &ilvm_enums, &extra_enum_fields);
-    if fields.is_empty() {
+    let sync_analysis_opt = if sync_fsm_enabled {
+        let pkg_struct_decls: BTreeMap<String, &crate::go_parser::GoStructDecl> = pkg_files
+            .iter()
+            .flat_map(|(_, _, gf)| gf.structs.iter().map(|s| (s.name.clone(), s)))
+            .collect();
+        let target_st = pkg_files.iter().find_map(|(p, _, gf)| {
+            if *p == target_norm {
+                gf.structs.iter().find(|s| s.name == matrix.type_name)
+            } else {
+                None
+            }
+        });
+        target_st.map(|st| {
+            let meths: Vec<(String, &GoFuncDecl)> = pkg_files
+                .iter()
+                .flat_map(|(p, _, gf)| {
+                    gf.funcs
+                        .iter()
+                        .filter(|f| {
+                            f.receiver
+                                .as_ref()
+                                .is_some_and(|r| r.type_name == matrix.type_name)
+                        })
+                        .map(move |f| (p.clone(), f))
+                })
+                .collect();
+            crate::sync_fsm::analyze_go_struct_sync(st, &matrix.file, &pkg_struct_decls, &meths)
+        })
+    } else {
+        None
+    };
+    let has_sync_fsm = sync_analysis_opt
+        .as_ref()
+        .is_some_and(|a| a.has_any_closable_chan_or_lock_ops());
+    if fields.is_empty() && !has_sync_fsm {
         return Err(format!(
             "Go struct `{}` has no extractable finite state fields",
             matrix.type_name
@@ -456,7 +491,7 @@ pub(super) fn extract_go_fsm(
     }
 
     flows.truncate(MAX_FLOWS_PER_TYPE);
-    Ok(ExtractedFsm {
+    let mut fsm = ExtractedFsm {
         file: matrix.file.clone(),
         line: matrix.line,
         language: Language::Go,
@@ -474,7 +509,17 @@ pub(super) fn extract_go_fsm(
         adopted_fields: BTreeSet::new(),
         overwritten_presence_fields: BTreeSet::new(),
         ilvm_source: String::new(),
-    })
+    };
+    if let Some(ref sa) = sync_analysis_opt {
+        crate::sync_fsm::inject_sync_into_extracted_fsm(&mut fsm, sa);
+    }
+    if fsm.fields.is_empty() {
+        return Err(format!(
+            "Go struct `{}` has no extractable finite state fields",
+            matrix.type_name
+        ));
+    }
+    Ok(fsm)
 }
 
 pub(super) struct GoLowerEnv<'a> {

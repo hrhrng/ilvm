@@ -797,9 +797,11 @@ fn flow_effect_names(flow: &crate::ir::IrFlow) -> BTreeSet<String> {
     for cp in &flow.checkpoints {
         if let Some(q) = &cp.quorum {
             for b in &q.branches {
-                out.insert(b.effect.clone());
+                if b.effect != "sync_step" {
+                    out.insert(b.effect.clone());
+                }
             }
-        } else {
+        } else if cp.effect != "sync_step" {
             out.insert(cp.effect.clone());
         }
     }
@@ -818,7 +820,9 @@ fn collect_observable_effect_sites(ir: &IrModule) -> BTreeSet<String> {
 
 fn is_synthetic_auto_invariant(id: &str) -> bool {
     let base_id = id.strip_prefix("CONCURRENT_").unwrap_or(id);
-    base_id == "INV_TEARDOWN_CLEAN" || base_id.starts_with("INV_CANCEL_SAFE_")
+    base_id == "INV_TEARDOWN_CLEAN"
+        || base_id.starts_with("INV_CANCEL_SAFE_")
+        || base_id.starts_with("INV_SYNC_")
 }
 
 fn is_synthetic_auto_liveness(id: &str) -> bool {

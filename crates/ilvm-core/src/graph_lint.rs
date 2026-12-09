@@ -1757,6 +1757,7 @@ fn check_transition_violations(
         let is_seq_post_teardown_resurrection =
             inv_id == "INV_TEARDOWN_CLEAN" && prev_torn_down && state.is_idle();
         let is_idle_boundary_contract = inv_id.starts_with("INV_CANCEL_SAFE_")
+            || inv_id.starts_with("INV_SYNC_LOCK_BALANCED")
             || inv_id.starts_with("INV_USER_")
             || desc.starts_with("User @ilvm-invariant")
             || desc.starts_with("CLI --invariant")
