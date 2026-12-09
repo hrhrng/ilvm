@@ -1,0 +1,5 @@
+# Enforce canonical LF line endings across Linux, macOS, and Windows checkouts
+# so generated pure-core files (`cegar_verifier_v1/`, `.ilvm` specs) stay byte-identical.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

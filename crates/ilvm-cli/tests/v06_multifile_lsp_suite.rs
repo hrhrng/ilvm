@@ -29,7 +29,12 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn path_to_uri(p: &Path) -> String {
-    format!("file://{}", p.to_string_lossy().replace('\\', "/"))
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
 }
 
 fn json_esc(s: &str) -> String {

@@ -56,12 +56,14 @@ fn test_self_hosted_cegar_verifier_zero_drift_100pct_mutation_and_cli_bidirectio
     let checked_in_dir = root.join("crates/ilvm-cli/src/cegar_verifier_v1");
     for (fname, expected_content) in &generated_files {
         let actual_path = checked_in_dir.join(fname);
-        let actual_content = fs::read_to_string(&actual_path).unwrap_or_else(|e| {
-            panic!(
-                "missing self-hosted file `{}`: {e} (regenerate via `ilvm build spec/cegar_verifier.ilvm --emit rust --layout fvdd --out crates/ilvm-cli/src/`)",
-                actual_path.display()
-            )
-        });
+        let actual_content = fs::read_to_string(&actual_path)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "missing self-hosted file `{}`: {e} (regenerate via `ilvm build spec/cegar_verifier.ilvm --emit rust --layout fvdd --out crates/ilvm-cli/src/`)",
+                    actual_path.display()
+                )
+            })
+            .replace("\r\n", "\n");
         assert_eq!(
             &actual_content,
             expected_content,

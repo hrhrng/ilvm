@@ -23,7 +23,7 @@ jobs:
             os: ubuntu-latest
             bin: target/release/ilvm
           - label: macos-arm64
-            os: macos-14
+            os: macos-15
             bin: target/release/ilvm
           - label: windows-x86_64
             os: windows-latest
