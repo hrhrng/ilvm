@@ -1,6 +1,7 @@
 # ILVM — Intent-Level Virtual Machine
 
 [![9-Pillar Minimal-TCB Formal Trust Gate](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml/badge.svg)](https://github.com/hrhrng/ilvm/actions/workflows/formal-trust-gate.yml)
+[![Cross-Platform CI](https://github.com/hrhrng/ilvm/actions/workflows/ci.yml/badge.svg)](https://github.com/hrhrng/ilvm/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Rust: forbid(unsafe_code)](https://img.shields.io/badge/rust-forbid%28unsafe__code%29-orange.svg)
 
@@ -83,22 +84,43 @@ Every workflow is unified under **6 canonical CLI verbs** (`check`, `diff`, `tra
 
 ---
 
+## Install & 1-Step GitHub PR Action (`v0.6.0`)
+
+Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Homebrew formula (`ilvm.rb`) are published automatically on every tagged release for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**:
+
+- **GitHub Releases**: Download `ilvm-<target>.{tar.gz,zip}` + `SHA256SUMS.txt` from [Releases](https://github.com/hrhrng/ilvm/releases).
+- **Build from source**: `cargo build --release -p ilvm-cli` (`target/release/ilvm --version`).
+- **1-Step GitHub PR Diff Gate + SARIF 2.1.0 Code Scanning** ([`action.yml`](action.yml)):
+
+```yaml
+- uses: hrhrng/ilvm@v0.6.0
+  with:
+    path: src
+    format: seam
+    sarif-file: ilvm.sarif
+```
+
+- **Project-Wide Multi-File LSP (`ilvm lsp`)**: Zero-dependency stdio Language Server with cross-file workspace resolution, debounced diagnostics, quick-fixes, and thin VS Code / Zed adapters under [`editors/`](editors/).
+
+---
+
 ## Quickstart (Try Every Tier Right Now)
 
 ```bash
-# Build single binary
+# Build single binary (or use a prebuilt binary from GitHub Releases)
 cargo build --release -p ilvm-cli
 ILVM=target/release/ilvm
 
-# Tier 1 & v0.5.0: Compiled ledger + tamper-resistant diff + consistency/middleware presets + single-file LSP prototype
+# Tier 1 & v0.5/v0.6: Compiled ledger + tamper-resistant diff + SARIF 2.1.0 + multi-file LSP
 $ILVM check spec/ledger.ilvm --root .
 $ILVM check spec/invariants.md --root . --require-prefix INV-ILVM
-$ILVM check crates/ilvm-core/src --purity-check
+$ILVM check crates/ilvm-core/src --purity-check --format sarif
 $ILVM check --middleware storage:si    # catches Write Skew; `storage:ser` passes
 $ILVM trace consistency history.jsonl --model ser
 $ILVM build --emit middleware-port --out out/ports/
-$ILVM lsp                              # zero-dependency stdio Language Server (single-file prototype; multi-file workspace tracked in #9)
+$ILVM lsp                              # project-wide multi-file stdio Language Server (VS Code & Zed in editors/)
 $ILVM diff path/to/service.rs --base origin/main --format seam
+$ILVM diff path/to/service.rs --base origin/main --format sarif > ilvm.sarif
 $ILVM diff old.py:OldClient new.rs:NewClient --mode bisim --emit-parity-replay out/parity/
 $ILVM trace diff shadow_old.jsonl shadow_new.jsonl --export-cex out/work_orders.jsonl
 $ILVM trace check examples/sandbox_migrate_v1.ilvm examples/runtime_trace_valid.jsonl
@@ -157,6 +179,9 @@ $ILVM attest-lean out/lean_tv/sandbox_migrate_v1_rust_tv.lean --theorems Sandbox
 ## Workspace Structure (Dogfooding FVDD)
 
 - [`.github/workflows/formal-trust-gate.yml`](.github/workflows/formal-trust-gate.yml) — Public 5-job **9-Pillar Minimal-TCB Formal Trust Gate** (workspace gates, SHA-256 pinned TLC 2.19, 4-lang live execution, Official Lean 4.36.0 + 6-kernel paranoid proofs, 90-day SHA-256 audit bundle)
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) & [`.github/workflows/release.yml`](.github/workflows/release.yml) — Cross-platform Linux/macOS/Windows CI (`clippy -D warnings`, workspace tests, SARIF 2.1.0 & PR Action E2E) and automated 5-target release pipeline (`SHA256SUMS.txt` + [`packaging/homebrew/ilvm.rb`](packaging/homebrew/ilvm.rb))
+- [`action.yml`](action.yml) & [`editors/`](editors/) — 1-step reusable GitHub PR Diff Action (`ilvm diff --base --format seam` + SARIF 2.1.0) and thin VS Code / Zed adapters for project-wide `ilvm lsp`
+- [`benchmarks/frontend_playwright/`](benchmarks/frontend_playwright/) — Zero-mock live Chromium Playwright suite verifying real React 18 `<StrictMode>`, Vue 3 `effectScope`, DOM timers, `AbortController`, and WHATWG `WebSocket` lifecycle bugs (`6/6` RED → `6/6` GREEN)
 - [`benchmarks/tlc_oracle/`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md) — Reproducible 9-pillar verification harness (`run_cross_oracle.py`, `render_ci_summary.py`), hand-written native TLA+ anchors, verbatim SHA-256 pinned `tlaplus/Examples` corpus, and raw JSON reports
 - [`benchmarks/oss_eval/`](benchmarks/oss_eval/README.md) — 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days, and CodeQL 2.27.6 head-to-head evaluation
 - [`spec/invariants.md`](spec/invariants.md) & [`spec/ledger.ilvm`](spec/ledger.ilvm) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..42`) + self-dogfooded compiled `.ilvm` obligation ledger

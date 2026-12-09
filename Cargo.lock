@@ -319,7 +319,7 @@ checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 
 [[package]]
 name = "ilvm-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ilvm-core",
  "ilvm-scan",
@@ -327,11 +327,11 @@ dependencies = [
 
 [[package]]
 name = "ilvm-core"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "ilvm-scan"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ilvm-core",
  "oxc_allocator",
