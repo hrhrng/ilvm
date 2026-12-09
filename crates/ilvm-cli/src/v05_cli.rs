@@ -385,7 +385,7 @@ pub(crate) fn cmd_unified_inspect(args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) == Some("--lsp")
         || args.first().map(String::as_str) == Some("lsp")
     {
-        return crate::lsp::cmd_lsp();
+        return crate::lsp::cmd_lsp(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("--grammar")
         || args.first().map(String::as_str) == Some("grammar")

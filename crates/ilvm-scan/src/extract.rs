@@ -39,7 +39,7 @@ use syn::Item;
 use crate::detect_language;
 use crate::go_parser::parse_go_file;
 use crate::java_parser::parse_java_file;
-use crate::model::{Language, ScanOptions, TypeStateMatrix};
+use crate::model::{AstScanReport, Language, ScanOptions, TypeStateMatrix};
 use crate::scan_sources_with_options;
 use crate::workspace::normalize_rel_path;
 
@@ -457,6 +457,107 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
             }
         }
     }
+    out
+}
+
+/// Extract stateful `.ilvm` FSMs ONLY for types declared in `target_rel` while reusing an
+/// already-computed [`AstScanReport`] over the surrounding multi-file workspace slice `all_files`.
+/// Eliminates redundant re-scanning and sibling-file extraction during interactive LSP edits.
+pub fn extract_fsms_for_file_from_report<'a>(
+    all_files: &[(&'a str, &'a str)],
+    report: &AstScanReport,
+    target_rel: &str,
+    options: ScanOptions,
+) -> Vec<ExtractedFsm> {
+    let target_norm = normalize_rel_path(target_rel);
+    let mut candidate_matrices: Vec<&TypeStateMatrix> = Vec::new();
+    let mut seen_types = BTreeSet::new();
+    for m in &report.matrices {
+        if normalize_rel_path(&m.file) != target_norm {
+            continue;
+        }
+        let active_count = m
+            .state_fields
+            .iter()
+            .filter(|f| f.is_active_state_var())
+            .count();
+        if active_count == 0 && !(options.heuristic_audit && !m.state_fields.is_empty()) {
+            continue;
+        }
+        if seen_types.insert(m.type_name.clone()) {
+            candidate_matrices.push(m);
+        }
+    }
+
+    let has_rust_target = candidate_matrices
+        .iter()
+        .any(|m| m.language == Language::Rust)
+        || all_files.iter().any(|(p, src)| {
+            normalize_rel_path(p) == target_norm
+                && detect_language(p) == Some(Language::Rust)
+                && (src.contains("@ilvm-invariant")
+                    || src.contains("@ILVM-INVARIANT")
+                    || src.contains("@ilvm-eventually")
+                    || src.contains("@ILVM-EVENTUALLY"))
+        });
+    let rust_pre_index = if has_rust_target {
+        Some(build_rust_workspace_pre_index(all_files))
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    for m in candidate_matrices {
+        if let Ok(fsm) = extract_for_matrix(
+            all_files,
+            m,
+            rust_pre_index.as_ref(),
+            options.v06_semantics_enabled(),
+        ) && !fsm.fields.is_empty()
+            && !fsm.flows.is_empty()
+        {
+            out.push(fsm);
+        }
+    }
+
+    for &(path, src) in all_files {
+        if normalize_rel_path(path) != target_norm {
+            continue;
+        }
+        if src.contains("@ilvm-invariant")
+            || src.contains("@ILVM-INVARIANT")
+            || src.contains("@ilvm-eventually")
+            || src.contains("@ILVM-EVENTUALLY")
+        {
+            for tname in collect_declared_type_names_in_file(path, src) {
+                if seen_types.contains(&tname) {
+                    continue;
+                }
+                if let Some(m) = find_fallback_type_matrix(&[(path, src)], &tname, options)
+                    && let Ok(fsm) = extract_for_matrix(
+                        all_files,
+                        &m,
+                        rust_pre_index.as_ref(),
+                        options.v06_semantics_enabled(),
+                    )
+                    && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
+                    && !fsm.fields.is_empty()
+                    && !fsm.flows.is_empty()
+                {
+                    seen_types.insert(tname);
+                    out.push(fsm);
+                }
+            }
+        }
+        if detect_language(path) == Some(Language::TypeScript) {
+            for fsm in crate::ts_pure_fsm::extract_ts_pure_fsms_from_file(path, src, None) {
+                if seen_types.insert(fsm.type_name.clone()) {
+                    out.push(fsm);
+                }
+            }
+        }
+    }
+
     out
 }
 

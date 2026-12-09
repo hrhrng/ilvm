@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         "inspect" => v05_cli::cmd_unified_inspect(&args[1..]),
         "tv-check" => pillar9_cli::cmd_tv_check(&args[1..]),
         "attest-lean" => pillar9_cli::cmd_attest_lean(&args[1..]),
-        "lsp" => lsp::cmd_lsp(),
+        "lsp" => lsp::cmd_lsp(&args[1..]),
         // 100% Backward-Compatible Legacy Subcommand Aliases
         "validate" => cmd_validate(&args[1..]),
         "cluster-check" => cmd_cluster_check(&args[1..]),

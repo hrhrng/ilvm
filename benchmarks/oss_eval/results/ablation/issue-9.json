@@ -1,0 +1,153 @@
+{
+  "issue": 9,
+  "base_commit": "7176d60",
+  "wall_seconds": 5.72,
+  "ablation": {
+    "off_single_file": {
+      "real_repo_latency": {
+        "workspace_enabled": false,
+        "indexed_source_files": 0,
+        "indexed_ilvm_files": 0,
+        "cold_index_ms": 0.0,
+        "initialize_wall_ms": 688.1,
+        "open_mean_ms": 46.35,
+        "save_to_diag_p50_ms": 30.17,
+        "save_to_diag_p95_ms": 131.74,
+        "save_to_diag_mean_ms": 43.94,
+        "save_to_diag_max_ms": 132.02,
+        "peak_rss_mb": 102.59,
+        "debounce_10x_burst_coalesced": 9,
+        "per_file": [
+          {
+            "file": "crates/ilvm-core/src/checker.rs",
+            "open_ms": 24.55,
+            "save_mean_ms": 12.83
+          },
+          {
+            "file": "crates/ilvm-core/src/graph_lint.rs",
+            "open_ms": 45.97,
+            "save_mean_ms": 44.93
+          },
+          {
+            "file": "crates/ilvm-scan/src/workspace.rs",
+            "open_ms": 8.12,
+            "save_mean_ms": 7.1
+          },
+          {
+            "file": "crates/ilvm-scan/src/go_ast.rs",
+            "open_ms": 101.28,
+            "save_mean_ms": 97.23
+          },
+          {
+            "file": "crates/ilvm-scan/src/java_ast.rs",
+            "open_ms": 132.26,
+            "save_mean_ms": 131.79
+          },
+          {
+            "file": "crates/ilvm-cli/src/lsp.rs",
+            "open_ms": 56.24,
+            "save_mean_ms": 55.51
+          },
+          {
+            "file": "spec/cegar_verifier.ilvm",
+            "open_ms": 0.66,
+            "save_mean_ms": 0.55
+          },
+          {
+            "file": "examples/sandbox_migrate_v1.ilvm",
+            "open_ms": 1.71,
+            "save_mean_ms": 1.62
+          }
+        ]
+      },
+      "cross_file_usability": {
+        "cross_file_checks_passed": 0,
+        "cross_file_checks_total": 7,
+        "checks": {
+          "rust_split_file_fsm": false,
+          "rust_ledger_subtyping": false,
+          "ledger_live_subtyping": false,
+          "ts_cross_file_super_close": false,
+          "py_cross_file_super_close": false,
+          "go_split_file_package": false,
+          "java_cross_file_super_close": false
+        },
+        "codeaction_verified_passed": 3,
+        "codeaction_verified_total": 3
+      }
+    },
+    "on_workspace": {
+      "real_repo_latency": {
+        "workspace_enabled": true,
+        "indexed_source_files": 115,
+        "indexed_ilvm_files": 23,
+        "cold_index_ms": 215.23,
+        "initialize_wall_ms": 219.35,
+        "open_mean_ms": 79.99,
+        "save_to_diag_p50_ms": 62.33,
+        "save_to_diag_p95_ms": 239.12,
+        "save_to_diag_mean_ms": 79.19,
+        "save_to_diag_max_ms": 239.23,
+        "peak_rss_mb": 186.27,
+        "debounce_10x_burst_coalesced": 9,
+        "per_file": [
+          {
+            "file": "crates/ilvm-core/src/checker.rs",
+            "open_ms": 38.42,
+            "save_mean_ms": 37.04
+          },
+          {
+            "file": "crates/ilvm-core/src/graph_lint.rs",
+            "open_ms": 239.29,
+            "save_mean_ms": 238.94
+          },
+          {
+            "file": "crates/ilvm-scan/src/workspace.rs",
+            "open_ms": 48.06,
+            "save_mean_ms": 48.0
+          },
+          {
+            "file": "crates/ilvm-scan/src/go_ast.rs",
+            "open_ms": 99.91,
+            "save_mean_ms": 97.54
+          },
+          {
+            "file": "crates/ilvm-scan/src/java_ast.rs",
+            "open_ms": 131.63,
+            "save_mean_ms": 133.04
+          },
+          {
+            "file": "crates/ilvm-cli/src/lsp.rs",
+            "open_ms": 80.27,
+            "save_mean_ms": 76.81
+          },
+          {
+            "file": "spec/cegar_verifier.ilvm",
+            "open_ms": 0.6,
+            "save_mean_ms": 0.53
+          },
+          {
+            "file": "examples/sandbox_migrate_v1.ilvm",
+            "open_ms": 1.69,
+            "save_mean_ms": 1.6
+          }
+        ]
+      },
+      "cross_file_usability": {
+        "cross_file_checks_passed": 7,
+        "cross_file_checks_total": 7,
+        "checks": {
+          "rust_split_file_fsm": true,
+          "rust_ledger_subtyping": true,
+          "ledger_live_subtyping": true,
+          "ts_cross_file_super_close": true,
+          "py_cross_file_super_close": true,
+          "go_split_file_package": true,
+          "java_cross_file_super_close": true
+        },
+        "codeaction_verified_passed": 3,
+        "codeaction_verified_total": 3
+      }
+    }
+  }
+}

@@ -322,7 +322,7 @@ ilvm traces examples/sandbox_migrate_v1.ilvm --out out/traces.json
 ilvm grammar
 ilvm build examples/sandbox_migrate_v1.ilvm --emit rust,ts,go,java,quint,tla,lean,mermaid --out out/
 ilvm build --emit middleware-port --out out/ports/
-ilvm lsp   # (or `ilvm inspect --lsp`) — zero-dependency stdio LSP server
+ilvm lsp [--root <dir>] [--debounce-ms <N>] [--single-file]   # (or `ilvm inspect --lsp`) — project-wide multi-file stdio LSP server (see docs/editor-integration.md)
 ilvm build examples/sandbox_migrate_v1.ilvm --emit rust --layout fvdd --out out/
 ilvm build examples/sandbox_migrate_v1.ilvm --emit rust --no-std --out out/
 ```

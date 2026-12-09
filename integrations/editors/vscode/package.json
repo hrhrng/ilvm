@@ -1,0 +1,70 @@
+{
+  "name": "ilvm-lsp",
+  "displayName": "ILVM Formal Verification & State-Machine LSP",
+  "description": "Zero-dependency stdio Language Server for .ilvm specs, compiled ledgers, and 5-language (Rust/TS/Python/Go/Java) project-wide state-machine verification.",
+  "version": "0.6.0",
+  "publisher": "ilvm",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:ilvm",
+    "onLanguage:rust",
+    "onLanguage:typescript",
+    "onLanguage:javascript",
+    "onLanguage:python",
+    "onLanguage:go",
+    "onLanguage:java"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "ilvm",
+        "aliases": ["ILVM", "ilvm"],
+        "extensions": [".ilvm"]
+      }
+    ],
+    "commands": [
+      {
+        "command": "ilvm.showMermaidGraph",
+        "title": "ILVM: Show Live State-Machine Mermaid Graph"
+      },
+      {
+        "command": "ilvm.showAdtRefactors",
+        "title": "ILVM: Preview ADT Ghost-State Refactors"
+      },
+      {
+        "command": "ilvm.showWorkspaceStatus",
+        "title": "ILVM: Show Workspace Index Status"
+      }
+    ],
+    "configuration": {
+      "title": "ILVM LSP",
+      "properties": {
+        "ilvm.binaryPath": {
+          "type": "string",
+          "default": "ilvm",
+          "description": "Path to the single zero-dependency `ilvm` binary."
+        },
+        "ilvm.debounceMs": {
+          "type": "number",
+          "default": 80,
+          "description": "Debounce delay (ms) for background didChange diagnostics."
+        },
+        "ilvm.singleFile": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disable project-wide multi-file workspace indexing (legacy single-file mode)."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

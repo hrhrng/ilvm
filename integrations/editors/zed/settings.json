@@ -1,0 +1,21 @@
+{
+  "lsp": {
+    "ilvm": {
+      "binary": {
+        "path": "ilvm",
+        "arguments": ["lsp", "--debounce-ms", "80"]
+      },
+      "initialization_options": {
+        "debounceMs": 80,
+        "workspaceEnabled": true
+      }
+    }
+  },
+  "languages": {
+    "Rust": { "language_servers": ["rust-analyzer", "ilvm"] },
+    "TypeScript": { "language_servers": ["vtsls", "ilvm"] },
+    "Python": { "language_servers": ["basedpyright", "ilvm"] },
+    "Go": { "language_servers": ["gopls", "ilvm"] },
+    "Java": { "language_servers": ["jdtls", "ilvm"] }
+  }
+}
