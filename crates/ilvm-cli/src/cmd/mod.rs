@@ -78,6 +78,17 @@ pub(crate) fn load_workspace_sources(target: &str) -> Result<Vec<(String, String
 }
 
 
+pub(crate) fn clean_tool_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub(crate) fn json_escape_cli(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

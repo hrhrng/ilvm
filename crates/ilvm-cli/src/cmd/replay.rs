@@ -342,7 +342,9 @@ pub(crate) fn run_live_replay_harness(
         Language::Java => {
             let (javac_bin, java_bin) = discover_java_bins(disable_v06_cegar);
             let runner_desc = format!("{javac_bin} + {java_bin}");
-            let out_dir = replay_file
+            let src_clean = super::clean_tool_path(source_file);
+            let replay_clean = super::clean_tool_path(replay_file);
+            let out_dir = replay_clean
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("ilvm_java_replay_classes");
@@ -351,8 +353,8 @@ pub(crate) fn run_live_replay_harness(
                 .args([
                     "-d",
                     out_dir.to_str().unwrap_or("."),
-                    source_file.to_str().unwrap_or_default(),
-                    replay_file.to_str().unwrap_or_default(),
+                    src_clean.to_str().unwrap_or_default(),
+                    replay_clean.to_str().unwrap_or_default(),
                 ])
                 .output()
             {

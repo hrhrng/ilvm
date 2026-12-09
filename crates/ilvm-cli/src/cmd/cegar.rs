@@ -126,8 +126,9 @@ pub(crate) fn discover_java_bins(disable_v06_cegar: bool) -> (String, String) {
     }
     // 1. Prefer JAVA_HOME if set and valid.
     if let Ok(jh) = env::var("JAVA_HOME") {
-        let jc = Path::new(&jh).join("bin").join("javac");
-        let jv = Path::new(&jh).join("bin").join("java");
+        let exe = std::env::consts::EXE_SUFFIX;
+        let jc = Path::new(&jh).join("bin").join(format!("javac{exe}"));
+        let jv = Path::new(&jh).join("bin").join(format!("java{exe}"));
         if jc.is_file() && jv.is_file() {
             return (
                 jc.to_string_lossy().into_owned(),
@@ -816,7 +817,9 @@ pub(crate) fn run_live_cegar_harness_with_options(
         ilvm_scan::model::Language::Java => {
             let (javac_bin, java_bin) = discover_java_bins(disable_v06_cegar);
             let runner_desc = format!("{javac_bin} + {java_bin}");
-            let out_dir = repro_file
+            let src_clean = super::clean_tool_path(source_file);
+            let repro_clean = super::clean_tool_path(repro_file);
+            let out_dir = repro_clean
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("ilvm_java_classes");
@@ -825,8 +828,8 @@ pub(crate) fn run_live_cegar_harness_with_options(
                 .args([
                     "-d",
                     out_dir.to_str().unwrap_or("."),
-                    source_file.to_str().unwrap_or_default(),
-                    repro_file.to_str().unwrap_or_default(),
+                    src_clean.to_str().unwrap_or_default(),
+                    repro_clean.to_str().unwrap_or_default(),
                 ])
                 .output()
             {
