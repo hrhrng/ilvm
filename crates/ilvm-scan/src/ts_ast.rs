@@ -3,8 +3,9 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, AssignmentTarget, Class, ClassElement, Declaration, ExportDefaultDeclarationKind,
-    Expression, ImportDeclarationSpecifier, MethodDefinitionKind, PropertyKey, Statement, TSType,
+    Argument, ArrowFunctionBody, AssignmentTarget, Class, ClassElement, Declaration,
+    ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier, MethodDefinitionKind,
+    ObjectPropertyKind, PropertyKey, Statement, TSType,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -17,8 +18,9 @@ use crate::ts_closure::{
     NonThrowingWorkspaceAcc, WorkspaceNonThrowingAsync, collect_result_discriminated_vars,
     collect_ts_enums_from_program, collect_ts_non_throwing_signals, collect_unrefd_timer_vars,
     expr_is_non_throwing_await_ts, is_direct_set_timeout_expr,
-    is_persistent_or_deferred_timer_call, is_unrefd_set_timeout_call,
-    parse_inline_string_union_from_str, resolve_ts_enum_type_name, scan_ts_closure_units,
+    is_persistent_or_deferred_timer_call, is_sync_throwing_browser_ctor,
+    is_unrefd_set_timeout_call, parse_inline_string_union_from_str, resolve_ts_enum_type_name,
+    scan_ts_closure_units,
 };
 use crate::ts_pure_fsm::scan_ts_pure_fsms;
 use crate::workspace::{
@@ -127,8 +129,12 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 raw_supers.insert(ckey.clone(), sup_name);
             }
             classes_by_name.entry(cname).or_default().push(file_idx);
-            let (own_f, raw_props) =
-                collect_ts_class_fields_with_raw(src, class, options.heuristic_audit);
+            let (own_f, raw_props) = collect_ts_class_fields_with_raw(
+                src,
+                class,
+                options.heuristic_audit,
+                options.v06_frontend_lifecycle_enabled(),
+            );
             class_own_fields.insert(ckey.clone(), own_f);
             class_raw_prop_types.insert(ckey, raw_props);
         }
@@ -223,7 +229,13 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 fdefs.iter().map(|(k, (_, kind))| (k.clone(), *kind)).collect();
             class_method_clears.insert(
                 ckey,
-                collect_ts_class_method_clears(class, &known, &line_index, options.heuristic_audit),
+                collect_ts_class_method_clears(
+                    class,
+                    &known,
+                    &line_index,
+                    options.heuristic_audit,
+                    options.v06_frontend_lifecycle_enabled(),
+                ),
             );
         }
     }
@@ -296,7 +308,9 @@ fn collect_ts_class_method_clears(
     known_fields: &BTreeMap<String, &'static str>,
     lines: &LineIndex,
     heuristic_audit: bool,
+    v06_frontend: bool,
 ) -> BTreeMap<String, MethodClearSummary> {
+    let is_react_component = v06_frontend && is_react_component_class(class);
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for elem in &class.body.body {
@@ -315,6 +329,8 @@ fn collect_ts_class_method_clears(
         let empty_bool_true = BTreeSet::new();
         let empty_aliases = BTreeMap::new();
         let empty_set = BTreeSet::new();
+        let is_derived_err =
+            is_react_component && md.r#static && mname == "getDerivedStateFromError";
         let mut cfg = TsMethodCfg::new(
             known_fields,
             &empty_bool_true,
@@ -324,6 +340,9 @@ fn collect_ts_class_method_clears(
             &empty_set,
             &empty_set,
             heuristic_audit,
+            v06_frontend,
+            is_react_component,
+            is_derived_err,
         );
         cfg.analyze_stmts(&body.statements, false);
         raw.insert(
@@ -428,13 +447,32 @@ fn collect_ts_class_fields_with_raw(
     src: &str,
     class: &Class<'_>,
     heuristic_audit: bool,
+    v06_frontend: bool,
 ) -> (TsFieldMap, BTreeMap<String, String>) {
     let mut field_defs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     let mut raw_props: BTreeMap<String, String> = BTreeMap::new();
+    let is_react_component = v06_frontend && is_react_component_class(class);
     for elem in &class.body.body {
         if let ClassElement::PropertyDefinition(prop) = elem
             && let Some(prop_name) = property_key_name(&prop.key)
         {
+            // Official React.Component `state = { ... }` flattening (zero user-identifier wordlists)
+            if is_react_component
+                && prop_name == "state"
+                && let Some(val) = &prop.value
+            {
+                for (k, vexpr) in extract_react_state_object_entries(val) {
+                    let ty_str = infer_ts_expr_type(vexpr);
+                    raw_props.entry(k.clone()).or_insert_with(|| ty_str.clone());
+                    if parse_inline_string_union_from_str(&ty_str).is_some() {
+                        field_defs.entry(k).or_insert((ty_str, "enum"));
+                    } else if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit)
+                    {
+                        field_defs.entry(k).or_insert((ty_str, kind));
+                    }
+                }
+                continue;
+            }
             let ty_str = prop
                 .type_annotation
                 .as_ref()
@@ -458,10 +496,132 @@ fn collect_ts_class_fields_with_raw(
             && md.kind == MethodDefinitionKind::Constructor
             && let Some(body) = &md.value.body
         {
-            collect_ctor_this_fields(&body.statements, &mut field_defs, heuristic_audit);
+            collect_ctor_this_fields(
+                &body.statements,
+                &mut field_defs,
+                heuristic_audit,
+                is_react_component,
+            );
         }
     }
     (field_defs, raw_props)
+}
+
+/// Official React `Component` / `PureComponent` / `ErrorBoundary` class recognizer
+/// (100% zero user-identifier wordlists — only official React framework APIs).
+pub(crate) fn is_react_component_class(class: &Class<'_>) -> bool {
+    if let Some(sup) = extract_ts_super_name(class)
+        && matches!(sup.as_str(), "Component" | "PureComponent")
+    {
+        return true;
+    }
+    for elem in &class.body.body {
+        if let ClassElement::MethodDefinition(md) = elem
+            && let Some(mname) = property_key_name(&md.key)
+            && matches!(
+                mname.as_str(),
+                "getDerivedStateFromError"
+                    | "componentDidCatch"
+                    | "componentWillUnmount"
+                    | "componentDidMount"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract static `(key, value_expr)` entries from a React `state = { ... }` or `setState({ ... })` object literal.
+pub(crate) fn extract_react_state_object_entries<'a>(
+    expr: &'a Expression<'a>,
+) -> Vec<(String, &'a Expression<'a>)> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expression::ParenthesizedExpression(p) => cur = &p.expression,
+            Expression::TSAsExpression(a) => cur = &a.expression,
+            Expression::TSSatisfiesExpression(s) => cur = &s.expression,
+            Expression::TSNonNullExpression(n) => cur = &n.expression,
+            _ => break,
+        }
+    }
+    let Expression::ObjectExpression(oe) = cur else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for prop in &oe.properties {
+        if let ObjectPropertyKind::ObjectProperty(op) = prop
+            && let Some(k) = property_key_name(&op.key)
+        {
+            let mut val = &op.value;
+            loop {
+                match val {
+                    Expression::ParenthesizedExpression(p) => val = &p.expression,
+                    Expression::TSAsExpression(a) => val = &a.expression,
+                    Expression::TSSatisfiesExpression(s) => val = &s.expression,
+                    Expression::TSNonNullExpression(n) => val = &n.expression,
+                    _ => break,
+                }
+            }
+            out.push((k, val));
+        }
+    }
+    out
+}
+
+/// Extract static `(key, value_expr)` entries from `this.setState({ ... })` or `this.setState(prev => ({ ... }))`.
+pub(crate) fn extract_set_state_object_entries<'a>(
+    call: &'a oxc_ast::ast::CallExpression<'a>,
+) -> Vec<(String, &'a Expression<'a>)> {
+    let Some(first) = call.arguments.first().and_then(|a| a.as_expression()) else {
+        return Vec::new();
+    };
+    let direct = extract_react_state_object_entries(first);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let mut cur = first;
+    loop {
+        match cur {
+            Expression::ParenthesizedExpression(p) => cur = &p.expression,
+            Expression::TSAsExpression(a) => cur = &a.expression,
+            _ => break,
+        }
+    }
+    match cur {
+        Expression::ArrowFunctionExpression(af) => match &af.body {
+            ArrowFunctionBody::FunctionBody(fb) => {
+                let mut out = Vec::new();
+                for s in &fb.statements {
+                    if let Statement::ReturnStatement(r) = s
+                        && let Some(arg) = &r.argument
+                    {
+                        out.extend(extract_react_state_object_entries(arg));
+                    }
+                }
+                out
+            }
+            other => other
+                .as_expression()
+                .map(extract_react_state_object_entries)
+                .unwrap_or_default(),
+        },
+        Expression::FunctionExpression(fe) => {
+            let mut out = Vec::new();
+            if let Some(fb) = &fe.body {
+                for s in &fb.statements {
+                    if let Statement::ReturnStatement(r) = s
+                        && let Some(arg) = &r.argument
+                    {
+                        out.extend(extract_react_state_object_entries(arg));
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn resolve_ts_inherited_fields(
@@ -534,13 +694,25 @@ fn analyze_ts_class(
 
     // Pure initial-value polarity: bool fields explicitly initialized to `true`
     // (e.g. `private closed = true;`) treat `true` as the idle/closed state and `false` as active.
+    let v06_frontend = options.v06_frontend_lifecycle_enabled();
+    let is_react_component = v06_frontend && is_react_component_class(class);
     let mut bool_initial_true: BTreeSet<String> = BTreeSet::new();
     for elem in &class.body.body {
         if let ClassElement::PropertyDefinition(pd) = elem
             && let Some(name) = property_key_name(&pd.key)
-            && matches!(pd.value, Some(Expression::BooleanLiteral(ref b)) if b.value)
         {
-            bool_initial_true.insert(name);
+            if matches!(pd.value, Some(Expression::BooleanLiteral(ref b)) if b.value) {
+                bool_initial_true.insert(name);
+            } else if is_react_component
+                && name == "state"
+                && let Some(val) = &pd.value
+            {
+                for (k, vexpr) in extract_react_state_object_entries(val) {
+                    if matches!(vexpr, Expression::BooleanLiteral(b) if b.value) {
+                        bool_initial_true.insert(k);
+                    }
+                }
+            }
         }
     }
 
@@ -627,6 +799,8 @@ fn analyze_ts_class(
 
         let disc_vars = collect_result_discriminated_vars(&body.statements);
         let unrefd_vars = collect_unrefd_timer_vars(&body.statements);
+        let is_derived_err =
+            is_react_component && md.r#static && mname == "getDerivedStateFromError";
         let mut cfg = TsMethodCfg::new(
             &known_fields,
             &bool_initial_true,
@@ -636,6 +810,9 @@ fn analyze_ts_class(
             &disc_vars,
             &unrefd_vars,
             options.heuristic_audit,
+            v06_frontend,
+            is_react_component,
+            is_derived_err,
         );
         cfg.analyze_stmts(&body.statements, false);
         effectful_removed_cols.extend(cfg.effectful_removed_fields.iter().cloned());
@@ -1113,37 +1290,59 @@ fn collect_ctor_this_fields(
     stmts: &[Statement<'_>],
     field_defs: &mut BTreeMap<String, (String, &'static str)>,
     heuristic_audit: bool,
+    is_react_component: bool,
 ) {
     for stmt in stmts {
         match stmt {
             Statement::ExpressionStatement(es) => {
                 if let Expression::AssignmentExpression(ae) = &es.expression
                     && let Some(prop_name) = extract_this_assign_prop(&ae.left)
-                    && !field_defs.contains_key(&prop_name)
                 {
-                    let ty_str = infer_ts_expr_type(&ae.right);
-                    if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
-                        field_defs.insert(prop_name, (ty_str, kind));
-                    } else if heuristic_audit && prop_name.starts_with('[') && prop_name.ends_with(']') {
-                        // Symbol-keyed private property (`this[kClients]`, `this[kClosed]`, etc.)
-                        field_defs.insert(prop_name, (ty_str, "option"));
+                    if is_react_component && prop_name == "state" {
+                        for (k, vexpr) in extract_react_state_object_entries(&ae.right) {
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                field_defs.entry(k)
+                            {
+                                let ty_str = infer_ts_expr_type(vexpr);
+                                if let Some(kind) =
+                                    classify_ts_type_with_audit(&ty_str, heuristic_audit)
+                                {
+                                    e.insert((ty_str, kind));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let is_symbol_key = prop_name.starts_with('[') && prop_name.ends_with(']');
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        field_defs.entry(prop_name)
+                    {
+                        let ty_str = infer_ts_expr_type(&ae.right);
+                        if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
+                            e.insert((ty_str, kind));
+                        } else if heuristic_audit && is_symbol_key {
+                            // Symbol-keyed private property (`this[kClients]`, `this[kClosed]`, etc.)
+                            e.insert((ty_str, "option"));
+                        }
                     }
                 }
             }
             Statement::BlockStatement(b) => {
-                collect_ctor_this_fields(&b.body, field_defs, heuristic_audit)
+                collect_ctor_this_fields(&b.body, field_defs, heuristic_audit, is_react_component)
             }
             Statement::IfStatement(ifs) => {
                 collect_ctor_this_fields(
                     std::slice::from_ref(&ifs.consequent),
                     field_defs,
                     heuristic_audit,
+                    is_react_component,
                 );
                 if let Some(alt) = &ifs.alternate {
                     collect_ctor_this_fields(
                         std::slice::from_ref(alt),
                         field_defs,
                         heuristic_audit,
+                        is_react_component,
                     );
                 }
             }
@@ -1249,6 +1448,9 @@ struct TsMethodCfg<'a> {
     await_cancel_torn_fields: BTreeSet<String>,
     first_await_hazard_line: Option<usize>,
     audit: bool,
+    v06_frontend: bool,
+    is_react_component: bool,
+    is_derived_state_from_error: bool,
 }
 
 impl<'a> TsMethodCfg<'a> {
@@ -1262,6 +1464,9 @@ impl<'a> TsMethodCfg<'a> {
         result_discrim_vars: &'a BTreeSet<String>,
         unrefd_timer_vars: &'a BTreeSet<String>,
         audit: bool,
+        v06_frontend: bool,
+        is_react_component: bool,
+        is_derived_state_from_error: bool,
     ) -> Self {
         Self {
             known_fields,
@@ -1299,6 +1504,9 @@ impl<'a> TsMethodCfg<'a> {
             await_cancel_torn_fields: BTreeSet::new(),
             first_await_hazard_line: None,
             audit,
+            v06_frontend,
+            is_react_component,
+            is_derived_state_from_error,
         }
     }
 
@@ -1351,6 +1559,12 @@ impl<'a> TsMethodCfg<'a> {
                 self.early_exits += 1;
                 if let Some(arg) = &ret.argument {
                     self.analyze_expr(arg, in_try_finally);
+                    if self.is_derived_state_from_error {
+                        let line = self.lines.line_of(ret.span.start);
+                        for (k, vexpr) in extract_react_state_object_entries(arg) {
+                            self.record_react_state_entry_write(&k, vexpr, line, in_try_finally);
+                        }
+                    }
                 }
             }
             Statement::ThrowStatement(th) => {
@@ -1410,6 +1624,9 @@ impl<'a> TsMethodCfg<'a> {
                         self.result_discrim_vars,
                         self.unrefd_timer_vars,
                         self.audit,
+                        self.v06_frontend,
+                        self.is_react_component,
+                        self.is_derived_state_from_error,
                     );
                     sub.analyze_stmts(&handler.body.body, true);
                     catch_clears = sub.clears;
@@ -1589,7 +1806,7 @@ impl<'a> TsMethodCfg<'a> {
                         self.cleared_timer = true;
                         for arg in &call.arguments {
                             if let Some(expr_arg) = arg.as_expression() {
-                                if let Some(prop) = extract_this_prop(expr_arg) {
+                                if let Some(prop) = self.extract_this_prop_v06(expr_arg) {
                                     self.record_clear(&prop, line, in_try_finally, true, true);
                                 } else if let Some(vname) = extract_ts_root_ident(expr_arg)
                                     && let Some(col) = self.fetched_col_vars.get(&vname).cloned()
@@ -1603,7 +1820,36 @@ impl<'a> TsMethodCfg<'a> {
 
                 // Direct `this.helper(...)` and `super.helper(...)` calls for 1-hop teardown propagation
                 if let Some((obj, method)) = extract_member_call(&call.callee) {
+                    let line = self.lines.line_of(call.span.start);
+                    if self.v06_frontend {
+                        if is_persistent_or_deferred_timer_call(method.as_str(), call) {
+                            self.armed_timer = true;
+                        } else if matches!(
+                            method.as_str(),
+                            "clearInterval" | "clearTimeout" | "cancelAnimationFrame"
+                        ) {
+                            self.cleared_timer = true;
+                            for arg in &call.arguments {
+                                if let Some(expr_arg) = arg.as_expression() {
+                                    if let Some(prop) = self.extract_this_prop_v06(expr_arg) {
+                                        self.record_clear(&prop, line, in_try_finally, true, true);
+                                    } else if let Some(vname) = extract_ts_root_ident(expr_arg)
+                                        && let Some(col) = self.fetched_col_vars.get(&vname).cloned()
+                                    {
+                                        self.effectful_removed_fields.insert(col);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if matches!(obj, Expression::ThisExpression(_)) {
+                        if self.is_react_component && method == "setState" {
+                            for (k, vexpr) in extract_set_state_object_entries(call) {
+                                self.analyze_expr(vexpr, in_try_finally);
+                                self.record_react_state_entry_write(&k, vexpr, line, in_try_finally);
+                            }
+                            return;
+                        }
                         self.this_calls.insert(method.clone());
                     } else if matches!(obj, Expression::Super(_)) {
                         self.super_calls.insert(method.clone());
@@ -1617,8 +1863,7 @@ impl<'a> TsMethodCfg<'a> {
                     {
                         self.effectful_removed_fields.insert(col);
                     }
-                    let line = self.lines.line_of(call.span.start);
-                    if let Some(prop) = extract_this_prop(obj) {
+                    if let Some(prop) = self.extract_this_prop_v06(obj) {
                         for arg in &call.arguments {
                             self.analyze_arg(arg, in_try_finally);
                         }
@@ -1690,7 +1935,7 @@ impl<'a> TsMethodCfg<'a> {
                 }
             }
             Expression::StaticMemberExpression(sm) => {
-                if let Some(prop) = extract_this_prop(expr) {
+                if let Some(prop) = self.extract_this_prop_v06(expr) {
                     self.record_read(&prop);
                 } else {
                     self.analyze_expr(&sm.object, in_try_finally);
@@ -1742,6 +1987,19 @@ impl<'a> TsMethodCfg<'a> {
             Expression::NewExpression(ne) => {
                 for arg in &ne.arguments {
                     self.analyze_arg(arg, in_try_finally);
+                }
+                if self.v06_frontend
+                    && is_sync_throwing_browser_ctor(expr)
+                    && !in_try_finally
+                    && !self.currently_mutated.is_empty()
+                {
+                    let line = self.lines.line_of(ne.span.start);
+                    for f in &self.currently_mutated {
+                        self.early_throw_torn_fields.insert(f.clone());
+                    }
+                    if self.first_throw_line.is_none() {
+                        self.first_throw_line = Some(line);
+                    }
                 }
             }
             Expression::TSAsExpression(t) => self.analyze_expr(&t.expression, in_try_finally),
@@ -1798,6 +2056,40 @@ impl<'a> TsMethodCfg<'a> {
         }
     }
 
+    fn extract_this_prop_v06(&self, expr: &Expression<'_>) -> Option<String> {
+        if self.is_react_component
+            && let Some(p) = extract_react_this_state_prop(expr)
+        {
+            return Some(p);
+        }
+        extract_this_prop(expr)
+    }
+
+    fn record_react_state_entry_write(
+        &mut self,
+        prop: &str,
+        val_expr: &Expression<'_>,
+        line: usize,
+        in_try_finally: bool,
+    ) {
+        let is_clear = match val_expr {
+            Expression::BooleanLiteral(b) => {
+                if self.bool_initial_true.contains(prop) {
+                    b.value
+                } else {
+                    !b.value
+                }
+            }
+            _ => expr_is_ts_clear(val_expr),
+        };
+        if is_clear {
+            let is_bulk = matches!(val_expr, Expression::NewExpression(_));
+            self.record_clear(prop, line, in_try_finally, true, is_bulk);
+        } else {
+            self.record_populate(prop);
+        }
+    }
+
     fn record_read(&mut self, field: &str) {
         let field = self.resolve_prop(field).to_string();
         if self.known_fields.contains_key(&field) {
@@ -1806,6 +2098,23 @@ impl<'a> TsMethodCfg<'a> {
                 self.guards.insert(field);
             }
         }
+    }
+}
+
+pub(crate) fn extract_react_this_state_prop(expr: &Expression<'_>) -> Option<String> {
+    match expr {
+        Expression::StaticMemberExpression(sm) => {
+            if let Expression::StaticMemberExpression(inner) = &sm.object
+                && matches!(inner.object, Expression::ThisExpression(_))
+                && inner.property.name == "state"
+            {
+                return Some(sm.property.name.as_str().to_string());
+            }
+            None
+        }
+        Expression::TSNonNullExpression(t) => extract_react_this_state_prop(&t.expression),
+        Expression::ParenthesizedExpression(p) => extract_react_this_state_prop(&p.expression),
+        _ => None,
     }
 }
 

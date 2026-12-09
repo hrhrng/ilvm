@@ -3,3 +3,5 @@
 *.swp
 *.swo
 /out
+node_modules/
+benchmarks/frontend_playwright/package-lock.json

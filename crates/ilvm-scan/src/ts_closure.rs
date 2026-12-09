@@ -1715,12 +1715,21 @@ struct ClosureTransition<'a> {
     line: usize,
     is_async: bool,
     is_effect_cleanup: bool,
+    /// When `Some`, this transition is an effect setup callback (`useEffect`, `watchEffect`, etc.).
+    effect_kind: Option<&'static str>,
+    /// True if this effect registered a local cleanup (`return () => ...`, `onCleanup`, `onWatcherCleanup`).
+    effect_has_local_cleanup: bool,
+    /// Local cleanup bodies attached directly to this effect (used for inner-async stale-closure checks).
+    effect_cleanup_stmts: Vec<&'a [Statement<'a>]>,
+    /// Optional 1-hop sibling function name when registered directly (e.g. `onScopeDispose(stop)`).
+    delegates_to: Option<String>,
     body: &'a [Statement<'a>],
 }
 
 fn collect_closure_transitions<'a>(
     stmts: &'a [Statement<'a>],
     lines: &LineIndex,
+    v06_frontend: bool,
     out: &mut Vec<ClosureTransition<'a>>,
 ) {
     for stmt in stmts {
@@ -1734,6 +1743,10 @@ fn collect_closure_transitions<'a>(
                         line: lines.line_of(f.span.start),
                         is_async: f.r#async,
                         is_effect_cleanup: false,
+                        effect_kind: None,
+                        effect_has_local_cleanup: false,
+                        effect_cleanup_stmts: Vec::new(),
+                        delegates_to: None,
                         body: &body.statements,
                     });
                 }
@@ -1750,6 +1763,10 @@ fn collect_closure_transitions<'a>(
                             line: lines.line_of(span_start),
                             is_async,
                             is_effect_cleanup: false,
+                            effect_kind: None,
+                            effect_has_local_cleanup: false,
+                            effect_cleanup_stmts: Vec::new(),
+                            delegates_to: None,
                             body: &fb.statements,
                         });
                     }
@@ -1778,28 +1795,86 @@ fn collect_closure_transitions<'a>(
                                 extract_fn_or_callback_body(cb_expr)
                         {
                             let line = lines.line_of(span_start);
+                            let mut effect_cleanups: Vec<ClosureTransition<'a>> = Vec::new();
+                            // Extract any `return () => { ... }` cleanup closure inside effect
+                            collect_returned_cleanups(
+                                &fb.statements,
+                                hook_name,
+                                lines,
+                                v06_frontend,
+                                &mut effect_cleanups,
+                            );
+                            if v06_frontend {
+                                // Vue 3 `watchEffect((onCleanup) => { onCleanup(cb); })`,
+                                // `watch(src, (v, o, onCleanup) => { onCleanup(cb); })`,
+                                // and Vue 3.5+ `onWatcherCleanup(cb)`.
+                                let on_cleanup_param = extract_effect_on_cleanup_param(cb_expr, hook_name);
+                                collect_vue_watcher_cleanups(
+                                    &fb.statements,
+                                    hook_name,
+                                    on_cleanup_param,
+                                    lines,
+                                    &mut effect_cleanups,
+                                );
+                            }
+                            let cleanup_bodies: Vec<&'a [Statement<'a>]> = effect_cleanups
+                                .iter()
+                                .filter(|c| !c.body.is_empty())
+                                .map(|c| c.body)
+                                .collect();
+                            let has_local_cleanup = !effect_cleanups.is_empty();
+                            let effect_tag: &'static str = match hook_name {
+                                "useEffect" => "useEffect",
+                                "useLayoutEffect" => "useLayoutEffect",
+                                "useIsomorphicLayoutEffect" => "useIsomorphicLayoutEffect",
+                                "watch" => "watch",
+                                _ => "watchEffect",
+                            };
                             out.push(ClosureTransition {
                                 name: format!("{hook_name}_L{line}"),
                                 line,
                                 is_async,
                                 is_effect_cleanup: false,
+                                effect_kind: Some(effect_tag),
+                                effect_has_local_cleanup: has_local_cleanup,
+                                effect_cleanup_stmts: cleanup_bodies,
+                                delegates_to: None,
                                 body: &fb.statements,
                             });
-                            // Extract any `return () => { ... }` cleanup closure inside effect
-                            collect_returned_cleanups(&fb.statements, hook_name, lines, out);
+                            out.extend(effect_cleanups);
                         }
                     } else if matches!(hook_name, "onScopeDispose" | "onUnmounted" | "onBeforeUnmount")
                         && let Some(cb_expr) = call.arguments.first().and_then(|a| a.as_expression())
-                        && let Some((is_async, span_start, fb)) = extract_fn_or_callback_body(cb_expr)
                     {
-                        let line = lines.line_of(span_start);
-                        out.push(ClosureTransition {
-                            name: format!("{hook_name}_cleanup_L{line}"),
-                            line,
-                            is_async,
-                            is_effect_cleanup: true,
-                            body: &fb.statements,
-                        });
+                        if let Some((is_async, span_start, fb)) = extract_fn_or_callback_body(cb_expr) {
+                            let line = lines.line_of(span_start);
+                            out.push(ClosureTransition {
+                                name: format!("{hook_name}_cleanup_L{line}"),
+                                line,
+                                is_async,
+                                is_effect_cleanup: true,
+                                effect_kind: None,
+                                effect_has_local_cleanup: false,
+                                effect_cleanup_stmts: Vec::new(),
+                                delegates_to: None,
+                                body: &fb.statements,
+                            });
+                        } else if v06_frontend
+                            && let Some(target_fn) = extract_direct_ident_or_expr_fn(cb_expr)
+                        {
+                            let line = lines.line_of(cb_expr.span().start);
+                            out.push(ClosureTransition {
+                                name: format!("{hook_name}_cleanup_L{line}"),
+                                line,
+                                is_async: false,
+                                is_effect_cleanup: true,
+                                effect_kind: None,
+                                effect_has_local_cleanup: false,
+                                effect_cleanup_stmts: Vec::new(),
+                                delegates_to: Some(target_fn),
+                                body: &[],
+                            });
+                        }
                     }
                 }
             }
@@ -1816,6 +1891,10 @@ fn collect_closure_transitions<'a>(
                                 line: lines.line_of(span_start),
                                 is_async,
                                 is_effect_cleanup: false,
+                                effect_kind: None,
+                                effect_has_local_cleanup: false,
+                                effect_cleanup_stmts: Vec::new(),
+                                delegates_to: None,
                                 body: &fb.statements,
                             });
                         }
@@ -1831,34 +1910,161 @@ fn collect_returned_cleanups<'a>(
     stmts: &'a [Statement<'a>],
     hook_name: &str,
     lines: &LineIndex,
+    v06_frontend: bool,
     out: &mut Vec<ClosureTransition<'a>>,
 ) {
     for stmt in stmts {
         match stmt {
             Statement::ReturnStatement(ret) => {
-                if let Some(arg) = &ret.argument
-                    && let Some((is_async, span_start, fb)) = extract_fn_or_callback_body(arg)
-                {
-                    let line = lines.line_of(span_start);
-                    out.push(ClosureTransition {
-                        name: format!("{hook_name}_cleanup_L{line}"),
-                        line,
-                        is_async,
-                        is_effect_cleanup: true,
-                        body: &fb.statements,
-                    });
+                if let Some(arg) = &ret.argument {
+                    if let Some((is_async, span_start, fb)) = extract_fn_or_callback_body(arg) {
+                        let line = lines.line_of(span_start);
+                        out.push(ClosureTransition {
+                            name: format!("{hook_name}_cleanup_L{line}"),
+                            line,
+                            is_async,
+                            is_effect_cleanup: true,
+                            effect_kind: None,
+                            effect_has_local_cleanup: false,
+                            effect_cleanup_stmts: Vec::new(),
+                            delegates_to: None,
+                            body: &fb.statements,
+                        });
+                    } else if v06_frontend
+                        && let Some(target_fn) = extract_direct_ident_or_expr_fn(arg)
+                    {
+                        let line = lines.line_of(arg.span().start);
+                        out.push(ClosureTransition {
+                            name: format!("{hook_name}_cleanup_L{line}"),
+                            line,
+                            is_async: false,
+                            is_effect_cleanup: true,
+                            effect_kind: None,
+                            effect_has_local_cleanup: false,
+                            effect_cleanup_stmts: Vec::new(),
+                            delegates_to: Some(target_fn),
+                            body: &[],
+                        });
+                    }
                 }
             }
             Statement::IfStatement(ifs) => {
                 if let Statement::BlockStatement(b) = &ifs.consequent {
-                    collect_returned_cleanups(&b.body, hook_name, lines, out);
+                    collect_returned_cleanups(&b.body, hook_name, lines, v06_frontend, out);
                 }
                 if let Some(Statement::BlockStatement(b)) = &ifs.alternate {
-                    collect_returned_cleanups(&b.body, hook_name, lines, out);
+                    collect_returned_cleanups(&b.body, hook_name, lines, v06_frontend, out);
                 }
             }
             Statement::BlockStatement(b) => {
-                collect_returned_cleanups(&b.body, hook_name, lines, out);
+                collect_returned_cleanups(&b.body, hook_name, lines, v06_frontend, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_direct_ident_or_expr_fn(expr: &Expression<'_>) -> Option<String> {
+    match expr {
+        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
+        Expression::ParenthesizedExpression(p) => extract_direct_ident_or_expr_fn(&p.expression),
+        Expression::TSAsExpression(a) => extract_direct_ident_or_expr_fn(&a.expression),
+        Expression::ArrowFunctionExpression(af) => {
+            if let Some(e) = af.body.as_expression()
+                && let Expression::CallExpression(call) = e
+                && let Expression::Identifier(id) = &call.callee
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_effect_on_cleanup_param<'a>(
+    cb_expr: &'a Expression<'a>,
+    hook_name: &str,
+) -> Option<&'a str> {
+    let param_idx = match hook_name {
+        "watchEffect" => 0,
+        "watch" => 2,
+        _ => return None,
+    };
+    let params = match cb_expr {
+        Expression::ParenthesizedExpression(p) => {
+            return extract_effect_on_cleanup_param(&p.expression, hook_name);
+        }
+        Expression::TSAsExpression(a) => {
+            return extract_effect_on_cleanup_param(&a.expression, hook_name);
+        }
+        Expression::ArrowFunctionExpression(af) => &af.params.items,
+        Expression::FunctionExpression(fe) => &fe.params.items,
+        _ => return None,
+    };
+    let param = params.get(param_idx)?;
+    if let BindingPattern::BindingIdentifier(bi) = &param.pattern {
+        Some(bi.name.as_str())
+    } else {
+        None
+    }
+}
+
+fn collect_vue_watcher_cleanups<'a>(
+    stmts: &'a [Statement<'a>],
+    hook_name: &str,
+    on_cleanup_param: Option<&str>,
+    lines: &LineIndex,
+    out: &mut Vec<ClosureTransition<'a>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::ExpressionStatement(es) => {
+                if let Expression::CallExpression(call) = &es.expression
+                    && let Some(cname) = callee_base_name(&call.callee)
+                    && (cname == "onWatcherCleanup"
+                        || on_cleanup_param.is_some_and(|p| p == cname))
+                    && let Some(cb_expr) = call.arguments.first().and_then(|a| a.as_expression())
+                {
+                    if let Some((is_async, span_start, fb)) = extract_fn_or_callback_body(cb_expr) {
+                        let line = lines.line_of(span_start);
+                        out.push(ClosureTransition {
+                            name: format!("{hook_name}_cleanup_L{line}"),
+                            line,
+                            is_async,
+                            is_effect_cleanup: true,
+                            effect_kind: None,
+                            effect_has_local_cleanup: false,
+                            effect_cleanup_stmts: Vec::new(),
+                            delegates_to: None,
+                            body: &fb.statements,
+                        });
+                    } else if let Some(target_fn) = extract_direct_ident_or_expr_fn(cb_expr) {
+                        let line = lines.line_of(cb_expr.span().start);
+                        out.push(ClosureTransition {
+                            name: format!("{hook_name}_cleanup_L{line}"),
+                            line,
+                            is_async: false,
+                            is_effect_cleanup: true,
+                            effect_kind: None,
+                            effect_has_local_cleanup: false,
+                            effect_cleanup_stmts: Vec::new(),
+                            delegates_to: Some(target_fn),
+                            body: &[],
+                        });
+                    }
+                }
+            }
+            Statement::BlockStatement(b) => {
+                collect_vue_watcher_cleanups(&b.body, hook_name, on_cleanup_param, lines, out);
+            }
+            Statement::IfStatement(ifs) => {
+                if let Statement::BlockStatement(b) = &ifs.consequent {
+                    collect_vue_watcher_cleanups(&b.body, hook_name, on_cleanup_param, lines, out);
+                }
+                if let Some(Statement::BlockStatement(b)) = &ifs.alternate {
+                    collect_vue_watcher_cleanups(&b.body, hook_name, on_cleanup_param, lines, out);
+                }
             }
             _ => {}
         }
@@ -1925,8 +2131,9 @@ fn analyze_ts_closure_unit(
         }
     }
 
+    let v06_frontend = options.v06_frontend_lifecycle_enabled();
     let mut transitions = Vec::new();
-    collect_closure_transitions(unit.stmts, lines, &mut transitions);
+    collect_closure_transitions(unit.stmts, lines, v06_frontend, &mut transitions);
     if transitions.is_empty() {
         return;
     }
@@ -1957,8 +2164,12 @@ fn analyze_ts_closure_unit(
     let mut cleared_timers_anywhere = false;
     let mut added_listeners_in: BTreeSet<String> = BTreeSet::new();
     let mut removed_listeners_anywhere = false;
+    let mut opened_browser_resources_in: BTreeSet<String> = BTreeSet::new();
+    let mut closed_browser_resources_anywhere = false;
     let mut effectful_released_cols: BTreeSet<String> = BTreeSet::new();
     let mut any_col_deleted_or_cleared: BTreeSet<String> = BTreeSet::new();
+    // Track per-transition resource flags for 1-hop sibling propagation & effect-cleanup checks
+    let mut tr_flags: Vec<(bool, bool, bool, bool, bool, bool)> = Vec::new();
 
     for tr in &transitions {
         let disc_vars = collect_result_discriminated_vars(tr.body);
@@ -1971,7 +2182,11 @@ fn analyze_ts_closure_unit(
             &non_throwing.total_fns,
             &disc_vars,
             &unrefd_vars,
+            v06_frontend,
         );
+        if let Some(ref target) = tr.delegates_to {
+            cfg.sibling_calls.insert(target.clone());
+        }
         cfg.analyze_stmts(tr.body, false);
 
         if cfg.armed_timer {
@@ -1986,6 +2201,20 @@ fn analyze_ts_closure_unit(
         if cfg.removed_listener {
             removed_listeners_anywhere = true;
         }
+        if cfg.opened_browser_resource {
+            opened_browser_resources_in.insert(tr.name.clone());
+        }
+        if cfg.closed_browser_resource {
+            closed_browser_resources_anywhere = true;
+        }
+        tr_flags.push((
+            cfg.armed_timer,
+            cfg.cleared_timer,
+            cfg.added_listener,
+            cfg.removed_listener,
+            cfg.opened_browser_resource,
+            cfg.closed_browser_resource,
+        ));
         effectful_released_cols.extend(cfg.effectful_released_cols.iter().cloned());
         any_col_deleted_or_cleared.extend(cfg.deleted_or_cleared_cols.iter().cloned());
 
@@ -2117,6 +2346,40 @@ fn analyze_ts_closure_unit(
             });
         }
 
+        // Pass D3 (v0.6 frontend): React/Vue effect inner-async IIFE / local async helper
+        // stale-closure race check (mutating state after `await` without cleanup-toggled bool,
+        // `.aborted`, cleanup-aborted `AbortController` signal, or ref-counter sequence guard).
+        if v06_frontend && tr.effect_kind.is_some() {
+            let stale_writes = detect_effect_inner_async_stale_writes(
+                tr.body,
+                &tr.effect_cleanup_stmts,
+                &slots,
+                &setter_to_slot,
+                lines,
+            );
+            if let Some((hazard_line, stale_fields)) = stale_writes {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::AsyncAwaitCancelUnsafe,
+                    patterns: vec!["effect_async_stale_closure".to_string()],
+                    language: Language::TypeScript,
+                    file: file.to_string(),
+                    line: hazard_line,
+                    type_name: unit.name.clone(),
+                    method_name: Some(tr.name.clone()),
+                    caller_scope: Some("closure_unit".to_string()),
+                    fields: stale_fields.clone(),
+                    summary: format!(
+                        "`{}.{}` mutates state [{}] after `await` inside an effect async callback without a cleanup-toggled guard, `AbortController`, or request-sequence check — unmount or dependency change causes stale-closure state clobbering",
+                        unit.name,
+                        tr.name,
+                        stale_fields.join(", ")
+                    ),
+                    fix_hint: "Return an effect cleanup that toggles a local cancellation flag (`let active = true; ... if (!active) return; ... return () => { active = false; };`) or aborts an `AbortController`.".to_string(),
+                });
+            }
+        }
+
         methods.push(MethodFieldSummary {
             method_name: tr.name.clone(),
             line: tr.line,
@@ -2132,10 +2395,79 @@ fn analyze_ts_closure_unit(
             clears: cfg.clears,
             whole_clears: cfg.whole_clears,
             bulk_clears: cfg.bulk_clears,
-            self_calls: BTreeSet::new(),
+            self_calls: if v06_frontend {
+                cfg.sibling_calls
+            } else {
+                BTreeSet::new()
+            },
             await_points: cfg.await_points,
             early_exits: cfg.early_exits,
         });
+    }
+
+    // 1-hop sibling closure call propagation (v0.6 frontend: e.g. `onScopeDispose(() => stop())`,
+    // `onScopeDispose(stop)`, `watchEffect(() => start())`) so teardown cleanups and effect resource
+    // arming propagate accurately without false positives or missed leaks.
+    if v06_frontend {
+        let helper_clears: crate::model::HelperClearsMap = methods
+            .iter()
+            .map(|m| {
+                (
+                    m.method_name.clone(),
+                    (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
+                )
+            })
+            .collect();
+        let helper_flags: BTreeMap<String, (bool, bool, bool, bool, bool, bool)> = methods
+            .iter()
+            .zip(tr_flags.iter())
+            .map(|(m, f)| (m.method_name.clone(), *f))
+            .collect();
+        for (idx, m) in methods.iter_mut().enumerate() {
+            let calls: Vec<String> = m.self_calls.iter().cloned().collect();
+            for callee in calls {
+                if callee == m.method_name {
+                    continue;
+                }
+                if let Some((c, wc, bc)) = helper_clears.get(&callee) {
+                    m.clears.extend(c.iter().cloned());
+                    m.whole_clears.extend(wc.iter().cloned());
+                    m.bulk_clears.extend(bc.iter().cloned());
+                    for f in c {
+                        if let Some(sf) = field_tracks.get_mut(f) {
+                            sf.cleared_in.insert(m.method_name.clone());
+                        }
+                    }
+                }
+                if let Some(&(at, ct, al, rl, ob, cb)) = helper_flags.get(&callee) {
+                    let f = &mut tr_flags[idx];
+                    f.0 |= at;
+                    f.1 |= ct;
+                    f.2 |= al;
+                    f.3 |= rl;
+                    f.4 |= ob;
+                    f.5 |= cb;
+                    if f.0 {
+                        armed_timers_in.insert(m.method_name.clone());
+                    }
+                    if f.1 {
+                        cleared_timers_anywhere = true;
+                    }
+                    if f.2 {
+                        added_listeners_in.insert(m.method_name.clone());
+                    }
+                    if f.3 {
+                        removed_listeners_anywhere = true;
+                    }
+                    if f.4 {
+                        opened_browser_resources_in.insert(m.method_name.clone());
+                    }
+                    if f.5 {
+                        closed_browser_resources_anywhere = true;
+                    }
+                }
+            }
+        }
     }
 
     // Pass A: Active closure/hook implicit FSM
@@ -2264,9 +2596,13 @@ fn analyze_ts_closure_unit(
         }
     }
 
-    // Pass B2: Uncleaned timers or DOM event listeners
+    // Pass B2: Uncleaned timers, DOM event listeners, or persistent browser resources
+    let mut reported_timer_leak = false;
+    let mut reported_listener_leak = false;
+    let mut reported_browser_res_leak = false;
     if !armed_timers_in.is_empty() && !cleared_timers_anywhere {
-        let armed: Vec<String> = armed_timers_in.into_iter().collect();
+        reported_timer_leak = true;
+        let armed: Vec<String> = armed_timers_in.iter().cloned().collect();
         report.findings.push(AstFinding {
             severity: Severity::High,
             kind: FindingKind::AsymmetricCleanup,
@@ -2287,7 +2623,8 @@ fn analyze_ts_closure_unit(
         });
     }
     if !added_listeners_in.is_empty() && !removed_listeners_anywhere {
-        let added: Vec<String> = added_listeners_in.into_iter().collect();
+        reported_listener_leak = true;
+        let added: Vec<String> = added_listeners_in.iter().cloned().collect();
         report.findings.push(AstFinding {
             severity: Severity::High,
             kind: FindingKind::AsymmetricCleanup,
@@ -2306,6 +2643,86 @@ fn analyze_ts_closure_unit(
             ),
             fix_hint: "Remove registered event listeners inside effect cleanup / unmount callbacks.".to_string(),
         });
+    }
+    if v06_frontend && !opened_browser_resources_in.is_empty() && !closed_browser_resources_anywhere {
+        reported_browser_res_leak = true;
+        let opened: Vec<String> = opened_browser_resources_in.iter().cloned().collect();
+        report.findings.push(AstFinding {
+            severity: Severity::High,
+            kind: FindingKind::AsymmetricCleanup,
+            patterns: vec!["browser_resource_missing_cleanup".to_string()],
+            language: Language::TypeScript,
+            file: file.to_string(),
+            line: unit_line,
+            type_name: unit.name.clone(),
+            method_name: Some(opened.join(",")),
+            caller_scope: Some("closure_unit".to_string()),
+            fields: vec!["browser_resource".to_string()],
+            summary: format!(
+                "function/hook `{}` opens a persistent browser resource (`WebSocket`/`EventSource`/`Worker`/Observer) in [{}] without any `.close()`/`.terminate()`/`.disconnect()` cleanup",
+                unit.name,
+                opened.join(", ")
+            ),
+            fix_hint: "Close or disconnect the browser resource inside the effect cleanup (`return () => ...`) or `onScopeDispose`/`onUnmounted` callback.".to_string(),
+        });
+    }
+
+    // Pass B2b (v0.6 frontend): Effect-scoped missing dispose cleanup — even if a manual `stop()`
+    // helper exists elsewhere, a React `useEffect`/`useLayoutEffect` or Vue `watchEffect`/`watch`
+    // that arms a persistent timer, listener, or WebSocket/Observer without registering an effect
+    // cleanup (`return () => ...` / `onCleanup` / `onWatcherCleanup`) or Vue scope dispose
+    // (`onScopeDispose` / `onUnmounted`) leaks on React StrictMode remount or Vue scope disposal.
+    if v06_frontend {
+        let has_scope_dispose = transitions.iter().any(|t| {
+            t.is_effect_cleanup
+                && (t.name.starts_with("onScopeDispose")
+                    || t.name.starts_with("onUnmounted")
+                    || t.name.starts_with("onBeforeUnmount"))
+        });
+        for (idx, tr) in transitions.iter().enumerate() {
+            let Some(ekind) = tr.effect_kind else {
+                continue;
+            };
+            if tr.effect_has_local_cleanup {
+                continue;
+            }
+            let is_vue_watcher = matches!(ekind, "watch" | "watchEffect");
+            if is_vue_watcher && has_scope_dispose {
+                continue;
+            }
+            let (armed_t, cleared_t, added_l, removed_l, opened_r, closed_r) = tr_flags[idx];
+            let mut missing_kinds = Vec::new();
+            if armed_t && !cleared_t && !reported_timer_leak {
+                missing_kinds.push("timer".to_string());
+            }
+            if added_l && !removed_l && !reported_listener_leak {
+                missing_kinds.push("event_listener".to_string());
+            }
+            if opened_r && !closed_r && !reported_browser_res_leak {
+                missing_kinds.push("browser_resource".to_string());
+            }
+            if !missing_kinds.is_empty() {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::AsymmetricCleanup,
+                    patterns: vec!["effect_missing_dispose_cleanup".to_string()],
+                    language: Language::TypeScript,
+                    file: file.to_string(),
+                    line: tr.line,
+                    type_name: unit.name.clone(),
+                    method_name: Some(tr.name.clone()),
+                    caller_scope: Some("closure_unit".to_string()),
+                    fields: missing_kinds.clone(),
+                    summary: format!(
+                        "`{}.{}` arms persistent resource(s) [{}] inside `{ekind}` without registering an effect cleanup or scope dispose hook — leaks on remount/StrictMode/unmount",
+                        unit.name,
+                        tr.name,
+                        missing_kinds.join(", ")
+                    ),
+                    fix_hint: "Return a cleanup function from `useEffect` (`return () => { ... }`) or register `onScopeDispose`/`onWatcherCleanup` in Vue composables.".to_string(),
+                });
+            }
+        }
     }
 
     // Pass B3: Missing Map/Set entry deletion after effectful entry disposal (e.g. `const d = map.get(k); d?.()` without `map.delete(k)`)
@@ -2350,6 +2767,7 @@ struct ClosureMethodCfg<'a> {
     workspace_total_fns: &'a BTreeSet<String>,
     result_discrim_vars: &'a BTreeSet<String>,
     unrefd_timer_vars: &'a BTreeSet<String>,
+    v06_frontend: bool,
     suppress_await_throw: bool,
 
     reads: BTreeSet<String>,
@@ -2358,6 +2776,8 @@ struct ClosureMethodCfg<'a> {
     clears: BTreeSet<String>,
     whole_clears: BTreeSet<String>,
     bulk_clears: BTreeSet<String>,
+    sibling_calls: BTreeSet<String>,
+    local_abort_vars: BTreeSet<String>,
     fetched_col_vars: BTreeMap<String, String>,
     effectful_released_cols: BTreeSet<String>,
     deleted_or_cleared_cols: BTreeSet<String>,
@@ -2368,6 +2788,8 @@ struct ClosureMethodCfg<'a> {
     cleared_timer: bool,
     added_listener: bool,
     removed_listener: bool,
+    opened_browser_resource: bool,
+    closed_browser_resource: bool,
 
     in_guard: bool,
     currently_mutated: BTreeSet<String>,
@@ -2385,6 +2807,7 @@ struct ClosureMethodCfg<'a> {
 }
 
 impl<'a> ClosureMethodCfg<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         slots: &'a BTreeMap<String, ClosureSlot>,
         setter_to_slot: &'a BTreeMap<String, String>,
@@ -2393,6 +2816,7 @@ impl<'a> ClosureMethodCfg<'a> {
         workspace_total_fns: &'a BTreeSet<String>,
         result_discrim_vars: &'a BTreeSet<String>,
         unrefd_timer_vars: &'a BTreeSet<String>,
+        v06_frontend: bool,
     ) -> Self {
         Self {
             slots,
@@ -2402,6 +2826,7 @@ impl<'a> ClosureMethodCfg<'a> {
             workspace_total_fns,
             result_discrim_vars,
             unrefd_timer_vars,
+            v06_frontend,
             suppress_await_throw: false,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
@@ -2409,6 +2834,8 @@ impl<'a> ClosureMethodCfg<'a> {
             clears: BTreeSet::new(),
             whole_clears: BTreeSet::new(),
             bulk_clears: BTreeSet::new(),
+            sibling_calls: BTreeSet::new(),
+            local_abort_vars: BTreeSet::new(),
             fetched_col_vars: BTreeMap::new(),
             effectful_released_cols: BTreeSet::new(),
             deleted_or_cleared_cols: BTreeSet::new(),
@@ -2418,6 +2845,8 @@ impl<'a> ClosureMethodCfg<'a> {
             cleared_timer: false,
             added_listener: false,
             removed_listener: false,
+            opened_browser_resource: false,
+            closed_browser_resource: false,
             in_guard: false,
             currently_mutated: BTreeSet::new(),
             mutated_before_await: BTreeSet::new(),
@@ -2469,6 +2898,9 @@ impl<'a> ClosureMethodCfg<'a> {
                             {
                                 skip_unrefd_timeout = true;
                             }
+                            if self.v06_frontend && is_new_abort_controller(init) {
+                                self.local_abort_vars.insert(vname.to_string());
+                            }
                         }
                         if !skip_unrefd_timeout {
                             let prev_sup = self.suppress_await_throw;
@@ -2504,7 +2936,11 @@ impl<'a> ClosureMethodCfg<'a> {
                 let prev = self.in_guard;
                 self.in_guard = true;
                 self.analyze_expr(&ifs.test, in_try_finally);
-                if !self.armed_abort_before_await.is_empty() && expr_checks_aborted(&ifs.test) {
+                if !self.armed_abort_before_await.is_empty()
+                    && (expr_checks_aborted(&ifs.test)
+                        || (self.v06_frontend
+                            && self.expr_checks_abort_identity(&ifs.test)))
+                {
                     self.saw_aborted_check_after_await = true;
                 }
                 self.in_guard = prev;
@@ -2588,7 +3024,13 @@ impl<'a> ClosureMethodCfg<'a> {
                 self.suppress_await_throw = prev_sup;
                 if let Some(slot_name) = self.extract_assign_slot(&ae.left) {
                     let line = self.lines.line_of(ae.span.start);
-                    let is_abort_ctor = is_new_abort_controller(&ae.right);
+                    let is_abort_ctor = is_new_abort_controller(&ae.right)
+                        || (self.v06_frontend
+                            && matches!(
+                                &ae.right,
+                                Expression::Identifier(id)
+                                    if self.local_abort_vars.contains(id.name.as_str())
+                            ));
                     let is_clear = self.expr_is_clear_for_slot(&slot_name, &ae.right);
                     if is_clear {
                         let is_bulk = matches!(&ae.right, Expression::NewExpression(_));
@@ -2670,6 +3112,8 @@ impl<'a> ClosureMethodCfg<'a> {
                     } else if let Some(col) = self.fetched_col_vars.get(name).cloned() {
                         // Calling a disposer function fetched from a Map (e.g. `const dispose = disposers.get(k); dispose()`)
                         self.effectful_released_cols.insert(col);
+                    } else if self.v06_frontend {
+                        self.sibling_calls.insert(name.to_string());
                     }
                 }
 
@@ -2682,12 +3126,30 @@ impl<'a> ClosureMethodCfg<'a> {
                         "clearInterval" | "clearTimeout" | "cancelAnimationFrame"
                     ) {
                         self.cleared_timer = true;
+                        if self.v06_frontend {
+                            for arg in &call.arguments {
+                                if let Some(e) = arg.as_expression() {
+                                    if let Some(slot_name) = self.extract_read_slot(e) {
+                                        self.record_clear(&slot_name, line, in_try_finally, true, true);
+                                    } else if let Expression::Identifier(vid) = e
+                                        && let Some(col) =
+                                            self.fetched_col_vars.get(vid.name.as_str()).cloned()
+                                    {
+                                        self.effectful_released_cols.insert(col);
+                                    }
+                                }
+                            }
+                        }
                     } else if method == "addEventListener"
                         && !is_auto_disposing_listener_call(call)
                     {
                         self.added_listener = true;
                     } else if method == "removeEventListener" {
                         self.removed_listener = true;
+                    } else if self.v06_frontend
+                        && matches!(method.as_str(), "close" | "terminate" | "disconnect")
+                    {
+                        self.closed_browser_resource = true;
                     }
 
                     if let Expression::Identifier(vid) = obj
@@ -2743,21 +3205,26 @@ impl<'a> ClosureMethodCfg<'a> {
                     {
                         self.effectful_released_cols.insert(col);
                     }
-                    if let Some((obj, method)) = extract_member_callee(&call.callee)
-                        && let Some(slot_name) = self.extract_read_slot(obj)
-                    {
-                        match method.as_str() {
-                            "clear" | "abort" | "close" | "cancel" | "dispose" | "disconnect" => {
-                                self.record_clear(&slot_name, line, in_try_finally, true, true);
-                                self.deleted_or_cleared_cols.insert(slot_name);
-                                return;
+                    if let Some((obj, method)) = extract_member_callee(&call.callee) {
+                        if self.v06_frontend
+                            && matches!(method.as_str(), "close" | "terminate" | "disconnect")
+                        {
+                            self.closed_browser_resource = true;
+                        }
+                        if let Some(slot_name) = self.extract_read_slot(obj) {
+                            match method.as_str() {
+                                "clear" | "abort" | "close" | "cancel" | "dispose" | "disconnect" => {
+                                    self.record_clear(&slot_name, line, in_try_finally, true, true);
+                                    self.deleted_or_cleared_cols.insert(slot_name);
+                                    return;
+                                }
+                                "delete" => {
+                                    self.record_clear(&slot_name, line, in_try_finally, false, false);
+                                    self.deleted_or_cleared_cols.insert(slot_name);
+                                    return;
+                                }
+                                _ => {}
                             }
-                            "delete" => {
-                                self.record_clear(&slot_name, line, in_try_finally, false, false);
-                                self.deleted_or_cleared_cols.insert(slot_name);
-                                return;
-                            }
-                            _ => {}
                         }
                     }
                     self.analyze_expr(&call.callee, in_try_finally);
@@ -2811,6 +3278,23 @@ impl<'a> ClosureMethodCfg<'a> {
             Expression::NewExpression(ne) => {
                 for arg in &ne.arguments {
                     self.analyze_arg(arg, in_try_finally);
+                }
+                if self.v06_frontend {
+                    if is_persistent_browser_resource_ctor(expr) {
+                        self.opened_browser_resource = true;
+                    }
+                    if is_sync_throwing_browser_ctor(expr)
+                        && !in_try_finally
+                        && !self.currently_mutated.is_empty()
+                    {
+                        let line = self.lines.line_of(ne.span.start);
+                        for f in &self.currently_mutated {
+                            self.early_throw_torn_fields.insert(f.clone());
+                        }
+                        if self.first_throw_line.is_none() {
+                            self.first_throw_line = Some(line);
+                        }
+                    }
                 }
             }
             Expression::ArrowFunctionExpression(af) => {
@@ -2942,6 +3426,651 @@ impl<'a> ClosureMethodCfg<'a> {
         if self.in_guard {
             self.guards.insert(slot.to_string());
         }
+    }
+
+    fn expr_checks_abort_identity(&self, expr: &Expression<'_>) -> bool {
+        match expr {
+            Expression::ParenthesizedExpression(p) => self.expr_checks_abort_identity(&p.expression),
+            Expression::UnaryExpression(u) => self.expr_checks_abort_identity(&u.argument),
+            Expression::LogicalExpression(l) => {
+                self.expr_checks_abort_identity(&l.left) || self.expr_checks_abort_identity(&l.right)
+            }
+            Expression::BinaryExpression(be) => {
+                let left_is_abort_var = matches!(
+                    &be.left,
+                    Expression::Identifier(id) if self.local_abort_vars.contains(id.name.as_str())
+                );
+                let right_is_abort_var = matches!(
+                    &be.right,
+                    Expression::Identifier(id) if self.local_abort_vars.contains(id.name.as_str())
+                );
+                let left_is_slot = self
+                    .extract_read_slot(&be.left)
+                    .is_some_and(|s| self.armed_abort_before_await.contains(&s));
+                let right_is_slot = self
+                    .extract_read_slot(&be.right)
+                    .is_some_and(|s| self.armed_abort_before_await.contains(&s));
+                (left_is_abort_var && right_is_slot) || (right_is_abort_var && left_is_slot)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Official WHATWG Web API constructors specified to throw synchronously on invalid URL/syntax/protocol
+/// (zero user-identifier wordlists; 100% alpha-invariant).
+pub(crate) fn is_sync_throwing_browser_ctor(expr: &Expression<'_>) -> bool {
+    let Expression::NewExpression(ne) = expr else {
+        return false;
+    };
+    let name = match &ne.callee {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(sm) => match &sm.object {
+            Expression::Identifier(obj)
+                if matches!(obj.name.as_str(), "window" | "globalThis" | "self") =>
+            {
+                Some(sm.property.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    matches!(name, Some("WebSocket" | "Worker" | "EventSource" | "URL"))
+}
+
+/// Official WHATWG / W3C browser constructors that allocate long-lived connections/workers/observers
+/// requiring explicit `.close()` / `.terminate()` / `.disconnect()` teardown (zero wordlists).
+pub(crate) fn is_persistent_browser_resource_ctor(expr: &Expression<'_>) -> bool {
+    let Expression::NewExpression(ne) = expr else {
+        return false;
+    };
+    let name = match &ne.callee {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(sm) => match &sm.object {
+            Expression::Identifier(obj)
+                if matches!(obj.name.as_str(), "window" | "globalThis" | "self") =>
+            {
+                Some(sm.property.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    matches!(
+        name,
+        Some(
+            "WebSocket"
+                | "EventSource"
+                | "Worker"
+                | "BroadcastChannel"
+                | "MutationObserver"
+                | "ResizeObserver"
+                | "IntersectionObserver"
+        )
+    )
+}
+
+/// Zero-wordlist, alpha-invariant analyzer for inner async IIFEs and invoked local async helpers
+/// inside React `useEffect`/`useLayoutEffect` and Vue `watch`/`watchEffect` bodies.
+/// Detects state mutations after `await` that lack a cleanup-toggled local boolean guard,
+/// an `.aborted` / cleanup-aborted `AbortController` signal guard, or a ref-counter sequence guard.
+fn detect_effect_inner_async_stale_writes(
+    effect_stmts: &[Statement<'_>],
+    cleanup_bodies: &[&[Statement<'_>]],
+    slots: &BTreeMap<String, ClosureSlot>,
+    setter_to_slot: &BTreeMap<String, String>,
+    lines: &LineIndex,
+) -> Option<(usize, Vec<String>)> {
+    let mut local_lets: BTreeSet<String> = BTreeSet::new();
+    let mut local_aborts: BTreeSet<String> = BTreeSet::new();
+    let mut local_signal_to_abort: BTreeMap<String, String> = BTreeMap::new();
+    let mut updated_ref_slots: BTreeSet<String> = BTreeSet::new();
+    let mut local_async_fns: BTreeMap<String, &[Statement<'_>]> = BTreeMap::new();
+    let mut called_local_fns: BTreeSet<String> = BTreeSet::new();
+    let mut inner_async_bodies: Vec<&[Statement<'_>]> = Vec::new();
+
+    for stmt in effect_stmts {
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(bi) = &decl.id {
+                        let name = bi.name.as_str().to_string();
+                        if vd.kind == VariableDeclarationKind::Let {
+                            local_lets.insert(name.clone());
+                        }
+                        if let Some(init) = &decl.init {
+                            if is_new_abort_controller(init) {
+                                local_aborts.insert(name.clone());
+                            } else if let Expression::StaticMemberExpression(sm) = init
+                                && sm.property.name == "signal"
+                                && let Expression::Identifier(cid) = &sm.object
+                                && local_aborts.contains(cid.name.as_str())
+                            {
+                                local_signal_to_abort
+                                    .insert(name.clone(), cid.name.as_str().to_string());
+                            } else if let Some((true, _, fb)) = extract_fn_or_callback_body(init) {
+                                local_async_fns.insert(name.clone(), &fb.statements);
+                            }
+                            collect_ref_updates_expr(init, slots, &mut updated_ref_slots);
+                            collect_iife_and_calls_expr(
+                                init,
+                                &mut inner_async_bodies,
+                                &mut called_local_fns,
+                            );
+                        }
+                    } else if let BindingPattern::ObjectPattern(op) = &decl.id
+                        && let Some(Expression::Identifier(cid)) = &decl.init
+                        && local_aborts.contains(cid.name.as_str())
+                    {
+                        for prop in &op.properties {
+                            if let PropertyKey::StaticIdentifier(k) = &prop.key
+                                && k.name == "signal"
+                                && let BindingPattern::BindingIdentifier(bi) = &prop.value
+                            {
+                                local_signal_to_abort.insert(
+                                    bi.name.as_str().to_string(),
+                                    cid.name.as_str().to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if f.r#async
+                    && let Some(id) = &f.id
+                    && let Some(body) = &f.body
+                {
+                    local_async_fns.insert(id.name.as_str().to_string(), &body.statements);
+                }
+            }
+            Statement::ExpressionStatement(es) => {
+                collect_ref_updates_expr(&es.expression, slots, &mut updated_ref_slots);
+                collect_iife_and_calls_expr(
+                    &es.expression,
+                    &mut inner_async_bodies,
+                    &mut called_local_fns,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for fname in &called_local_fns {
+        if let Some(body) = local_async_fns.get(fname) {
+            inner_async_bodies.push(body);
+        }
+    }
+    if inner_async_bodies.is_empty() {
+        return None;
+    }
+
+    // Collect cancellation tokens actually mutated/aborted inside this effect's cleanup closure(s)
+    let mut cleanup_toggled_flags: BTreeSet<String> = BTreeSet::new();
+    let mut cleanup_aborted_ctrls: BTreeSet<String> = BTreeSet::new();
+    for cbody in cleanup_bodies {
+        collect_cleanup_tokens_stmts(
+            cbody,
+            &local_lets,
+            &local_aborts,
+            &mut cleanup_toggled_flags,
+            &mut cleanup_aborted_ctrls,
+        );
+    }
+
+    let mut first_line: Option<usize> = None;
+    let mut stale_fields: BTreeSet<String> = BTreeSet::new();
+
+    for body in inner_async_bodies {
+        let mut walker = EffectAsyncStaleWalker {
+            slots,
+            setter_to_slot,
+            lines,
+            cleanup_toggled_flags: &cleanup_toggled_flags,
+            cleanup_aborted_ctrls: &cleanup_aborted_ctrls,
+            local_signal_to_abort: &local_signal_to_abort,
+            updated_ref_slots: &updated_ref_slots,
+            saw_await: false,
+            aborted_signal_passed_to_await: false,
+            guarded_after_await: false,
+            in_catch: false,
+            first_line: None,
+            stale_fields: BTreeSet::new(),
+        };
+        walker.walk_stmts(body);
+        if !walker.stale_fields.is_empty() {
+            stale_fields.extend(walker.stale_fields);
+            if first_line.is_none() {
+                first_line = walker.first_line;
+            }
+        }
+    }
+
+    if stale_fields.is_empty() {
+        None
+    } else {
+        Some((
+            first_line.unwrap_or(1),
+            stale_fields.into_iter().collect(),
+        ))
+    }
+}
+
+fn collect_ref_updates_expr(
+    expr: &Expression<'_>,
+    slots: &BTreeMap<String, ClosureSlot>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expression::UpdateExpression(ue) => {
+            if let oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(sm) = &ue.argument
+                && let Expression::Identifier(id) = &sm.object
+                && slots
+                    .get(id.name.as_str())
+                    .is_some_and(|s| s.box_prop == Some(sm.property.name.as_str()))
+            {
+                out.insert(id.name.as_str().to_string());
+            }
+        }
+        Expression::AssignmentExpression(ae) => {
+            if let AssignmentTarget::StaticMemberExpression(sm) = &ae.left
+                && let Expression::Identifier(id) = &sm.object
+                && slots
+                    .get(id.name.as_str())
+                    .is_some_and(|s| s.box_prop == Some(sm.property.name.as_str()))
+            {
+                out.insert(id.name.as_str().to_string());
+            }
+            collect_ref_updates_expr(&ae.right, slots, out);
+        }
+        Expression::ParenthesizedExpression(p) => collect_ref_updates_expr(&p.expression, slots, out),
+        _ => {}
+    }
+}
+
+fn collect_iife_and_calls_expr<'a>(
+    expr: &'a Expression<'a>,
+    iifes: &mut Vec<&'a [Statement<'a>]>,
+    called_fns: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expression::UnaryExpression(ue) => {
+            collect_iife_and_calls_expr(&ue.argument, iifes, called_fns);
+        }
+        Expression::ParenthesizedExpression(p) => {
+            collect_iife_and_calls_expr(&p.expression, iifes, called_fns);
+        }
+        Expression::CallExpression(call) => {
+            if let Some((true, _, fb)) = extract_fn_or_callback_body(&call.callee) {
+                iifes.push(&fb.statements);
+            } else if let Expression::Identifier(id) = &call.callee {
+                called_fns.insert(id.name.as_str().to_string());
+            } else if let Expression::StaticMemberExpression(sm) = &call.callee {
+                collect_iife_and_calls_expr(&sm.object, iifes, called_fns);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_cleanup_tokens_stmts(
+    stmts: &[Statement<'_>],
+    local_lets: &BTreeSet<String>,
+    local_aborts: &BTreeSet<String>,
+    toggled_flags: &mut BTreeSet<String>,
+    aborted_ctrls: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::BlockStatement(b) => collect_cleanup_tokens_stmts(
+                &b.body,
+                local_lets,
+                local_aborts,
+                toggled_flags,
+                aborted_ctrls,
+            ),
+            Statement::ExpressionStatement(es) => collect_cleanup_tokens_expr(
+                &es.expression,
+                local_lets,
+                local_aborts,
+                toggled_flags,
+                aborted_ctrls,
+            ),
+            Statement::IfStatement(ifs) => {
+                collect_cleanup_tokens_stmts(
+                    std::slice::from_ref(&ifs.consequent),
+                    local_lets,
+                    local_aborts,
+                    toggled_flags,
+                    aborted_ctrls,
+                );
+                if let Some(alt) = &ifs.alternate {
+                    collect_cleanup_tokens_stmts(
+                        std::slice::from_ref(alt),
+                        local_lets,
+                        local_aborts,
+                        toggled_flags,
+                        aborted_ctrls,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_cleanup_tokens_expr(
+    expr: &Expression<'_>,
+    local_lets: &BTreeSet<String>,
+    local_aborts: &BTreeSet<String>,
+    toggled_flags: &mut BTreeSet<String>,
+    aborted_ctrls: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expression::AssignmentExpression(ae) => {
+            if let AssignmentTarget::AssignmentTargetIdentifier(id) = &ae.left
+                && local_lets.contains(id.name.as_str())
+            {
+                toggled_flags.insert(id.name.as_str().to_string());
+            }
+        }
+        Expression::CallExpression(call) => {
+            if let Some((obj, method)) = extract_member_callee(&call.callee)
+                && method == "abort"
+                && let Expression::Identifier(id) = obj
+                && local_aborts.contains(id.name.as_str())
+            {
+                aborted_ctrls.insert(id.name.as_str().to_string());
+            }
+        }
+        Expression::ChainExpression(ch) => {
+            if let oxc_ast::ast::ChainElement::CallExpression(call) = &ch.expression
+                && let Some((obj, method)) = extract_member_callee(&call.callee)
+                && method == "abort"
+                && let Expression::Identifier(id) = obj
+                && local_aborts.contains(id.name.as_str())
+            {
+                aborted_ctrls.insert(id.name.as_str().to_string());
+            }
+        }
+        Expression::SequenceExpression(se) => {
+            for e in &se.expressions {
+                collect_cleanup_tokens_expr(
+                    e,
+                    local_lets,
+                    local_aborts,
+                    toggled_flags,
+                    aborted_ctrls,
+                );
+            }
+        }
+        Expression::ParenthesizedExpression(p) => collect_cleanup_tokens_expr(
+            &p.expression,
+            local_lets,
+            local_aborts,
+            toggled_flags,
+            aborted_ctrls,
+        ),
+        _ => {}
+    }
+}
+
+struct EffectAsyncStaleWalker<'a> {
+    slots: &'a BTreeMap<String, ClosureSlot>,
+    setter_to_slot: &'a BTreeMap<String, String>,
+    lines: &'a LineIndex,
+    cleanup_toggled_flags: &'a BTreeSet<String>,
+    cleanup_aborted_ctrls: &'a BTreeSet<String>,
+    local_signal_to_abort: &'a BTreeMap<String, String>,
+    updated_ref_slots: &'a BTreeSet<String>,
+    saw_await: bool,
+    aborted_signal_passed_to_await: bool,
+    guarded_after_await: bool,
+    in_catch: bool,
+    first_line: Option<usize>,
+    stale_fields: BTreeSet<String>,
+}
+
+impl<'a> EffectAsyncStaleWalker<'a> {
+    fn walk_stmts(&mut self, stmts: &[Statement<'_>]) {
+        for s in stmts {
+            self.walk_stmt(s);
+        }
+    }
+
+    fn walk_stmt(&mut self, stmt: &Statement<'_>) {
+        match stmt {
+            Statement::BlockStatement(b) => self.walk_stmts(&b.body),
+            Statement::ExpressionStatement(es) => self.walk_expr(&es.expression),
+            Statement::VariableDeclaration(vd) => {
+                for decl in &vd.declarations {
+                    if let Some(init) = &decl.init {
+                        self.walk_expr(init);
+                    }
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    self.walk_expr(arg);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                self.walk_expr(&ifs.test);
+                let is_guard = self.expr_is_stale_guard(&ifs.test)
+                    || (self.in_catch && expr_checks_abort_error(&ifs.test));
+                let cons_diverges = stmt_ends_in_return_or_throw(&ifs.consequent);
+                if is_guard && self.saw_await && cons_diverges && ifs.alternate.is_none() {
+                    // `if (cancelled) return;` or `if (!active) return;` guards all subsequent statements!
+                    self.guarded_after_await = true;
+                    return;
+                }
+                let prev_guarded = self.guarded_after_await;
+                if is_guard && self.saw_await {
+                    self.guarded_after_await = true;
+                }
+                self.walk_stmt(&ifs.consequent);
+                if let Some(alt) = &ifs.alternate {
+                    self.walk_stmt(alt);
+                }
+                self.guarded_after_await = prev_guarded;
+            }
+            Statement::TryStatement(ts) => {
+                self.walk_stmts(&ts.block.body);
+                if let Some(h) = &ts.handler {
+                    let prev_catch = self.in_catch;
+                    let prev_guarded = self.guarded_after_await;
+                    self.in_catch = true;
+                    self.guarded_after_await = false;
+                    self.walk_stmts(&h.body.body);
+                    self.in_catch = prev_catch;
+                    self.guarded_after_await = prev_guarded;
+                }
+                if let Some(fin) = &ts.finalizer {
+                    let prev_guarded = self.guarded_after_await;
+                    self.walk_stmts(&fin.body);
+                    self.guarded_after_await = prev_guarded;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &Expression<'_>) {
+        match expr {
+            Expression::AwaitExpression(aw) => {
+                if self.expr_references_aborted_signal(&aw.argument) {
+                    self.aborted_signal_passed_to_await = true;
+                }
+                self.walk_expr(&aw.argument);
+                self.saw_await = true;
+                // A new `await` invalidates prior post-await guard checks unless re-checked
+                self.guarded_after_await = false;
+            }
+            Expression::CallExpression(call) => {
+                if let Expression::Identifier(id) = &call.callee
+                    && let Some(slot_name) = self.setter_to_slot.get(id.name.as_str())
+                {
+                    self.record_write(slot_name, call.span.start);
+                }
+                for a in &call.arguments {
+                    if let Some(e) = a.as_expression() {
+                        self.walk_expr(e);
+                    }
+                }
+            }
+            Expression::AssignmentExpression(ae) => {
+                self.walk_expr(&ae.right);
+                let slot_name = match &ae.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if self.slots.get(id.name.as_str()).is_some_and(|s| s.box_prop.is_none()) =>
+                    {
+                        Some(id.name.as_str().to_string())
+                    }
+                    AssignmentTarget::StaticMemberExpression(sm) => {
+                        if let Expression::Identifier(id) = &sm.object
+                            && self
+                                .slots
+                                .get(id.name.as_str())
+                                .is_some_and(|s| s.box_prop == Some(sm.property.name.as_str()))
+                        {
+                            Some(id.name.as_str().to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(sname) = slot_name {
+                    self.record_write(&sname, ae.span.start);
+                }
+            }
+            Expression::ParenthesizedExpression(p) => self.walk_expr(&p.expression),
+            Expression::LogicalExpression(le) => {
+                self.walk_expr(&le.left);
+                self.walk_expr(&le.right);
+            }
+            Expression::ConditionalExpression(ce) => {
+                self.walk_expr(&ce.test);
+                self.walk_expr(&ce.consequent);
+                self.walk_expr(&ce.alternate);
+            }
+            Expression::UnaryExpression(u) => self.walk_expr(&u.argument),
+            _ => {}
+        }
+    }
+
+    fn record_write(&mut self, slot: &str, span_start: u32) {
+        if !self.saw_await || self.guarded_after_await {
+            return;
+        }
+        // Normal try-body continuation is safely short-circuited when an aborted signal was passed to `await`
+        if !self.in_catch && self.aborted_signal_passed_to_await {
+            return;
+        }
+        self.stale_fields.insert(slot.to_string());
+        if self.first_line.is_none() {
+            self.first_line = Some(self.lines.line_of(span_start));
+        }
+    }
+
+    fn expr_is_stale_guard(&self, expr: &Expression<'_>) -> bool {
+        if expr_checks_aborted(expr) {
+            return true;
+        }
+        match expr {
+            Expression::Identifier(id) => self.cleanup_toggled_flags.contains(id.name.as_str()),
+            Expression::UnaryExpression(u) => self.expr_is_stale_guard(&u.argument),
+            Expression::ParenthesizedExpression(p) => self.expr_is_stale_guard(&p.expression),
+            Expression::LogicalExpression(l) => {
+                self.expr_is_stale_guard(&l.left) || self.expr_is_stale_guard(&l.right)
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_is_stale_guard(&b.left)
+                    || self.expr_is_stale_guard(&b.right)
+                    || self.expr_is_updated_ref_read(&b.left)
+                    || self.expr_is_updated_ref_read(&b.right)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_is_updated_ref_read(&self, expr: &Expression<'_>) -> bool {
+        if let Expression::StaticMemberExpression(sm) = expr
+            && let Expression::Identifier(id) = &sm.object
+            && self.updated_ref_slots.contains(id.name.as_str())
+            && self
+                .slots
+                .get(id.name.as_str())
+                .is_some_and(|s| s.box_prop == Some(sm.property.name.as_str()))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn expr_references_aborted_signal(&self, expr: &Expression<'_>) -> bool {
+        if self.cleanup_aborted_ctrls.is_empty() {
+            return false;
+        }
+        match expr {
+            Expression::Identifier(id) => self
+                .local_signal_to_abort
+                .get(id.name.as_str())
+                .is_some_and(|c| self.cleanup_aborted_ctrls.contains(c)),
+            Expression::StaticMemberExpression(sm) => {
+                if sm.property.name == "signal"
+                    && let Expression::Identifier(id) = &sm.object
+                    && self.cleanup_aborted_ctrls.contains(id.name.as_str())
+                {
+                    return true;
+                }
+                self.expr_references_aborted_signal(&sm.object)
+            }
+            Expression::ObjectExpression(oe) => oe.properties.iter().any(|p| match p {
+                ObjectPropertyKind::ObjectProperty(op) => {
+                    self.expr_references_aborted_signal(&op.value)
+                }
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    self.expr_references_aborted_signal(&sp.argument)
+                }
+                ObjectPropertyKind::MethodProperty(_) => false,
+            }),
+            Expression::CallExpression(call) => {
+                self.expr_references_aborted_signal(&call.callee)
+                    || call
+                        .arguments
+                        .iter()
+                        .filter_map(|a| a.as_expression())
+                        .any(|e| self.expr_references_aborted_signal(e))
+            }
+            Expression::ParenthesizedExpression(p) => {
+                self.expr_references_aborted_signal(&p.expression)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn expr_checks_abort_error(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::StringLiteral(s) => s.value == "AbortError",
+        Expression::ParenthesizedExpression(p) => expr_checks_abort_error(&p.expression),
+        Expression::UnaryExpression(u) => expr_checks_abort_error(&u.argument),
+        Expression::LogicalExpression(l) => {
+            expr_checks_abort_error(&l.left) || expr_checks_abort_error(&l.right)
+        }
+        Expression::BinaryExpression(b) => {
+            expr_checks_abort_error(&b.left) || expr_checks_abort_error(&b.right)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_ends_in_return_or_throw(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.last().is_some_and(stmt_ends_in_return_or_throw),
+        _ => false,
     }
 }
 

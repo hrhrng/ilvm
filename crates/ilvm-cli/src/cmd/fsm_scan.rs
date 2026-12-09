@@ -13,7 +13,7 @@ use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::scan_sources_with_options;
 use super::{
     collect_rust_and_ts_prod_files, collect_rust_prod_files, env_disable_v06_extractor,
-    env_disable_v06_go_java_precision, load_workspace_sources,
+    env_disable_v06_frontend_lifecycle, env_disable_v06_go_java_precision, load_workspace_sources,
 };
 
 pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
@@ -32,6 +32,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut min_score: u16 = 0;
     let mut json_output = false;
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
+    let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
 
     let mut i = 1;
     while i < args.len() {
@@ -103,6 +104,10 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             }
             "--no-go-java-v06" => {
                 disable_v06_go_java = true;
+                i += 1;
+            }
+            "--no-frontend-v06" => {
+                disable_v06_frontend = true;
                 i += 1;
             }
             other => {
@@ -178,6 +183,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 heuristic_audit: false,
                 disable_v06_extractor_semantics: env_disable_v06_extractor(),
                 disable_v06_go_java_precision: disable_v06_go_java,
+                disable_v06_frontend_lifecycle: disable_v06_frontend,
             },
         );
         if min_score > 0 {
@@ -646,6 +652,7 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
     let mut audit_locate = false;
     let mut disable_v06_extract = env_disable_v06_extractor();
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
+    let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
     let mut cli_invariants: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -709,6 +716,10 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
                 disable_v06_go_java = true;
                 i += 1;
             }
+            "--no-frontend-v06" => {
+                disable_v06_frontend = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown fsm-extract option '{other}'");
                 return ExitCode::FAILURE;
@@ -734,6 +745,7 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         heuristic_audit: audit_locate,
         disable_v06_extractor_semantics: disable_v06_extract,
         disable_v06_go_java_precision: disable_v06_go_java,
+        disable_v06_frontend_lifecycle: disable_v06_frontend,
     };
     let mut fsm = if multi_object {
         let owned: Vec<String> = if !multi_types.is_empty() {

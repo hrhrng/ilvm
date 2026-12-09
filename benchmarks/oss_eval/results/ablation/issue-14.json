@@ -1,0 +1,454 @@
+{
+  "issue": 14,
+  "generated_at": "2026-12-09T04:22:20.448Z",
+  "environment": {
+    "node_version": "v26.13.1",
+    "chromium_executable": "/Users/botty/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+    "react_version": "18.3.1",
+    "vue_version": "3.5.47",
+    "playwright_core_version": "1.65.2"
+  },
+  "summary": {
+    "total_cases": 6,
+    "playwright_buggy_red": 6,
+    "playwright_fixed_green": 6,
+    "ilvm_off_tp": 1,
+    "ilvm_off_fp": 1,
+    "ilvm_on_tp": 6,
+    "ilvm_on_fp": 0,
+    "ilvm_off_recall_pct": 16.7,
+    "ilvm_on_recall_pct": 100,
+    "ilvm_off_specificity_pct": 83.3,
+    "ilvm_on_specificity_pct": 100
+  },
+  "dev_val1_ts_oss_sweep": {
+    "files": 28,
+    "off": {
+      "totalFindings": 27,
+      "nonImplicitFindings": 8,
+      "byKind": {
+        "IMPLICIT_FSM": 19,
+        "EARLY_RETURN_STATE_TEAR": 4,
+        "ASYMMETRIC_CLEANUP": 4
+      },
+      "wallMs": 62.9
+    },
+    "on": {
+      "totalFindings": 27,
+      "nonImplicitFindings": 8,
+      "byKind": {
+        "IMPLICIT_FSM": 19,
+        "EARLY_RETURN_STATE_TEAR": 4,
+        "ASYMMETRIC_CLEANUP": 4
+      },
+      "wallMs": 48.4
+    }
+  },
+  "cases": [
+    {
+      "id": "01_ws_ctor",
+      "label": "WHATWG Sync `new WebSocket` Throw State Tear",
+      "type_name": "LiveWsClient",
+      "playwright_live": {
+        "buggy_reproduced_red": true,
+        "fixed_verified_green": true,
+        "buggy_detail": {
+          "syncThrew": true,
+          "wedgedAfterThrow": true,
+          "recoveryConnected": false,
+          "received": null
+        },
+        "fixed_detail": {
+          "syncThrew": true,
+          "wedgedAfterThrow": false,
+          "recoveryConnected": true,
+          "received": "tick:1"
+        }
+      },
+      "ilvm_off": {
+        "tp": false,
+        "fp": false,
+        "buggy": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 2.14,
+          "checkMs": 1.73
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 1.43,
+          "checkMs": 1.56
+        }
+      },
+      "ilvm_on": {
+        "tp": true,
+        "fp": false,
+        "buggy": {
+          "detected": true,
+          "astFindings": [
+            {
+              "kind": "EARLY_RETURN_STATE_TEAR",
+              "patterns": []
+            }
+          ],
+          "checkViolations": [
+            {
+              "kind": "INVARIANT_VIOLATION",
+              "id": "INV_USER_1"
+            }
+          ],
+          "scanMs": 1.38,
+          "checkMs": 1.67
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 1.38,
+          "checkMs": 1.52
+        }
+      }
+    },
+    {
+      "id": "02_react_stale_closure",
+      "label": "React 18 `useEffect` Inner Async IIFE Stale-Closure Race",
+      "type_name": "useProfileLoader",
+      "playwright_live": {
+        "buggy_reproduced_red": true,
+        "fixed_verified_green": true,
+        "buggy_detail": {
+          "midText": "profile:fast-new",
+          "finalText": "profile:slow-old"
+        },
+        "fixed_detail": {
+          "midText": "profile:fast-new",
+          "finalText": "profile:fast-new"
+        }
+      },
+      "ilvm_off": {
+        "tp": false,
+        "fp": false,
+        "buggy": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 9.24,
+          "checkMs": 0
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 5.22,
+          "checkMs": 0
+        }
+      },
+      "ilvm_on": {
+        "tp": true,
+        "fp": false,
+        "buggy": {
+          "detected": true,
+          "astFindings": [
+            {
+              "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+              "patterns": [
+                "effect_async_stale_closure"
+              ]
+            }
+          ],
+          "checkViolations": [],
+          "scanMs": 4.9,
+          "checkMs": 0
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 3.65,
+          "checkMs": 0
+        }
+      }
+    },
+    {
+      "id": "03_react_strictmode_ws",
+      "label": "React 18 `<StrictMode>` `useEffect` Uncleaned WebSocket Leak",
+      "type_name": "useLiveTicker",
+      "playwright_live": {
+        "buggy_reproduced_red": true,
+        "fixed_verified_green": true,
+        "buggy_detail": {
+          "renderedMsg": "tick:2",
+          "totalWsOpenedUnderStrictMode": 2,
+          "leakedOpenSocketsAfterUnmount": 2
+        },
+        "fixed_detail": {
+          "renderedMsg": "tick:2",
+          "totalWsOpenedUnderStrictMode": 2,
+          "leakedOpenSocketsAfterUnmount": 0
+        }
+      },
+      "ilvm_off": {
+        "tp": false,
+        "fp": false,
+        "buggy": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 9.56,
+          "checkMs": 0
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 5.24,
+          "checkMs": 0
+        }
+      },
+      "ilvm_on": {
+        "tp": true,
+        "fp": false,
+        "buggy": {
+          "detected": true,
+          "astFindings": [
+            {
+              "kind": "ASYMMETRIC_CLEANUP",
+              "patterns": [
+                "browser_resource_missing_cleanup"
+              ]
+            }
+          ],
+          "checkViolations": [],
+          "scanMs": 4.08,
+          "checkMs": 0
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 3.42,
+          "checkMs": 0
+        }
+      }
+    },
+    {
+      "id": "04_vue3_scope_leak",
+      "label": "Vue 3 Composable `watchEffect` Missing `onScopeDispose` Timer Leak",
+      "type_name": "useHeartbeatPoller",
+      "playwright_live": {
+        "buggy_reproduced_red": true,
+        "fixed_verified_green": true,
+        "buggy_detail": {
+          "ticksBeforeStop": 4,
+          "ticksAfterStop": 7
+        },
+        "fixed_detail": {
+          "ticksBeforeStop": 4,
+          "ticksAfterStop": 0
+        }
+      },
+      "ilvm_off": {
+        "tp": false,
+        "fp": false,
+        "buggy": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 10.8,
+          "checkMs": 0
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 5.23,
+          "checkMs": 0
+        }
+      },
+      "ilvm_on": {
+        "tp": true,
+        "fp": false,
+        "buggy": {
+          "detected": true,
+          "astFindings": [
+            {
+              "kind": "ASYMMETRIC_CLEANUP",
+              "patterns": [
+                "effect_missing_dispose_cleanup"
+              ]
+            }
+          ],
+          "checkViolations": [],
+          "scanMs": 4.95,
+          "checkMs": 0
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 3.86,
+          "checkMs": 0
+        }
+      }
+    },
+    {
+      "id": "05_react_error_boundary",
+      "label": "React 18 `ErrorBoundary` `state`/`setState`/`getDerivedStateFromError` Retry Tear",
+      "type_name": "RecoveryBoundary",
+      "playwright_live": {
+        "buggy_reproduced_red": true,
+        "fixed_verified_green": true,
+        "buggy_detail": {
+          "fallbackText": "Error: render-boom",
+          "recoveredChild": "healthy",
+          "staleErrorAttr": "render-boom",
+          "stateAfterReset": {
+            "hasError": false,
+            "hasLastError": true
+          }
+        },
+        "fixed_detail": {
+          "fallbackText": "Error: render-boom",
+          "recoveredChild": "healthy",
+          "staleErrorAttr": "none",
+          "stateAfterReset": {
+            "hasError": false,
+            "hasLastError": false
+          }
+        }
+      },
+      "ilvm_off": {
+        "tp": false,
+        "fp": false,
+        "buggy": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 9.2,
+          "checkMs": 5.17
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 5.17,
+          "checkMs": 3.96
+        }
+      },
+      "ilvm_on": {
+        "tp": true,
+        "fp": false,
+        "buggy": {
+          "detected": true,
+          "astFindings": [],
+          "checkViolations": [
+            {
+              "kind": "INVARIANT_VIOLATION",
+              "id": "INV_USER_2"
+            }
+          ],
+          "scanMs": 3.43,
+          "checkMs": 6.18
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 3.68,
+          "checkMs": 3.73
+        }
+      }
+    },
+    {
+      "id": "06_async_router",
+      "label": "Async Browser Router `AbortController` Post-Await / Destroy Race",
+      "type_name": "createBrowserRouter",
+      "playwright_live": {
+        "buggy_reproduced_red": true,
+        "fixed_verified_green": true,
+        "buggy_detail": {
+          "activeRoute": {
+            "path": "/settings"
+          },
+          "destroyed": true,
+          "hasController": false
+        },
+        "fixed_detail": {
+          "activeRoute": null,
+          "destroyed": true,
+          "hasController": false
+        }
+      },
+      "ilvm_off": {
+        "tp": true,
+        "fp": true,
+        "buggy": {
+          "detected": true,
+          "astFindings": [
+            {
+              "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+              "patterns": []
+            }
+          ],
+          "checkViolations": [
+            {
+              "kind": "INVARIANT_VIOLATION",
+              "id": "INV_USER_1"
+            }
+          ],
+          "scanMs": 9.05,
+          "checkMs": 6.97
+        },
+        "fixed": {
+          "detected": true,
+          "astFindings": [],
+          "checkViolations": [
+            {
+              "kind": "INVARIANT_VIOLATION",
+              "id": "INV_USER_1"
+            }
+          ],
+          "scanMs": 4.68,
+          "checkMs": 5.45
+        }
+      },
+      "ilvm_on": {
+        "tp": true,
+        "fp": false,
+        "buggy": {
+          "detected": true,
+          "astFindings": [
+            {
+              "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+              "patterns": []
+            },
+            {
+              "kind": "ASYNC_AWAIT_CANCEL_UNSAFE",
+              "patterns": [
+                "unchecked_abort_after_await"
+              ]
+            }
+          ],
+          "checkViolations": [
+            {
+              "kind": "INVARIANT_VIOLATION",
+              "id": "INV_USER_1"
+            }
+          ],
+          "scanMs": 3.21,
+          "checkMs": 5.66
+        },
+        "fixed": {
+          "detected": false,
+          "astFindings": [],
+          "checkViolations": [],
+          "scanMs": 3.65,
+          "checkMs": 4.23
+        }
+      }
+    }
+  ]
+}

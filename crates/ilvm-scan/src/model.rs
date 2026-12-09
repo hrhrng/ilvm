@@ -63,6 +63,14 @@ pub struct ScanOptions {
     /// `s[0:0]` clear recognition, lazy-init `option` exclusion, precision sink-teardown, and
     /// multi-hop intra-type clear propagation).
     pub disable_v06_go_java_precision: bool,
+    /// Controlled single-commit ablation switch (`OFF` vs `ON`, Issue `#14`): when `true`
+    /// (`--no-frontend-v06` / `ILVM_FRONTEND_V06=0`), disables v0.6 frontend/browser async FSM
+    /// lifecycle modeling (synchronous throwing browser constructors `new WebSocket`/`Worker`/
+    /// `EventSource`/`URL`, React `useEffect` inner async IIFE stale-closure races & StrictMode
+    /// resource leaks, React `Component` `state`/`setState`/`getDerivedStateFromError`, Vue
+    /// `onWatcherCleanup`/`onCleanup` & 1-hop sibling cleanup inlining, and router `signal.aborted`
+    /// lowering).
+    pub disable_v06_frontend_lifecycle: bool,
 }
 
 impl ScanOptions {
@@ -72,6 +80,10 @@ impl ScanOptions {
 
     pub fn v06_go_java_precision_enabled(self) -> bool {
         !self.disable_v06_go_java_precision
+    }
+
+    pub fn v06_frontend_lifecycle_enabled(self) -> bool {
+        !self.disable_v06_frontend_lifecycle
     }
 }
 

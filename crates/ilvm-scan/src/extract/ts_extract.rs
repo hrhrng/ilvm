@@ -9,9 +9,14 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 use crate::model::{Language, TypeStateMatrix};
+use crate::ts_ast::{
+    extract_react_state_object_entries, extract_react_this_state_prop,
+    extract_set_state_object_entries, is_react_component_class,
+};
 use crate::ts_closure::{
-    ClosureSlot, collect_top_level_units, collect_ts_enums_from_program, match_ts_enum_expr_variant,
-    parse_inline_string_union_from_str, resolve_ts_enum_type_name,
+    ClosureSlot, collect_top_level_units, collect_ts_enums_from_program,
+    is_sync_throwing_browser_ctor, match_ts_enum_expr_variant, parse_inline_string_union_from_str,
+    resolve_ts_enum_type_name,
 };
 use crate::workspace::{normalize_rel_path, resolve_ts_relative_import, ts_file_stem};
 use super::annotations::*;
@@ -36,6 +41,7 @@ pub(super) fn extract_ts_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
     v06_enabled: bool,
+    v06_frontend: bool,
 ) -> Result<ExtractedFsm, String> {
     // Collect workspace TS enums (`enum`, string-literal unions, and `as const` object enums)
     // and object-type schemas (`interface` / `type Foo = { ... }`) for CEGAR constructor/factory synthesis.
@@ -178,6 +184,7 @@ pub(super) fn extract_ts_fsm(
         // Merge direct non-static boolean class properties (e.g. `#closed: boolean = false`
         // guarded through `get closed()`) so TS has full parity with Rust's struct field scan;
         // unused synthetic fields are pruned after lowering flows.
+        let is_react_component = v06_frontend && is_react_component_class(cls);
         let mut synthetic_ts_fields: BTreeSet<String> = BTreeSet::new();
         let mut used_ilvm_names: BTreeSet<String> =
             fields.iter().map(|f| f.ilvm_name.clone()).collect();
@@ -185,34 +192,90 @@ pub(super) fn extract_ts_fsm(
             if let ClassElement::PropertyDefinition(pd) = elem
                 && !pd.r#static
                 && let Some(pname) = ts_prop_key_name(&pd.key)
-                && !field_map.contains_key(&pname)
             {
-                let bool_init = match &pd.value {
-                    Some(Expression::BooleanLiteral(b)) => Some(if b.value { "true" } else { "false" }),
-                    _ => None,
-                };
-                let is_bool_ann = pd.type_annotation.as_ref().is_some_and(|ta| {
-                    matches!(ta.type_annotation, oxc_ast::ast::TSType::TSBooleanKeyword(_))
-                });
-                if let Some(init) = bool_init.or(if is_bool_ann { Some("false") } else { None }) {
-                    let mut ilvm_name = sanitize_lower_ident(&pname, "f");
-                    let base = ilvm_name.clone();
-                    let mut k = 2usize;
-                    while !used_ilvm_names.insert(ilvm_name.clone()) {
-                        ilvm_name = format!("{base}_{k}");
-                        k += 1;
+                if is_react_component
+                    && pname == "state"
+                    && let Some(val) = &pd.value
+                {
+                    for (k, vexpr) in extract_react_state_object_entries(val) {
+                        if let Some(fld) = field_map.get(&k) {
+                            if let Some(v) = ts_rhs_for_field(vexpr, fld) {
+                                init_overrides.insert(k, v);
+                            }
+                        } else {
+                            let (domain, init_expr, is_resource) = match vexpr {
+                                Expression::BooleanLiteral(b) => (
+                                    ExtractedFieldDomain::Bool,
+                                    if b.value { "true" } else { "false" }.to_string(),
+                                    false,
+                                ),
+                                Expression::NullLiteral(_) => {
+                                    (ExtractedFieldDomain::Presence, "false".to_string(), true)
+                                }
+                                Expression::Identifier(id) if id.name == "undefined" => {
+                                    (ExtractedFieldDomain::Presence, "false".to_string(), true)
+                                }
+                                _ => continue,
+                            };
+                            let mut ilvm_name = match domain {
+                                ExtractedFieldDomain::Presence => {
+                                    format!("has_{}", sanitize_lower_ident(&k, "f"))
+                                }
+                                _ => sanitize_lower_ident(&k, "f"),
+                            };
+                            let base = ilvm_name.clone();
+                            let mut idx = 2usize;
+                            while !used_ilvm_names.insert(ilvm_name.clone()) {
+                                ilvm_name = format!("{base}_{idx}");
+                                idx += 1;
+                            }
+                            let ef = ExtractedField {
+                                source_name: k.clone(),
+                                ilvm_name: ilvm_name.clone(),
+                                domain,
+                                init_expr,
+                                is_resource,
+                                is_atomic_bool: false,
+                            };
+                            synthetic_ts_fields.insert(ilvm_name);
+                            fields.push(ef.clone());
+                            field_map.insert(k, ef);
+                        }
                     }
-                    let ef = ExtractedField {
-                        source_name: pname.clone(),
-                        ilvm_name: ilvm_name.clone(),
-                        domain: ExtractedFieldDomain::Bool,
-                        init_expr: init.to_string(),
-                        is_resource: false,
-                        is_atomic_bool: false,
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(entry) = field_map.entry(pname) {
+                    let pname = entry.key().clone();
+                    let bool_init = match &pd.value {
+                        Some(Expression::BooleanLiteral(b)) => {
+                            Some(if b.value { "true" } else { "false" })
+                        }
+                        _ => None,
                     };
-                    synthetic_ts_fields.insert(ilvm_name);
-                    fields.push(ef.clone());
-                    field_map.insert(pname, ef);
+                    let is_bool_ann = pd.type_annotation.as_ref().is_some_and(|ta| {
+                        matches!(ta.type_annotation, oxc_ast::ast::TSType::TSBooleanKeyword(_))
+                    });
+                    if let Some(init) = bool_init.or(if is_bool_ann { Some("false") } else { None })
+                    {
+                        let mut ilvm_name = sanitize_lower_ident(&pname, "f");
+                        let base = ilvm_name.clone();
+                        let mut k = 2usize;
+                        while !used_ilvm_names.insert(ilvm_name.clone()) {
+                            ilvm_name = format!("{base}_{k}");
+                            k += 1;
+                        }
+                        let ef = ExtractedField {
+                            source_name: pname,
+                            ilvm_name: ilvm_name.clone(),
+                            domain: ExtractedFieldDomain::Bool,
+                            init_expr: init.to_string(),
+                            is_resource: false,
+                            is_atomic_bool: false,
+                        };
+                        synthetic_ts_fields.insert(ilvm_name);
+                        fields.push(ef.clone());
+                        entry.insert(ef);
+                    }
                 }
             }
         }
@@ -247,6 +310,8 @@ pub(super) fn extract_ts_fsm(
                 getters: &ts_getters,
                 helpers: &snapshot,
                 v06_enabled,
+                v06_frontend,
+                is_react_component,
             };
             for elem in &cls.body.body {
                 let ClassElement::MethodDefinition(md) = elem else {
@@ -282,6 +347,9 @@ pub(super) fn extract_ts_fsm(
                 let mut cp_count = 0usize;
                 let mut abs_body = Vec::new();
                 let mut ctx = TsTryCtx::default();
+                if is_react_component && md.r#static && mname == "getDerivedStateFromError" {
+                    ctx.in_derived_state_from_error = true;
+                }
                 lower_ts_stmts(
                     &body.statements,
                     &env,
@@ -308,6 +376,8 @@ pub(super) fn extract_ts_fsm(
             getters: &ts_getters,
             helpers: &ts_helpers,
             v06_enabled,
+            v06_frontend,
+            is_react_component,
         };
 
         for elem in &cls.body.body {
@@ -330,7 +400,7 @@ pub(super) fn extract_ts_fsm(
                     ts_ctor_params =
                         extract_ts_params_with_schemas(&md.value.params, src, &ts_object_schemas);
                     for s in &body.statements {
-                        extract_ts_ctor_init(s, &field_map, &mut init_overrides);
+                        extract_ts_ctor_init(s, &field_map, is_react_component, &mut init_overrides);
                     }
                     continue;
                 }
@@ -363,6 +433,9 @@ pub(super) fn extract_ts_fsm(
                 let mut cp_count = 0usize;
                 let mut abs_body = Vec::new();
                 let mut ctx = TsTryCtx::default();
+                if is_react_component && md.r#static && mname == "getDerivedStateFromError" {
+                    ctx.in_derived_state_from_error = true;
+                }
                 lower_ts_stmts(
                     &body.statements,
                     &ts_env,
@@ -584,6 +657,7 @@ pub(super) fn extract_ts_fsm(
             fields,
             field_map,
             &matrix_methods,
+            v06_frontend,
         );
     }
 
@@ -904,6 +978,8 @@ pub(super) fn collect_ts_super_clears(
                     getters: &empty_getters,
                     helpers: &empty_helpers,
                     v06_enabled: false,
+                    v06_frontend: false,
+                    is_react_component: false,
                 };
                 lower_ts_stmts(
                     &body.statements,
@@ -939,7 +1015,10 @@ pub(super) struct TsTryCtx<'a> {
     pub(super) finally_stack: Vec<Vec<AbsStmt>>,
     pub(super) deferred_settlements: Vec<AbsStmt>,
     pub(super) in_cleanup: bool,
+    pub(super) in_derived_state_from_error: bool,
     pub(super) local_callbacks: BTreeMap<String, LocalTsCallback<'a>>,
+    pub(super) local_abort_vars: BTreeSet<String>,
+    pub(super) local_abort_to_slot: BTreeMap<String, String>,
 }
 
 impl<'a> TsTryCtx<'a> {
@@ -1200,15 +1279,28 @@ pub(super) fn is_closure_identity_cleanup_guard(
 pub(super) fn extract_ts_ctor_init(
     stmt: &Statement<'_>,
     field_map: &BTreeMap<String, ExtractedField>,
+    is_react_component: bool,
     out: &mut BTreeMap<String, String>,
 ) {
     if let Statement::ExpressionStatement(es) = stmt
         && let Expression::AssignmentExpression(ae) = &es.expression
         && let Some(fname) = ts_assign_target_this_prop(&ae.left)
-        && let Some(fld) = field_map.get(&fname)
-        && let Some(v) = ts_rhs_for_field(&ae.right, fld)
     {
-        out.insert(fname, v);
+        if is_react_component && fname == "state" {
+            for (k, vexpr) in extract_react_state_object_entries(&ae.right) {
+                if let Some(fld) = field_map.get(&k)
+                    && let Some(v) = ts_rhs_for_field(vexpr, fld)
+                {
+                    out.insert(k, v);
+                }
+            }
+            return;
+        }
+        if let Some(fld) = field_map.get(&fname)
+            && let Some(v) = ts_rhs_for_field(&ae.right, fld)
+        {
+            out.insert(fname, v);
+        }
     }
 }
 
@@ -1220,6 +1312,8 @@ pub(super) struct TsLowerEnv<'a, 'b> {
     pub(super) getters: &'b BTreeMap<String, &'a Expression<'a>>,
     pub(super) helpers: &'b BTreeMap<String, Vec<AbsStmt>>,
     pub(super) v06_enabled: bool,
+    pub(super) v06_frontend: bool,
+    pub(super) is_react_component: bool,
 }
 
 /// Collect returned arrow/function closures (`return () => { ... }`, `return function() { ... }`,
@@ -1433,6 +1527,7 @@ pub(super) fn lower_ts_stmts<'a>(
                     env.src,
                     env.field_map,
                     env.getters,
+                    env.is_react_component,
                     binder,
                     0,
                 );
@@ -1517,6 +1612,18 @@ pub(super) fn lower_ts_stmts<'a>(
             Statement::ReturnStatement(ret) => {
                 if let Some(arg) = &ret.argument {
                     lower_ts_expr(arg, env, current_method, ctx, binder, cp_count, out);
+                    if ctx.in_derived_state_from_error {
+                        for (k, vexpr) in extract_react_state_object_entries(arg) {
+                            if let Some(fld) = env.field_map.get(&k)
+                                && let Some(val) = ts_rhs_for_field(vexpr, fld)
+                            {
+                                out.push(AbsStmt::Assign {
+                                    ilvm_field: fld.ilvm_name.clone(),
+                                    expr: val,
+                                });
+                            }
+                        }
+                    }
                 }
                 for f in ctx.finally_stack.iter().rev() {
                     out.extend(f.clone());
@@ -1676,6 +1783,18 @@ pub(super) fn lower_ts_expr<'a>(
                     lower_ts_expr(e, env, current_method, ctx, binder, cp_count, out);
                 }
             }
+            if env.v06_frontend
+                && is_sync_throwing_browser_ctor(expr)
+                && *cp_count < MAX_CHECKPOINTS_PER_FLOW
+            {
+                *cp_count += 1;
+                out.push(AbsStmt::IoCheckpoint {
+                    line: byte_offset_to_line(env.src, ne.span.start as usize),
+                    reason: "browser_ctor_throw".to_string(),
+                    on_error: ctx.error_cleanup(),
+                    on_cancel: ctx.error_cleanup(),
+                });
+            }
         }
         Expression::ParenthesizedExpression(pe) => {
             lower_ts_expr(&pe.expression, env, current_method, ctx, binder, cp_count, out)
@@ -1740,12 +1859,13 @@ pub(super) fn lower_ts_call<'a>(
         return;
     }
 
-    // clearTimeout(this.t) / clearInterval(this.t)
+    // clearTimeout(this.t) / clearInterval(this.t) / cancelAnimationFrame(this.t)
     if let Expression::Identifier(id) = &ce.callee
-        && matches!(id.name.as_str(), "clearTimeout" | "clearInterval")
-        && let Some(oxc_ast::ast::Argument::StaticMemberExpression(sm)) = ce.arguments.first()
-        && matches!(sm.object, Expression::ThisExpression(_))
-        && let Some(fld) = env.field_map.get(sm.property.name.as_str())
+        && (matches!(id.name.as_str(), "clearTimeout" | "clearInterval")
+            || (env.v06_frontend && id.name.as_str() == "cancelAnimationFrame"))
+        && let Some(arg_expr) = ce.arguments.first().and_then(|a| a.as_expression())
+        && let Some(pname) = ts_expr_this_or_react_prop(arg_expr, env.is_react_component)
+        && let Some(fld) = env.field_map.get(&pname)
     {
         out.push(AbsStmt::Assign {
             ilvm_field: fld.ilvm_name.clone(),
@@ -1761,6 +1881,40 @@ pub(super) fn lower_ts_call<'a>(
             _ => None,
         };
         if let Some(mname) = mname {
+            // window.clearTimeout(this.t) / globalThis.clearInterval(this.state.t) / window.cancelAnimationFrame(this.t)
+            if env.v06_frontend
+                && matches!(
+                    mname.as_str(),
+                    "clearTimeout" | "clearInterval" | "cancelAnimationFrame"
+                )
+                && let Some(arg_expr) = ce.arguments.first().and_then(|a| a.as_expression())
+                && let Some(pname) = ts_expr_this_or_react_prop(arg_expr, env.is_react_component)
+                && let Some(fld) = env.field_map.get(&pname)
+            {
+                out.push(AbsStmt::Assign {
+                    ilvm_field: fld.ilvm_name.clone(),
+                    expr: "false".to_string(),
+                });
+                return;
+            }
+            // React `this.setState({ k: v })` / `this.setState(prev => ({ k: v }))`
+            if env.is_react_component
+                && matches!(mem.object(), Expression::ThisExpression(_))
+                && mname == "setState"
+            {
+                for (k, vexpr) in extract_set_state_object_entries(ce) {
+                    lower_ts_expr(vexpr, env, current_method, ctx, binder, cp_count, out);
+                    if let Some(fld) = env.field_map.get(&k)
+                        && let Some(val) = ts_rhs_for_field(vexpr, fld)
+                    {
+                        out.push(AbsStmt::Assign {
+                            ilvm_field: fld.ilvm_name.clone(),
+                            expr: val,
+                        });
+                    }
+                }
+                return;
+            }
             // Promise settlement chaining: `.finally(cb)` and symmetric `.then(settled, settled)`
             if mname == "finally" {
                 lower_ts_expr(mem.object(), env, current_method, ctx, binder, cp_count, out);
@@ -1812,8 +1966,8 @@ pub(super) fn lower_ts_call<'a>(
                 );
                 return;
             }
-            // this.<field>.<method>(...)
-            if let Some(fname) = ts_expr_this_prop(mem.object())
+            // this.<field>.<method>(...) or React this.state.<field>.<method>(...)
+            if let Some(fname) = ts_expr_this_or_react_prop(mem.object(), env.is_react_component)
                 && let Some(fld) = env.field_map.get(&fname)
             {
                 match (&fld.domain, mname.as_str()) {
@@ -1870,7 +2024,7 @@ pub(super) fn extract_ts_cond(
     binder: &mut ExtCondBinder,
 ) -> Option<AbsCond> {
     let empty_getters = BTreeMap::new();
-    extract_ts_cond_with_getters(expr, src, field_map, &empty_getters, binder, 0)
+    extract_ts_cond_with_getters(expr, src, field_map, &empty_getters, false, binder, 0)
 }
 
 pub(super) fn extract_ts_cond_with_getters(
@@ -1878,22 +2032,51 @@ pub(super) fn extract_ts_cond_with_getters(
     src: &str,
     field_map: &BTreeMap<String, ExtractedField>,
     getters: &BTreeMap<String, &Expression<'_>>,
+    is_react_component: bool,
     binder: &mut ExtCondBinder,
     depth: usize,
 ) -> Option<AbsCond> {
     match expr {
-        Expression::ParenthesizedExpression(p) => {
-            extract_ts_cond_with_getters(&p.expression, src, field_map, getters, binder, depth)
-        }
+        Expression::ParenthesizedExpression(p) => extract_ts_cond_with_getters(
+            &p.expression,
+            src,
+            field_map,
+            getters,
+            is_react_component,
+            binder,
+            depth,
+        ),
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
-            let inner =
-                extract_ts_cond_with_getters(&u.argument, src, field_map, getters, binder, depth)?;
+            let inner = extract_ts_cond_with_getters(
+                &u.argument,
+                src,
+                field_map,
+                getters,
+                is_react_component,
+                binder,
+                depth,
+            )?;
             Some(AbsCond::Not(Box::new(inner)))
         }
         Expression::LogicalExpression(le) => {
-            let l = extract_ts_cond_with_getters(&le.left, src, field_map, getters, binder, depth)?;
-            let r =
-                extract_ts_cond_with_getters(&le.right, src, field_map, getters, binder, depth)?;
+            let l = extract_ts_cond_with_getters(
+                &le.left,
+                src,
+                field_map,
+                getters,
+                is_react_component,
+                binder,
+                depth,
+            )?;
+            let r = extract_ts_cond_with_getters(
+                &le.right,
+                src,
+                field_map,
+                getters,
+                is_react_component,
+                binder,
+                depth,
+            )?;
             match le.operator {
                 LogicalOperator::And => Some(AbsCond::And(Box::new(l), Box::new(r))),
                 LogicalOperator::Or => Some(AbsCond::Or(Box::new(l), Box::new(r))),
@@ -1910,14 +2093,16 @@ pub(super) fn extract_ts_cond_with_getters(
                 BinaryOperator::Inequality | BinaryOperator::StrictInequality
             );
             if is_eq || is_ne {
-                let lhs_fld = ts_expr_this_prop(&be.left).and_then(|fname| {
-                    field_map.get(&fname).or_else(|| {
-                        getters
-                            .get(&fname)
-                            .and_then(|g| ts_expr_this_prop(g))
-                            .and_then(|bf| field_map.get(&bf))
-                    })
-                });
+                let lhs_fld = ts_expr_this_or_react_prop(&be.left, is_react_component).and_then(
+                    |fname| {
+                        field_map.get(&fname).or_else(|| {
+                            getters
+                                .get(&fname)
+                                .and_then(|g| ts_expr_this_or_react_prop(g, is_react_component))
+                                .and_then(|bf| field_map.get(&bf))
+                        })
+                    },
+                );
                 if let Some(fld) = lhs_fld
                     && let Some(val) = ts_rhs_for_field(&be.right, fld)
                 {
@@ -1952,7 +2137,7 @@ pub(super) fn extract_ts_cond_with_getters(
             binder.bind(slice.to_string())
         }
         _ => {
-            if let Some(fname) = ts_expr_this_prop(expr) {
+            if let Some(fname) = ts_expr_this_or_react_prop(expr, is_react_component) {
                 if let Some(fld) = field_map.get(&fname) {
                     return Some(AbsCond::FieldBool {
                         ilvm_field: fld.ilvm_name.clone(),
@@ -1967,6 +2152,7 @@ pub(super) fn extract_ts_cond_with_getters(
                         src,
                         field_map,
                         getters,
+                        is_react_component,
                         binder,
                         depth + 1,
                     );
@@ -1979,6 +2165,15 @@ pub(super) fn extract_ts_cond_with_getters(
             binder.bind(slice.to_string())
         }
     }
+}
+
+fn ts_expr_this_or_react_prop(expr: &Expression<'_>, is_react_component: bool) -> Option<String> {
+    if is_react_component
+        && let Some(p) = extract_react_this_state_prop(expr)
+    {
+        return Some(p);
+    }
+    ts_expr_this_prop(expr)
 }
 
 pub(super) fn ts_prop_key_name(key: &oxc_ast::ast::PropertyKey<'_>) -> Option<String> {
@@ -2044,6 +2239,16 @@ pub(super) fn ts_assign_target_this_prop(target: &AssignmentTarget<'_>) -> Optio
 }
 
 pub(super) fn ts_rhs_for_field(expr: &Expression<'_>, fld: &ExtractedField) -> Option<String> {
+    let mut expr = expr;
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(a) => expr = &a.expression,
+            Expression::TSSatisfiesExpression(s) => expr = &s.expression,
+            Expression::TSNonNullExpression(n) => expr = &n.expression,
+            _ => break,
+        }
+    }
     match &fld.domain {
         ExtractedFieldDomain::Bool => match expr {
             Expression::BooleanLiteral(b) => Some(if b.value { "true" } else { "false" }.to_string()),

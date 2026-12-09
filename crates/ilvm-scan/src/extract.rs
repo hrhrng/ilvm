@@ -305,6 +305,7 @@ pub fn extract_fsm_from_sources_with_options<'a>(
         &matrix,
         rust_pre_index.as_ref(),
         options.v06_semantics_enabled(),
+        options.v06_frontend_lifecycle_enabled(),
     )
 }
 
@@ -375,6 +376,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                         bm,
                         rust_pre_index.as_ref(),
                         options.v06_semantics_enabled(),
+                        options.v06_frontend_lifecycle_enabled(),
                     ) && !fsm.fields.is_empty()
                         && !fsm.flows.is_empty()
                     {
@@ -390,6 +392,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                 m,
                 rust_pre_index.as_ref(),
                 options.v06_semantics_enabled(),
+                options.v06_frontend_lifecycle_enabled(),
             ) && !fsm.fields.is_empty()
                 && !fsm.flows.is_empty()
             {
@@ -427,6 +430,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                             &m,
                             rust_pre_index.as_ref(),
                             options.v06_semantics_enabled(),
+                            options.v06_frontend_lifecycle_enabled(),
                         )
                         && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                         && !fsm.fields.is_empty()
@@ -513,6 +517,7 @@ pub fn extract_fsms_for_file_from_report<'a>(
             m,
             rust_pre_index.as_ref(),
             options.v06_semantics_enabled(),
+            options.v06_frontend_lifecycle_enabled(),
         ) && !fsm.fields.is_empty()
             && !fsm.flows.is_empty()
         {
@@ -539,6 +544,7 @@ pub fn extract_fsms_for_file_from_report<'a>(
                         &m,
                         rust_pre_index.as_ref(),
                         options.v06_semantics_enabled(),
+                        options.v06_frontend_lifecycle_enabled(),
                     )
                     && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                     && !fsm.fields.is_empty()
@@ -725,10 +731,11 @@ fn extract_for_matrix(
     matrix: &TypeStateMatrix,
     rust_pre_index: Option<&RustWorkspacePreIndex>,
     v06_enabled: bool,
+    v06_frontend: bool,
 ) -> Result<ExtractedFsm, String> {
     let mut fsm = match matrix.language {
         Language::Rust => extract_rust_fsm(all_files, matrix, rust_pre_index, v06_enabled)?,
-        Language::TypeScript => extract_ts_fsm(all_files, matrix, v06_enabled)?,
+        Language::TypeScript => extract_ts_fsm(all_files, matrix, v06_enabled, v06_frontend)?,
         Language::Python => extract_py_fsm(all_files, matrix, v06_enabled)?,
         Language::Go => extract_go_fsm(all_files, matrix, v06_enabled)?,
         Language::Java => extract_java_fsm(all_files, matrix, v06_enabled)?,

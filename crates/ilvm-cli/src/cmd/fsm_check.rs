@@ -31,8 +31,9 @@ use super::distributed::print_composition_result;
 use super::fsm_diff::run_fsm_check_diff_mode;
 use super::replay::{ReplayRunStatus, run_live_replay_harness, write_replay_jsonl_if_dir};
 use super::{
-    env_disable_v06_cegar, env_disable_v06_extractor, env_disable_v06_go_java_precision,
-    env_disable_v06_replay_guided, json_escape_cli, load_workspace_sources, read_src,
+    env_disable_v06_cegar, env_disable_v06_extractor, env_disable_v06_frontend_lifecycle,
+    env_disable_v06_go_java_precision, env_disable_v06_replay_guided, json_escape_cli,
+    load_workspace_sources, read_src,
 };
 
 pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
@@ -62,6 +63,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
     let mut audit_locate = false;
     let mut disable_v06_extract = env_disable_v06_extractor();
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
+    let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
     let mut disable_v06_cegar = env_disable_v06_cegar();
     let mut disable_guided_replay = env_disable_v06_replay_guided();
     let mut replay_opts = ReproEmitOptions::default();
@@ -218,6 +220,10 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
             }
             "--no-go-java-v06" => {
                 disable_v06_go_java = true;
+                i += 1;
+            }
+            "--no-frontend-v06" => {
+                disable_v06_frontend = true;
                 i += 1;
             }
             "--no-cegar-v06" => {
@@ -392,6 +398,7 @@ pub(crate) fn cmd_fsm_check(args: &[String]) -> ExitCode {
         heuristic_audit: audit_locate,
         disable_v06_extractor_semantics: disable_v06_extract,
         disable_v06_go_java_precision: disable_v06_go_java,
+        disable_v06_frontend_lifecycle: disable_v06_frontend,
     };
 
     if let Some((ref type_a, ref type_b)) = pair_types {

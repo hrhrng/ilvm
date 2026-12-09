@@ -12,9 +12,9 @@ use ilvm_core::compile_source;
 use ilvm_core::emit::typescript::{TsAdapter, emit_ts_adapter, emit_typescript};
 use ilvm_core::graph_lint::{GraphLintConfig, GraphLintKind};
 use ilvm_core::lint_graph_source;
-use ilvm_scan::extract::extract_fsm_from_sources;
-use ilvm_scan::model::{FindingKind, Language};
-use ilvm_scan::{detect_language, scan_sources};
+use ilvm_scan::extract::{extract_fsm_from_sources, extract_fsm_from_sources_with_options};
+use ilvm_scan::model::{FindingKind, Language, ScanOptions};
+use ilvm_scan::{detect_language, scan_sources, scan_sources_with_options};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -611,5 +611,654 @@ export class ReusableIntervalTimer {
         "latch-dominated reusable cancel() alongside terminal dispose() must NOT trigger false TERMINAL_RESURRECTION:\n{}\nviolations: {:?}",
         timer_fsm.ilvm_source,
         timer_lint.violations
+    );
+}
+
+#[test]
+fn test_v06_frontend_lifecycle_six_classes_off_vs_on_and_alpha_invariance() {
+    let opts_off = ScanOptions {
+        disable_v06_frontend_lifecycle: true,
+        ..ScanOptions::default()
+    };
+    let opts_on = ScanOptions::default();
+
+    // -----------------------------------------------------------------------
+    // 1. Synchronous browser-spec throwing constructor (`new WebSocket(url)`)
+    // -----------------------------------------------------------------------
+    let ws_buggy = r#"
+export class LiveWsClient {
+  private connecting = false;
+  private socket: WebSocket | null = null;
+
+  // @ilvm-invariant: connecting => has_socket
+  connect(url: string) {
+    this.connecting = true;
+    this.socket = new WebSocket(url);
+  }
+
+  close() {
+    this.socket?.close();
+    this.socket = null;
+    this.connecting = false;
+  }
+}
+"#;
+    let ws_fixed = r#"
+export class LiveWsClient {
+  private connecting = false;
+  private socket: WebSocket | null = null;
+
+  // @ilvm-invariant: connecting => has_socket
+  connect(url: string) {
+    this.connecting = true;
+    try {
+      this.socket = new WebSocket(url);
+    } catch (err) {
+      this.connecting = false;
+      throw err;
+    }
+  }
+
+  close() {
+    this.socket?.close();
+    this.socket = null;
+    this.connecting = false;
+  }
+}
+"#;
+    let ws_buggy_alpha = r#"
+export class Q0 {
+  private f0 = false;
+  private f1: WebSocket | null = null;
+
+  // @ilvm-invariant: f0 => has_f1
+  m0(p0: string) {
+    this.f0 = true;
+    this.f1 = new WebSocket(p0);
+  }
+
+  m1() {
+    this.f1?.close();
+    this.f1 = null;
+    this.f0 = false;
+  }
+}
+"#;
+    let rep_ws_off = scan_sources_with_options([("ws.ts", ws_buggy)], opts_off);
+    assert!(
+        !rep_ws_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::EarlyReturnStateTear),
+        "OFF must not flag sync WebSocket ctor throw: {:?}",
+        rep_ws_off.findings
+    );
+    let rep_ws_on = scan_sources_with_options([("ws.ts", ws_buggy)], opts_on);
+    assert!(
+        rep_ws_on
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::EarlyReturnStateTear),
+        "ON must catch sync WebSocket ctor throw state tear: {:?}",
+        rep_ws_on.findings
+    );
+    let rep_ws_fixed = scan_sources_with_options([("ws.ts", ws_fixed)], opts_on);
+    assert!(
+        !rep_ws_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::EarlyReturnStateTear),
+        "Fixed try/catch rollback must have 0 EarlyReturnStateTear FP: {:?}",
+        rep_ws_fixed.findings
+    );
+    let rep_ws_alpha = scan_sources_with_options([("ws_a.ts", ws_buggy_alpha)], opts_on);
+    assert!(
+        rep_ws_alpha
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::EarlyReturnStateTear),
+        "Alpha-obfuscated sync WebSocket ctor throw must still fire: {:?}",
+        rep_ws_alpha.findings
+    );
+
+    // Stage-2 fsm-check verifies `@ilvm-invariant: connecting => has_socket` on buggy (FAIL) vs fixed (PASS)
+    let ws_fsm_buggy =
+        extract_fsm_from_sources_with_options([("ws.ts", ws_buggy)], "LiveWsClient", opts_on)
+            .expect("extract ws_buggy");
+    let (_, ws_lint_buggy) =
+        lint_graph_source(&ws_fsm_buggy.ilvm_source, &GraphLintConfig::default())
+            .expect("lint ws_buggy");
+    assert!(
+        ws_lint_buggy
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::InvariantViolation && v.id.starts_with("INV_USER")),
+        "ON fsm-check must refute `connecting => has_socket` via browser_ctor_throw:\n{}\nviolations: {:?}",
+        ws_fsm_buggy.ilvm_source,
+        ws_lint_buggy.violations
+    );
+    let ws_fsm_fixed =
+        extract_fsm_from_sources_with_options([("ws.ts", ws_fixed)], "LiveWsClient", opts_on)
+            .expect("extract ws_fixed");
+    let (_, ws_lint_fixed) =
+        lint_graph_source(&ws_fsm_fixed.ilvm_source, &GraphLintConfig::default())
+            .expect("lint ws_fixed");
+    assert!(
+        !ws_lint_fixed
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::InvariantViolation && v.id.starts_with("INV_USER")),
+        "Fixed try/catch rollback must satisfy `connecting => has_socket`:\n{}\nviolations: {:?}",
+        ws_fsm_fixed.ilvm_source,
+        ws_lint_fixed.violations
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. React useEffect inner async IIFE stale-closure race
+    // -----------------------------------------------------------------------
+    let react_stale_buggy = r#"
+export function useProfileLoader(id: string) {
+  const [data, setData] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    setLoading(true);
+    (async () => {
+      const res = await fetch('/api/' + id);
+      const body = await res.text();
+      setData(body);
+      setLoading(false);
+    })();
+  }, [id]);
+
+  return { data, loading };
+}
+"#;
+    let react_stale_fixed = r#"
+export function useProfileLoader(id: string) {
+  const [data, setData] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    (async () => {
+      const res = await fetch('/api/' + id);
+      const body = await res.text();
+      if (!active) return;
+      setData(body);
+      setLoading(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [id]);
+
+  return { data, loading };
+}
+"#;
+    let react_stale_alpha = r#"
+export function u0(p0: string) {
+  const [s0, f0] = useState<string | null>(null);
+  const [s1, f1] = useState(false);
+
+  useEffect(() => {
+    f1(true);
+    (async () => {
+      const r0 = await fetch('/x/' + p0);
+      const r1 = await r0.text();
+      f0(r1);
+      f1(false);
+    })();
+  }, [p0]);
+
+  return { s0, s1 };
+}
+"#;
+    let rep_rs_off = scan_sources_with_options([("hook.tsx", react_stale_buggy)], opts_off);
+    assert!(
+        !rep_rs_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe),
+        "OFF must not flag useEffect inner async stale closure: {:?}",
+        rep_rs_off.findings
+    );
+    let rep_rs_on = scan_sources_with_options([("hook.tsx", react_stale_buggy)], opts_on);
+    assert!(
+        rep_rs_on
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe
+                && f.patterns.iter().any(|p| p == "effect_async_stale_closure")),
+        "ON must flag useEffect inner async stale closure race: {:?}",
+        rep_rs_on.findings
+    );
+    let rep_rs_fixed = scan_sources_with_options([("hook.tsx", react_stale_fixed)], opts_on);
+    assert!(
+        !rep_rs_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe),
+        "Fixed cleanup-toggled flag guard must have 0 AsyncAwaitCancelUnsafe FP: {:?}",
+        rep_rs_fixed.findings
+    );
+    let rep_rs_alpha = scan_sources_with_options([("hook_a.tsx", react_stale_alpha)], opts_on);
+    assert!(
+        rep_rs_alpha
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe
+                && f.patterns.iter().any(|p| p == "effect_async_stale_closure")),
+        "Alpha-obfuscated useEffect async stale closure must still fire: {:?}",
+        rep_rs_alpha.findings
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. React StrictMode missing WebSocket cleanup in useEffect
+    // -----------------------------------------------------------------------
+    let strict_ws_buggy = r#"
+export function useLiveTicker(url: string) {
+  const [lastMsg, setLastMsg] = useState<string | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    const ws = new WebSocket(url);
+    wsRef.current = ws;
+    ws.onmessage = (e) => setLastMsg(String(e.data));
+  }, [url]);
+
+  return { lastMsg };
+}
+"#;
+    let strict_ws_fixed = r#"
+export function useLiveTicker(url: string) {
+  const [lastMsg, setLastMsg] = useState<string | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    const ws = new WebSocket(url);
+    wsRef.current = ws;
+    ws.onmessage = (e) => setLastMsg(String(e.data));
+    return () => {
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [url]);
+
+  return { lastMsg };
+}
+"#;
+    let rep_sw_off = scan_sources_with_options([("ticker.tsx", strict_ws_buggy)], opts_off);
+    assert!(
+        !rep_sw_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsymmetricCleanup),
+        "OFF must not flag uncleaned WebSocket in useEffect: {:?}",
+        rep_sw_off.findings
+    );
+    let rep_sw_on = scan_sources_with_options([("ticker.tsx", strict_ws_buggy)], opts_on);
+    assert!(
+        rep_sw_on
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsymmetricCleanup),
+        "ON must flag uncleaned WebSocket in useEffect: {:?}",
+        rep_sw_on.findings
+    );
+    let rep_sw_fixed = scan_sources_with_options([("ticker.tsx", strict_ws_fixed)], opts_on);
+    assert!(
+        !rep_sw_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsymmetricCleanup),
+        "Fixed useEffect WebSocket cleanup must have 0 AsymmetricCleanup FP: {:?}",
+        rep_sw_fixed.findings
+    );
+
+    // -----------------------------------------------------------------------
+    // 4. Vue 3 composable: watchEffect missing onScopeDispose vs onScopeDispose(stop) inlining
+    // -----------------------------------------------------------------------
+    let vue_buggy = r#"
+export function useHeartbeatPoller() {
+  const running = ref(false);
+  const timer = ref<ReturnType<typeof setInterval> | null>(null);
+
+  const stop = () => {
+    if (timer.value !== null) {
+      window.clearInterval(timer.value);
+      timer.value = null;
+    }
+    running.value = false;
+  };
+
+  const start = () => {
+    running.value = true;
+    timer.value = window.setInterval(() => {}, 50);
+  };
+
+  watchEffect(() => {
+    start();
+  });
+
+  return { running, start, stop };
+}
+"#;
+    let vue_fixed = r#"
+export function useHeartbeatPoller() {
+  const running = ref(false);
+  const timer = ref<ReturnType<typeof setInterval> | null>(null);
+
+  const stop = () => {
+    if (timer.value !== null) {
+      window.clearInterval(timer.value);
+      timer.value = null;
+    }
+    running.value = false;
+  };
+
+  const start = () => {
+    running.value = true;
+    timer.value = window.setInterval(() => {}, 50);
+  };
+
+  watchEffect(() => {
+    start();
+  });
+
+  onScopeDispose(() => {
+    stop();
+  });
+
+  return { running, start, stop };
+}
+"#;
+    let rep_vue_off = scan_sources_with_options([("vue.ts", vue_buggy)], opts_off);
+    assert!(
+        !rep_vue_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsymmetricCleanup),
+        "OFF misses watchEffect timer leak when manual stop() exists: {:?}",
+        rep_vue_off.findings
+    );
+    let rep_vue_on = scan_sources_with_options([("vue.ts", vue_buggy)], opts_on);
+    assert!(
+        rep_vue_on
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsymmetricCleanup
+                && f.patterns.iter().any(|p| p == "effect_missing_dispose_cleanup")),
+        "ON must catch Vue watchEffect timer leak without onScopeDispose/onWatcherCleanup: {:?}",
+        rep_vue_on.findings
+    );
+    let rep_vue_fixed = scan_sources_with_options([("vue.ts", vue_fixed)], opts_on);
+    assert!(
+        !rep_vue_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsymmetricCleanup),
+        "ON must inline onScopeDispose(() => stop()) with 0 AsymmetricCleanup FP: {:?}",
+        rep_vue_fixed.findings
+    );
+    // Stage-2 fsm-check verifies `onScopeDispose(() => stop())` lowers into a clean teardown flow!
+    let vue_fsm_fixed = extract_fsm_from_sources_with_options(
+        [("vue.ts", vue_fixed)],
+        "useHeartbeatPoller",
+        opts_on,
+    )
+    .expect("extract vue_fixed");
+    assert!(
+        vue_fsm_fixed
+            .flows
+            .iter()
+            .any(|f| f.source_name.starts_with("onScopeDispose") && f.is_teardown),
+        "ON must inline sibling `stop()` into `onScopeDispose` teardown flow:\n{}",
+        vue_fsm_fixed.ilvm_source
+    );
+
+    // -----------------------------------------------------------------------
+    // 5. React Class ErrorBoundary (`state = { ... }`, `this.setState`, `getDerivedStateFromError`)
+    // -----------------------------------------------------------------------
+    let eb_buggy = r#"
+export class RecoveryBoundary extends React.Component {
+  // @ilvm-invariant: haserror => has_lasterror
+  // @ilvm-invariant: has_lasterror => haserror
+  state = {
+    hasError: false,
+    lastError: null as Error | null,
+    retryTimer: null as ReturnType<typeof setTimeout> | null,
+  };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, lastError: error };
+  }
+
+  scheduleRetry() {
+    this.setState({ retryTimer: window.setTimeout(() => this.reset(), 50) });
+  }
+
+  reset() {
+    this.setState({ hasError: false });
+  }
+
+  componentWillUnmount() {
+    if (this.state.retryTimer !== null) {
+      window.clearTimeout(this.state.retryTimer);
+      this.setState({ retryTimer: null });
+    }
+  }
+}
+"#;
+    let eb_fixed = r#"
+export class RecoveryBoundary extends React.Component {
+  // @ilvm-invariant: haserror => has_lasterror
+  // @ilvm-invariant: has_lasterror => haserror
+  state = {
+    hasError: false,
+    lastError: null as Error | null,
+    retryTimer: null as ReturnType<typeof setTimeout> | null,
+  };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, lastError: error };
+  }
+
+  scheduleRetry() {
+    this.setState({ retryTimer: window.setTimeout(() => this.reset(), 50) });
+  }
+
+  reset() {
+    if (this.state.retryTimer !== null) {
+      window.clearTimeout(this.state.retryTimer);
+    }
+    this.setState({ hasError: false, lastError: null, retryTimer: null });
+  }
+
+  componentWillUnmount() {
+    if (this.state.retryTimer !== null) {
+      window.clearTimeout(this.state.retryTimer);
+      this.setState({ retryTimer: null });
+    }
+  }
+}
+"#;
+    let rep_eb_off = scan_sources_with_options([("eb.tsx", eb_buggy)], opts_off);
+    assert!(
+        !rep_eb_off
+            .matrices
+            .iter()
+            .any(|m| m.type_name == "RecoveryBoundary"),
+        "OFF cannot flatten React Component state object literal"
+    );
+    let eb_fsm_buggy = extract_fsm_from_sources_with_options(
+        [("eb.tsx", eb_buggy)],
+        "RecoveryBoundary",
+        opts_on,
+    )
+    .expect("extract React ErrorBoundary buggy");
+    let (_, eb_lint_buggy) =
+        lint_graph_source(&eb_fsm_buggy.ilvm_source, &GraphLintConfig::default())
+            .expect("lint eb_buggy");
+    assert!(
+        eb_lint_buggy
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::InvariantViolation && v.id.starts_with("INV_USER")),
+        "ON fsm-check must catch stale `lastError` after `reset()` clears only `hasError`:\n{}\nviolations: {:?}",
+        eb_fsm_buggy.ilvm_source,
+        eb_lint_buggy.violations
+    );
+    let eb_fsm_fixed = extract_fsm_from_sources_with_options(
+        [("eb.tsx", eb_fixed)],
+        "RecoveryBoundary",
+        opts_on,
+    )
+    .expect("extract React ErrorBoundary fixed");
+    let (_, eb_lint_fixed) =
+        lint_graph_source(&eb_fsm_fixed.ilvm_source, &GraphLintConfig::default())
+            .expect("lint eb_fixed");
+    assert!(
+        !eb_lint_fixed
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::InvariantViolation && v.id.starts_with("INV_USER")),
+        "Fixed ErrorBoundary reset() must satisfy coupled error invariants:\n{}\nviolations: {:?}",
+        eb_fsm_fixed.ilvm_source,
+        eb_lint_fixed.violations
+    );
+
+    // -----------------------------------------------------------------------
+    // 6. Async Browser Router Race (`const ac = new AbortController(); controller = ac;`)
+    // -----------------------------------------------------------------------
+    let router_buggy = r#"
+interface RouteView { path: string; }
+export function createBrowserRouter() {
+  let controller: AbortController | null = null;
+  let activeRoute: RouteView | null = null;
+  let destroyed = false;
+
+  // @ilvm-invariant: destroyed => !has_activeroute
+  async function navigate(path: string, loader: (s: AbortSignal) => Promise<RouteView>) {
+    if (destroyed) return;
+    controller?.abort();
+    const ac = new AbortController();
+    controller = ac;
+    const loaded = await loader(ac.signal);
+    activeRoute = loaded;
+    controller = null;
+  }
+
+  function destroy() {
+    destroyed = true;
+    controller?.abort();
+    controller = null;
+    activeRoute = null;
+  }
+
+  return { navigate, destroy };
+}
+"#;
+    let router_fixed = r#"
+interface RouteView { path: string; }
+export function createBrowserRouter() {
+  let controller: AbortController | null = null;
+  let activeRoute: RouteView | null = null;
+  let destroyed = false;
+
+  // @ilvm-invariant: destroyed => !has_activeroute
+  async function navigate(path: string, loader: (s: AbortSignal) => Promise<RouteView>) {
+    if (destroyed) return;
+    controller?.abort();
+    const ac = new AbortController();
+    controller = ac;
+    try {
+      const loaded = await loader(ac.signal);
+      if (ac.signal.aborted || destroyed) return;
+      activeRoute = loaded;
+    } finally {
+      if (controller === ac) {
+        controller = null;
+      }
+    }
+  }
+
+  function destroy() {
+    destroyed = true;
+    controller?.abort();
+    controller = null;
+    activeRoute = null;
+  }
+
+  return { navigate, destroy };
+}
+"#;
+    let rep_rt_off = scan_sources_with_options([("router.ts", router_buggy)], opts_off);
+    assert!(
+        !rep_rt_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe
+                && f.patterns.iter().any(|p| p == "unchecked_abort_after_await")),
+        "OFF misses local `const ac = new AbortController(); controller = ac;` unchecked abort"
+    );
+    let rep_rt_on = scan_sources_with_options([("router.ts", router_buggy)], opts_on);
+    assert!(
+        rep_rt_on
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe
+                && f.patterns.iter().any(|p| p == "unchecked_abort_after_await")),
+        "ON must detect unchecked AbortController assigned via local var `ac`: {:?}",
+        rep_rt_on.findings
+    );
+    let rep_rt_fixed = scan_sources_with_options([("router.ts", router_fixed)], opts_on);
+    assert!(
+        !rep_rt_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::AsyncAwaitCancelUnsafe),
+        "Fixed `if (ac.signal.aborted || destroyed) return;` must have 0 AsyncAwaitCancelUnsafe FP: {:?}",
+        rep_rt_fixed.findings
+    );
+    // Stage-2 fsm-check with concurrency=2 refutes `destroyed => !has_active_route` on buggy, proves fixed!
+    let k2_cfg = GraphLintConfig {
+        max_concurrent_frames: 2,
+        ..GraphLintConfig::default()
+    };
+    let rt_fsm_buggy = extract_fsm_from_sources_with_options(
+        [("router.ts", router_buggy)],
+        "createBrowserRouter",
+        opts_on,
+    )
+    .expect("extract router_buggy");
+    let (_, rt_lint_buggy) =
+        lint_graph_source(&rt_fsm_buggy.ilvm_source, &k2_cfg).expect("lint router_buggy");
+    assert!(
+        rt_lint_buggy
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::InvariantViolation && v.id.starts_with("INV_USER")),
+        "ON k=2 fsm-check must catch concurrent navigate+destroy resurrection on buggy router:\n{}\nviolations: {:?}",
+        rt_fsm_buggy.ilvm_source,
+        rt_lint_buggy.violations
+    );
+    let rt_fsm_fixed = extract_fsm_from_sources_with_options(
+        [("router.ts", router_fixed)],
+        "createBrowserRouter",
+        opts_on,
+    )
+    .expect("extract router_fixed");
+    let (_, rt_lint_fixed) =
+        lint_graph_source(&rt_fsm_fixed.ilvm_source, &k2_cfg).expect("lint router_fixed");
+    assert!(
+        !rt_lint_fixed
+            .violations
+            .iter()
+            .any(|v| v.kind == GraphLintKind::InvariantViolation && v.id.starts_with("INV_USER")),
+        "Fixed router must pass k=2 `destroyed => !has_active_route`:\n{}\nviolations: {:?}",
+        rt_fsm_fixed.ilvm_source,
+        rt_lint_fixed.violations
     );
 }

@@ -13,6 +13,7 @@ use crate::go_parser::parse_go_file;
 use crate::java_ast::classify_java_field_type;
 use crate::java_parser::parse_java_file;
 use crate::model::{AstStateField, Language, ScanOptions, TypeStateMatrix};
+use crate::ts_ast::{extract_react_state_object_entries, is_react_component_class};
 use crate::ts_closure::{
     collect_closure_slots, collect_top_level_units, collect_ts_enums_from_program,
 };
@@ -84,11 +85,24 @@ pub(super) fn find_fallback_type_matrix(
                 if let Some(cls) = cls_opt
                     && cls.id.as_ref().is_some_and(|i| i.name.as_str() == target_type)
                 {
+                    let is_react_component =
+                        options.v06_frontend_lifecycle_enabled() && is_react_component_class(cls);
                     let mut fields_map: BTreeMap<String, &'static str> = BTreeMap::new();
                     for elem in &cls.body.body {
                         if let ClassElement::PropertyDefinition(pd) = elem
                             && let Some(pname) = ts_prop_key_name(&pd.key)
                         {
+                            if is_react_component
+                                && pname == "state"
+                                && let Some(val) = &pd.value
+                            {
+                                for (k, vexpr) in extract_react_state_object_entries(val) {
+                                    fields_map
+                                        .entry(k)
+                                        .or_insert_with(|| infer_ts_expr_field_kind(vexpr));
+                                }
+                                continue;
+                            }
                             let kind = pd
                                 .value
                                 .as_ref()
@@ -103,6 +117,16 @@ pub(super) fn find_fallback_type_matrix(
                                     && let Expression::AssignmentExpression(ae) = &es.expression
                                     && let Some(pname) = ts_assign_target_this_prop(&ae.left)
                                 {
+                                    if is_react_component && pname == "state" {
+                                        for (k, vexpr) in
+                                            extract_react_state_object_entries(&ae.right)
+                                        {
+                                            fields_map
+                                                .entry(k)
+                                                .or_insert_with(|| infer_ts_expr_field_kind(vexpr));
+                                        }
+                                        continue;
+                                    }
                                     fields_map
                                         .entry(pname)
                                         .or_insert_with(|| infer_ts_expr_field_kind(&ae.right));

@@ -1,0 +1,13 @@
+{
+  "name": "ilvm-frontend-playwright-suite",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "Real-browser Playwright live verification & OFF/ON ablation suite for ILVM Issue #14 (React 18 StrictMode, Vue 3 Composables, WHATWG WebSocket, React ErrorBoundary, AbortController Router)",
+  "dependencies": {
+    "playwright-core": "^1.52.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "vue": "^3.5.13"
+  }
+}
