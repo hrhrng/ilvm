@@ -22,6 +22,7 @@ pub mod lexer;
 pub mod liveness;
 pub mod lower;
 pub mod middleware;
+pub mod middleware_ports;
 pub mod mutate;
 pub mod parser;
 pub mod trace_check;

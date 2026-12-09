@@ -13,6 +13,7 @@ use ilvm_core::emit::lean_refinement::emit_lean_refinement;
 use ilvm_core::emit::tla::{emit_tla_cfg_with_config, emit_tla_with_config};
 use ilvm_core::invariant_gap::{InvariantGapConfig, format_invariant_gap_json};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
+use ilvm_core::middleware::{MiddlewareEnvSpec, compose_module_with_env};
 use ilvm_core::mutate::MutantStatus;
 use ilvm_core::parser::parse_module;
 use ilvm_core::{
@@ -72,6 +73,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
     let mut emit_lean_liveness_dir: Option<PathBuf> = None;
     let mut emit_lean_refinement_dir: Option<PathBuf> = None;
     let mut emit_lean_lowering_dir: Option<PathBuf> = None;
+    let mut env_spec: Option<MiddlewareEnvSpec> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -237,6 +239,25 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --emit-lean-lowering requires an output directory path");
                 return ExitCode::FAILURE;
             }
+            "--env" => {
+                if let Some(val) = args.get(i + 1) {
+                    match MiddlewareEnvSpec::parse(val) {
+                        Ok(spec) => {
+                            env_spec = Some(spec);
+                            i += 2;
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                eprintln!(
+                    "error: --env requires a middleware overlay spec (e.g. storage:si,cache:lookaside,queue:at_least_once)"
+                );
+                return ExitCode::FAILURE;
+            }
             other => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -299,7 +320,20 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
-    match check_source(&src, &cfg) {
+    let check_res = if let Some(ref env) = env_spec {
+        compile_source(&src).and_then(|base_ir| {
+            let composed = compose_module_with_env(&base_ir, env);
+            cfg.max_concurrent_frames = cfg
+                .max_concurrent_frames
+                .max(composed.recommended_concurrency);
+            let rep = ilvm_core::checker::check_module(&composed.ir, &cfg).map_err(|d| vec![d])?;
+            Ok((composed.ir, rep))
+        })
+    } else {
+        check_source(&src, &cfg)
+    };
+
+    match check_res {
         Err(diags) => {
             for d in diags {
                 eprintln!("{d}");

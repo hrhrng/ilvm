@@ -111,6 +111,8 @@ pub struct SessionOp {
 pub enum TxStatus {
     Committed,
     Aborted,
+    /// Jepsen/Elle `info` indeterminate transaction (may have committed; NOT `G1a` if read).
+    Indeterminate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +130,8 @@ pub struct Transaction {
     pub ops: Vec<TxOp>,
 }
 
-/// Unified history input supporting both session/KV operations and multi-op transactions.
+/// Unified history input supporting both session/KV operations and multi-op transactions
+/// (native ILVM JSONL + Jepsen KV `invoke`/`ok`/`fail`/`info` + Elle `rw-register` & `list-append`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConsistencyHistory {
     pub initial_values: BTreeMap<String, String>,
@@ -136,6 +139,14 @@ pub struct ConsistencyHistory {
     pub transactions: Vec<Transaction>,
     /// Optional explicit per-key version order `key -> [v_1, v_2, ...]` (for `ww` / `MR` / `MW`).
     pub version_order: BTreeMap<String, Vec<String>>,
+    /// Direct `(key, earlier_val, later_val)` version-order pairs inferred from Elle `list-append`
+    /// observed lists `[v1, v2, ...]`; authoritative over JSONL arrival order on those keys.
+    pub explicit_ww_pairs: Vec<(String, String, String)>,
+    /// Keys whose workload is Elle `list-append` (initial empty state `"[]"`).
+    pub list_append_keys: BTreeSet<String>,
+    /// Committed Elle `list-append` full list observations `(tx_id, key, observed_elems)`
+    /// for detecting forked/incompatible prefixes and aborted elements inside longer lists.
+    pub list_observations: Vec<(String, String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -324,7 +335,32 @@ fn check_adya_isolation(
     };
 
     // 1. `ww` edges from version order on every key.
+    // On Elle `list-append` keys (or any key with explicit `explicit_ww_pairs`), use the observed
+    // list-prefix successor pairs directly rather than JSONL arrival order.
+    let mut keys_with_explicit_ww: BTreeSet<&str> = BTreeSet::new();
+    let mut ww_successors: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    let mut ww_has_pred: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (k, v_prev, v_next) in &history.explicit_ww_pairs {
+        keys_with_explicit_ww.insert(k.as_str());
+        ww_successors
+            .entry((k.as_str(), v_prev.as_str()))
+            .or_default()
+            .insert(v_next.as_str());
+        ww_has_pred.insert((k.as_str(), v_next.as_str()));
+        if let (Some((t1, _, _)), Some((t2, _, _))) = (
+            value_writer.get(&(k.clone(), v_prev.clone())),
+            value_writer.get(&(k.clone(), v_next.clone())),
+        ) {
+            add_edge(t1, t2, DepEdgeKind::Ww, k);
+        }
+    }
+
     for (key, chain) in &key_versions {
+        if keys_with_explicit_ww.contains(key.as_str())
+            || history.list_append_keys.contains(key.as_str())
+        {
+            continue;
+        }
         for pair in chain.windows(2) {
             let (_, ref t1) = pair[0];
             let (_, ref t2) = pair[1];
@@ -386,15 +422,128 @@ fn check_adya_isolation(
                 add_edge(writer_tx, &tx.id, DepEdgeKind::Wr, &op.key);
             }
 
-            // `rw` anti-dependency: if `tx` read version `v_i` (index `i` in `chain`),
-            // then for the next version `v_{i+1}` written by `T_next != tx`, add `tx --rw(k)--> T_next`.
-            if let Some(chain) = key_versions.get(&op.key)
+            // `rw` anti-dependency:
+            if keys_with_explicit_ww.contains(op.key.as_str())
+                || history.list_append_keys.contains(op.key.as_str())
+            {
+                if op.value == "[]" {
+                    // Read initial empty list: anti-depends on every head (predecessor-less) committed writer!
+                    for ((k, v), (writer_tx, is_final, _)) in &value_writer {
+                        if k == &op.key
+                            && *is_final
+                            && tx_status.get(writer_tx.as_str()) == Some(&TxStatus::Committed)
+                            && writer_tx != &tx.id
+                            && !ww_has_pred.contains(&(k.as_str(), v.as_str()))
+                        {
+                            add_edge(&tx.id, writer_tx, DepEdgeKind::Rw, &op.key);
+                        }
+                    }
+                } else if let Some(next_vals) = ww_successors.get(&(op.key.as_str(), op.value.as_str()))
+                {
+                    for nv in next_vals {
+                        if let Some((next_writer, _, _)) =
+                            value_writer.get(&(op.key.clone(), (*nv).to_string()))
+                            && next_writer != &tx.id
+                        {
+                            add_edge(&tx.id, next_writer, DepEdgeKind::Rw, &op.key);
+                        }
+                    }
+                }
+            } else if let Some(chain) = key_versions.get(&op.key)
                 && let Some(pos) = chain.iter().position(|(v, _)| v == &op.value)
             {
                 for (_, next_writer) in &chain[pos + 1..] {
                     if next_writer != &tx.id {
                         add_edge(&tx.id, next_writer, DepEdgeKind::Rw, &op.key);
                         break; // direct item anti-dependency to immediate successor version
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Elle `list-append` full-list checks:
+    //   - Aborted element hidden inside a longer observed list (`G1a`)
+    //   - Forked / incompatible list prefixes on the same key (split-brain / lost append `G0`)
+    if !history.list_observations.is_empty() {
+        let mut by_key: BTreeMap<&str, Vec<(&str, &[String])>> = BTreeMap::new();
+        for (tx_id, key, elems) in &history.list_observations {
+            if !g1a_seen && model != ConsistencyModel::ReadUncommitted {
+                for elem in elems {
+                    if let Some((writer_tx, _, _)) =
+                        value_writer.get(&(key.clone(), elem.clone()))
+                        && writer_tx != tx_id
+                        && tx_status.get(writer_tx.as_str()) == Some(&TxStatus::Aborted)
+                    {
+                        g1a_seen = true;
+                        violations.push(ConsistencyViolation {
+                            anomaly: "G1a".to_string(),
+                            description: format!(
+                                "Aborted Read (G1a): committed {tx_id} observed aborted element {key}={elem} from {writer_tx} inside list [{}]",
+                                elems.join(", ")
+                            ),
+                            cycle: vec![DepEdge {
+                                from: writer_tx.clone(),
+                                to: tx_id.clone(),
+                                kind: DepEdgeKind::Wr,
+                                key: key.clone(),
+                            }],
+                        });
+                        break;
+                    }
+                }
+            }
+            by_key
+                .entry(key.as_str())
+                .or_default()
+                .push((tx_id.as_str(), elems.as_slice()));
+        }
+
+        let mut fork_reported = false;
+        for (key, obs_list) in by_key {
+            if fork_reported {
+                break;
+            }
+            for i in 0..obs_list.len() {
+                if fork_reported {
+                    break;
+                }
+                let (t_a, list_a) = obs_list[i];
+                for &(t_b, list_b) in &obs_list[i + 1..] {
+                    let common = list_a.len().min(list_b.len());
+                    if let Some(div) = (0..common).find(|&idx| list_a[idx] != list_b[idx]) {
+                        let mut witness = Vec::new();
+                        let va = &list_a[div];
+                        let vb = &list_b[div];
+                        if let (Some((wa, _, _)), Some((wb, _, _))) = (
+                            value_writer.get(&(key.to_string(), va.clone())),
+                            value_writer.get(&(key.to_string(), vb.clone())),
+                        ) && wa != wb
+                        {
+                            witness.push(DepEdge {
+                                from: wa.clone(),
+                                to: wb.clone(),
+                                kind: DepEdgeKind::Ww,
+                                key: key.to_string(),
+                            });
+                            witness.push(DepEdge {
+                                from: wb.clone(),
+                                to: wa.clone(),
+                                kind: DepEdgeKind::Ww,
+                                key: key.to_string(),
+                            });
+                        }
+                        violations.push(ConsistencyViolation {
+                            anomaly: "G0".to_string(),
+                            description: format!(
+                                "Incompatible list-append order (forked version history on '{key}'): {t_a} observed [{}] vs {t_b} observed [{}]",
+                                list_a.join(", "),
+                                list_b.join(", ")
+                            ),
+                            cycle: witness,
+                        });
+                        fork_reported = true;
+                        break;
                     }
                 }
             }
@@ -1190,13 +1339,21 @@ pub fn format_cycle(cycle: &[DepEdge]) -> String {
 // ---------------------------------------------------------------------------
 
 /// Parse a newline-delimited JSON consistency history file supporting:
-/// - `{"init": {"x": "0", "y": "0"}}`
-/// - `{"version_order": {"x": ["1", "2"]}}`
-/// - `{"id": "op1", "session": "s1", "kind": "write", "key": "x", "value": "1", "start": 0, "end": 1}`
-/// - `{"tx": "T1", "status": "committed", "ops": [{"kind": "read", "key": "x", "value": "0"}, ...]}`
+/// - Native ILVM JSONL:
+///   - `{"init": {"x": "0", "y": "0"}}`
+///   - `{"version_order": {"x": ["1", "2"]}}`
+///   - `{"id": "op1", "session": "s1", "kind": "write", "key": "x", "value": "1", "start": 0, "end": 1}`
+///   - `{"tx": "T1", "status": "committed", "ops": [{"kind": "read", "key": "x", "value": "0"}, ...]}`
+/// - Jepsen / Elle (VLDB 2020) JSONL:
+///   - Elle `rw-register` & `list-append`: `{"index": 1, "process": 0, "type": "ok"|"fail"|"info"|"invoke", "f": "txn", "value": [["r", "x", [1, 2]], ["append", "y", 3]]}`
+///   - Jepsen KV register: `{"index": 0, "time": 10, "process": 0, "type": "invoke"|"ok"|"fail", "f": "read"|"write", "key": "x", "value": 1}`
 pub fn parse_history_jsonl(src: &str) -> Result<ConsistencyHistory, Diagnostic> {
     let mut hist = ConsistencyHistory::default();
     let mut auto_id = 0usize;
+    let mut auto_tx_id = 0usize;
+    // Track in-flight Jepsen KV `invoke` per process -> `(start_ts, opt_key)`
+    let mut pending_kv_invoke: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+    let mut seen_ww_pairs: BTreeSet<(String, String, String)> = BTreeSet::new();
 
     for (line_no, raw) in src.lines().enumerate() {
         let line = raw.trim();
@@ -1226,6 +1383,230 @@ pub fn parse_history_jsonl(src: &str) -> Result<ConsistencyHistory, Diagnostic> 
             }
             continue;
         }
+
+        // Jepsen / Elle event auto-detection (`"type"` in invoke/ok/fail/info AND `"f"` present)
+        if let (Some(ty_v), Some(f_v)) = (obj.get("type"), obj.get("f")) {
+            let ev_type = hjson_to_str(ty_v).to_ascii_lowercase();
+            let ev_f = hjson_to_str(f_v).to_ascii_lowercase();
+            let proc_id = obj
+                .get("process")
+                .map(|p| format!("p{}", hjson_to_str(p)))
+                .unwrap_or_else(|| "p0".to_string());
+            let ts = obj
+                .get("time")
+                .and_then(hjson_to_u64)
+                .or_else(|| obj.get("index").and_then(hjson_to_u64))
+                .unwrap_or(line_no as u64);
+
+            // Case 1: Elle transactional history (`f == "txn"` or `"tx"`)
+            if ev_f == "txn" || ev_f == "tx" {
+                if ev_type == "invoke" {
+                    continue;
+                }
+                let status = match ev_type.as_str() {
+                    "ok" => TxStatus::Committed,
+                    "fail" => TxStatus::Aborted,
+                    "info" => TxStatus::Indeterminate,
+                    _ => continue,
+                };
+                auto_tx_id += 1;
+                let tx_id = obj
+                    .get("tx")
+                    .map(hjson_to_str)
+                    .or_else(|| obj.get("index").map(|ix| format!("T{}", hjson_to_str(ix))))
+                    .unwrap_or_else(|| format!("T{auto_tx_id}"));
+                let mut ops = Vec::new();
+                let mut last_seen_list_tail: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(HJson::Arr(mops)) = obj.get("value") {
+                    for mop in mops {
+                        let HJson::Arr(parts) = mop else {
+                            return Err(Diagnostic::new(
+                                None,
+                                "E_HISTORY_PARSE",
+                                format!(
+                                    "line {}: Elle txn micro-op must be [op, key, val] array",
+                                    line_no + 1
+                                ),
+                            ));
+                        };
+                        if parts.len() < 2 {
+                            continue;
+                        }
+                        let op_tag = hjson_to_str(&parts[0]).to_ascii_lowercase();
+                        let key = hjson_to_str(&parts[1]);
+                        let val_j = parts.get(2).unwrap_or(&HJson::Null);
+                        match op_tag.as_str() {
+                            "r" | "read" => match val_j {
+                                HJson::Arr(elems) => {
+                                    // Elle `list-append` read!
+                                    hist.list_append_keys.insert(key.clone());
+                                    hist.initial_values
+                                        .entry(key.clone())
+                                        .or_insert_with(|| "[]".to_string());
+                                    let str_elems: Vec<String> =
+                                        elems.iter().map(hjson_to_str).collect();
+                                    if status == TxStatus::Committed {
+                                        for pair in str_elems.windows(2) {
+                                            let rec = (
+                                                key.clone(),
+                                                pair[0].clone(),
+                                                pair[1].clone(),
+                                            );
+                                            if seen_ww_pairs.insert(rec.clone()) {
+                                                hist.explicit_ww_pairs.push(rec);
+                                            }
+                                        }
+                                        if !str_elems.is_empty() {
+                                            hist.list_observations.push((
+                                                tx_id.clone(),
+                                                key.clone(),
+                                                str_elems.clone(),
+                                            ));
+                                        }
+                                    }
+                                    let observed = str_elems
+                                        .last()
+                                        .cloned()
+                                        .unwrap_or_else(|| "[]".to_string());
+                                    if observed != "[]" {
+                                        last_seen_list_tail.insert(key.clone(), observed.clone());
+                                    }
+                                    ops.push(TxOp {
+                                        kind: OpKind::Read,
+                                        key,
+                                        value: observed,
+                                    });
+                                }
+                                HJson::Null => {
+                                    ops.push(TxOp {
+                                        kind: OpKind::Read,
+                                        key,
+                                        value: "__elle_null__".to_string(),
+                                    });
+                                }
+                                other => {
+                                    ops.push(TxOp {
+                                        kind: OpKind::Read,
+                                        key,
+                                        value: hjson_to_str(other),
+                                    });
+                                }
+                            },
+                            "w" | "write" => {
+                                ops.push(TxOp {
+                                    kind: OpKind::Write,
+                                    key,
+                                    value: hjson_to_str(val_j),
+                                });
+                            }
+                            "append" | "a" => {
+                                hist.list_append_keys.insert(key.clone());
+                                hist.initial_values
+                                    .entry(key.clone())
+                                    .or_insert_with(|| "[]".to_string());
+                                let v_new = hjson_to_str(val_j);
+                                if status == TxStatus::Committed
+                                    && let Some(prev_tail) = last_seen_list_tail.get(&key)
+                                    && prev_tail != &v_new
+                                {
+                                    let rec = (key.clone(), prev_tail.clone(), v_new.clone());
+                                    if seen_ww_pairs.insert(rec.clone()) {
+                                        hist.explicit_ww_pairs.push(rec);
+                                    }
+                                }
+                                last_seen_list_tail.insert(key.clone(), v_new.clone());
+                                ops.push(TxOp {
+                                    kind: OpKind::Write,
+                                    key,
+                                    value: v_new,
+                                });
+                            }
+                            other => {
+                                return Err(Diagnostic::new(
+                                    None,
+                                    "E_HISTORY_PARSE",
+                                    format!(
+                                        "line {}: unknown Elle micro-op '{other}' (expected r|w|append)",
+                                        line_no + 1
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                hist.transactions.push(Transaction {
+                    id: tx_id,
+                    status,
+                    ops,
+                });
+                continue;
+            }
+
+            // Case 2: Jepsen KV Register (`f == "read"|"r"|"write"|"w"`)
+            let kv_kind = match ev_f.as_str() {
+                "read" | "r" | "get" => Some(OpKind::Read),
+                "write" | "w" | "set" | "put" => Some(OpKind::Write),
+                _ => None,
+            };
+            if let Some(kind) = kv_kind {
+                // Support `{"key":"x","value":1}`, `{"value":["x",1]}`, or single-register `{"value":1}`
+                let (key_opt, val_str) = if let Some(k) = obj.get("key") {
+                    let v = match obj.get("value") {
+                        Some(HJson::Null) | None => "0".to_string(),
+                        Some(other) => hjson_to_str(other),
+                    };
+                    (Some(hjson_to_str(k)), v)
+                } else if let Some(HJson::Arr(pair)) = obj.get("value")
+                    && pair.len() >= 2
+                {
+                    let v = match &pair[1] {
+                        HJson::Null => "0".to_string(),
+                        other => hjson_to_str(other),
+                    };
+                    (Some(hjson_to_str(&pair[0])), v)
+                } else {
+                    let v = match obj.get("value") {
+                        Some(HJson::Null) | None => "0".to_string(),
+                        Some(other) => hjson_to_str(other),
+                    };
+                    (None, v)
+                };
+
+                match ev_type.as_str() {
+                    "invoke" => {
+                        pending_kv_invoke.insert(proc_id, (ts, key_opt));
+                    }
+                    "fail" | "info" => {
+                        pending_kv_invoke.remove(&proc_id);
+                    }
+                    "ok" => {
+                        let (start, inv_key) = pending_kv_invoke
+                            .remove(&proc_id)
+                            .unwrap_or((ts, None));
+                        let key = key_opt
+                            .or(inv_key)
+                            .unwrap_or_else(|| "_reg".to_string());
+                        auto_id += 1;
+                        let id = obj
+                            .get("index")
+                            .map(|ix| format!("op{}", hjson_to_str(ix)))
+                            .unwrap_or_else(|| format!("op{auto_id}"));
+                        hist.session_ops.push(SessionOp {
+                            id,
+                            session: proc_id,
+                            kind,
+                            key,
+                            value: val_str,
+                            start,
+                            end: ts.max(start),
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+
         if let Some(tx_id_val) = obj.get("tx") {
             let tx_id = hjson_to_str(tx_id_val);
             let status = match obj.get("status").map(hjson_to_str).as_deref() {
@@ -1297,6 +1678,23 @@ pub fn parse_history_jsonl(src: &str) -> Result<ConsistencyHistory, Diagnostic> 
         });
     }
 
+    // Post-pass: resolve Elle `["r", k, null]` reads using full knowledge of `list_append_keys`.
+    for tx in &mut hist.transactions {
+        for op in &mut tx.ops {
+            if op.kind == OpKind::Read && op.value == "__elle_null__" {
+                if hist.list_append_keys.contains(&op.key) {
+                    op.value = "[]".to_string();
+                } else {
+                    op.value = hist
+                        .initial_values
+                        .get(&op.key)
+                        .cloned()
+                        .unwrap_or_else(|| "0".to_string());
+                }
+            }
+        }
+    }
+
     Ok(hist)
 }
 
@@ -1362,7 +1760,7 @@ pub fn format_consistency_report_json(rep: &ConsistencyReport) -> String {
 enum HJson {
     Null,
     Bool(bool),
-    Num(u64),
+    Num(i64),
     Str(String),
     Arr(Vec<HJson>),
     Obj(BTreeMap<String, HJson>),
@@ -1380,7 +1778,7 @@ fn hjson_to_str(v: &HJson) -> String {
 
 fn hjson_to_u64(v: &HJson) -> Option<u64> {
     match v {
-        HJson::Num(n) => Some(*n),
+        HJson::Num(n) if *n >= 0 => Some(*n as u64),
         HJson::Str(s) => s.parse().ok(),
         _ => None,
     }
@@ -1429,13 +1827,16 @@ impl<'a> HJsonParser<'a> {
                 self.i += 4;
                 Ok(HJson::Null)
             }
-            Some(c) if c.is_ascii_digit() => {
+            Some(c) if c.is_ascii_digit() || c == b'-' => {
                 let st = self.i;
+                if c == b'-' {
+                    self.i += 1;
+                }
                 while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
                     self.i += 1;
                 }
                 let s = std::str::from_utf8(&self.b[st..self.i]).map_err(|e| e.to_string())?;
-                s.parse::<u64>()
+                s.parse::<i64>()
                     .map(HJson::Num)
                     .map_err(|e| e.to_string())
             }

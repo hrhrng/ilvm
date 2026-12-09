@@ -1,0 +1,281 @@
+{
+  "issue": 10,
+  "title": "Composable User-App x Middleware Consistency Checking, 4-Lang Port TCKs & Jepsen/Elle Audit",
+  "binary": "/Volumes/Media/cargo-target/shared/release/ilvm",
+  "pillar1_user_app_middleware_env_ablation": {
+    "baseline_no_env_off": {
+      "tp": 0,
+      "fp": 0,
+      "fn": 6,
+      "tn": 9,
+      "recall_pct": 0.0,
+      "precision_pct": 100.0,
+      "specificity_pct": 100.0
+    },
+    "composable_env_on": {
+      "tp": 6,
+      "fp": 0,
+      "fn": 0,
+      "tn": 9,
+      "recall_pct": 100.0,
+      "precision_pct": 100.0,
+      "specificity_pct": 100.0
+    },
+    "avg_on_latency_ms": 3.25,
+    "max_on_latency_ms": 8.61,
+    "cases": [
+      {
+        "case": "write_skew_si_buggy",
+        "env": "storage:si",
+        "expected_buggy": true,
+        "off_flagged": false,
+        "on_flagged": true,
+        "off_ms": 987.57,
+        "on_ms": 8.61
+      },
+      {
+        "case": "write_skew_ser_fixed",
+        "env": "storage:ser",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 6.64,
+        "on_ms": 5.13
+      },
+      {
+        "case": "write_skew_si_fenced_fixed",
+        "env": "storage:si",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 4.41,
+        "on_ms": 3.94
+      },
+      {
+        "case": "lost_update_rc_buggy",
+        "env": "storage:rc",
+        "expected_buggy": true,
+        "off_flagged": false,
+        "on_flagged": true,
+        "off_ms": 2.83,
+        "on_ms": 3.48
+      },
+      {
+        "case": "lost_update_si_fixed",
+        "env": "storage:si",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 2.8,
+        "on_ms": 2.99
+      },
+      {
+        "case": "lost_update_rc_cas_fixed",
+        "env": "storage:rc",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 3.06,
+        "on_ms": 2.77
+      },
+      {
+        "case": "lookaside_cache_buggy",
+        "env": "cache:lookaside",
+        "expected_buggy": true,
+        "off_flagged": false,
+        "on_flagged": true,
+        "off_ms": 2.46,
+        "on_ms": 2.49
+      },
+      {
+        "case": "lookaside_cache_fenced_fixed",
+        "env": "cache:lookaside-fenced",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 2.18,
+        "on_ms": 2.4
+      },
+      {
+        "case": "mq_double_apply_buggy",
+        "env": "queue:at_least_once",
+        "expected_buggy": true,
+        "off_flagged": false,
+        "on_flagged": true,
+        "off_ms": 2.5,
+        "on_ms": 2.36
+      },
+      {
+        "case": "mq_dedup_env_fixed",
+        "env": "queue:at_least_once_idempotent",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 2.22,
+        "on_ms": 2.11
+      },
+      {
+        "case": "mq_user_idempotent_fixed",
+        "env": "queue:at_least_once",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 2.33,
+        "on_ms": 2.04
+      },
+      {
+        "case": "eventual_stale_read_buggy",
+        "env": "storage:eventual",
+        "expected_buggy": true,
+        "off_flagged": false,
+        "on_flagged": true,
+        "off_ms": 2.04,
+        "on_ms": 2.13
+      },
+      {
+        "case": "linearizable_read_fixed",
+        "env": "storage:linearizable",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 1.99,
+        "on_ms": 2.01
+      },
+      {
+        "case": "combined_stack_buggy",
+        "env": "storage:si,cache:lookaside,queue:at_least_once",
+        "expected_buggy": true,
+        "off_flagged": false,
+        "on_flagged": true,
+        "off_ms": 2.0,
+        "on_ms": 2.08
+      },
+      {
+        "case": "combined_stack_fixed",
+        "env": "storage:ser,cache:lookaside-fenced,queue:at_least_once",
+        "expected_buggy": false,
+        "off_flagged": false,
+        "on_flagged": false,
+        "off_ms": 1.98,
+        "on_ms": 4.2
+      }
+    ]
+  },
+  "pillar2_guarded_port_runtime_overhead": {
+    "iterations_per_trial": 200000,
+    "trials": 5,
+    "raw_median_ns_per_tx": 109.25,
+    "guarded_median_ns_per_tx": 112.28,
+    "delta_ns_per_tx": 3.03,
+    "overhead_pct": 2.77,
+    "guarded_commits": 1010000
+  },
+  "pillar3_jepsen_elle_trace_audit": {
+    "fixtures": [
+      {
+        "fixture": "elle_dirty_write_g0",
+        "model": "ru",
+        "ok": false,
+        "transactions_checked": 3,
+        "operations_checked": 6,
+        "dsg_edges": 4,
+        "detected_anomalies": [
+          "G0"
+        ],
+        "wall_ms": 2.44
+      },
+      {
+        "fixture": "elle_lost_update_rc",
+        "model": "rc",
+        "ok": true,
+        "transactions_checked": 3,
+        "operations_checked": 5,
+        "dsg_edges": 3,
+        "detected_anomalies": [],
+        "wall_ms": 1.94
+      },
+      {
+        "fixture": "elle_lost_update_si",
+        "model": "si",
+        "ok": false,
+        "transactions_checked": 3,
+        "operations_checked": 5,
+        "dsg_edges": 3,
+        "detected_anomalies": [
+          "G-SI"
+        ],
+        "wall_ms": 1.83
+      },
+      {
+        "fixture": "elle_write_skew_si",
+        "model": "si",
+        "ok": true,
+        "transactions_checked": 2,
+        "operations_checked": 4,
+        "dsg_edges": 2,
+        "detected_anomalies": [],
+        "wall_ms": 1.78
+      },
+      {
+        "fixture": "elle_write_skew_ser",
+        "model": "ser",
+        "ok": false,
+        "transactions_checked": 2,
+        "operations_checked": 4,
+        "dsg_edges": 2,
+        "detected_anomalies": [
+          "G2-item"
+        ],
+        "wall_ms": 1.94
+      },
+      {
+        "fixture": "elle_serializable_ok",
+        "model": "ser",
+        "ok": true,
+        "transactions_checked": 4,
+        "operations_checked": 6,
+        "dsg_edges": 4,
+        "detected_anomalies": [],
+        "wall_ms": 1.99
+      },
+      {
+        "fixture": "jepsen_kv_non_linearizable",
+        "model": "linearizable",
+        "ok": false,
+        "transactions_checked": 0,
+        "operations_checked": 3,
+        "dsg_edges": 5,
+        "detected_anomalies": [
+          "NON_LINEARIZABLE"
+        ],
+        "wall_ms": 1.73
+      }
+    ],
+    "scaling_elle_list_append": [
+      {
+        "transactions": 50,
+        "operations": 100,
+        "dsg_edges": 78,
+        "detected_anomaly": "G2-item",
+        "cycle": "T48 --rw(wx)--> T49 --rw(wy)--> T48",
+        "wall_ms": 2.13
+      },
+      {
+        "transactions": 200,
+        "operations": 400,
+        "dsg_edges": 378,
+        "detected_anomaly": "G2-item",
+        "cycle": "T198 --rw(wx)--> T199 --rw(wy)--> T198",
+        "wall_ms": 3.63
+      },
+      {
+        "transactions": 500,
+        "operations": 1000,
+        "dsg_edges": 978,
+        "detected_anomaly": "G2-item",
+        "cycle": "T498 --rw(wx)--> T499 --rw(wy)--> T498",
+        "wall_ms": 11.14
+      }
+    ]
+  }
+}

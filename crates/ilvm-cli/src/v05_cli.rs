@@ -26,7 +26,8 @@ use ilvm_core::ledger_ilvm::{
     verify_compiled_ledger_paths,
 };
 use ilvm_core::middleware::{
-    MiddlewarePreset, emit_middleware_port_rust, emit_middleware_preset_ilvm,
+    MiddlewareAdapter, MiddlewarePortLang, MiddlewarePreset, emit_middleware_adapter_skeleton,
+    emit_middleware_port_for_lang, emit_middleware_preset_ilvm,
 };
 use ilvm_core::mutate::mutate_module;
 use ilvm_core::trace_diff::{
@@ -63,6 +64,7 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
                --shadow-safe            Static type-and-effect shadow non-interference check\n\
                --hyper <mode>           Hyperproperties (`non-interference|crash-transparency|equivalence`)\n\
                --compose <b.ilvm>       Assume-Guarantee composition with peer module\n\
+               --env <layers>           Compose user app with adversarial middleware (storage:rc|si|ser|eventual|linearizable,cache:lookaside|lookaside-fenced,queue:at_least_once|at_least_once_idempotent|partition_fifo)\n\
                --fast | --purity-check  Tier 1 structural AST/CFG radar / pure-core gate\n\
                --root <dir>             Workspace root for compiled ledger / Liskov-Wing subtyping"
         );
@@ -353,19 +355,93 @@ pub(crate) fn cmd_unified_build(args: &[String]) -> ExitCode {
                 .and_then(|p| args.get(p + 1))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
+            let mut langs: Vec<MiddlewarePortLang> = Vec::new();
+            if let Some(lp) = args.iter().position(|a| a == "--lang") {
+                let Some(lv) = args.get(lp + 1) else {
+                    eprintln!("error: --lang requires comma-separated languages (rust,ts,go,java)");
+                    return ExitCode::FAILURE;
+                };
+                for part in lv.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    match MiddlewarePortLang::parse(p) {
+                        Some(l) => {
+                            if !langs.contains(&l) {
+                                langs.push(l);
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "error: unknown --lang '{p}' (expected rust, ts, go, or java)"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            if langs.is_empty() {
+                langs.push(MiddlewarePortLang::Rust);
+            }
+            let mut adapters: Vec<MiddlewareAdapter> = Vec::new();
+            if let Some(ap) = args.iter().position(|a| a == "--adapter") {
+                let Some(av) = args.get(ap + 1) else {
+                    eprintln!(
+                        "error: --adapter requires comma-separated adapters (postgres,redis,kafka,etcd)"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                for part in av.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    match MiddlewareAdapter::parse(p) {
+                        Some(ad) => {
+                            if !adapters.contains(&ad) {
+                                adapters.push(ad);
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "error: unknown --adapter '{p}' (expected postgres, redis, kafka, or etcd)"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
             if let Err(e) = fs::create_dir_all(&out_dir) {
                 eprintln!("error: cannot create '{}': {e}", out_dir.display());
                 return ExitCode::FAILURE;
             }
-            let dest = out_dir.join("ilvm_middleware_ports.rs");
-            if let Err(e) = fs::write(&dest, emit_middleware_port_rust()) {
-                eprintln!("error: cannot write '{}': {e}", dest.display());
-                return ExitCode::FAILURE;
+            for lang in &langs {
+                let dest = out_dir.join(lang.filename());
+                if let Err(e) = fs::write(&dest, emit_middleware_port_for_lang(*lang)) {
+                    eprintln!("error: cannot write '{}': {e}", dest.display());
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "OK emitted consistency-typed middleware ports & conformance TCK ({}) -> {}",
+                    lang.as_str(),
+                    dest.display()
+                );
+                for ad in &adapters {
+                    let ad_dest = out_dir.join(ad.filename(*lang));
+                    if let Err(e) = fs::write(&ad_dest, emit_middleware_adapter_skeleton(*ad, *lang))
+                    {
+                        eprintln!("error: cannot write '{}': {e}", ad_dest.display());
+                        return ExitCode::FAILURE;
+                    }
+                    println!(
+                        "OK emitted thin middleware adapter skeleton ({}/{}) -> {}",
+                        ad.as_str(),
+                        lang.as_str(),
+                        ad_dest.display()
+                    );
+                }
             }
-            println!(
-                "OK emitted consistency-typed middleware ports & conformance TCK -> {}",
-                dest.display()
-            );
             return ExitCode::SUCCESS;
         }
         if val == "harness" {

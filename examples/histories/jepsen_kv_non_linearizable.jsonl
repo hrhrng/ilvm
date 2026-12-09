@@ -1,0 +1,6 @@
+{"index":0,"time":1,"process":0,"type":"invoke","f":"write","key":"x","value":1}
+{"index":1,"time":3,"process":0,"type":"ok","f":"write","key":"x","value":1}
+{"index":2,"time":4,"process":1,"type":"invoke","f":"read","key":"x","value":null}
+{"index":3,"time":5,"process":1,"type":"ok","f":"read","key":"x","value":1}
+{"index":4,"time":6,"process":1,"type":"invoke","f":"read","key":"x","value":null}
+{"index":5,"time":7,"process":1,"type":"ok","f":"read","key":"x","value":0}

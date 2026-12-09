@@ -15,7 +15,14 @@
 //! Also emits zero-dependency Rust consistency-typed Port traits, adversarial in-memory stubs,
 //! `GuardedPort<P>` online consistency monitors, and `verify_port_conformance` TCKs.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ast::{
+    BinOp, EffectDecl, EffectKind, Expr, InvariantDecl, QuantifierDomain, Span, StateField,
+    TypeExpr, UnaryOp,
+};
 use crate::consistency::ConsistencyModel;
+use crate::ir::{IrAction, IrCheckpoint, IrFlow, IrModule, to_pascal_case};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MiddlewarePreset {
@@ -642,215 +649,1300 @@ flow consume_next() requires last_offset < 3 {
     }
 }
 
-/// Emit a standalone, zero-dependency Rust module implementing Consistency-Typed Port Traits,
-/// Adversarial In-Memory Middleware Stubs (`RC` Lost Update, `SI` Write Skew, `LookAside` stale
-/// cache), a `GuardedPort<P>` online monitor, and a `verify_port_conformance` TCK.
-pub fn emit_middleware_port_rust() -> &'static str {
-    r#"//! ILVM Consistency-Typed Ports, Adversarial Middleware Stubs, GuardedPort & Conformance TCK.
-//! Zero external dependencies — compiles standalone with `rustc`.
+// ---------------------------------------------------------------------------
+// Composable User-App × Middleware Environment Overlay (`ilvm check --env`)
+// ---------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, BTreeSet};
-
-/// Consistency contract marker trait for Serializable transaction ports (forbids G0/G1/G-SI/G2-item).
-pub trait SerializableTxPort {
-    type TxHandle;
-    fn begin(&mut self) -> Self::TxHandle;
-    fn read(&self, tx: &Self::TxHandle, key: &str) -> i64;
-    fn write(&mut self, tx: &mut Self::TxHandle, key: &str, val: i64);
-    /// Returns `Ok(())` on commit or `Err("conflict")` when aborted to preserve Serializability.
-    fn commit(&mut self, tx: Self::TxHandle) -> Result<(), &'static str>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageEnv {
+    ReadCommitted,
+    SnapshotIsolation,
+    Serializable,
+    Eventual,
+    Linearizable,
 }
 
-/// Consistency contract marker trait for version-fenced Look-Aside Cache ports.
-pub trait LookAsideCachePort {
-    fn db_read_with_ver(&self, key: &str) -> (i64, u64);
-    fn db_write_and_invalidate(&mut self, key: &str, val: i64) -> u64;
-    fn cache_populate_fenced(&mut self, key: &str, val: i64, read_ver: u64);
-    fn cache_get(&self, key: &str) -> Option<i64>;
-}
-
-/// Adversarial Snapshot-Isolation stub: enforces First-Committer-Wins on write-write conflicts
-/// but ALLOWS Write Skew (G2-item) across disjoint write sets — intentionally fails SER TCK!
-pub struct AdversarialSiStorageStub {
-    data: BTreeMap<String, (i64, u64)>,
-    ver: u64,
-}
-
-pub struct StubTx {
-    snapshot: BTreeMap<String, (i64, u64)>,
-    writes: BTreeMap<String, i64>,
-    read_keys: BTreeSet<String>,
-}
-
-impl AdversarialSiStorageStub {
-    pub fn new(init: &[(&str, i64)]) -> Self {
-        let mut data = BTreeMap::new();
-        for &(k, v) in init {
-            data.insert(k.to_string(), (v, 0));
-        }
-        Self { data, ver: 0 }
-    }
-}
-
-impl SerializableTxPort for AdversarialSiStorageStub {
-    type TxHandle = StubTx;
-    fn begin(&mut self) -> StubTx {
-        StubTx {
-            snapshot: self.data.clone(),
-            writes: BTreeMap::new(),
-            read_keys: BTreeSet::new(),
+impl StorageEnv {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rc" | "read-committed" | "read_committed" => Some(Self::ReadCommitted),
+            "si" | "snapshot-isolation" | "snapshot_isolation" => Some(Self::SnapshotIsolation),
+            "ser" | "serializable" | "ssi" => Some(Self::Serializable),
+            "eventual" | "stale" => Some(Self::Eventual),
+            "linearizable" | "lin" | "strict" | "causal" | "sequential" => {
+                Some(Self::Linearizable)
+            }
+            _ => None,
         }
     }
-    fn read(&self, tx: &StubTx, key: &str) -> i64 {
-        if let Some(&v) = tx.writes.get(key) {
-            return v;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadCommitted => "storage:rc",
+            Self::SnapshotIsolation => "storage:si",
+            Self::Serializable => "storage:ser",
+            Self::Eventual => "storage:eventual",
+            Self::Linearizable => "storage:linearizable",
         }
-        tx.snapshot.get(key).map(|&(v, _)| v).unwrap_or(0)
     }
-    fn write(&mut self, tx: &mut StubTx, key: &str, val: i64) {
-        tx.writes.insert(key.to_string(), val);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheEnv {
+    LookAside,
+    LookAsideFenced,
+}
+
+impl CacheEnv {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lookaside" | "look-aside" | "look_aside" | "unfenced" => Some(Self::LookAside),
+            "lookaside-fenced" | "look-aside-fenced" | "lookaside_fenced" | "fenced" => {
+                Some(Self::LookAsideFenced)
+            }
+            _ => None,
+        }
     }
-    fn commit(&mut self, tx: StubTx) -> Result<(), &'static str> {
-        // First-Committer-Wins ONLY on write set (blind to read-set anti-dependencies -> Write Skew!)
-        for k in tx.writes.keys() {
-            let snap_v = tx.snapshot.get(k).map(|&(_, v)| v).unwrap_or(0);
-            let cur_v = self.data.get(k).map(|&(_, v)| v).unwrap_or(0);
-            if cur_v != snap_v {
-                return Err("fcw_conflict");
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LookAside => "cache:lookaside",
+            Self::LookAsideFenced => "cache:lookaside-fenced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueEnv {
+    AtLeastOnce,
+    AtLeastOnceIdempotent,
+    PartitionFifo,
+}
+
+impl QueueEnv {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "at-least-once" | "at_least_once" | "alo" => Some(Self::AtLeastOnce),
+            "at-least-once-idempotent" | "at_least_once_idempotent" | "idempotent" => {
+                Some(Self::AtLeastOnceIdempotent)
+            }
+            "partition-fifo" | "partition_fifo" | "fifo" => Some(Self::PartitionFifo),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AtLeastOnce => "queue:at_least_once",
+            Self::AtLeastOnceIdempotent => "queue:at_least_once_idempotent",
+            Self::PartitionFifo => "queue:partition_fifo",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MiddlewareEnvSpec {
+    pub storage: Option<StorageEnv>,
+    pub cache: Option<CacheEnv>,
+    pub queue: Option<QueueEnv>,
+}
+
+impl MiddlewareEnvSpec {
+    /// Parse a comma-separated `--env` specification such as:
+    /// `storage:si,cache:lookaside,queue:at_least_once`
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut count = 0usize;
+        for raw in spec.split(',') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            count += 1;
+            let Some((layer, val)) = tok.split_once(':') else {
+                return Err(format!(
+                    "invalid --env token '{tok}' (expected <storage|cache|queue>:<mode>)"
+                ));
+            };
+            match layer.trim().to_ascii_lowercase().as_str() {
+                "storage" | "db" => {
+                    let Some(s) = StorageEnv::parse(val) else {
+                        return Err(format!(
+                            "unknown storage env '{val}' (expected rc|si|ser|eventual|linearizable)"
+                        ));
+                    };
+                    out.storage = Some(s);
+                }
+                "cache" => {
+                    let Some(c) = CacheEnv::parse(val) else {
+                        return Err(format!(
+                            "unknown cache env '{val}' (expected lookaside|lookaside-fenced)"
+                        ));
+                    };
+                    out.cache = Some(c);
+                }
+                "queue" | "mq" => {
+                    let Some(q) = QueueEnv::parse(val) else {
+                        return Err(format!(
+                            "unknown queue env '{val}' (expected at_least_once|at_least_once_idempotent|partition_fifo)"
+                        ));
+                    };
+                    out.queue = Some(q);
+                }
+                other => {
+                    return Err(format!(
+                        "unknown --env layer '{other}' (expected storage|cache|queue)"
+                    ));
+                }
             }
         }
-        self.ver += 1;
-        for (k, val) in tx.writes {
-            self.data.insert(k, (val, self.ver));
+        if count == 0 {
+            return Err(
+                "empty --env spec (expected e.g. storage:si,cache:lookaside,queue:at_least_once)"
+                    .to_string(),
+            );
         }
-        Ok(())
+        Ok(out)
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(s) = self.storage {
+            parts.push(s.as_str());
+        }
+        if let Some(c) = self.cache {
+            parts.push(c.as_str());
+        }
+        if let Some(q) = self.queue {
+            parts.push(q.as_str());
+        }
+        parts.join(",")
     }
 }
 
-/// Reference Serializable (OCC/SSI) In-Memory Store: validates BOTH read-set and write-set
-/// versions on commit, preventing both Lost Update and Write Skew (passes SER TCK!).
-pub struct SerializableInMemoryStore {
-    data: BTreeMap<String, (i64, u64)>,
-    ver: u64,
+#[derive(Debug, Clone)]
+pub struct ComposedMiddleware {
+    pub ir: IrModule,
+    pub recommended_concurrency: usize,
+    pub layers_applied: Vec<String>,
 }
 
-impl SerializableInMemoryStore {
-    pub fn new(init: &[(&str, i64)]) -> Self {
-        let mut data = BTreeMap::new();
-        for &(k, v) in init {
-            data.insert(k.to_string(), (v, 0));
-        }
-        Self { data, ver: 0 }
-    }
-}
+/// Compose an arbitrary user `.ilvm` `IrModule` with adversarial middleware environment overlays
+/// (`storage:rc|si|ser|eventual|linearizable`, `cache:lookaside|lookaside-fenced`,
+/// `queue:at_least_once|at_least_once_idempotent|partition_fifo`) using 100% pure IR-to-IR
+/// compilation onto ILVM's existing 6 primitives (zero new syntax, zero I/O, alpha-invariant).
+pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> ComposedMiddleware {
+    let mut out = ir.clone();
+    let mut recommended_concurrency = 1usize;
+    let mut layers_applied = Vec::new();
+    let synth_span = Span { line: 0, col: 0 };
 
-impl SerializableTxPort for SerializableInMemoryStore {
-    type TxHandle = StubTx;
-    fn begin(&mut self) -> StubTx {
-        StubTx {
-            snapshot: self.data.clone(),
-            writes: BTreeMap::new(),
-            read_keys: BTreeSet::new(),
-        }
-    }
-    fn read(&self, tx: &StubTx, key: &str) -> i64 {
-        if let Some(&v) = tx.writes.get(key) {
-            return v;
-        }
-        tx.snapshot.get(key).map(|&(v, _)| v).unwrap_or(0)
-    }
-    fn write(&mut self, tx: &mut StubTx, key: &str, val: i64) {
-        tx.writes.insert(key.to_string(), val);
-    }
-    fn commit(&mut self, tx: StubTx) -> Result<(), &'static str> {
-        // Validate every key in snapshot (strict SSI/OCC read+write closure)
-        for (k, &(_, snap_v)) in &tx.snapshot {
-            let cur_v = self.data.get(k).map(|&(_, v)| v).unwrap_or(0);
-            if cur_v != snap_v {
-                return Err("ssi_conflict");
+    // Snapshot user state metadata BEFORE injecting middleware ghost fields.
+    let user_storage_fields: BTreeMap<String, (TypeExpr, bool)> = ir
+        .fields
+        .iter()
+        .filter(|f| !f.ghost && !f.lease)
+        .map(|f| (f.name.clone(), (f.ty.clone(), f.monotonic)))
+        .collect();
+    let user_non_mono_fields: BTreeSet<String> = user_storage_fields
+        .iter()
+        .filter(|(_, (_, mono))| !*mono)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    // -----------------------------------------------------------------------
+    // 1. Queue Overlay (`queue:at_least_once` vs `idempotent` / `partition_fifo`)
+    // -----------------------------------------------------------------------
+    if let Some(qenv) = env.queue {
+        layers_applied.push(qenv.as_str().to_string());
+        if qenv == QueueEnv::AtLeastOnce {
+            let mut non_idemp_effects: BTreeSet<String> = BTreeSet::new();
+            for fl in &mut out.flows {
+                for cp in &mut fl.checkpoints {
+                    if cp.quorum.is_some() {
+                        continue;
+                    }
+                    let is_non_idemp_mut = out.effects.get(&cp.effect).is_some_and(|e| {
+                        e.kind == EffectKind::Mutating && e.idempotent_key.is_none()
+                    });
+                    if is_non_idemp_mut {
+                        let eff_name = cp.effect.clone();
+                        let flag_name = format!("__mw_mq_dup_{eff_name}");
+                        non_idemp_effects.insert(eff_name);
+                        let mut new_amb = vec![IrAction::Assign {
+                            field: flag_name,
+                            expr: Expr::Bool(true),
+                        }];
+                        new_amb.extend(cp.on_ambiguous.clone());
+                        cp.on_ambiguous = new_amb;
+                    }
+                }
+            }
+            for eff_name in non_idemp_effects {
+                let flag_name = format!("__mw_mq_dup_{eff_name}");
+                out.fields.push(StateField {
+                    name: flag_name.clone(),
+                    ty: TypeExpr::Bool,
+                    init: Expr::Bool(false),
+                    monotonic: false,
+                    ghost: true,
+                    lease: false,
+                    guarded_by: None,
+                    span: synth_span,
+                });
+                out.invariants.push(InvariantDecl {
+                    id: format!("INV_MW_MQ_IDEMPOTENT_{eff_name}"),
+                    description: format!(
+                        "at-least-once MQ redelivery after Ambiguous duplicates non-idempotent mutating effect '{eff_name}' (add `idempotent(op_id)` or use `queue:at_least_once_idempotent`)"
+                    ),
+                    expr: Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(Expr::Ident(flag_name)),
+                    },
+                    span: synth_span,
+                });
             }
         }
-        let _ = &tx.read_keys;
-        self.ver += 1;
-        for (k, val) in tx.writes {
-            self.data.insert(k, (val, self.ver));
-        }
-        Ok(())
     }
-}
 
-/// Runtime-monitored wrapper (`GuardedPort<P>`) tracking live committed/aborted transaction counts.
-pub struct GuardedPort<P> {
-    pub inner: P,
-    pub commits: usize,
-    pub aborts: usize,
-}
-
-impl<P> GuardedPort<P> {
-    pub fn new(inner: P) -> Self {
-        Self {
-            inner,
-            commits: 0,
-            aborts: 0,
-        }
-    }
-}
-
-impl<P: SerializableTxPort> SerializableTxPort for GuardedPort<P> {
-    type TxHandle = P::TxHandle;
-    fn begin(&mut self) -> Self::TxHandle {
-        self.inner.begin()
-    }
-    fn read(&self, tx: &Self::TxHandle, key: &str) -> i64 {
-        self.inner.read(tx, key)
-    }
-    fn write(&mut self, tx: &mut Self::TxHandle, key: &str, val: i64) {
-        self.inner.write(tx, key, val)
-    }
-    fn commit(&mut self, tx: Self::TxHandle) -> Result<(), &'static str> {
-        match self.inner.commit(tx) {
-            Ok(()) => {
-                self.commits += 1;
-                Ok(())
+    // -----------------------------------------------------------------------
+    // 2. Storage Isolation Overlay (`rc` | `si` | `ser` | `eventual` | `linearizable`)
+    // -----------------------------------------------------------------------
+    if let Some(senv) = env.storage {
+        layers_applied.push(senv.as_str().to_string());
+        match senv {
+            StorageEnv::Eventual => {
+                for eff in out.effects.values_mut() {
+                    if eff.kind == EffectKind::ReadOnly {
+                        eff.stale_allowed = true;
+                    }
+                }
             }
-            Err(e) => {
-                self.aborts += 1;
-                Err(e)
+            StorageEnv::Linearizable => {
+                // Linearizable storage preserves atomic single-step semantics; no weakening.
             }
+            StorageEnv::ReadCommitted
+            | StorageEnv::SnapshotIsolation
+            | StorageEnv::Serializable => {
+                recommended_concurrency = 2;
+
+                // Gather per-flow read/write sets over user storage fields.
+                let mut all_written: BTreeSet<String> = BTreeSet::new();
+                let mut flow_rw: Vec<(BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+                for fl in &out.flows {
+                    let mut reads = BTreeSet::new();
+                    let mut writes = BTreeSet::new();
+                    let mut locs: BTreeSet<String> =
+                        fl.params.iter().map(|p| p.name.clone()).collect();
+                    if let Some(req) = &fl.requires {
+                        mw_collect_expr_reads(req, &locs, &user_storage_fields, &mut reads);
+                    }
+                    mw_collect_action_rw(
+                        &fl.start,
+                        &mut locs,
+                        &user_storage_fields,
+                        &mut reads,
+                        &mut writes,
+                    );
+                    for cp in &fl.checkpoints {
+                        let mut cp_locs: BTreeSet<String> =
+                            cp.live_locals.iter().map(|(n, _)| n.clone()).collect();
+                        if let Some((b, _)) = &cp.bind {
+                            cp_locs.insert(b.clone());
+                        }
+                        mw_collect_action_rw(
+                            &cp.on_ok,
+                            &mut cp_locs,
+                            &user_storage_fields,
+                            &mut reads,
+                            &mut writes,
+                        );
+                    }
+                    all_written.extend(writes.iter().cloned());
+                    flow_rw.push((reads, writes));
+                }
+
+                if !all_written.is_empty() {
+                    // Add per-field MVCC version counters & 2-tx commit budget (prevents u64 clipping).
+                    out.fields.push(StateField {
+                        name: "__mw_tx_commits".to_string(),
+                        ty: TypeExpr::U64,
+                        init: Expr::U64(0),
+                        monotonic: false,
+                        ghost: true,
+                        lease: false,
+                        guarded_by: None,
+                        span: synth_span,
+                    });
+                    for wf in &all_written {
+                        out.fields.push(StateField {
+                            name: format!("__mw_ver_{wf}"),
+                            ty: TypeExpr::U64,
+                            init: Expr::U64(0),
+                            monotonic: false,
+                            ghost: true,
+                            lease: false,
+                            guarded_by: None,
+                            span: synth_span,
+                        });
+                    }
+
+                    let mut need_synth_tx_effect = false;
+                    for (fl, (reads, writes)) in out.flows.iter_mut().zip(flow_rw) {
+                        if writes.is_empty() {
+                            continue;
+                        }
+                        let ver_check_fields: BTreeSet<String> = match senv {
+                            StorageEnv::ReadCommitted => BTreeSet::new(),
+                            StorageEnv::SnapshotIsolation => {
+                                writes.intersection(&all_written).cloned().collect()
+                            }
+                            StorageEnv::Serializable => reads
+                                .union(&writes)
+                                .filter(|f| all_written.contains(*f))
+                                .cloned()
+                                .collect(),
+                            _ => BTreeSet::new(),
+                        };
+
+                        // Bound transaction commits to 2 so MVCC version counters stay in {0,1,2} (< max_u64).
+                        let budget_guard = Expr::Binary {
+                            op: BinOp::Lt,
+                            left: Box::new(Expr::Ident("__mw_tx_commits".to_string())),
+                            right: Box::new(Expr::U64(2)),
+                        };
+                        fl.requires = Some(match fl.requires.take() {
+                            Some(prev) => Expr::Binary {
+                                op: BinOp::And,
+                                left: Box::new(prev),
+                                right: Box::new(budget_guard),
+                            },
+                            None => budget_guard,
+                        });
+
+                        if fl.checkpoints.is_empty() {
+                            // Atomic flow -> split into 2-phase MVCC Begin (snapshot read) -> Commit!
+                            need_synth_tx_effect = true;
+                            let snap_fields: Vec<(String, TypeExpr)> = reads
+                                .iter()
+                                .filter(|f| user_non_mono_fields.contains(*f))
+                                .filter_map(|f| {
+                                    user_storage_fields
+                                        .get(f)
+                                        .map(|(ty, _)| (f.clone(), ty.clone()))
+                                })
+                                .collect();
+                            let snap_set: BTreeSet<String> =
+                                snap_fields.iter().map(|(f, _)| f.clone()).collect();
+
+                            let cp_label = format!("__mw_tx_{}", fl.name);
+                            let mut live_locals: Vec<(String, TypeExpr)> = fl
+                                .params
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ty.clone()))
+                                .collect();
+                            let mut captured_locals: Vec<String> =
+                                fl.params.iter().map(|p| p.name.clone()).collect();
+                            let mut new_start: Vec<IrAction> = Vec::new();
+
+                            for (sf, sty) in &snap_fields {
+                                let lname = format!("__mw_snap_{sf}");
+                                new_start.push(IrAction::Let {
+                                    name: lname.clone(),
+                                    expr: Expr::Ident(sf.clone()),
+                                });
+                                live_locals.push((lname.clone(), sty.clone()));
+                                captured_locals.push(lname);
+                            }
+                            for vf in &ver_check_fields {
+                                let lname = format!("__mw_sver_{vf}");
+                                new_start.push(IrAction::Let {
+                                    name: lname.clone(),
+                                    expr: Expr::Ident(format!("__mw_ver_{vf}")),
+                                });
+                                live_locals.push((lname.clone(), TypeExpr::U64));
+                                captured_locals.push(lname);
+                            }
+                            new_start.push(IrAction::ParkAt {
+                                checkpoint: cp_label.clone(),
+                                captured_locals,
+                                effect: "__mw_tx_commit".to_string(),
+                                args: Vec::new(),
+                            });
+
+                            let orig_start = std::mem::replace(&mut fl.start, new_start);
+                            let mut param_locs: BTreeSet<String> =
+                                fl.params.iter().map(|p| p.name.clone()).collect();
+                            let rewritten = mw_rewrite_actions_with_snapshots(
+                                &orig_start,
+                                &snap_set,
+                                &mut param_locs,
+                            );
+                            let commit_actions =
+                                mw_append_commit_bumps(&rewritten, &writes, true);
+                            let guarded_on_ok =
+                                mw_wrap_isolation_check(commit_actions, &ver_check_fields, senv);
+
+                            fl.checkpoints.push(IrCheckpoint {
+                                label: cp_label.clone(),
+                                variant_name: to_pascal_case(&cp_label),
+                                live_locals,
+                                effect: "__mw_tx_commit".to_string(),
+                                args: Vec::new(),
+                                bind: None,
+                                rejected_bind: None,
+                                quorum: None,
+                                interrupts: Vec::new(),
+                                on_ok: guarded_on_ok,
+                                on_rejected: vec![IrAction::ReturnErr(
+                                    "mw_tx_aborted".to_string(),
+                                )],
+                                on_ambiguous: vec![IrAction::ReturnErr(
+                                    "mw_tx_aborted".to_string(),
+                                )],
+                            });
+                        } else {
+                            // Flow already has user checkpoints: capture snapshot versions at start,
+                            // thread through live_locals/ParkAt, and enforce FCW/SSI at committing checkpoints!
+                            let mut ver_lets: Vec<IrAction> = Vec::new();
+                            for vf in &ver_check_fields {
+                                ver_lets.push(IrAction::Let {
+                                    name: format!("__mw_sver_{vf}"),
+                                    expr: Expr::Ident(format!("__mw_ver_{vf}")),
+                                });
+                            }
+                            let extra_names: Vec<String> = ver_check_fields
+                                .iter()
+                                .map(|vf| format!("__mw_sver_{vf}"))
+                                .collect();
+                            let mut patched_start = ver_lets;
+                            patched_start.extend(mw_thread_locals_and_bump_writes(
+                                &fl.start,
+                                &extra_names,
+                                &all_written,
+                            ));
+                            fl.start = patched_start;
+
+                            for cp in &mut fl.checkpoints {
+                                for ename in &extra_names {
+                                    if !cp.live_locals.iter().any(|(n, _)| n == ename) {
+                                        cp.live_locals.push((ename.clone(), TypeExpr::U64));
+                                    }
+                                }
+                                let mut cp_reads = BTreeSet::new();
+                                let mut cp_writes = BTreeSet::new();
+                                let mut cp_locs: BTreeSet<String> =
+                                    cp.live_locals.iter().map(|(n, _)| n.clone()).collect();
+                                if let Some((b, _)) = &cp.bind {
+                                    cp_locs.insert(b.clone());
+                                }
+                                mw_collect_action_rw(
+                                    &cp.on_ok,
+                                    &mut cp_locs,
+                                    &user_storage_fields,
+                                    &mut cp_reads,
+                                    &mut cp_writes,
+                                );
+                                let threaded = mw_thread_locals_and_bump_writes(
+                                    &cp.on_ok,
+                                    &extra_names,
+                                    &all_written,
+                                );
+                                if !cp_writes.is_empty() {
+                                    let bumped =
+                                        mw_append_commit_bumps(&threaded, &BTreeSet::new(), true);
+                                    cp.on_ok =
+                                        mw_wrap_isolation_check(bumped, &ver_check_fields, senv);
+                                } else {
+                                    cp.on_ok = threaded;
+                                }
+                            }
+                        }
+                    }
+
+                    if need_synth_tx_effect && !out.effects.contains_key("__mw_tx_commit") {
+                        out.effects.insert(
+                            "__mw_tx_commit".to_string(),
+                            EffectDecl {
+                                name: "__mw_tx_commit".to_string(),
+                                kind: EffectKind::ReadOnly,
+                                idempotent_key: None,
+                                stale_allowed: false,
+                                requires_cap: None,
+                                rejects: None,
+                                params: Vec::new(),
+                                ret: TypeExpr::Unit,
+                                apply: Vec::new(),
+                                span: synth_span,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Look-Aside Cache Overlay (`cache:lookaside` vs `cache:lookaside-fenced`)
+    // -----------------------------------------------------------------------
+    if let Some(cenv) = env.cache {
+        layers_applied.push(cenv.as_str().to_string());
+        if !user_non_mono_fields.is_empty() {
+            // Check if any user flow actually mutates a non-monotonic storage field.
+            let mut db_mutated = false;
+            for fl in &out.flows {
+                let mut r = BTreeSet::new();
+                let mut w = BTreeSet::new();
+                let mut l = fl.params.iter().map(|p| p.name.clone()).collect();
+                mw_collect_action_rw(&fl.start, &mut l, &user_storage_fields, &mut r, &mut w);
+                for cp in &fl.checkpoints {
+                    let mut cl = cp.live_locals.iter().map(|(n, _)| n.clone()).collect();
+                    mw_collect_action_rw(&cp.on_ok, &mut cl, &user_storage_fields, &mut r, &mut w);
+                }
+                if w.iter().any(|f| user_non_mono_fields.contains(f)) {
+                    db_mutated = true;
+                    break;
+                }
+            }
+
+            if db_mutated {
+                for (fname, fty, finit) in [
+                    ("__mw_db_ver", TypeExpr::U64, Expr::U64(0)),
+                    ("__mw_cache_ver", TypeExpr::U64, Expr::U64(0)),
+                    ("__mw_cache_load_ver", TypeExpr::U64, Expr::U64(0)),
+                    ("__mw_cache_loading", TypeExpr::Bool, Expr::Bool(false)),
+                    ("__mw_cache_stale", TypeExpr::Bool, Expr::Bool(false)),
+                ] {
+                    out.fields.push(StateField {
+                        name: fname.to_string(),
+                        ty: fty,
+                        init: finit,
+                        monotonic: false,
+                        ghost: true,
+                        lease: false,
+                        guarded_by: None,
+                        span: synth_span,
+                    });
+                }
+
+                out.invariants.push(InvariantDecl {
+                    id: "INV_MW_CACHE_COHERENT".to_string(),
+                    description: "Look-Aside Cache must never resurrect a stale DB version after a concurrent write (use `cache:lookaside-fenced` for monotonic version fencing)".to_string(),
+                    expr: Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(Expr::Ident("__mw_cache_stale".to_string())),
+                    },
+                    span: synth_span,
+                });
+
+                // Instrument every user flow write to a DB field to bump `__mw_db_ver` & invalidate cache.
+                for fl in &mut out.flows {
+                    fl.start = mw_instrument_cache_invalidation(&fl.start, &user_non_mono_fields);
+                    for cp in &mut fl.checkpoints {
+                        cp.on_ok =
+                            mw_instrument_cache_invalidation(&cp.on_ok, &user_non_mono_fields);
+                    }
+                }
+
+                // Add concurrent Look-Aside Cache reader begin-load & fill flows.
+                out.flows.push(IrFlow {
+                    name: "__mw_cache_begin_load".to_string(),
+                    params: Vec::new(),
+                    requires: Some(Expr::Binary {
+                        op: BinOp::And,
+                        left: Box::new(Expr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(Expr::Ident("__mw_cache_loading".to_string())),
+                        }),
+                        right: Box::new(Expr::Binary {
+                            op: BinOp::Lt,
+                            left: Box::new(Expr::Ident("__mw_db_ver".to_string())),
+                            right: Box::new(Expr::U64(2)),
+                        }),
+                    }),
+                    start: vec![
+                        IrAction::Assign {
+                            field: "__mw_cache_load_ver".to_string(),
+                            expr: Expr::Ident("__mw_db_ver".to_string()),
+                        },
+                        IrAction::Assign {
+                            field: "__mw_cache_loading".to_string(),
+                            expr: Expr::Bool(true),
+                        },
+                        IrAction::ReturnOk(None),
+                    ],
+                    checkpoints: Vec::new(),
+                });
+
+                let fill_actions = match cenv {
+                    CacheEnv::LookAside => vec![
+                        IrAction::If {
+                            cond: Expr::Binary {
+                                op: BinOp::Lt,
+                                left: Box::new(Expr::Ident("__mw_cache_load_ver".to_string())),
+                                right: Box::new(Expr::Ident("__mw_db_ver".to_string())),
+                            },
+                            then_actions: vec![IrAction::Assign {
+                                field: "__mw_cache_stale".to_string(),
+                                expr: Expr::Bool(true),
+                            }],
+                            else_actions: Vec::new(),
+                        },
+                        IrAction::Assign {
+                            field: "__mw_cache_ver".to_string(),
+                            expr: Expr::Ident("__mw_cache_load_ver".to_string()),
+                        },
+                        IrAction::Assign {
+                            field: "__mw_cache_loading".to_string(),
+                            expr: Expr::Bool(false),
+                        },
+                        IrAction::ReturnOk(None),
+                    ],
+                    CacheEnv::LookAsideFenced => vec![
+                        IrAction::If {
+                            cond: Expr::Binary {
+                                op: BinOp::Ge,
+                                left: Box::new(Expr::Ident("__mw_cache_load_ver".to_string())),
+                                right: Box::new(Expr::Ident("__mw_db_ver".to_string())),
+                            },
+                            then_actions: vec![IrAction::Assign {
+                                field: "__mw_cache_ver".to_string(),
+                                expr: Expr::Ident("__mw_cache_load_ver".to_string()),
+                            }],
+                            else_actions: Vec::new(),
+                        },
+                        IrAction::Assign {
+                            field: "__mw_cache_loading".to_string(),
+                            expr: Expr::Bool(false),
+                        },
+                        IrAction::ReturnOk(None),
+                    ],
+                };
+                out.flows.push(IrFlow {
+                    name: "__mw_cache_fill".to_string(),
+                    params: Vec::new(),
+                    requires: Some(Expr::Ident("__mw_cache_loading".to_string())),
+                    start: fill_actions,
+                    checkpoints: Vec::new(),
+                });
+            }
+        }
+    }
+
+    ComposedMiddleware {
+        ir: out,
+        recommended_concurrency,
+        layers_applied,
+    }
+}
+
+fn mw_collect_expr_reads(
+    expr: &Expr,
+    locals: &BTreeSet<String>,
+    storage: &BTreeMap<String, (TypeExpr, bool)>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Ident(n) => {
+            if !locals.contains(n) && storage.contains_key(n) {
+                out.insert(n.clone());
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Some(expr) | Expr::Secret(expr) => {
+            mw_collect_expr_reads(expr, locals, storage, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            mw_collect_expr_reads(left, locals, storage, out);
+            mw_collect_expr_reads(right, locals, storage, out);
+        }
+        Expr::FieldAccess { receiver, .. } => {
+            mw_collect_expr_reads(receiver, locals, storage, out);
+        }
+        Expr::FnCall { args, .. } => {
+            for a in args {
+                mw_collect_expr_reads(a, locals, storage, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            mw_collect_expr_reads(receiver, locals, storage, out);
+            for a in args {
+                mw_collect_expr_reads(a, locals, storage, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            mw_collect_expr_reads(cond, locals, storage, out);
+            mw_collect_expr_reads(then_expr, locals, storage, out);
+            mw_collect_expr_reads(else_expr, locals, storage, out);
+        }
+        Expr::SetLit(xs) => {
+            for x in xs {
+                mw_collect_expr_reads(x, locals, storage, out);
+            }
+        }
+        Expr::MapLit(entries) => {
+            for (k, v) in entries {
+                mw_collect_expr_reads(k, locals, storage, out);
+                mw_collect_expr_reads(v, locals, storage, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                mw_collect_expr_reads(v, locals, storage, out);
+            }
+        }
+        Expr::Quantifier {
+            var, domain, body, ..
+        } => {
+            if let QuantifierDomain::Expr(de) = domain {
+                mw_collect_expr_reads(de, locals, storage, out);
+            }
+            let mut inner = locals.clone();
+            inner.insert(var.clone());
+            mw_collect_expr_reads(body, &inner, storage, out);
+        }
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::Str(_)
+        | Expr::Unit
+        | Expr::None
+        | Expr::Opaque(_)
+        | Expr::EnumVariant { .. } => {}
+    }
+}
+
+fn mw_collect_action_rw(
+    actions: &[IrAction],
+    locals: &mut BTreeSet<String>,
+    storage: &BTreeMap<String, (TypeExpr, bool)>,
+    reads: &mut BTreeSet<String>,
+    writes: &mut BTreeSet<String>,
+) {
+    for act in actions {
+        match act {
+            IrAction::Let { name, expr } => {
+                mw_collect_expr_reads(expr, locals, storage, reads);
+                locals.insert(name.clone());
+            }
+            IrAction::Assign { field, expr } => {
+                mw_collect_expr_reads(expr, locals, storage, reads);
+                if storage.contains_key(field) {
+                    writes.insert(field.clone());
+                }
+            }
+            IrAction::SetInsert { field, expr } | IrAction::SetRemove { field, expr } => {
+                mw_collect_expr_reads(expr, locals, storage, reads);
+                if storage.contains_key(field) {
+                    reads.insert(field.clone());
+                    writes.insert(field.clone());
+                }
+            }
+            IrAction::MapInsert { field, key, value } => {
+                mw_collect_expr_reads(key, locals, storage, reads);
+                mw_collect_expr_reads(value, locals, storage, reads);
+                if storage.contains_key(field) {
+                    reads.insert(field.clone());
+                    writes.insert(field.clone());
+                }
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                mw_collect_expr_reads(cond, locals, storage, reads);
+                let mut tl = locals.clone();
+                let mut el = locals.clone();
+                mw_collect_action_rw(then_actions, &mut tl, storage, reads, writes);
+                mw_collect_action_rw(else_actions, &mut el, storage, reads, writes);
+            }
+            IrAction::ParkAt { args, .. } => {
+                for a in args {
+                    mw_collect_expr_reads(a, locals, storage, reads);
+                }
+            }
+            IrAction::ParkQuorum { branches, .. } => {
+                for b in branches {
+                    for a in &b.args {
+                        mw_collect_expr_reads(a, locals, storage, reads);
+                    }
+                }
+            }
+            IrAction::ReturnOk(Some(e)) => {
+                mw_collect_expr_reads(e, locals, storage, reads);
+            }
+            IrAction::ReturnOk(None) | IrAction::ReturnErr(_) => {}
         }
     }
 }
 
-/// Conformance TCK verifying a `SerializableTxPort` rejects BOTH Lost Update (G-SI) AND
-/// Write Skew (G2-item) on live concurrent transactions!
-pub fn verify_serializable_port_conformance<P: SerializableTxPort>(
-    port: &mut P,
-) -> Result<(), String> {
-    // Test 1: Write Skew probe (doctors doc_a=1, doc_b=1; invariant: doc_a + doc_b >= 1)
-    let mut t1 = port.begin();
-    let mut t2 = port.begin();
-    let a1 = port.read(&t1, "doc_a");
-    let b1 = port.read(&t1, "doc_b");
-    let a2 = port.read(&t2, "doc_a");
-    let b2 = port.read(&t2, "doc_b");
-    if a1 + b1 >= 2 {
-        port.write(&mut t1, "doc_a", 0);
+fn mw_rewrite_expr_with_snapshots(
+    expr: &Expr,
+    snap_fields: &BTreeSet<String>,
+    locals: &BTreeSet<String>,
+) -> Expr {
+    match expr {
+        Expr::Ident(n) => {
+            if !locals.contains(n) && snap_fields.contains(n) {
+                Expr::Ident(format!("__mw_snap_{n}"))
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(mw_rewrite_expr_with_snapshots(expr, snap_fields, locals)),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(mw_rewrite_expr_with_snapshots(left, snap_fields, locals)),
+            right: Box::new(mw_rewrite_expr_with_snapshots(right, snap_fields, locals)),
+        },
+        Expr::Some(e) => Expr::Some(Box::new(mw_rewrite_expr_with_snapshots(
+            e,
+            snap_fields,
+            locals,
+        ))),
+        Expr::Secret(e) => Expr::Secret(Box::new(mw_rewrite_expr_with_snapshots(
+            e,
+            snap_fields,
+            locals,
+        ))),
+        Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
+            receiver: Box::new(mw_rewrite_expr_with_snapshots(
+                receiver,
+                snap_fields,
+                locals,
+            )),
+            field: field.clone(),
+        },
+        Expr::FnCall { name, args } => Expr::FnCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| mw_rewrite_expr_with_snapshots(a, snap_fields, locals))
+                .collect(),
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => Expr::MethodCall {
+            receiver: Box::new(mw_rewrite_expr_with_snapshots(
+                receiver,
+                snap_fields,
+                locals,
+            )),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| mw_rewrite_expr_with_snapshots(a, snap_fields, locals))
+                .collect(),
+        },
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr::IfExpr {
+            cond: Box::new(mw_rewrite_expr_with_snapshots(cond, snap_fields, locals)),
+            then_expr: Box::new(mw_rewrite_expr_with_snapshots(
+                then_expr,
+                snap_fields,
+                locals,
+            )),
+            else_expr: Box::new(mw_rewrite_expr_with_snapshots(
+                else_expr,
+                snap_fields,
+                locals,
+            )),
+        },
+        Expr::SetLit(xs) => Expr::SetLit(
+            xs.iter()
+                .map(|x| mw_rewrite_expr_with_snapshots(x, snap_fields, locals))
+                .collect(),
+        ),
+        Expr::MapLit(entries) => Expr::MapLit(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        mw_rewrite_expr_with_snapshots(k, snap_fields, locals),
+                        mw_rewrite_expr_with_snapshots(v, snap_fields, locals),
+                    )
+                })
+                .collect(),
+        ),
+        Expr::StructLit {
+            struct_name,
+            fields,
+        } => Expr::StructLit {
+            struct_name: struct_name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        mw_rewrite_expr_with_snapshots(v, snap_fields, locals),
+                    )
+                })
+                .collect(),
+        },
+        Expr::Quantifier {
+            kind,
+            var,
+            domain,
+            body,
+        } => {
+            let new_dom = match domain {
+                QuantifierDomain::Expr(de) => QuantifierDomain::Expr(Box::new(
+                    mw_rewrite_expr_with_snapshots(de, snap_fields, locals),
+                )),
+                QuantifierDomain::EnumType(et) => QuantifierDomain::EnumType(et.clone()),
+            };
+            let mut inner = locals.clone();
+            inner.insert(var.clone());
+            Expr::Quantifier {
+                kind: *kind,
+                var: var.clone(),
+                domain: new_dom,
+                body: Box::new(mw_rewrite_expr_with_snapshots(body, snap_fields, &inner)),
+            }
+        }
+        _ => expr.clone(),
     }
-    if a2 + b2 >= 2 {
-        port.write(&mut t2, "doc_b", 0);
-    }
-    let c1 = port.commit(t1);
-    let c2 = port.commit(t2);
-    let check_tx = port.begin();
-    let final_a = port.read(&check_tx, "doc_a");
-    let final_b = port.read(&check_tx, "doc_b");
-    let _ = port.commit(check_tx);
-    if c1.is_ok() && c2.is_ok() && (final_a + final_b < 1) {
-        return Err(format!(
-            "CONFORMANCE_FAIL_G2_ITEM_WRITE_SKEW: both transactions committed leaving doc_a={final_a}, doc_b={final_b}"
-        ));
-    }
-    Ok(())
 }
-"#
+
+fn mw_rewrite_actions_with_snapshots(
+    actions: &[IrAction],
+    snap_fields: &BTreeSet<String>,
+    locals: &mut BTreeSet<String>,
+) -> Vec<IrAction> {
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act {
+            IrAction::Let { name, expr } => {
+                let re = mw_rewrite_expr_with_snapshots(expr, snap_fields, locals);
+                locals.insert(name.clone());
+                out.push(IrAction::Let {
+                    name: name.clone(),
+                    expr: re,
+                });
+            }
+            IrAction::Assign { field, expr } => {
+                let re = mw_rewrite_expr_with_snapshots(expr, snap_fields, locals);
+                out.push(IrAction::Assign {
+                    field: field.clone(),
+                    expr: re.clone(),
+                });
+                // Preserve intra-transaction Read-Your-Own-Writes on snapshot locals.
+                if snap_fields.contains(field) {
+                    out.push(IrAction::Let {
+                        name: format!("__mw_snap_{field}"),
+                        expr: re,
+                    });
+                }
+            }
+            IrAction::SetInsert { field, expr } => {
+                let re = mw_rewrite_expr_with_snapshots(expr, snap_fields, locals);
+                out.push(IrAction::SetInsert {
+                    field: field.clone(),
+                    expr: re,
+                });
+            }
+            IrAction::SetRemove { field, expr } => {
+                let re = mw_rewrite_expr_with_snapshots(expr, snap_fields, locals);
+                out.push(IrAction::SetRemove {
+                    field: field.clone(),
+                    expr: re,
+                });
+            }
+            IrAction::MapInsert { field, key, value } => {
+                out.push(IrAction::MapInsert {
+                    field: field.clone(),
+                    key: mw_rewrite_expr_with_snapshots(key, snap_fields, locals),
+                    value: mw_rewrite_expr_with_snapshots(value, snap_fields, locals),
+                });
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                let rc = mw_rewrite_expr_with_snapshots(cond, snap_fields, locals);
+                let mut tl = locals.clone();
+                let mut el = locals.clone();
+                out.push(IrAction::If {
+                    cond: rc,
+                    then_actions: mw_rewrite_actions_with_snapshots(
+                        then_actions,
+                        snap_fields,
+                        &mut tl,
+                    ),
+                    else_actions: mw_rewrite_actions_with_snapshots(
+                        else_actions,
+                        snap_fields,
+                        &mut el,
+                    ),
+                });
+            }
+            IrAction::ReturnOk(Some(e)) => {
+                out.push(IrAction::ReturnOk(Some(mw_rewrite_expr_with_snapshots(
+                    e,
+                    snap_fields,
+                    locals,
+                ))));
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
 }
+
+fn mw_ver_bump_actions(fields: &BTreeSet<String>, bump_commits: bool) -> Vec<IrAction> {
+    let mut bumps = Vec::new();
+    for wf in fields {
+        let vf = format!("__mw_ver_{wf}");
+        bumps.push(IrAction::Assign {
+            field: vf.clone(),
+            expr: Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Ident(vf)),
+                right: Box::new(Expr::U64(1)),
+            },
+        });
+    }
+    if bump_commits {
+        bumps.push(IrAction::Assign {
+            field: "__mw_tx_commits".to_string(),
+            expr: Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Ident("__mw_tx_commits".to_string())),
+                right: Box::new(Expr::U64(1)),
+            },
+        });
+    }
+    bumps
+}
+
+fn mw_append_commit_bumps(
+    actions: &[IrAction],
+    writes: &BTreeSet<String>,
+    bump_commits: bool,
+) -> Vec<IrAction> {
+    let mut out = Vec::new();
+    let mut saw_terminal = false;
+    for act in actions {
+        match act {
+            IrAction::ReturnOk(_) => {
+                out.extend(mw_ver_bump_actions(writes, bump_commits));
+                out.push(act.clone());
+                saw_terminal = true;
+            }
+            IrAction::ReturnErr(_) => {
+                out.push(act.clone());
+                saw_terminal = true;
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                out.push(IrAction::If {
+                    cond: cond.clone(),
+                    then_actions: mw_append_commit_bumps(then_actions, writes, bump_commits),
+                    else_actions: mw_append_commit_bumps(else_actions, writes, bump_commits),
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    if !saw_terminal && !actions.is_empty() && !matches!(actions.last(), Some(IrAction::If { .. })) {
+        out.extend(mw_ver_bump_actions(writes, bump_commits));
+    }
+    out
+}
+
+fn mw_wrap_isolation_check(
+    commit_actions: Vec<IrAction>,
+    ver_check_fields: &BTreeSet<String>,
+    senv: StorageEnv,
+) -> Vec<IrAction> {
+    if ver_check_fields.is_empty() {
+        return commit_actions;
+    }
+    let mut cond_opt: Option<Expr> = None;
+    for vf in ver_check_fields {
+        let eq = Expr::Binary {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Ident(format!("__mw_ver_{vf}"))),
+            right: Box::new(Expr::Ident(format!("__mw_sver_{vf}"))),
+        };
+        cond_opt = Some(match cond_opt {
+            Some(prev) => Expr::Binary {
+                op: BinOp::And,
+                left: Box::new(prev),
+                right: Box::new(eq),
+            },
+            None => eq,
+        });
+    }
+    let err_tag = match senv {
+        StorageEnv::SnapshotIsolation => "si_fcw_conflict",
+        StorageEnv::Serializable => "ssi_conflict",
+        _ => "mw_conflict",
+    };
+    vec![IrAction::If {
+        cond: cond_opt.unwrap_or(Expr::Bool(true)),
+        then_actions: commit_actions,
+        else_actions: vec![IrAction::ReturnErr(err_tag.to_string())],
+    }]
+}
+
+fn mw_thread_locals_and_bump_writes(
+    actions: &[IrAction],
+    extra_locals: &[String],
+    tracked_writes: &BTreeSet<String>,
+) -> Vec<IrAction> {
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act {
+            IrAction::ParkAt {
+                checkpoint,
+                captured_locals,
+                effect,
+                args,
+            } => {
+                let mut caps = captured_locals.clone();
+                for el in extra_locals {
+                    if !caps.contains(el) {
+                        caps.push(el.clone());
+                    }
+                }
+                out.push(IrAction::ParkAt {
+                    checkpoint: checkpoint.clone(),
+                    captured_locals: caps,
+                    effect: effect.clone(),
+                    args: args.clone(),
+                });
+            }
+            IrAction::ParkQuorum {
+                checkpoint,
+                captured_locals,
+                required,
+                branches,
+            } => {
+                let mut caps = captured_locals.clone();
+                for el in extra_locals {
+                    if !caps.contains(el) {
+                        caps.push(el.clone());
+                    }
+                }
+                out.push(IrAction::ParkQuorum {
+                    checkpoint: checkpoint.clone(),
+                    captured_locals: caps,
+                    required: *required,
+                    branches: branches.clone(),
+                });
+            }
+            IrAction::Assign { field, .. }
+            | IrAction::SetInsert { field, .. }
+            | IrAction::SetRemove { field, .. }
+            | IrAction::MapInsert { field, .. } => {
+                out.push(act.clone());
+                if tracked_writes.contains(field) {
+                    let vf = format!("__mw_ver_{field}");
+                    out.push(IrAction::Assign {
+                        field: vf.clone(),
+                        expr: Expr::Binary {
+                            op: BinOp::Add,
+                            left: Box::new(Expr::Ident(vf)),
+                            right: Box::new(Expr::U64(1)),
+                        },
+                    });
+                }
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                out.push(IrAction::If {
+                    cond: cond.clone(),
+                    then_actions: mw_thread_locals_and_bump_writes(
+                        then_actions,
+                        extra_locals,
+                        tracked_writes,
+                    ),
+                    else_actions: mw_thread_locals_and_bump_writes(
+                        else_actions,
+                        extra_locals,
+                        tracked_writes,
+                    ),
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+fn mw_instrument_cache_invalidation(
+    actions: &[IrAction],
+    db_fields: &BTreeSet<String>,
+) -> Vec<IrAction> {
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act {
+            IrAction::Assign { field, .. }
+            | IrAction::SetInsert { field, .. }
+            | IrAction::SetRemove { field, .. }
+            | IrAction::MapInsert { field, .. } => {
+                out.push(act.clone());
+                if db_fields.contains(field) {
+                    out.push(IrAction::If {
+                        cond: Expr::Binary {
+                            op: BinOp::Lt,
+                            left: Box::new(Expr::Ident("__mw_db_ver".to_string())),
+                            right: Box::new(Expr::U64(3)),
+                        },
+                        then_actions: vec![IrAction::Assign {
+                            field: "__mw_db_ver".to_string(),
+                            expr: Expr::Binary {
+                                op: BinOp::Add,
+                                left: Box::new(Expr::Ident("__mw_db_ver".to_string())),
+                                right: Box::new(Expr::U64(1)),
+                            },
+                        }],
+                        else_actions: Vec::new(),
+                    });
+                    out.push(IrAction::Assign {
+                        field: "__mw_cache_stale".to_string(),
+                        expr: Expr::Bool(false),
+                    });
+                }
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                out.push(IrAction::If {
+                    cond: cond.clone(),
+                    then_actions: mw_instrument_cache_invalidation(then_actions, db_fields),
+                    else_actions: mw_instrument_cache_invalidation(else_actions, db_fields),
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+pub use crate::middleware_ports::{
+    MiddlewareAdapter, MiddlewarePortLang, emit_middleware_adapter_skeleton,
+    emit_middleware_port_for_lang, emit_middleware_port_go, emit_middleware_port_java,
+    emit_middleware_port_rust, emit_middleware_port_ts,
+};
