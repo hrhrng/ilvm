@@ -172,6 +172,39 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         }
     }
 
+    // Validate `guarded_by(<lock_field>)` lock-set declarations: lock field must exist, be `bool`, and != self
+    for field in &module.state.fields {
+        if let Some(lock_name) = &field.guarded_by {
+            if lock_name == &field.name {
+                errors.push(Diagnostic::new(
+                    Some(field.span),
+                    "E_GUARDED_BY_SELF",
+                    format!("field '{}' cannot be guarded_by itself", field.name),
+                ));
+            } else {
+                match fields.get(lock_name) {
+                    None => errors.push(Diagnostic::new(
+                        Some(field.span),
+                        "E_GUARDED_BY_UNKNOWN_LOCK",
+                        format!(
+                            "field '{}' declares guarded_by({lock_name}), but state has no field '{lock_name}'",
+                            field.name
+                        ),
+                    )),
+                    Some(lf) if lf.ty != TypeExpr::Bool => errors.push(Diagnostic::new(
+                        Some(field.span),
+                        "E_GUARDED_BY_LOCK_TYPE",
+                        format!(
+                            "guarded_by({lock_name}) on field '{}' requires '{lock_name}' to have type 'bool' (found '{}')",
+                            field.name, lf.ty
+                        ),
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
     let mut effects: BTreeMap<String, EffectDecl> = BTreeMap::new();
     for eff in &module.effects {
         if eff.stale_allowed && eff.kind != EffectKind::ReadOnly {

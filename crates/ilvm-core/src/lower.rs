@@ -1,6 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Diagnostic, FlowDecl, Module, ReturnValue, Stmt, TypeExpr};
+use crate::ast::{
+    Diagnostic, Expr, FlowDecl, InvariantDecl, Module, QuantifierDomain, ReturnValue, Span,
+    StateField, Stmt, TypeExpr, UnaryOp,
+};
 use crate::ir::{
     IrAction, IrCheckpoint, IrFlow, IrInterrupt, IrModule, IrQuorumBranch, IrQuorumSpec,
     to_pascal_case,
@@ -47,7 +50,7 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         }
     }
 
-    Ok(IrModule {
+    let mut ir = IrModule {
         name: module.name.clone(),
         version: module.version,
         enums: env.enums.clone(),
@@ -62,7 +65,254 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         flows,
         migrations: module.migrations.clone(),
         cluster: module.cluster.clone(),
-    })
+    };
+    instrument_guarded_by_locks(&mut ir);
+    Ok(ir)
+}
+
+/// First-class kernel lowering for `guarded_by(<lock_field>)` Lock-Set discipline (Eraser SOSP'97):
+/// For each field `f` with `guarded_by: Some(lock)`, synthesizes a ghost violation latch
+/// `__lock_guard_viol_<f>` + invariant `INV_LOCK_GUARD_<f>` and instruments every flow/interrupt
+/// action that reads or writes `f` so BFS, Z3 SMT, TLA+, Lean 4, and `observe()` all enforce it
+/// uniformly with zero new FlowIR primitives and zero drift on specs without `guarded_by`.
+fn instrument_guarded_by_locks(ir: &mut IrModule) {
+    let guarded: BTreeMap<String, (String, String)> = ir
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let lock = f.guarded_by.as_ref()?;
+            let latch = format!("__lock_guard_viol_{}", f.name);
+            Some((f.name.clone(), (lock.clone(), latch)))
+        })
+        .collect();
+    if guarded.is_empty() {
+        return;
+    }
+
+    let synth_span = Span { line: 0, col: 0 };
+    for (fname, (lock_name, latch_name)) in &guarded {
+        ir.fields.push(StateField {
+            name: latch_name.clone(),
+            ty: TypeExpr::Bool,
+            init: Expr::Bool(false),
+            monotonic: false,
+            ghost: true,
+            lease: false,
+            guarded_by: None,
+            span: synth_span,
+        });
+        ir.invariants.push(InvariantDecl {
+            id: format!("INV_LOCK_GUARD_{fname}"),
+            description: format!(
+                "field '{fname}' must only be accessed while guarding lock '{lock_name}' is held"
+            ),
+            expr: Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(Expr::Ident(latch_name.clone())),
+            },
+            span: synth_span,
+        });
+    }
+
+    for flow in &mut ir.flows {
+        let mut init_locals: BTreeSet<String> =
+            flow.params.iter().map(|p| p.name.clone()).collect();
+        flow.start = instrument_actions(&flow.start, &guarded, &mut init_locals);
+        for cp in &mut flow.checkpoints {
+            let base_locals: BTreeSet<String> =
+                cp.live_locals.iter().map(|(n, _)| n.clone()).collect();
+            let mut ok_locals = base_locals.clone();
+            if let Some((b, _)) = &cp.bind {
+                ok_locals.insert(b.clone());
+            }
+            cp.on_ok = instrument_actions(&cp.on_ok, &guarded, &mut ok_locals);
+
+            let mut rej_locals = base_locals.clone();
+            if let Some((r, _)) = &cp.rejected_bind {
+                rej_locals.insert(r.clone());
+            }
+            cp.on_rejected = instrument_actions(&cp.on_rejected, &guarded, &mut rej_locals);
+
+            let mut amb_locals = base_locals.clone();
+            cp.on_ambiguous = instrument_actions(&cp.on_ambiguous, &guarded, &mut amb_locals);
+
+            for intr in &mut cp.interrupts {
+                let mut ilocs = base_locals.clone();
+                intr.actions = instrument_actions(&intr.actions, &guarded, &mut ilocs);
+            }
+        }
+    }
+}
+
+fn collect_expr_field_reads(expr: &Expr, locals: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Ident(name) => {
+            if !locals.contains(name) {
+                out.insert(name.clone());
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Some(expr) | Expr::Secret(expr) => {
+            collect_expr_field_reads(expr, locals, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_field_reads(left, locals, out);
+            collect_expr_field_reads(right, locals, out);
+        }
+        Expr::FieldAccess { receiver, .. } => {
+            collect_expr_field_reads(receiver, locals, out);
+        }
+        Expr::FnCall { args, .. } => {
+            for a in args {
+                collect_expr_field_reads(a, locals, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_field_reads(receiver, locals, out);
+            for a in args {
+                collect_expr_field_reads(a, locals, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_field_reads(cond, locals, out);
+            collect_expr_field_reads(then_expr, locals, out);
+            collect_expr_field_reads(else_expr, locals, out);
+        }
+        Expr::SetLit(xs) => {
+            for x in xs {
+                collect_expr_field_reads(x, locals, out);
+            }
+        }
+        Expr::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_expr_field_reads(k, locals, out);
+                collect_expr_field_reads(v, locals, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_field_reads(v, locals, out);
+            }
+        }
+        Expr::Quantifier {
+            var, domain, body, ..
+        } => {
+            if let QuantifierDomain::Expr(de) = domain {
+                collect_expr_field_reads(de, locals, out);
+            }
+            let mut inner_locals = locals.clone();
+            inner_locals.insert(var.clone());
+            collect_expr_field_reads(body, &inner_locals, out);
+        }
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::Str(_)
+        | Expr::Unit
+        | Expr::None
+        | Expr::Opaque(_)
+        | Expr::EnumVariant { .. } => {}
+    }
+}
+
+fn push_guard_checks(
+    touched: &BTreeSet<String>,
+    guarded: &BTreeMap<String, (String, String)>,
+    out: &mut Vec<IrAction>,
+) {
+    for fname in touched {
+        if let Some((lock_name, latch_name)) = guarded.get(fname) {
+            out.push(IrAction::If {
+                cond: Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(Expr::Ident(lock_name.clone())),
+                },
+                then_actions: vec![IrAction::Assign {
+                    field: latch_name.clone(),
+                    expr: Expr::Bool(true),
+                }],
+                else_actions: Vec::new(),
+            });
+        }
+    }
+}
+
+fn instrument_actions(
+    actions: &[IrAction],
+    guarded: &BTreeMap<String, (String, String)>,
+    locals: &mut BTreeSet<String>,
+) -> Vec<IrAction> {
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        let mut touched = BTreeSet::new();
+        match act {
+            IrAction::Let { name, expr } => {
+                collect_expr_field_reads(expr, locals, &mut touched);
+                push_guard_checks(&touched, guarded, &mut out);
+                locals.insert(name.clone());
+                out.push(act.clone());
+            }
+            IrAction::Assign { field, expr }
+            | IrAction::SetInsert { field, expr }
+            | IrAction::SetRemove { field, expr } => {
+                touched.insert(field.clone());
+                collect_expr_field_reads(expr, locals, &mut touched);
+                push_guard_checks(&touched, guarded, &mut out);
+                out.push(act.clone());
+            }
+            IrAction::MapInsert { field, key, value } => {
+                touched.insert(field.clone());
+                collect_expr_field_reads(key, locals, &mut touched);
+                collect_expr_field_reads(value, locals, &mut touched);
+                push_guard_checks(&touched, guarded, &mut out);
+                out.push(act.clone());
+            }
+            IrAction::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                collect_expr_field_reads(cond, locals, &mut touched);
+                push_guard_checks(&touched, guarded, &mut out);
+                let mut t_locs = locals.clone();
+                let mut e_locs = locals.clone();
+                let new_then = instrument_actions(then_actions, guarded, &mut t_locs);
+                let new_else = instrument_actions(else_actions, guarded, &mut e_locs);
+                out.push(IrAction::If {
+                    cond: cond.clone(),
+                    then_actions: new_then,
+                    else_actions: new_else,
+                });
+            }
+            IrAction::ParkAt { args, .. } => {
+                for a in args {
+                    collect_expr_field_reads(a, locals, &mut touched);
+                }
+                push_guard_checks(&touched, guarded, &mut out);
+                out.push(act.clone());
+            }
+            IrAction::ParkQuorum { branches, .. } => {
+                for b in branches {
+                    for a in &b.args {
+                        collect_expr_field_reads(a, locals, &mut touched);
+                    }
+                }
+                push_guard_checks(&touched, guarded, &mut out);
+                out.push(act.clone());
+            }
+            IrAction::ReturnOk(Some(e)) => {
+                collect_expr_field_reads(e, locals, &mut touched);
+                push_guard_checks(&touched, guarded, &mut out);
+                out.push(act.clone());
+            }
+            IrAction::ReturnOk(None) | IrAction::ReturnErr(_) => {
+                out.push(act.clone());
+            }
+        }
+    }
+    out
 }
 
 fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {

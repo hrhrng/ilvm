@@ -65,6 +65,9 @@ pub fn compute_signal_score(finding: &AstFinding) -> u16 {
                 || has_pattern("go_unbuffered_chan_cancel_leak")
                 || has_pattern("go_waitgroup_add_in_goroutine")
                 || has_pattern("go_waitgroup_missing_done")
+                || has_pattern("go_lock_set_violation")
+                || has_pattern("java_lock_set_violation")
+                || has_pattern("java_semaphore_permit_leak")
                 || has_pattern("ts_unsettled_promise")
                 || has_pattern("py_swallowed_cancelled_error")
             {

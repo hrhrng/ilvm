@@ -246,6 +246,7 @@ pub(super) fn extract_ts_fsm(
                                 init_expr,
                                 is_resource,
                                 is_atomic_bool: false,
+                                guarded_by: None,
                             };
                             synthetic_ts_fields.insert(ilvm_name);
                             fields.push(ef.clone());
@@ -281,6 +282,7 @@ pub(super) fn extract_ts_fsm(
                             init_expr: init.to_string(),
                             is_resource: false,
                             is_atomic_bool: false,
+                            guarded_by: None,
                         };
                         synthetic_ts_fields.insert(ilvm_name);
                         fields.push(ef.clone());

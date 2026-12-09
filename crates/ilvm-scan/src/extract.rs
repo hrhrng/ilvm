@@ -83,6 +83,8 @@ pub struct ExtractedField {
     pub init_expr: String,
     pub is_resource: bool,
     pub is_atomic_bool: bool,
+    /// Optional first-class `ilvm-core` kernel lock-set discipline (`guarded_by(<lock_field>)`).
+    pub guarded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +313,7 @@ pub fn extract_fsm_from_sources_with_options<'a>(
         options.v06_semantics_enabled(),
         options.v06_frontend_lifecycle_enabled(),
         options.sync_primitive_fsm_enabled(),
+        options.lock_set_inference_enabled(),
     )
 }
 
@@ -383,6 +386,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                         options.v06_semantics_enabled(),
                         options.v06_frontend_lifecycle_enabled(),
                         options.sync_primitive_fsm_enabled(),
+                        options.lock_set_inference_enabled(),
                     ) && !fsm.fields.is_empty()
                         && !fsm.flows.is_empty()
                     {
@@ -400,6 +404,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                 options.v06_semantics_enabled(),
                 options.v06_frontend_lifecycle_enabled(),
                 options.sync_primitive_fsm_enabled(),
+                options.lock_set_inference_enabled(),
             ) && !fsm.fields.is_empty()
                 && !fsm.flows.is_empty()
             {
@@ -439,6 +444,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
                             options.v06_semantics_enabled(),
                             options.v06_frontend_lifecycle_enabled(),
                             options.sync_primitive_fsm_enabled(),
+                            options.lock_set_inference_enabled(),
                         )
                         && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                         && !fsm.fields.is_empty()
@@ -527,6 +533,7 @@ pub fn extract_fsms_for_file_from_report<'a>(
             options.v06_semantics_enabled(),
             options.v06_frontend_lifecycle_enabled(),
             options.sync_primitive_fsm_enabled(),
+            options.lock_set_inference_enabled(),
         ) && !fsm.fields.is_empty()
             && !fsm.flows.is_empty()
         {
@@ -555,6 +562,7 @@ pub fn extract_fsms_for_file_from_report<'a>(
                         options.v06_semantics_enabled(),
                         options.v06_frontend_lifecycle_enabled(),
                         options.sync_primitive_fsm_enabled(),
+                        options.lock_set_inference_enabled(),
                     )
                     && (!fsm.user_invariants.is_empty() || !fsm.user_liveness.is_empty())
                     && !fsm.fields.is_empty()
@@ -743,6 +751,7 @@ fn extract_for_matrix(
     v06_enabled: bool,
     v06_frontend: bool,
     sync_fsm_enabled: bool,
+    lock_set_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let mut fsm = match matrix.language {
         Language::Rust => {
@@ -752,8 +761,20 @@ fn extract_for_matrix(
             extract_ts_fsm(all_files, matrix, v06_enabled, v06_frontend, sync_fsm_enabled)?
         }
         Language::Python => extract_py_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
-        Language::Go => extract_go_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
-        Language::Java => extract_java_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
+        Language::Go => extract_go_fsm(
+            all_files,
+            matrix,
+            v06_enabled,
+            sync_fsm_enabled,
+            lock_set_enabled,
+        )?,
+        Language::Java => extract_java_fsm(
+            all_files,
+            matrix,
+            v06_enabled,
+            sync_fsm_enabled,
+            lock_set_enabled,
+        )?,
     };
     demote_reusable_reset_flows(&mut fsm);
     demote_raii_rust_drop_flows(&mut fsm);

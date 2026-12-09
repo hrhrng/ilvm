@@ -76,6 +76,12 @@ pub struct ScanOptions {
     /// FSM projection (`Mutex`, `RwLock`, Go `chan`, `sync.Once` -> `FlowIR` & AST CFG radar)
     /// so controlled `OFF vs ON` ablation snapshots can be regenerated without cross-commit drift.
     pub disable_sync_primitive_fsm: bool,
+    /// Controlled single-commit ablation switch (`OFF` vs `ON`, Issue `#25`): when `true`
+    /// (`--no-lock-set` / `ILVM_LOCK_SET=0`), disables v0.7 universal Lock-Set (`guarded_by`)
+    /// inference, call-site mutex / loop-break / nested-goroutine channel-leak discovery, Java
+    /// CERT FIO03-J server `deleteOnExit()`, cross-instance `synchronized` AB-BA, and `Semaphore`
+    /// permit conservation so controlled single-commit `OFF vs ON` ablation tables stay exact.
+    pub disable_lock_set_inference: bool,
 }
 
 impl ScanOptions {
@@ -93,6 +99,10 @@ impl ScanOptions {
 
     pub fn sync_primitive_fsm_enabled(self) -> bool {
         !self.disable_sync_primitive_fsm
+    }
+
+    pub fn lock_set_inference_enabled(self) -> bool {
+        !self.disable_lock_set_inference
     }
 }
 

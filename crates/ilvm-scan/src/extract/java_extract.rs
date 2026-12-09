@@ -23,6 +23,7 @@ pub(super) fn extract_java_fsm(
     matrix: &TypeStateMatrix,
     v06_enabled: bool,
     sync_fsm_enabled: bool,
+    lock_set_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let target_norm = normalize_rel_path(&matrix.file);
     let (_, target_src) = all_files
@@ -108,6 +109,7 @@ pub(super) fn extract_java_fsm(
         Some(crate::protocol_fsm::analyze_java_class_protocol(
             target_cls,
             &matrix.file,
+            lock_set_enabled,
         ))
     } else {
         None

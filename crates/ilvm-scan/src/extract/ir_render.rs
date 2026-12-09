@@ -527,9 +527,14 @@ pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
         } else {
             ""
         };
+        let guarded_prefix = fld
+            .guarded_by
+            .as_deref()
+            .map(|lk| format!("guarded_by({lk}) "))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  {ghost_prefix}{}: {} = {}, // src: {}",
+            "  {ghost_prefix}{guarded_prefix}{}: {} = {}, // src: {}",
             fld.ilvm_name, ty, fld.init_expr, fld.source_name
         );
     }
@@ -647,7 +652,7 @@ pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     let sync_quiescent_pred: String = if has_sync_check_flows {
         fsm.fields
             .iter()
-            .filter(|f| f.source_name.starts_with("<sync:"))
+            .filter(|f| f.source_name.starts_with("<sync:") && f.guarded_by.is_none())
             .map(|f| format!("!{}", f.ilvm_name))
             .collect::<Vec<_>>()
             .join(" && ")

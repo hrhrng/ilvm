@@ -23,6 +23,7 @@ pub(super) fn extract_go_fsm(
     matrix: &TypeStateMatrix,
     v06_enabled: bool,
     sync_fsm_enabled: bool,
+    lock_set_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let target_norm = normalize_rel_path(&matrix.file);
     let (_, target_src) = all_files
@@ -148,7 +149,13 @@ pub(super) fn extract_go_fsm(
                         .map(move |f| (p.clone(), f))
                 })
                 .collect();
-            crate::sync_fsm::analyze_go_struct_sync(st, &matrix.file, &pkg_struct_decls, &meths)
+            crate::sync_fsm::analyze_go_struct_sync(
+                st,
+                &matrix.file,
+                &pkg_struct_decls,
+                &meths,
+                lock_set_enabled,
+            )
         })
     } else {
         None

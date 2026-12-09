@@ -139,6 +139,10 @@ pub struct StateField {
     /// TrueTime 3-state lease field (`Valid | Expired | Uncertain`); BFS injects adversarial
     /// clock-drift transitions (`Valid -> Uncertain -> Expired` and `Valid -> Expired`).
     pub lease: bool,
+    /// Optional Eraser Lock-Set guarding lock field (`guarded_by(mu)`). Any flow or interrupt
+    /// reading/writing this field while `mu == false` violates `INV_LOCK_GUARD_<field>` across
+    /// BFS, Z3 SMT, TLA+, Lean 4, and generated `observe()` monitors.
+    pub guarded_by: Option<String>,
     pub span: Span,
 }
 

@@ -158,6 +158,7 @@ pub(super) fn extract_py_fsm(
                             init_expr: if b { "true" } else { "false" }.to_string(),
                             is_resource: false,
                             is_atomic_bool: false,
+                            guarded_by: None,
                         };
                         synthetic_py_fields.insert(ilvm_name);
                         fields.push(ef.clone());

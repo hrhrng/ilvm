@@ -425,6 +425,7 @@ impl Parser {
             let mut monotonic = false;
             let mut ghost = false;
             let mut lease = false;
+            let mut guarded_by: Option<String> = None;
             loop {
                 match self.peek_kind() {
                     TokenKind::Monotonic => {
@@ -441,6 +442,16 @@ impl Parser {
                         self.bump();
                         lease = true;
                     }
+                    TokenKind::Ident(s)
+                        if s == "guarded_by"
+                            && matches!(self.peek_next_kind(), Some(TokenKind::LParen)) =>
+                    {
+                        self.bump();
+                        self.expect(&TokenKind::LParen, "'('")?;
+                        let (lock_name, _) = self.expect_ident("guarding lock field name")?;
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        guarded_by = Some(lock_name);
+                    }
                     _ => break,
                 }
             }
@@ -456,6 +467,7 @@ impl Parser {
                 monotonic,
                 ghost,
                 lease,
+                guarded_by,
                 span: field_span,
             });
             if matches!(self.peek_kind(), TokenKind::Comma) {

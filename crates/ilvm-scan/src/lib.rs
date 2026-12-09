@@ -76,13 +76,21 @@ pub fn scan_sources_with_options<'a>(
     if !go_files.is_empty() {
         go_ast::scan_go_workspace(&go_files, options, &mut report);
         if options.sync_primitive_fsm_enabled() {
-            sync_fsm::scan_go_sync_primitives(&go_files, &mut report);
+            sync_fsm::scan_go_sync_primitives(
+                &go_files,
+                options.lock_set_inference_enabled(),
+                &mut report,
+            );
         }
     }
     if !java_files.is_empty() {
         java_ast::scan_java_workspace(&java_files, options, &mut report);
         if options.sync_primitive_fsm_enabled() {
-            protocol_fsm::scan_java_protocol_fsms(&java_files, &mut report);
+            protocol_fsm::scan_java_protocol_fsms(
+                &java_files,
+                options.lock_set_inference_enabled(),
+                &mut report,
+            );
         }
     }
     report.matrices.sort();

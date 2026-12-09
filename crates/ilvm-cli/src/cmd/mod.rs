@@ -42,6 +42,10 @@ pub(crate) fn env_disable_sync_primitive_fsm() -> bool {
     env::var("ILVM_SYNC_FSM").ok().as_deref() == Some("0")
 }
 
+pub(crate) fn env_disable_lock_set_inference() -> bool {
+    env::var("ILVM_LOCK_SET").ok().as_deref() == Some("0")
+}
+
 pub(crate) fn env_disable_diff_inferred_contracts() -> bool {
     env::var("ILVM_DIFF_INFERRED_CONTRACTS").ok().as_deref() == Some("0")
 }

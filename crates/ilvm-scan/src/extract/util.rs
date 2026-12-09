@@ -135,6 +135,7 @@ pub(super) fn build_extracted_fields(
                 init_expr: variants[0].clone(),
                 is_resource: false,
                 is_atomic_bool: false,
+                guarded_by: None,
             });
         }
     }
@@ -186,6 +187,7 @@ pub(super) fn build_extracted_fields(
             init_expr: "false".to_string(),
             is_resource,
             is_atomic_bool: sf.kind == "atomic_bool",
+            guarded_by: None,
         });
     }
     out

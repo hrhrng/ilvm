@@ -15,8 +15,8 @@ use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
 use ilvm_scan::scan_sources_with_options;
 use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
 use super::{
-    collect_rust_and_ts_prod_files, collect_rust_prod_files, env_disable_sync_primitive_fsm,
-    env_disable_v06_extractor, env_disable_v06_frontend_lifecycle,
+    collect_rust_and_ts_prod_files, collect_rust_prod_files, env_disable_lock_set_inference,
+    env_disable_sync_primitive_fsm, env_disable_v06_extractor, env_disable_v06_frontend_lifecycle,
     env_disable_v06_go_java_precision, load_workspace_sources,
 };
 
@@ -39,6 +39,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
     let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
     let mut disable_sync_fsm = env_disable_sync_primitive_fsm();
+    let mut disable_lock_set = env_disable_lock_set_inference();
     let mut cache_path: Option<PathBuf> = None;
 
     let mut i = 1;
@@ -133,6 +134,10 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 disable_sync_fsm = true;
                 i += 1;
             }
+            "--no-lock-set" => {
+                disable_lock_set = true;
+                i += 1;
+            }
             "--cache" => {
                 if let Some(p) = args.get(i + 1) {
                     cache_path = Some(PathBuf::from(p));
@@ -211,6 +216,7 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             disable_v06_go_java_precision: disable_v06_go_java,
             disable_v06_frontend_lifecycle: disable_v06_frontend,
             disable_sync_primitive_fsm: disable_sync_fsm,
+            disable_lock_set_inference: disable_lock_set,
         };
         let mut ast_report = if let Some(cpath) = &cache_path
             && scaffold_type.is_none()
@@ -812,6 +818,7 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
     let mut disable_v06_go_java = env_disable_v06_go_java_precision();
     let mut disable_v06_frontend = env_disable_v06_frontend_lifecycle();
     let mut disable_sync_fsm = env_disable_sync_primitive_fsm();
+    let mut disable_lock_set = env_disable_lock_set_inference();
     let mut cli_invariants: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -883,6 +890,10 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
                 disable_sync_fsm = true;
                 i += 1;
             }
+            "--no-lock-set" => {
+                disable_lock_set = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown fsm-extract option '{other}'");
                 return ExitCode::FAILURE;
@@ -910,6 +921,7 @@ pub(crate) fn cmd_fsm_extract(args: &[String]) -> ExitCode {
         disable_v06_go_java_precision: disable_v06_go_java,
         disable_v06_frontend_lifecycle: disable_v06_frontend,
         disable_sync_primitive_fsm: disable_sync_fsm,
+        disable_lock_set_inference: disable_lock_set,
     };
     let mut fsm = if multi_object {
         let owned: Vec<String> = if !multi_types.is_empty() {
@@ -981,7 +993,7 @@ struct CachedFileEntry {
 
 fn cache_options_fingerprint(opts: ScanOptions) -> String {
     let raw = format!(
-        "v1:{}:{}:{}:{}:{}:{}:{}",
+        "v2:{}:{}:{}:{}:{}:{}:{}:{}",
         env!("CARGO_PKG_VERSION"),
         opts.audit_outer_enums as u8,
         opts.heuristic_audit as u8,
@@ -989,6 +1001,7 @@ fn cache_options_fingerprint(opts: ScanOptions) -> String {
         opts.disable_v06_go_java_precision as u8,
         opts.disable_v06_frontend_lifecycle as u8,
         opts.disable_sync_primitive_fsm as u8,
+        opts.disable_lock_set_inference as u8,
     );
     fnv1a_hex(&raw)
 }

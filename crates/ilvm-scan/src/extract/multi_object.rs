@@ -246,6 +246,7 @@ pub fn extract_multi_object_fsm_with_options<'a>(
                 init_expr: new_init,
                 is_resource: fld.is_resource,
                 is_atomic_bool: fld.is_atomic_bool,
+                guarded_by: None,
             });
         }
         field_remap_by_type.insert(fsm.type_name.clone(), fmap);

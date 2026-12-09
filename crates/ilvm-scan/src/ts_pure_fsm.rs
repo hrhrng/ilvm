@@ -1162,6 +1162,7 @@ fn build_pure_fsm(
         init_expr: init_ilvm.to_string(),
         is_resource: false,
         is_atomic_bool: false,
+        guarded_by: None,
     }];
 
     let line = byte_offset_to_line(src, pfn.start_offset as usize);

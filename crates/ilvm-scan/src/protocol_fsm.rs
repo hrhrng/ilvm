@@ -44,8 +44,8 @@ use crate::java_parser::{
 };
 use crate::model::{AstFinding, AstScanReport, FindingKind, Language, Severity};
 use crate::sync_fsm::{
-    LockMode, LockOrderEdge, StructSyncAnalysis, SyncFieldDecl, SyncFieldKind, SyncHazardRecord,
-    compute_abba_pairs, emit_sync_analysis_to_report,
+    LockMode, LockOrderEdge, LockSetViolation, StructSyncAnalysis, SyncFieldDecl, SyncFieldKind,
+    SyncHazardRecord, compute_abba_pairs, emit_sync_analysis_to_report,
 };
 use crate::workspace::normalize_rel_path;
 
@@ -65,6 +65,29 @@ fn classify_java_lock_type(ty: &str) -> Option<SyncFieldKind> {
         "ReentrantReadWriteLock" | "ReadWriteLock" => Some(SyncFieldKind::RwLock),
         _ => None,
     }
+}
+
+fn is_java_semaphore_type(ty: &str) -> bool {
+    java_simple_type(ty) == "Semaphore"
+}
+
+/// True iff `m` takes a standard Java/Jakarta/Netty/Spring server request-handler parameter
+/// (long-lived JVM server lifecycle where `File.deleteOnExit()` leaks disk & `DeleteOnExitHook`
+/// heap memory until JVM shutdown — CERT FIO03-J / CWE-459). Zero user-identifier wordlists!
+fn java_method_is_server_request_handler(m: &JavaMethodDecl) -> bool {
+    m.params.iter().any(|p| {
+        matches!(
+            java_simple_type(&p.ty),
+            "HttpServletRequest"
+                | "HttpServletResponse"
+                | "ServletRequest"
+                | "ServletResponse"
+                | "HttpExchange"
+                | "ServerHttpRequest"
+                | "ServerWebExchange"
+                | "ChannelHandlerContext"
+        )
+    })
 }
 
 fn is_java_closeable_type(ty: &str) -> bool {
@@ -526,9 +549,12 @@ struct JavaProtocolCtx<'a> {
     cls: &'a JavaClassDecl,
     file: &'a str,
     method: &'a JavaMethodDecl,
+    lock_set_enabled: bool,
     class_fields: &'a BTreeMap<String, &'a JavaFieldDecl>,
     locks_with_separate_unlock_method: &'a BTreeSet<String>,
     method_direct_locks: &'a BTreeMap<String, BTreeSet<String>>,
+    synchronized_instance_methods: &'a BTreeSet<String>,
+    param_types: BTreeMap<String, String>,
     local_locks: BTreeMap<String, SyncFieldKind>,
     local_fresh_objects: BTreeSet<String>,
     shadowed: BTreeSet<String>,
@@ -537,7 +563,11 @@ struct JavaProtocolCtx<'a> {
     seen: &'a mut BTreeSet<(String, String, String)>,
     /// Tracks mutable class fields mutated inside locked vs unlocked scopes for CWE-667 analysis.
     locked_mutated_fields: &'a mut BTreeMap<String, BTreeSet<String>>,
+    /// Tracks specific locks guarding each mutated field (`field -> lock_key -> methods`).
+    locked_field_locks: &'a mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     unlocked_mutated_fields: &'a mut BTreeMap<String, Vec<(String, usize)>>,
+    /// Intra-class calls (`callee -> (caller, held lock sets)`) for multi-hop private helper inheritance.
+    intra_class_calls: &'a mut BTreeMap<String, Vec<(String, BTreeSet<String>)>>,
 }
 
 impl JavaProtocolCtx<'_> {
@@ -792,6 +822,16 @@ impl JavaProtocolCtx<'_> {
                     .entry(fname.to_string())
                     .or_default()
                     .insert(self.method.name.clone());
+                for lk in state.held.keys() {
+                    if lk != "<this>" && lk != "<class>" && !lk.ends_with(".class") {
+                        self.locked_field_locks
+                            .entry(fname.to_string())
+                            .or_default()
+                            .entry(lk.clone())
+                            .or_default()
+                            .insert(self.method.name.clone());
+                    }
+                }
             }
         } else {
             self.unlocked_mutated_fields
@@ -899,32 +939,75 @@ impl JavaProtocolCtx<'_> {
                     } else {
                         self.record_lock_release(state, &k, *line);
                     }
-                } else if !state.held.is_empty()
-                    && (receiver.is_none()
-                        || matches!(receiver.as_deref(), Some(JavaExpr::This { .. })))
-                    && let Some(callee_locks) = self.method_direct_locks.get(method)
+                } else if receiver.is_none()
+                    || matches!(receiver.as_deref(), Some(JavaExpr::This { .. }))
                 {
-                    // 2-hop cross-method lock-order propagation (`outer -> callee_lock`)
-                    for outer in state.held.keys() {
-                        for inner in callee_locks {
-                            if outer != inner {
-                                let mut gates = BTreeSet::new();
-                                for g in state.held.keys() {
-                                    if g != outer && g != inner {
-                                        gates.insert(g.clone());
+                    if self.lock_set_enabled && method != &self.method.name {
+                        self.intra_class_calls
+                            .entry(method.clone())
+                            .or_default()
+                            .push((
+                                self.method.name.clone(),
+                                state.held.keys().cloned().collect(),
+                            ));
+                    }
+                    if !state.held.is_empty()
+                        && let Some(callee_locks) = self.method_direct_locks.get(method)
+                    {
+                        // 2-hop cross-method lock-order propagation (`outer -> callee_lock`)
+                        for outer in state.held.keys() {
+                            for inner in callee_locks {
+                                if outer != inner {
+                                    let mut gates = BTreeSet::new();
+                                    for g in state.held.keys() {
+                                        if g != outer && g != inner {
+                                            gates.insert(g.clone());
+                                        }
                                     }
+                                    self.analysis.lock_order_edges.push(LockOrderEdge {
+                                        outer: outer.clone(),
+                                        inner: inner.clone(),
+                                        gate_locks: gates,
+                                        method: self.method.name.clone(),
+                                        file: self.file.to_string(),
+                                        line: *line,
+                                    });
                                 }
-                                self.analysis.lock_order_edges.push(LockOrderEdge {
-                                    outer: outer.clone(),
-                                    inner: inner.clone(),
-                                    gate_locks: gates,
-                                    method: self.method.name.clone(),
-                                    file: self.file.to_string(),
-                                    line: *line,
-                                });
                             }
                         }
                     }
+                } else if self.lock_set_enabled
+                    && state.held.contains_key("<this>")
+                    && let Some(JavaExpr::Ident { name: param_name, .. }) = receiver.as_deref()
+                    && self
+                        .param_types
+                        .get(param_name)
+                        .is_some_and(|pt| pt == &self.cls.name)
+                    && self.synchronized_instance_methods.contains(method)
+                {
+                    // Cross-instance same-class `synchronized` AB-BA deadlock (Oracle Java tutorial
+                    // / CWE-833): holding `this`'s monitor while calling a `synchronized` method on
+                    // another instance `other` of the same class (`a.m(b)` vs `b.m(a)`!).
+                    self.analysis
+                        .touching_methods
+                        .entry(self.method.name.clone())
+                        .or_insert(*line);
+                    self.analysis.lock_order_edges.push(LockOrderEdge {
+                        outer: "<this>".to_string(),
+                        inner: format!("<other:{param_name}>"),
+                        gate_locks: BTreeSet::new(),
+                        method: self.method.name.clone(),
+                        file: self.file.to_string(),
+                        line: *line,
+                    });
+                    self.analysis.lock_order_edges.push(LockOrderEdge {
+                        outer: format!("<other:{param_name}>"),
+                        inner: "<this>".to_string(),
+                        gate_locks: BTreeSet::new(),
+                        method: format!("{}.{method}", self.method.name),
+                        file: self.file.to_string(),
+                        line: *line,
+                    });
                 }
                 if let Some(r) = receiver {
                     self.walk_expr(r, state);
@@ -1460,8 +1543,14 @@ fn java_res_is_closed_or_deleted_in_stmts(
     stmts: &[JavaStmt],
     var: &str,
     kind: JavaLocalResKind,
+    allow_delete_on_exit: bool,
 ) -> bool {
-    fn expr_closes(e: &JavaExpr, var: &str, kind: JavaLocalResKind) -> bool {
+    fn expr_closes(
+        e: &JavaExpr,
+        var: &str,
+        kind: JavaLocalResKind,
+        allow_delete_on_exit: bool,
+    ) -> bool {
         match e {
             JavaExpr::Call {
                 receiver,
@@ -1472,7 +1561,8 @@ fn java_res_is_closed_or_deleted_in_stmts(
                 let is_close_method = match kind {
                     JavaLocalResKind::Closeable => method == "close",
                     JavaLocalResKind::TempFile => {
-                        matches!(method.as_str(), "delete" | "deleteOnExit" | "deleteIfExists")
+                        matches!(method.as_str(), "delete" | "deleteIfExists")
+                            || (allow_delete_on_exit && method == "deleteOnExit")
                     }
                 };
                 if is_close_method {
@@ -1499,29 +1589,33 @@ fn java_res_is_closed_or_deleted_in_stmts(
                 }
                 receiver
                     .as_deref()
-                    .is_some_and(|r| expr_closes(r, var, kind))
-                    || args.iter().any(|a| expr_closes(a, var, kind))
+                    .is_some_and(|r| expr_closes(r, var, kind, allow_delete_on_exit))
+                    || args
+                        .iter()
+                        .any(|a| expr_closes(a, var, kind, allow_delete_on_exit))
             }
             JavaExpr::Unary { expr, .. } | JavaExpr::Cast { expr, .. } => {
-                expr_closes(expr, var, kind)
+                expr_closes(expr, var, kind, allow_delete_on_exit)
             }
             JavaExpr::Binary { left, right, .. } => {
-                expr_closes(left, var, kind) || expr_closes(right, var, kind)
+                expr_closes(left, var, kind, allow_delete_on_exit)
+                    || expr_closes(right, var, kind, allow_delete_on_exit)
             }
-            JavaExpr::Assign { right, .. } => expr_closes(right, var, kind),
+            JavaExpr::Assign { right, .. } => expr_closes(right, var, kind, allow_delete_on_exit),
             _ => false,
         }
     }
 
     stmts.iter().any(|s| match s {
-        JavaStmt::Expr { expr, .. } => expr_closes(expr, var, kind),
-        JavaStmt::LocalVar { decls, .. } => decls
-            .iter()
-            .any(|(_, init)| init.as_ref().is_some_and(|e| expr_closes(e, var, kind))),
+        JavaStmt::Expr { expr, .. } => expr_closes(expr, var, kind, allow_delete_on_exit),
+        JavaStmt::LocalVar { decls, .. } => decls.iter().any(|(_, init)| {
+            init.as_ref()
+                .is_some_and(|e| expr_closes(e, var, kind, allow_delete_on_exit))
+        }),
         JavaStmt::Block { stmts, .. }
         | JavaStmt::Synchronized { body: stmts, .. }
         | JavaStmt::Loop { body: stmts, .. } => {
-            java_res_is_closed_or_deleted_in_stmts(stmts, var, kind)
+            java_res_is_closed_or_deleted_in_stmts(stmts, var, kind, allow_delete_on_exit)
         }
         JavaStmt::If {
             cond,
@@ -1529,9 +1623,19 @@ fn java_res_is_closed_or_deleted_in_stmts(
             else_body,
             ..
         } => {
-            expr_closes(cond, var, kind)
-                || java_res_is_closed_or_deleted_in_stmts(then_body, var, kind)
-                || java_res_is_closed_or_deleted_in_stmts(else_body, var, kind)
+            expr_closes(cond, var, kind, allow_delete_on_exit)
+                || java_res_is_closed_or_deleted_in_stmts(
+                    then_body,
+                    var,
+                    kind,
+                    allow_delete_on_exit,
+                )
+                || java_res_is_closed_or_deleted_in_stmts(
+                    else_body,
+                    var,
+                    kind,
+                    allow_delete_on_exit,
+                )
         }
         JavaStmt::Try {
             body,
@@ -1539,20 +1643,30 @@ fn java_res_is_closed_or_deleted_in_stmts(
             finally_body,
             ..
         } => {
-            java_res_is_closed_or_deleted_in_stmts(body, var, kind)
-                || catches
-                    .iter()
-                    .any(|c| java_res_is_closed_or_deleted_in_stmts(&c.body, var, kind))
-                || java_res_is_closed_or_deleted_in_stmts(finally_body, var, kind)
+            java_res_is_closed_or_deleted_in_stmts(body, var, kind, allow_delete_on_exit)
+                || catches.iter().any(|c| {
+                    java_res_is_closed_or_deleted_in_stmts(&c.body, var, kind, allow_delete_on_exit)
+                })
+                || java_res_is_closed_or_deleted_in_stmts(
+                    finally_body,
+                    var,
+                    kind,
+                    allow_delete_on_exit,
+                )
         }
-        JavaStmt::Switch { cases, .. } => cases
-            .iter()
-            .any(|c| java_res_is_closed_or_deleted_in_stmts(&c.body, var, kind)),
+        JavaStmt::Switch { cases, .. } => cases.iter().any(|c| {
+            java_res_is_closed_or_deleted_in_stmts(&c.body, var, kind, allow_delete_on_exit)
+        }),
         _ => false,
     })
 }
 
-fn java_res_closed_in_any_finally(stmts: &[JavaStmt], var: &str, kind: JavaLocalResKind) -> bool {
+fn java_res_closed_in_any_finally(
+    stmts: &[JavaStmt],
+    var: &str,
+    kind: JavaLocalResKind,
+    allow_delete_on_exit: bool,
+) -> bool {
     for s in stmts {
         match s {
             JavaStmt::Try {
@@ -1561,11 +1675,16 @@ fn java_res_closed_in_any_finally(stmts: &[JavaStmt], var: &str, kind: JavaLocal
                 finally_body,
                 ..
             } => {
-                if java_res_is_closed_or_deleted_in_stmts(finally_body, var, kind)
-                    || java_res_closed_in_any_finally(body, var, kind)
-                    || catches
-                        .iter()
-                        .any(|c| java_res_closed_in_any_finally(&c.body, var, kind))
+                if java_res_is_closed_or_deleted_in_stmts(
+                    finally_body,
+                    var,
+                    kind,
+                    allow_delete_on_exit,
+                )
+                    || java_res_closed_in_any_finally(body, var, kind, allow_delete_on_exit)
+                    || catches.iter().any(|c| {
+                        java_res_closed_in_any_finally(&c.body, var, kind, allow_delete_on_exit)
+                    })
                 {
                     return true;
                 }
@@ -1573,7 +1692,7 @@ fn java_res_closed_in_any_finally(stmts: &[JavaStmt], var: &str, kind: JavaLocal
             JavaStmt::Block { stmts, .. }
             | JavaStmt::Synchronized { body: stmts, .. }
             | JavaStmt::Loop { body: stmts, .. } => {
-                if java_res_closed_in_any_finally(stmts, var, kind) {
+                if java_res_closed_in_any_finally(stmts, var, kind, allow_delete_on_exit) {
                     return true;
                 }
             }
@@ -1582,16 +1701,16 @@ fn java_res_closed_in_any_finally(stmts: &[JavaStmt], var: &str, kind: JavaLocal
                 else_body,
                 ..
             } => {
-                if java_res_closed_in_any_finally(then_body, var, kind)
-                    || java_res_closed_in_any_finally(else_body, var, kind)
+                if java_res_closed_in_any_finally(then_body, var, kind, allow_delete_on_exit)
+                    || java_res_closed_in_any_finally(else_body, var, kind, allow_delete_on_exit)
                 {
                     return true;
                 }
             }
             JavaStmt::Switch { cases, .. }
-                if cases
-                    .iter()
-                    .any(|c| java_res_closed_in_any_finally(&c.body, var, kind)) =>
+                if cases.iter().any(|c| {
+                    java_res_closed_in_any_finally(&c.body, var, kind, allow_delete_on_exit)
+                }) =>
             {
                 return true;
             }
@@ -1639,7 +1758,12 @@ fn java_res_escapes_or_wrapped_closed(
                     && args
                         .iter()
                         .any(|a| matches!(a, JavaExpr::Ident { name, .. } if name == var))
-                    && (java_res_closed_in_any_finally(all_stmts, outer, JavaLocalResKind::Closeable)
+                    && (java_res_closed_in_any_finally(
+                        all_stmts,
+                        outer,
+                        JavaLocalResKind::Closeable,
+                        true,
+                    )
                         || java_res_escapes_or_wrapped_closed(
                             all_stmts,
                             outer,
@@ -1662,6 +1786,7 @@ fn java_res_escapes_or_wrapped_closed(
                                 all_stmts,
                                 outer,
                                 JavaLocalResKind::Closeable,
+                                true,
                             ) || java_res_escapes_or_wrapped_closed(
                                 all_stmts,
                                 outer,
@@ -1896,9 +2021,160 @@ fn java_stmts_has_rollback_in_catch_or_finally(stmts: &[JavaStmt]) -> bool {
     })
 }
 
+/// Detect intra-method `java.util.concurrent.Semaphore` exception-path permit leaks:
+/// returns `(sem_name, acquire_line)` when a method calls both `sem.acquire()`/`acquireUninterruptibly()`
+/// and `sem.release()`, yet `sem.release()` is NOT in any `finally` block (so any exception or early
+/// return permanently leaks a permit!). Zero user-identifier wordlists!
+fn java_find_unprotected_semaphore_leaks(
+    m: &JavaMethodDecl,
+    class_fields: &BTreeMap<String, &JavaFieldDecl>,
+) -> Vec<(String, usize)> {
+    let mut sem_names: BTreeSet<String> = class_fields
+        .iter()
+        .filter(|(_, f)| is_java_semaphore_type(&f.ty))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for p in &m.params {
+        if is_java_semaphore_type(&p.ty) {
+            sem_names.insert(p.name.clone());
+        }
+    }
+    fn collect_local_sems(stmts: &[JavaStmt], out: &mut BTreeSet<String>) {
+        for s in stmts {
+            match s {
+                JavaStmt::LocalVar { ty, decls, .. } if is_java_semaphore_type(ty) => {
+                    for (n, _) in decls {
+                        out.insert(n.clone());
+                    }
+                }
+                JavaStmt::Block { stmts, .. }
+                | JavaStmt::Synchronized { body: stmts, .. }
+                | JavaStmt::Loop { body: stmts, .. } => collect_local_sems(stmts, out),
+                JavaStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_local_sems(then_body, out);
+                    collect_local_sems(else_body, out);
+                }
+                JavaStmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    ..
+                } => {
+                    collect_local_sems(body, out);
+                    for c in catches {
+                        collect_local_sems(&c.body, out);
+                    }
+                    collect_local_sems(finally_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_local_sems(&m.body, &mut sem_names);
+    if sem_names.is_empty() {
+        return Vec::new();
+    }
+
+    fn resolve_sem(recv: Option<&JavaExpr>, sems: &BTreeSet<String>) -> Option<String> {
+        match recv? {
+            JavaExpr::Ident { name, .. } if sems.contains(name) => Some(name.clone()),
+            JavaExpr::FieldAccess { object, field, .. }
+                if matches!(object.as_ref(), JavaExpr::This { .. }) && sems.contains(field) =>
+            {
+                Some(field.clone())
+            }
+            _ => None,
+        }
+    }
+
+    // Path-sensitive walk: only pair `sem.acquire*()` with a `sem.release()` reachable AFTER
+    // the acquire on the SAME execution path (excludes mutually exclusive `if (delta < 0) acquire()
+    // else release()` permit-resizing methods!).
+    let mut unprotected_leaks: BTreeMap<String, usize> = BTreeMap::new();
+
+    fn walk(
+        stmts: &[JavaStmt],
+        sems: &BTreeSet<String>,
+        in_finally: bool,
+        held: &mut BTreeMap<String, usize>,
+        leaks: &mut BTreeMap<String, usize>,
+    ) {
+        for s in stmts {
+            match s {
+                JavaStmt::Expr {
+                    line,
+                    expr:
+                        JavaExpr::Call {
+                            receiver, method, ..
+                        },
+                } => {
+                    if let Some(sk) = resolve_sem(receiver.as_deref(), sems) {
+                        if matches!(method.as_str(), "acquire" | "acquireUninterruptibly") {
+                            held.entry(sk).or_insert(*line);
+                        } else if method == "release"
+                            && let Some(acq_line) = held.remove(&sk)
+                            && !in_finally
+                        {
+                            leaks.entry(sk).or_insert(acq_line);
+                        }
+                    }
+                }
+                JavaStmt::Block { stmts, .. }
+                | JavaStmt::Synchronized { body: stmts, .. }
+                | JavaStmt::Loop { body: stmts, .. } => {
+                    walk(stmts, sems, in_finally, held, leaks);
+                }
+                JavaStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let mut th = held.clone();
+                    let mut eh = held.clone();
+                    walk(then_body, sems, in_finally, &mut th, leaks);
+                    walk(else_body, sems, in_finally, &mut eh, leaks);
+                    // Only keep permits held across BOTH branches for subsequent statements
+                    held.retain(|k, _| th.contains_key(k) && eh.contains_key(k));
+                }
+                JavaStmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    ..
+                } => {
+                    let mut th = held.clone();
+                    walk(body, sems, in_finally, &mut th, leaks);
+                    for c in catches {
+                        let mut ch = held.clone();
+                        walk(&c.body, sems, in_finally, &mut ch, leaks);
+                    }
+                    walk(finally_body, sems, true, &mut th, leaks);
+                    *held = th;
+                }
+                JavaStmt::Switch { cases, .. } => {
+                    for c in cases {
+                        let mut ch = held.clone();
+                        walk(&c.body, sems, in_finally, &mut ch, leaks);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut held = BTreeMap::new();
+    walk(&m.body, &sem_names, false, &mut held, &mut unprotected_leaks);
+    unprotected_leaks.into_iter().collect()
+}
+
 pub(crate) fn analyze_java_class_protocol(
     cls: &JavaClassDecl,
     file: &str,
+    lock_set_enabled: bool,
 ) -> StructSyncAnalysis {
     let mut sync_fields: BTreeMap<String, SyncFieldDecl> = BTreeMap::new();
     let mut class_fields: BTreeMap<String, &JavaFieldDecl> = BTreeMap::new();
@@ -1931,7 +2207,15 @@ pub(crate) fn analyze_java_class_protocol(
     //         and collect each method's directly-acquired lock/monitor set for 2-hop AB-BA edges.
     let mut locks_with_separate_unlock_method = BTreeSet::new();
     let mut method_direct_locks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut synchronized_instance_methods: BTreeSet<String> = BTreeSet::new();
+    let mut private_methods: BTreeSet<String> = BTreeSet::new();
     for m in &cls.methods {
+        if m.is_private {
+            private_methods.insert(m.name.clone());
+        }
+        if !m.is_static && m.is_synchronized {
+            synchronized_instance_methods.insert(m.name.clone());
+        }
         let mut locked = BTreeSet::new();
         let mut unlocked = BTreeSet::new();
         java_method_has_any_lock(&m.body, &class_fields, &mut locked);
@@ -2004,9 +2288,12 @@ pub(crate) fn analyze_java_class_protocol(
 
     let mut seen = BTreeSet::new();
     let mut locked_mutated_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut locked_field_locks: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> =
+        BTreeMap::new();
     let mut unlocked_mutated_fields: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    let mut intra_class_calls: BTreeMap<String, Vec<(String, BTreeSet<String>)>> = BTreeMap::new();
 
-    // Pass 2: Per-method Lock FSM, DCL, Local Resource/TempFile & Transaction Lifecycle FSM
+    // Pass 2: Per-method Lock FSM, DCL, Local Resource/TempFile, Semaphore & Transaction Lifecycle FSM
     for m in &cls.methods {
         let mut m_unlocks = BTreeSet::new();
         java_method_has_any_unlock(&m.body, &class_fields, &mut m_unlocks);
@@ -2017,7 +2304,9 @@ pub(crate) fn analyze_java_class_protocol(
         }
         let mut shadowed: BTreeSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
         let mut local_locks: BTreeMap<String, SyncFieldKind> = BTreeMap::new();
+        let mut param_types: BTreeMap<String, String> = BTreeMap::new();
         for p in &m.params {
+            param_types.insert(p.name.clone(), java_simple_type(&p.ty).to_string());
             if let Some(k) = classify_java_lock_type(&p.ty) {
                 local_locks.insert(p.name.clone(), k);
             }
@@ -2026,9 +2315,12 @@ pub(crate) fn analyze_java_class_protocol(
             cls,
             file,
             method: m,
+            lock_set_enabled,
             class_fields: &class_fields,
             locks_with_separate_unlock_method: &locks_with_separate_unlock_method,
             method_direct_locks: &method_direct_locks,
+            synchronized_instance_methods: &synchronized_instance_methods,
+            param_types,
             local_locks,
             local_fresh_objects: BTreeSet::new(),
             shadowed: std::mem::take(&mut shadowed),
@@ -2036,7 +2328,9 @@ pub(crate) fn analyze_java_class_protocol(
             analysis: &mut analysis,
             seen: &mut seen,
             locked_mutated_fields: &mut locked_mutated_fields,
+            locked_field_locks: &mut locked_field_locks,
             unlocked_mutated_fields: &mut unlocked_mutated_fields,
+            intra_class_calls: &mut intra_class_calls,
         };
         let returned = ctx.walk_stmts(&m.body, &mut state);
         if !returned {
@@ -2089,7 +2383,7 @@ pub(crate) fn analyze_java_class_protocol(
             }
             match res.kind {
                 JavaLocalResKind::Closeable => {
-                    if !java_res_closed_in_any_finally(&m.body, &res.var_name, res.kind) {
+                    if !java_res_closed_in_any_finally(&m.body, &res.var_name, res.kind, true) {
                         analysis
                             .local_resource_leak_methods
                             .entry(m.name.clone())
@@ -2120,9 +2414,24 @@ pub(crate) fn analyze_java_class_protocol(
                     }
                 }
                 JavaLocalResKind::TempFile => {
-                    let deleted = java_stmts_call_delete_on_exit(&m.body, &res.var_name)
-                        || java_res_closed_in_any_finally(&m.body, &res.var_name, res.kind)
-                        || java_res_is_closed_or_deleted_in_stmts(&m.body, &res.var_name, res.kind);
+                    let is_server_handler =
+                        lock_set_enabled && java_method_is_server_request_handler(m);
+                    let allow_delete_on_exit = !is_server_handler;
+                    let called_delete_on_exit =
+                        java_stmts_call_delete_on_exit(&m.body, &res.var_name);
+                    let deleted = (allow_delete_on_exit && called_delete_on_exit)
+                        || java_res_closed_in_any_finally(
+                            &m.body,
+                            &res.var_name,
+                            res.kind,
+                            allow_delete_on_exit,
+                        )
+                        || java_res_is_closed_or_deleted_in_stmts(
+                            &m.body,
+                            &res.var_name,
+                            res.kind,
+                            allow_delete_on_exit,
+                        );
                     if !deleted {
                         analysis
                             .local_resource_leak_methods
@@ -2135,23 +2444,77 @@ pub(crate) fn analyze_java_class_protocol(
                             res.var_name.clone(),
                         );
                         if seen.insert(dedup) {
+                            let (summary, fix_hint) = if is_server_handler && called_delete_on_exit
+                            {
+                                (
+                                    format!(
+                                        "Java server handler `{}.{}()` relies on `{}.deleteOnExit()` instead of deleting `{}` in a `finally` block (CERT FIO03-J: leaks temp files and JVM DeleteOnExitHook memory until server shutdown)",
+                                        cls.name, m.name, res.var_name, res.var_name
+                                    ),
+                                    format!(
+                                        "Delete `{}` explicitly inside a `finally` block (`if ({} != null && {}.exists()) {{ {}.delete(); }}`).",
+                                        res.var_name, res.var_name, res.var_name, res.var_name
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "Java `{}.{}()` creates temporary file `{}` without calling `delete()` or `deleteOnExit()` (incomplete cleanup leak)",
+                                        cls.name, m.name, res.var_name
+                                    ),
+                                    format!(
+                                        "Delete `{}` inside a `finally` block (`{}.delete()`).",
+                                        res.var_name, res.var_name
+                                    ),
+                                )
+                            };
                             analysis.hazards.push(SyncHazardRecord {
                                 pattern: "java_temp_file_cleanup_leak",
                                 file: file.to_string(),
                                 line: res.open_line,
                                 method: m.name.clone(),
                                 fields: vec![res.var_name.clone()],
-                                summary: format!(
-                                    "Java `{}.{}()` creates temporary file `{}` without calling `delete()` or `deleteOnExit()` (incomplete cleanup leak)",
-                                    cls.name, m.name, res.var_name
-                                ),
-                                fix_hint: format!(
-                                    "Call `{}.deleteOnExit()` or delete `{}` inside a `finally` block.",
-                                    res.var_name, res.var_name
-                                ),
+                                summary,
+                                fix_hint,
                             });
                         }
                     }
+                }
+            }
+        }
+
+        // Java `Semaphore` Exception-Path Permit Conservation (`acquire()` paired with `release()` outside `finally`)
+        if lock_set_enabled {
+            for (sem_name, acq_line) in java_find_unprotected_semaphore_leaks(m, &class_fields) {
+                analysis
+                    .touching_methods
+                    .entry(m.name.clone())
+                    .or_insert(acq_line);
+                analysis
+                    .lock_leak_methods
+                    .entry(m.name.clone())
+                    .or_default()
+                    .insert(sem_name.clone());
+                let dedup = (
+                    "java_semaphore_permit_leak".to_string(),
+                    m.name.clone(),
+                    sem_name.clone(),
+                );
+                if seen.insert(dedup) {
+                    analysis.hazards.push(SyncHazardRecord {
+                        pattern: "java_semaphore_permit_leak",
+                        file: file.to_string(),
+                        line: acq_line,
+                        method: m.name.clone(),
+                        fields: vec![sem_name.clone()],
+                        summary: format!(
+                            "Java `{}.{}()` acquires a permit from Semaphore `{sem_name}` and calls `{sem_name}.release()` outside a `finally` block (any exception or early exit leaks the permit permanently)",
+                            cls.name, m.name
+                        ),
+                        fix_hint: format!(
+                            "Wrap the critical section in `try {{ ... }} finally {{ {sem_name}.release(); }}`."
+                        ),
+                    });
                 }
             }
         }
@@ -2188,15 +2551,65 @@ pub(crate) fn analyze_java_class_protocol(
         }
     }
 
-    // Pass 3: Asymmetric Lock-Protected Field Mutation (CWE-667):
-    // If a mutable field `f` is mutated under a lock in one method AND mutated WITHOUT any lock
-    // in another non-constructor method of the same class, flag the unsynchronized mutation!
+    // Pass 3: Asymmetric Lock-Protected Field Mutation (CWE-667) + 2-Hop Private Helper Lock
+    // Inheritance & First-Class Kernel `guarded_by(L)` Projection (Issue #25):
+    let mut inherited_private_locks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if lock_set_enabled {
+        for _ in 0..5 {
+            let mut next_inh: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (callee, call_sites) in &intra_class_calls {
+                if !private_methods.contains(callee) || call_sites.is_empty() {
+                    continue;
+                }
+                let mut inter: Option<BTreeSet<String>> = None;
+                for (caller, held) in call_sites {
+                    let mut eff = held.clone();
+                    if let Some(caller_inh) = inherited_private_locks.get(caller) {
+                        eff.extend(caller_inh.iter().cloned());
+                    }
+                    inter = Some(match inter {
+                        None => eff,
+                        Some(prev) => prev.intersection(&eff).cloned().collect(),
+                    });
+                }
+                if let Some(lks) = inter
+                    && !lks.is_empty()
+                {
+                    next_inh.insert(callee.clone(), lks);
+                }
+            }
+            if next_inh == inherited_private_locks {
+                break;
+            }
+            inherited_private_locks = next_inh;
+        }
+    }
     for (fname, locked_methods) in &locked_mutated_fields {
         if locked_methods.is_empty() {
             continue;
         }
+        let unique_explicit_lock: Option<String> = if lock_set_enabled {
+            locked_field_locks.get(fname).and_then(|lm| {
+                if lm.len() == 1 {
+                    lm.keys().next().cloned()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         if let Some(unlocked_sites) = unlocked_mutated_fields.get(fname) {
             for (umeth, uline) in unlocked_sites {
+                // Skip private helper methods whose EVERY intra-class caller holds a lock!
+                if lock_set_enabled
+                    && private_methods.contains(umeth)
+                    && inherited_private_locks
+                        .get(umeth)
+                        .is_some_and(|lks| !lks.is_empty())
+                {
+                    continue;
+                }
                 analysis
                     .touching_methods
                     .entry(umeth.clone())
@@ -2206,6 +2619,17 @@ pub(crate) fn analyze_java_class_protocol(
                     .entry(umeth.clone())
                     .or_default()
                     .insert(fname.clone());
+                if let Some(ref dom_lk) = unique_explicit_lock {
+                    analysis
+                        .lock_set_guarded_fields
+                        .insert(fname.clone(), dom_lk.clone());
+                    analysis.lock_set_violations.push(LockSetViolation {
+                        method: umeth.clone(),
+                        field: fname.clone(),
+                        lock: dom_lk.clone(),
+                        line: *uline,
+                    });
+                }
                 let dedup = (
                     "java_improper_locking".to_string(),
                     umeth.clone(),
@@ -2262,7 +2686,11 @@ pub(crate) fn analyze_java_class_protocol(
     analysis
 }
 
-pub fn scan_java_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanReport) {
+pub fn scan_java_protocol_fsms(
+    files: &[(&str, &str)],
+    lock_set_enabled: bool,
+    report: &mut AstScanReport,
+) {
     let existing_matrices: BTreeSet<(String, String)> = report
         .matrices
         .iter()
@@ -2274,7 +2702,7 @@ pub fn scan_java_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanRepor
             continue;
         };
         for cls in &jf.classes {
-            let analysis = analyze_java_class_protocol(cls, path);
+            let analysis = analyze_java_class_protocol(cls, path, lock_set_enabled);
             emit_sync_analysis_to_report(Language::Java, &analysis, &existing_matrices, report);
         }
     }
