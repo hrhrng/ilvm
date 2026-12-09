@@ -129,6 +129,7 @@ pub enum JavaStmt {
     },
     Synchronized {
         line: usize,
+        lock: Option<JavaExpr>,
         body: Vec<JavaStmt>,
     },
     Return {
@@ -900,11 +901,19 @@ fn lower_java_stmt(node: Node<'_>, bytes: &[u8]) -> Option<JavaStmt> {
             })
         }
         "synchronized_statement" => {
+            let mut lock = None;
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ch.kind() == "parenthesized_expression" {
+                    lock = Some(lower_java_expr(ch, bytes));
+                    break;
+                }
+            }
             let body = node
                 .child_by_field_name("body")
                 .map(|b| lower_java_block_stmts(b, bytes))
                 .unwrap_or_default();
-            Some(JavaStmt::Synchronized { line, body })
+            Some(JavaStmt::Synchronized { line, lock, body })
         }
         "return_statement" => {
             let mut c = node.walk();

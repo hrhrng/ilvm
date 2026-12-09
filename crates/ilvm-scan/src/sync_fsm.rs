@@ -101,6 +101,20 @@ pub struct StructSyncAnalysis {
     /// Methods spawning a goroutine with an unguarded blocking send onto a function-local
     /// unbuffered `make(chan T)` channel that can be orphaned on an early exit / competing `select`.
     pub chan_cancel_leak_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods releasing a lock that is not held / double-unlocking on the same execution path.
+    pub double_unlock_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods violating lock discipline (unsynchronized mutation of lock-protected shared state
+    /// or locking on a thread-local object).
+    pub improper_locking_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods implementing double-checked locking on a non-`volatile` field.
+    pub dcl_volatile_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods opening a function-local closeable resource/temp-file/transaction without closing
+    /// or rolling back on all normal + error/exception exit paths.
+    pub local_resource_leak_methods: BTreeMap<String, BTreeSet<String>>,
+    /// JS/TS `new Promise((resolve, reject) => ...)` executors with an early exit that never settles.
+    pub unsettled_promise_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Python `async def` handlers catching `BaseException`/`CancelledError` without re-raising.
+    pub swallowed_cancel_methods: BTreeMap<String, BTreeSet<String>>,
     /// True if any method on this struct has a `bool`/atomic/enum closed/stop guard in the same struct.
     pub has_lifecycle_guard_field: bool,
     /// All methods that acquire at least one tracked lock or close/send/spawn on a tracked channel.
@@ -118,6 +132,12 @@ impl StructSyncAnalysis {
             || !self.unguarded_close_methods.is_empty()
             || !self.unguarded_send_methods.is_empty()
             || !self.chan_cancel_leak_methods.is_empty()
+            || !self.double_unlock_methods.is_empty()
+            || !self.improper_locking_methods.is_empty()
+            || !self.dcl_volatile_methods.is_empty()
+            || !self.local_resource_leak_methods.is_empty()
+            || !self.unsettled_promise_methods.is_empty()
+            || !self.swallowed_cancel_methods.is_empty()
     }
 
     pub fn has_any_closable_chan_or_lock_ops(&self) -> bool {
@@ -138,7 +158,7 @@ fn lock_modes_conflict(held: LockMode, acquiring: LockMode) -> Option<&'static s
     }
 }
 
-fn compute_abba_pairs(edges: &[LockOrderEdge]) -> BTreeSet<(String, String)> {
+pub(crate) fn compute_abba_pairs(edges: &[LockOrderEdge]) -> BTreeSet<(String, String)> {
     let mut pairs = BTreeSet::new();
     for e1 in edges {
         for e2 in edges {
@@ -1406,6 +1426,36 @@ pub(crate) fn analyze_go_struct_sync(
                 ),
             });
         }
+        let (saw_res, res_leaks) =
+            crate::protocol_fsm::analyze_go_func_local_resource_leaks(func);
+        if saw_res {
+            analysis
+                .touching_methods
+                .entry(func.name.clone())
+                .or_insert(func.line);
+        }
+        for rleak in res_leaks {
+            analysis
+                .local_resource_leak_methods
+                .entry(func.name.clone())
+                .or_default()
+                .insert(rleak.var_name.clone());
+            analysis.hazards.push(SyncHazardRecord {
+                pattern: "go_local_resource_leak",
+                file: mfile.clone(),
+                line: rleak.open_line,
+                method: func.name.clone(),
+                fields: vec![rleak.var_name.clone()],
+                summary: format!(
+                    "Go `(*{}).{}()` opens local resource `{}` without `defer {}.{}()` (leaks on exit or early return)",
+                    st.name, func.name, rleak.var_name, rleak.var_name, rleak.cleanup_method
+                ),
+                fix_hint: format!(
+                    "Add `defer {}.{}()` immediately after checking the error.",
+                    rleak.var_name, rleak.cleanup_method
+                ),
+            });
+        }
     }
 
     if sync_fields.is_empty() {
@@ -1737,6 +1787,29 @@ pub fn scan_go_sync_primitives(files: &[(&str, &str)], report: &mut AstScanRepor
                     fix_hint: format!(
                         "Buffer `{}` (`make(chan ..., 1)`) or wrap the goroutine's send in a `select` with a cancellation arm.",
                         leak.chan_var
+                    ),
+                });
+            }
+            let (_, res_leaks) = crate::protocol_fsm::analyze_go_func_local_resource_leaks(func);
+            for rleak in res_leaks {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::SyncPrimitiveHazard,
+                    patterns: vec!["go_local_resource_leak".to_string()],
+                    language: Language::Go,
+                    file: path.clone(),
+                    line: rleak.open_line,
+                    type_name: owner.clone(),
+                    method_name: Some(func.name.clone()),
+                    caller_scope: None,
+                    fields: vec![rleak.var_name.clone()],
+                    summary: format!(
+                        "Go `{}()` opens local resource `{}` without `defer {}.{}()` (leaks on exit or early return)",
+                        func.name, rleak.var_name, rleak.var_name, rleak.cleanup_method
+                    ),
+                    fix_hint: format!(
+                        "Add `defer {}.{}()` immediately after checking the error.",
+                        rleak.var_name, rleak.cleanup_method
                     ),
                 });
             }
@@ -3404,7 +3477,7 @@ pub fn scan_rust_sync_primitives(files: &[(&str, &str)], report: &mut AstScanRep
     }
 }
 
-fn emit_sync_analysis_to_report(
+pub(crate) fn emit_sync_analysis_to_report(
     lang: Language,
     analysis: &StructSyncAnalysis,
     existing_matrices: &BTreeSet<(String, String)>,
@@ -3464,17 +3537,21 @@ fn emit_sync_analysis_to_report(
                 });
             }
         }
-        if state_fields.is_empty() && !analysis.chan_cancel_leak_methods.is_empty() {
+        if state_fields.is_empty() && analysis.has_material_sync_activity() {
             let mut populated = BTreeSet::new();
             let mut cleared = BTreeSet::new();
-            for m in analysis.chan_cancel_leak_methods.keys() {
+            for m in analysis.touching_methods.keys() {
                 populated.insert(m.clone());
                 cleared.insert(m.clone());
             }
+            if populated.is_empty() {
+                populated.insert("<sync>".to_string());
+                cleared.insert("<sync>".to_string());
+            }
             state_fields.push(AstStateField {
-                name: "sync_chan_cancel_leak".to_string(),
-                ty: "chan".to_string(),
-                kind: "sync_chan".to_string(),
+                name: "sync_protocol_state".to_string(),
+                ty: "protocol".to_string(),
+                kind: "sync_protocol".to_string(),
                 populated_in: populated,
                 cleared_in: cleared,
                 read_in: BTreeSet::new(),
@@ -3984,6 +4061,72 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                     expr: "true".to_string(),
                 }],
             );
+        }
+    }
+
+    // 9. Universal 5-Language Protocol Monitors (Double-Unlock, Improper Locking, DCL Volatile,
+    //    Local Resource/Tx Leak, Unsettled Promise, Swallowed Cancel) -> Orthogonal `sync_check_*`!
+    type ProtocolMonitorSpec<'a> = (&'a BTreeMap<String, BTreeSet<String>>, &'a str, &'a str, &'a str, &'a str);
+    let extra_monitors: [ProtocolMonitorSpec<'_>; 6] = [
+        (
+            &analysis.double_unlock_methods,
+            "sync_double_unlock",
+            "INV_SYNC_NO_DOUBLE_UNLOCK",
+            "Lock must not be unlocked more times than it was acquired",
+            "sync_check_dunlock",
+        ),
+        (
+            &analysis.improper_locking_methods,
+            "sync_improper_locking",
+            "INV_SYNC_PROPER_LOCKING",
+            "Shared state protected by a lock must not be mutated unsynchronized or guarded by a thread-local lock",
+            "sync_check_plock",
+        ),
+        (
+            &analysis.dcl_volatile_methods,
+            "sync_dcl_non_volatile",
+            "INV_SYNC_DCL_VOLATILE",
+            "Double-checked locking field must be declared volatile to prevent unsafe publication",
+            "sync_check_dcl",
+        ),
+        (
+            &analysis.local_resource_leak_methods,
+            "sync_resource_leak",
+            "INV_SYNC_RESOURCE_CLOSED",
+            "Locally opened closeable resource, temporary file, or transaction must be released on all exit paths",
+            "sync_check_res_leak",
+        ),
+        (
+            &analysis.unsettled_promise_methods,
+            "sync_unsettled_promise",
+            "INV_SYNC_PROMISE_SETTLED",
+            "Promise executor must settle (resolve or reject) on every reachable return path",
+            "sync_check_promise",
+        ),
+        (
+            &analysis.swallowed_cancel_methods,
+            "sync_swallowed_cancel",
+            "INV_SYNC_CANCEL_PROPAGATED",
+            "Async cancellation exception must be re-raised rather than swallowed silently",
+            "sync_check_cancel",
+        ),
+    ];
+    for (methods_map, field_name, inv_id, desc, flow_prefix) in extra_monitors {
+        if !methods_map.is_empty() {
+            ensure_sync_field(fsm, field_name, &format!("<sync:monitor:{field_name}>"), "false");
+            ensure_sync_invariant(fsm, inv_id, desc, &format!("!{field_name}"));
+            for mname in methods_map.keys() {
+                let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+                let flow_name = format!("{flow_prefix}_{}", sanitize_lower_ident(mname, "m"));
+                let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
+                inject_stmts_before_return(
+                    &mut fl.body,
+                    vec![AbsStmt::Assign {
+                        ilvm_field: field_name.to_string(),
+                        expr: "true".to_string(),
+                    }],
+                );
+            }
         }
     }
 

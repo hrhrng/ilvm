@@ -5,6 +5,7 @@ pub mod java_ast;
 pub mod java_parser;
 pub mod model;
 pub mod parity_replay;
+pub mod protocol_fsm;
 pub mod purity;
 pub mod py_ast;
 pub mod ranking;
@@ -62,9 +63,15 @@ pub fn scan_sources_with_options<'a>(
     }
     if !ts_files.is_empty() {
         ts_ast::scan_ts_workspace(&ts_files, options, &mut report);
+        if options.sync_primitive_fsm_enabled() {
+            protocol_fsm::scan_ts_protocol_fsms(&ts_files, &mut report);
+        }
     }
     if !py_files.is_empty() {
         py_ast::scan_py_workspace(&py_files, options, &mut report);
+        if options.sync_primitive_fsm_enabled() {
+            protocol_fsm::scan_py_protocol_fsms(&py_files, &mut report);
+        }
     }
     if !go_files.is_empty() {
         go_ast::scan_go_workspace(&go_files, options, &mut report);
@@ -74,6 +81,9 @@ pub fn scan_sources_with_options<'a>(
     }
     if !java_files.is_empty() {
         java_ast::scan_java_workspace(&java_files, options, &mut report);
+        if options.sync_primitive_fsm_enabled() {
+            protocol_fsm::scan_java_protocol_fsms(&java_files, &mut report);
+        }
     }
     report.matrices.sort();
     report.outer_stateful_enums.sort();

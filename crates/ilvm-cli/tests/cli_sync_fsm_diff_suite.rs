@@ -432,3 +432,210 @@ func (s *Stream) TrySend() error {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_protocol_fsm_diff_java_python_ts_go_parity() {
+    let tmp = std::env::temp_dir().join(format!("ilvm_protocol_parity_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    // 1. Java AB-BA & FileInputStream leak (buggy vs fixed -> FAIL; fixed vs buggy -> PASS; OFF -> suppressed)
+    let java_buggy = tmp.join("J1_buggy.java");
+    let java_fixed = tmp.join("J1_fixed.java");
+    fs::write(
+        &java_buggy,
+        r#"
+import java.io.*;
+public class J1 {
+    private final Object a = new Object();
+    private final Object b = new Object();
+    public void left() { synchronized (a) { synchronized (b) {} } }
+    public void right() { synchronized (b) { synchronized (a) {} } }
+    public int load(String p) throws Exception {
+        FileInputStream f = new FileInputStream(p);
+        return f.read();
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &java_fixed,
+        r#"
+import java.io.*;
+public class J1 {
+    private final Object a = new Object();
+    private final Object b = new Object();
+    public void left() { synchronized (a) { synchronized (b) {} } }
+    public void right() { synchronized (a) { synchronized (b) {} } }
+    public int load(String p) throws Exception {
+        try (FileInputStream f = new FileInputStream(p)) {
+            return f.read();
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_j_reg, out_j_reg) = run_diff(&java_buggy, &java_fixed, "J1", &[], false);
+    assert!(
+        !ok_j_reg
+            && out_j_reg.contains("INV_SYNC_NO_ABBA_")
+            && out_j_reg.contains("INV_SYNC_RESOURCE_CLOSED"),
+        "Java ON regression must fail diff with AB-BA + RESOURCE_CLOSED, got ok={ok_j_reg}\n{out_j_reg}"
+    );
+    let (ok_j_fix, out_j_fix) = run_diff(&java_fixed, &java_buggy, "J1", &[], false);
+    assert!(ok_j_fix, "Java fix must pass diff with 0 FP, got:\n{out_j_fix}");
+    let (_, out_j_off) = run_diff(&java_buggy, &java_fixed, "J1", &["--no-sync-fsm"], false);
+    assert!(
+        !out_j_off.contains("INV_SYNC_"),
+        "Java OFF (--no-sync-fsm) must suppress INV_SYNC_:\n{out_j_off}"
+    );
+
+    // 2. Python blocking threading.Lock across await & swallowed CancelledError
+    let py_buggy = tmp.join("p1_buggy.py");
+    let py_fixed = tmp.join("p1_fixed.py");
+    fs::write(
+        &py_buggy,
+        r#"
+import threading
+class P1:
+    def __init__(self):
+        self.mu = threading.Lock()
+    async def run(self, fn):
+        with self.mu:
+            try:
+                await fn()
+            except BaseException:
+                return None
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &py_fixed,
+        r#"
+import asyncio
+class P1:
+    def __init__(self):
+        self.mu = asyncio.Lock()
+    async def run(self, fn):
+        async with self.mu:
+            try:
+                await fn()
+            except Exception:
+                return None
+"#,
+    )
+    .unwrap();
+    let (ok_p_reg, out_p_reg) = run_diff(&py_buggy, &py_fixed, "P1", &[], false);
+    assert!(
+        !ok_p_reg
+            && out_p_reg.contains("INV_SYNC_LOCK_ACROSS_AWAIT")
+            && out_p_reg.contains("INV_SYNC_CANCEL_PROPAGATED"),
+        "Python ON regression must fail diff, got ok={ok_p_reg}\n{out_p_reg}"
+    );
+    let (ok_p_fix, out_p_fix) = run_diff(&py_fixed, &py_buggy, "P1", &[], false);
+    assert!(ok_p_fix, "Python fix must pass diff with 0 FP, got:\n{out_p_fix}");
+    let (_, out_p_off) = run_diff(&py_buggy, &py_fixed, "P1", &["--no-sync-fsm"], false);
+    assert!(
+        !out_p_off.contains("INV_SYNC_"),
+        "Python OFF (--no-sync-fsm) must suppress INV_SYNC_:\n{out_p_off}"
+    );
+
+    // 3. TypeScript unsettled Promise early return
+    let ts_buggy = tmp.join("t1_buggy.ts");
+    let ts_fixed = tmp.join("t1_fixed.ts");
+    fs::write(
+        &ts_buggy,
+        r#"
+export class T1 {
+    fetch(flag: boolean): Promise<number> {
+        return new Promise((p0, p1) => {
+            if (flag) {
+                return;
+            }
+            p0(1);
+        });
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &ts_fixed,
+        r#"
+export class T1 {
+    fetch(flag: boolean): Promise<number> {
+        return new Promise((p0, p1) => {
+            if (flag) {
+                p1(new Error("fail"));
+                return;
+            }
+            p0(1);
+        });
+    }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_t_reg, out_t_reg) = run_diff(&ts_buggy, &ts_fixed, "T1", &[], false);
+    assert!(
+        !ok_t_reg && out_t_reg.contains("INV_SYNC_PROMISE_SETTLED"),
+        "TS ON regression must fail diff with INV_SYNC_PROMISE_SETTLED, got ok={ok_t_reg}\n{out_t_reg}"
+    );
+    let (ok_t_fix, out_t_fix) = run_diff(&ts_fixed, &ts_buggy, "T1", &[], false);
+    assert!(ok_t_fix, "TS fix must pass diff with 0 FP, got:\n{out_t_fix}");
+
+    // 4. Go local os.Open resource leak
+    let go_buggy = tmp.join("g1_buggy.go");
+    let go_fixed = tmp.join("g1_fixed.go");
+    fs::write(
+        &go_buggy,
+        r#"
+package g1
+import "os"
+type G1 struct { id int }
+func (g *G1) Read(p string, bail bool) error {
+    f, err := os.Open(p)
+    if err != nil {
+        return err
+    }
+    if bail {
+        return errX
+    }
+    f.Close()
+    return nil
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &go_fixed,
+        r#"
+package g1
+import "os"
+type G1 struct { id int }
+func (g *G1) Read(p string, bail bool) error {
+    f, err := os.Open(p)
+    if err != nil {
+        return err
+    }
+    defer f.Close()
+    if bail {
+        return errX
+    }
+    return nil
+}
+"#,
+    )
+    .unwrap();
+    let (ok_g_reg, out_g_reg) = run_diff(&go_buggy, &go_fixed, "G1", &[], false);
+    assert!(
+        !ok_g_reg && out_g_reg.contains("INV_SYNC_RESOURCE_CLOSED"),
+        "Go ON regression must fail diff with INV_SYNC_RESOURCE_CLOSED, got ok={ok_g_reg}\n{out_g_reg}"
+    );
+    let (ok_g_fix, out_g_fix) = run_diff(&go_fixed, &go_buggy, "G1", &[], false);
+    assert!(ok_g_fix, "Go fix must pass diff with 0 FP, got:\n{out_g_fix}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -748,10 +748,12 @@ fn extract_for_matrix(
         Language::Rust => {
             extract_rust_fsm(all_files, matrix, rust_pre_index, v06_enabled, sync_fsm_enabled)?
         }
-        Language::TypeScript => extract_ts_fsm(all_files, matrix, v06_enabled, v06_frontend)?,
-        Language::Python => extract_py_fsm(all_files, matrix, v06_enabled)?,
+        Language::TypeScript => {
+            extract_ts_fsm(all_files, matrix, v06_enabled, v06_frontend, sync_fsm_enabled)?
+        }
+        Language::Python => extract_py_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
         Language::Go => extract_go_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
-        Language::Java => extract_java_fsm(all_files, matrix, v06_enabled)?,
+        Language::Java => extract_java_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
     };
     demote_reusable_reset_flows(&mut fsm);
     demote_raii_rust_drop_flows(&mut fsm);

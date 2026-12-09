@@ -23,10 +23,45 @@ pub(super) fn extract_py_fsm(
     all_files: &[(&str, &str)],
     matrix: &TypeStateMatrix,
     v06_enabled: bool,
+    sync_fsm_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
+    let target_norm = normalize_rel_path(&matrix.file);
+    let (_, src) = all_files
+        .iter()
+        .copied()
+        .find(|(p, _)| normalize_rel_path(p) == target_norm)
+        .ok_or_else(|| format!("source file `{}` not found", matrix.file))?;
+
+    let suite = py_parse(src, Mode::Module, &matrix.file)
+        .map_err(|e| format!("failed to parse Python `{}`: {e}", matrix.file))?;
+    let py::Mod::Module(module) = suite else {
+        return Err("expected Python module".to_string());
+    };
+
+    let sync_analysis_opt = if sync_fsm_enabled {
+        module.body.iter().find_map(|st| {
+            if let PyStmt::ClassDef(cls) = st
+                && cls.name.as_str() == matrix.type_name
+            {
+                Some(crate::protocol_fsm::analyze_py_class_protocol(
+                    cls,
+                    &matrix.file,
+                    src,
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let has_sync_fsm = sync_analysis_opt
+        .as_ref()
+        .is_some_and(|a| a.has_any_closable_chan_or_lock_ops());
+
     let empty_enums = BTreeMap::new();
     let mut fields = build_extracted_fields(&matrix.state_fields, &empty_enums, &[]);
-    if fields.is_empty() {
+    if fields.is_empty() && !has_sync_fsm {
         return Err(format!(
             "Python class `{}` has no extractable finite state fields",
             matrix.type_name
@@ -42,19 +77,6 @@ pub(super) fn extract_py_fsm(
         .iter()
         .map(|m| (m.method_name.as_str(), m))
         .collect();
-
-    let target_norm = normalize_rel_path(&matrix.file);
-    let (_, src) = all_files
-        .iter()
-        .copied()
-        .find(|(p, _)| normalize_rel_path(p) == target_norm)
-        .ok_or_else(|| format!("source file `{}` not found", matrix.file))?;
-
-    let suite = py_parse(src, Mode::Module, &matrix.file)
-        .map_err(|e| format!("failed to parse Python `{}`: {e}", matrix.file))?;
-    let py::Mod::Module(module) = suite else {
-        return Err("expected Python module".to_string());
-    };
 
     let mut stem_to_idx: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, &(p, _)) in all_files.iter().enumerate() {
@@ -454,7 +476,7 @@ pub(super) fn extract_py_fsm(
         }
         flows.truncate(MAX_FLOWS_PER_TYPE);
 
-        return Ok(ExtractedFsm {
+        let mut fsm = ExtractedFsm {
             file: matrix.file.clone(),
             line: matrix.line,
             language: Language::Python,
@@ -472,7 +494,17 @@ pub(super) fn extract_py_fsm(
             adopted_fields: BTreeSet::new(),
             overwritten_presence_fields: BTreeSet::new(),
             ilvm_source: String::new(),
-        });
+        };
+        if let Some(ref sa) = sync_analysis_opt {
+            crate::sync_fsm::inject_sync_into_extracted_fsm(&mut fsm, sa);
+        }
+        if fsm.fields.is_empty() {
+            return Err(format!(
+                "Python class `{}` has no extractable finite state fields",
+                matrix.type_name
+            ));
+        }
+        return Ok(fsm);
     }
 
     for fld in &mut fields {
@@ -482,7 +514,7 @@ pub(super) fn extract_py_fsm(
     }
     flows.truncate(MAX_FLOWS_PER_TYPE);
 
-    Ok(ExtractedFsm {
+    let mut fsm = ExtractedFsm {
         file: matrix.file.clone(),
         line: matrix.line,
         language: Language::Python,
@@ -500,7 +532,17 @@ pub(super) fn extract_py_fsm(
         adopted_fields: BTreeSet::new(),
         overwritten_presence_fields: BTreeSet::new(),
         ilvm_source: String::new(),
-    })
+    };
+    if let Some(ref sa) = sync_analysis_opt {
+        crate::sync_fsm::inject_sync_into_extracted_fsm(&mut fsm, sa);
+    }
+    if fsm.fields.is_empty() {
+        return Err(format!(
+            "Python class `{}` has no extractable finite state fields",
+            matrix.type_name
+        ));
+    }
+    Ok(fsm)
 }
 
 pub(super) fn extract_py_params(args: &py::Arguments, src: &str) -> Vec<ExtractedParam> {

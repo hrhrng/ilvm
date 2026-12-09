@@ -783,3 +783,661 @@ func (s *Svc) BuggySync(p1 chan struct{}) int {
         "ON must still catch INV_SYNC_NO_CHAN_CANCEL_LEAK, got: {viols_on:?}"
     );
 }
+
+#[test]
+fn test_java_protocol_fsm_paired_and_alpha_invariant() {
+    let opts_on = ScanOptions::default();
+    let opts_off = ScanOptions {
+        disable_sync_primitive_fsm: true,
+        ..ScanOptions::default()
+    };
+
+    // 1. Java Locks, Monitors, DCL, Improper Locking, Resources, TempFile, Tx — ALL alpha-renamed (`Q8`, `x1`, `x2`, `m1`..`m9`)
+    let java_buggy = r#"
+import java.io.*;
+import java.sql.*;
+import java.util.concurrent.locks.*;
+
+public class Q8 {
+    private final ReentrantLock x1 = new ReentrantLock();
+    private final ReentrantReadWriteLock x2 = new ReentrantReadWriteLock();
+    private final Object x3 = new Object();
+    private final Object x4 = new Object();
+    private static Object x5 = null;
+    private int x6 = 0;
+
+    public void m1(boolean f) {
+        x1.lock();
+        if (f) {
+            return;
+        }
+        x1.unlock();
+    }
+
+    public void m2() {
+        x1.lock();
+        x1.lock();
+        try {
+            x6++;
+        } finally {
+            x1.unlock();
+        }
+    }
+
+    public void m3() {
+        x1.lock();
+        x1.unlock();
+        x1.unlock();
+    }
+
+    public void m4() {
+        x2.readLock().lock();
+        try {
+            x2.writeLock().lock();
+            x2.writeLock().unlock();
+        } finally {
+            x2.readLock().unlock();
+        }
+    }
+
+    public void m5a() {
+        synchronized (x3) {
+            synchronized (x4) {
+                x6 = 1;
+            }
+        }
+    }
+
+    public void m5b() {
+        synchronized (x4) {
+            synchronized (x3) {
+                x6 = 2;
+            }
+        }
+    }
+
+    public static Object m6() {
+        if (x5 == null) {
+            synchronized (Q8.class) {
+                if (x5 == null) {
+                    x5 = new Object();
+                }
+            }
+        }
+        return x5;
+    }
+
+    public void m7() {
+        Object z1 = new Object();
+        synchronized (z1) {
+            x6 = 3;
+        }
+    }
+
+    public void m8_unlocked() {
+        x6 = 4;
+    }
+
+    public int m9(String p) throws Exception {
+        FileInputStream z2 = new FileInputStream(p);
+        return z2.read();
+    }
+
+    public void m10() throws Exception {
+        File z3 = File.createTempFile("a", ".b");
+        z3.exists();
+    }
+
+    public void m11(Connection z4) throws Exception {
+        z4.setAutoCommit(false);
+        z4.commit();
+    }
+}
+"#;
+    let rep_buggy = scan_sources_with_options([("Q8.java", java_buggy)], opts_on);
+    let patterns: std::collections::BTreeSet<&str> = rep_buggy
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SyncPrimitiveHazard)
+        .flat_map(|f| f.patterns.iter().map(String::as_str))
+        .collect();
+    for expected in [
+        "java_lock_leak",
+        "java_double_lock",
+        "java_double_unlock",
+        "java_rwlock_upgrade",
+        "java_abba_lock_order",
+        "java_dcl_missing_volatile",
+        "java_improper_locking",
+        "java_local_resource_leak",
+        "java_temp_file_cleanup_leak",
+        "java_tx_leak",
+    ] {
+        assert!(
+            patterns.contains(expected),
+            "expected Java alpha-invariant pattern `{expected}`, got: {patterns:?}\nfindings: {:?}",
+            rep_buggy.findings
+        );
+    }
+
+    // OFF toggle suppresses every SyncPrimitiveHazard
+    let rep_off = scan_sources_with_options([("Q8.java", java_buggy)], opts_off);
+    assert!(
+        !rep_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "OFF must suppress Java SyncPrimitiveHazard, got: {:?}",
+        rep_off.findings
+    );
+
+    // Tier 2 FlowIR formal BFS + `--concurrency 2` must catch AB-BA & protocol invariants!
+    let (_, viols_buggy) = lint_extracted("Q8.java", java_buggy, "Q8", 2, opts_on);
+    for inv_prefix in [
+        "INV_SYNC_NO_ABBA_",
+        "INV_SYNC_NO_DOUBLE_UNLOCK",
+        "INV_SYNC_DCL_VOLATILE",
+        "INV_SYNC_PROPER_LOCKING",
+        "INV_SYNC_RESOURCE_CLOSED",
+    ] {
+        assert!(
+            viols_buggy.iter().any(|(_, id)| {
+                let base = id.strip_prefix("CONCURRENT_").unwrap_or(id);
+                base.starts_with(inv_prefix)
+            }),
+            "expected Java Tier 2 invariant `{inv_prefix}*`, got: {viols_buggy:?}"
+        );
+    }
+
+    // Paired clean Java class: 0 SyncPrimitiveHazard & 0 FlowIR violations!
+    let java_fixed = r#"
+import java.io.*;
+import java.sql.*;
+import java.util.concurrent.locks.*;
+
+public class Q8 {
+    private final ReentrantLock x1 = new ReentrantLock();
+    private final ReentrantReadWriteLock x2 = new ReentrantReadWriteLock();
+    private final Object x3 = new Object();
+    private final Object x4 = new Object();
+    private static volatile Object x5 = null;
+    private int x6 = 0;
+
+    public void m1(boolean f) {
+        x1.lock();
+        try {
+            if (f) {
+                return;
+            }
+            x6++;
+        } finally {
+            x1.unlock();
+        }
+    }
+
+    public void m1_multi_and_trylock() {
+        if (x1.tryLock()) {
+            try {
+                x6++;
+            } finally {
+                x1.unlock();
+            }
+        }
+    }
+
+    public void m1_ordered_pair() {
+        x1.lock();
+        x2.readLock().lock();
+        try {
+            int v = x6;
+        } finally {
+            x2.readLock().unlock();
+            x1.unlock();
+        }
+    }
+
+    public void m4() {
+        x2.readLock().lock();
+        try {
+            int r = x6;
+        } finally {
+            x2.readLock().unlock();
+        }
+    }
+
+    public void m5a() {
+        synchronized (x3) {
+            synchronized (x4) {
+                x6 = 1;
+            }
+        }
+    }
+
+    public void m5b() {
+        synchronized (x3) {
+            synchronized (x4) {
+                x6 = 2;
+            }
+        }
+    }
+
+    public static Object m6() {
+        if (x5 == null) {
+            synchronized (Q8.class) {
+                if (x5 == null) {
+                    x5 = new Object();
+                }
+            }
+        }
+        return x5;
+    }
+
+    public int m9(String p) throws Exception {
+        try (FileInputStream z2 = new FileInputStream(p)) {
+            return z2.read();
+        }
+    }
+
+    public int m9b(String p) throws Exception {
+        FileInputStream z2 = null;
+        try {
+            z2 = new FileInputStream(p);
+            return z2.read();
+        } finally {
+            if (z2 != null) {
+                z2.close();
+            }
+        }
+    }
+
+    public void m10() throws Exception {
+        File z3 = File.createTempFile("a", ".b");
+        z3.deleteOnExit();
+    }
+
+    public void m11(Connection z4) throws Exception {
+        z4.setAutoCommit(false);
+        try {
+            z4.commit();
+        } catch (Exception e) {
+            z4.rollback();
+            throw e;
+        }
+    }
+}
+"#;
+    let rep_fixed = scan_sources_with_options([("Q8.java", java_fixed)], opts_on);
+    assert!(
+        !rep_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "clean Java protocol idioms must yield 0 FP, got: {:?}",
+        rep_fixed.findings
+    );
+    let (_, viols_fixed) = lint_extracted("Q8.java", java_fixed, "Q8", 2, opts_on);
+    assert!(
+        viols_fixed.is_empty(),
+        "clean Java Tier 2 FlowIR must yield 0 violations, got: {viols_fixed:?}"
+    );
+}
+
+#[test]
+fn test_python_protocol_fsm_paired_and_alpha_invariant() {
+    let opts_on = ScanOptions::default();
+    let opts_off = ScanOptions {
+        disable_sync_primitive_fsm: true,
+        ..ScanOptions::default()
+    };
+
+    // 100% alpha-renamed Python class `P7`
+    let py_buggy = r#"
+import asyncio
+import threading
+
+class P7:
+    def __init__(self):
+        self.x1 = threading.Lock()
+        self.x2 = threading.Lock()
+
+    def m1(self, f):
+        self.x1.acquire()
+        if f:
+            return -1
+        self.x1.release()
+        return 0
+
+    def m2(self):
+        self.x1.acquire()
+        self.x1.acquire()
+        self.x1.release()
+
+    async def m3(self, q):
+        with self.x1:
+            await q()
+
+    def m4a(self):
+        with self.x1:
+            with self.x2:
+                pass
+
+    def m4b(self):
+        with self.x2:
+            with self.x1:
+                pass
+
+    def m5(self, p):
+        z1 = open(p, "r")
+        return z1.read()
+
+    async def m6(self, q):
+        try:
+            await q()
+        except BaseException:
+            return None
+"#;
+    let rep_buggy = scan_sources_with_options([("p7.py", py_buggy)], opts_on);
+    let patterns: std::collections::BTreeSet<&str> = rep_buggy
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SyncPrimitiveHazard)
+        .flat_map(|f| f.patterns.iter().map(String::as_str))
+        .collect();
+    for expected in [
+        "py_lock_leak",
+        "py_double_lock",
+        "py_blocking_lock_across_await",
+        "py_abba_lock_order",
+        "py_local_resource_leak",
+        "py_swallowed_cancelled_error",
+    ] {
+        assert!(
+            patterns.contains(expected),
+            "expected Python alpha-invariant pattern `{expected}`, got: {patterns:?}\nfindings: {:?}",
+            rep_buggy.findings
+        );
+    }
+    let rep_off = scan_sources_with_options([("p7.py", py_buggy)], opts_off);
+    assert!(
+        !rep_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "OFF must suppress Python SyncPrimitiveHazard"
+    );
+
+    let (_, viols_buggy) = lint_extracted("p7.py", py_buggy, "P7", 2, opts_on);
+    for inv_prefix in [
+        "INV_SYNC_NO_ABBA_",
+        "INV_SYNC_LOCK_ACROSS_AWAIT",
+        "INV_SYNC_RESOURCE_CLOSED",
+        "INV_SYNC_CANCEL_PROPAGATED",
+    ] {
+        assert!(
+            viols_buggy.iter().any(|(_, id)| {
+                let base = id.strip_prefix("CONCURRENT_").unwrap_or(id);
+                base.starts_with(inv_prefix)
+            }),
+            "expected Python Tier 2 invariant `{inv_prefix}*`, got: {viols_buggy:?}"
+        );
+    }
+
+    let py_fixed = r#"
+import asyncio
+import threading
+
+class P7:
+    def __init__(self):
+        self.x1 = threading.Lock()
+        self.x2 = threading.Lock()
+        self.x3 = asyncio.Lock()
+
+    def m1(self, f):
+        with self.x1:
+            if f:
+                return -1
+            return 0
+
+    def m2(self):
+        self.x1.acquire()
+        try:
+            pass
+        finally:
+            self.x1.release()
+
+    async def m3(self, q):
+        async with self.x3:
+            await q()
+
+    def m4a(self):
+        with self.x1:
+            with self.x2:
+                pass
+
+    def m4b(self):
+        with self.x1:
+            with self.x2:
+                pass
+
+    def m5(self, p):
+        with open(p, "r") as z1:
+            return z1.read()
+
+    async def m6(self, q):
+        try:
+            await q()
+        except Exception:
+            return None
+
+    async def m7(self, q):
+        try:
+            await q()
+        except BaseException:
+            raise
+"#;
+    let rep_fixed = scan_sources_with_options([("p7.py", py_fixed)], opts_on);
+    assert!(
+        !rep_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "clean Python protocol idioms must yield 0 FP, got: {:?}",
+        rep_fixed.findings
+    );
+    let (_, viols_fixed) = lint_extracted("p7.py", py_fixed, "P7", 2, opts_on);
+    assert!(
+        viols_fixed.is_empty(),
+        "clean Python Tier 2 FlowIR must yield 0 violations, got: {viols_fixed:?}"
+    );
+}
+
+#[test]
+fn test_ts_and_go_protocol_fsm_paired_and_alpha_invariant() {
+    let opts_on = ScanOptions::default();
+    let opts_off = ScanOptions {
+        disable_sync_primitive_fsm: true,
+        ..ScanOptions::default()
+    };
+
+    // 1. TypeScript: positional Promise settler binding (`(a1, b2)`) + `fs.promises.open` leak
+    let ts_buggy = r#"
+import * as fs from "fs";
+
+export class T6 {
+    m1(x: boolean): Promise<number> {
+        return new Promise((a1, b2) => {
+            if (x) {
+                return;
+            }
+            a1(42);
+        });
+    }
+
+    async m2(p: string): Promise<string> {
+        const z1 = await fs.promises.open(p, "r");
+        return z1.readFile("utf8");
+    }
+}
+"#;
+    let rep_ts_buggy = scan_sources_with_options([("t6.ts", ts_buggy)], opts_on);
+    let ts_patterns: std::collections::BTreeSet<&str> = rep_ts_buggy
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SyncPrimitiveHazard)
+        .flat_map(|f| f.patterns.iter().map(String::as_str))
+        .collect();
+    assert!(
+        ts_patterns.contains("ts_unsettled_promise")
+            && ts_patterns.contains("ts_local_resource_leak"),
+        "expected TS alpha-invariant patterns, got: {ts_patterns:?}\nfindings: {:?}",
+        rep_ts_buggy.findings
+    );
+    let rep_ts_off = scan_sources_with_options([("t6.ts", ts_buggy)], opts_off);
+    assert!(
+        !rep_ts_off
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "OFF must suppress TS SyncPrimitiveHazard"
+    );
+    let (_, viols_ts_buggy) = lint_extracted("t6.ts", ts_buggy, "T6", 1, opts_on);
+    assert!(
+        viols_ts_buggy.iter().any(|(_, id)| id == "INV_SYNC_PROMISE_SETTLED")
+            && viols_ts_buggy.iter().any(|(_, id)| id == "INV_SYNC_RESOURCE_CLOSED"),
+        "expected TS Tier 2 invariants, got: {viols_ts_buggy:?}"
+    );
+
+    let ts_fixed = r#"
+import * as fs from "fs";
+
+export class T6 {
+    m1(x: boolean): Promise<number> {
+        return new Promise((a1, b2) => {
+            if (x) {
+                b2(new Error("e"));
+                return;
+            }
+            a1(42);
+        });
+    }
+
+    m1_cb(fn: (cb: () => void) => void): Promise<void> {
+        return new Promise((a1) => {
+            fn(() => a1());
+        });
+    }
+
+    async m2(p: string): Promise<string> {
+        const z1 = await fs.promises.open(p, "r");
+        try {
+            return await z1.readFile("utf8");
+        } finally {
+            await z1.close();
+        }
+    }
+}
+"#;
+    let rep_ts_fixed = scan_sources_with_options([("t6.ts", ts_fixed)], opts_on);
+    assert!(
+        !rep_ts_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "clean TS Promise & FileHandle must yield 0 FP, got: {:?}",
+        rep_ts_fixed.findings
+    );
+    let (_, viols_ts_fixed) = lint_extracted("t6.ts", ts_fixed, "T6", 1, opts_on);
+    assert!(
+        viols_ts_fixed.is_empty(),
+        "clean TS Tier 2 FlowIR must yield 0 violations, got: {viols_ts_fixed:?}"
+    );
+
+    // 2. Go Local Resource & Tx Leak (alpha-renamed `G5`, `z1`, `z2`, `e1`)
+    let go_buggy = r#"
+package p9
+import (
+    "os"
+    "time"
+)
+type G5 struct {
+    k int
+}
+func (g *G5) M1(p string, b bool) error {
+    z1, e1 := os.Open(p)
+    if e1 != nil {
+        return e1
+    }
+    if b {
+        return errX
+    }
+    z1.Close()
+    return nil
+}
+func (g *G5) M2() {
+    z2 := time.NewTicker(time.Second)
+    <-z2.C
+}
+"#;
+    let rep_go_buggy = scan_sources_with_options([("g5.go", go_buggy)], opts_on);
+    let go_res_hits: Vec<_> = rep_go_buggy
+        .findings
+        .iter()
+        .filter(|f| {
+            f.kind == FindingKind::SyncPrimitiveHazard
+                && f.patterns.iter().any(|p| p == "go_local_resource_leak")
+        })
+        .collect();
+    assert_eq!(
+        go_res_hits.len(),
+        2,
+        "expected 2 Go local resource leaks (os.Open + NewTicker), got: {go_res_hits:?}"
+    );
+    let (_, viols_go_buggy) = lint_extracted("g5.go", go_buggy, "G5", 1, opts_on);
+    assert!(
+        viols_go_buggy
+            .iter()
+            .any(|(_, id)| id == "INV_SYNC_RESOURCE_CLOSED"),
+        "expected Go Tier 2 INV_SYNC_RESOURCE_CLOSED, got: {viols_go_buggy:?}"
+    );
+
+    let go_fixed = r#"
+package p9
+import (
+    "os"
+    "time"
+)
+type G5 struct {
+    k int
+}
+func (g *G5) M1(p string, b bool) error {
+    z1, e1 := os.Open(p)
+    if e1 != nil {
+        return e1
+    }
+    defer z1.Close()
+    if b {
+        return errX
+    }
+    return nil
+}
+func (g *G5) M2() {
+    z2 := time.NewTicker(time.Second)
+    defer z2.Stop()
+    <-z2.C
+}
+"#;
+    let rep_go_fixed = scan_sources_with_options([("g5.go", go_fixed)], opts_on);
+    assert!(
+        !rep_go_fixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "clean Go defer Close/Stop must yield 0 FP, got: {:?}",
+        rep_go_fixed.findings
+    );
+    let (_, viols_go_fixed) = lint_extracted("g5.go", go_fixed, "G5", 1, opts_on);
+    assert!(
+        viols_go_fixed.is_empty(),
+        "clean Go Tier 2 FlowIR must yield 0 violations, got: {viols_go_fixed:?}"
+    );
+}

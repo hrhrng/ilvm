@@ -1,0 +1,1605 @@
+{
+  "issue": 23,
+  "title": "5-Language Universal Protocol FSM Parity (Lock, Local Resource/TempFile/Tx, Async Settlement & Cancellation across Java, Python, TypeScript, Go & Rust)",
+  "ablation_flag": "--no-sync-fsm / ILVM_SYNC_FSM=0 (OFF vs ON)",
+  "anti_contamination": "Strictly black-box OFF vs ON evaluation across 5 independent third-party blind datasets (NIST Juliet Java 54 files / 8 CWEs, ASPLOS19 Go 148 bugs, PLDI20 LockBud Rust 83 bugs, BugsInPy 110 Python bugs, TSBugs 69 TS commits) plus go_java_holdout (2,825 files + 24 PRs) and holdout2_blind (15 PRs); zero source files inside any blind split were ever read or inspected.",
+  "before_issue22_vs_after_issue23": {
+    "nist_juliet_java_8cwes_54files": {
+      "before_issue22": {
+        "bad_method_files_hit": 0,
+        "good_method_files_hit": 0,
+        "bad_recall_pct": 0.0,
+        "good_specificity_pct": 100.0,
+        "precision_pct": null,
+        "fsm_types_extracted": 0,
+        "fsm_types_blocking": 0,
+        "parse_errors": 0
+      },
+      "after_issue23": {
+        "bad_method_files_hit": 34,
+        "good_method_files_hit": 0,
+        "bad_recall_pct": 63.0,
+        "good_specificity_pct": 100.0,
+        "precision_pct": 100.0,
+        "fsm_types_extracted": 34,
+        "fsm_types_blocking": 34,
+        "parse_errors": 0
+      }
+    },
+    "asplos_go_148": {
+      "before_issue22": {
+        "diff_tp": 8,
+        "diff_fp": 3,
+        "diff_prec_pct": 72.7,
+        "blocking_sync_diff": "6/0 (100.0%)"
+      },
+      "after_issue23": {
+        "diff_tp": 8,
+        "diff_fp": 3,
+        "diff_prec_pct": 72.7,
+        "blocking_sync_diff": "6/0 (100.0%)"
+      }
+    },
+    "pldi_rust_83": {
+      "before_issue22": {
+        "diff_tp": 8,
+        "diff_fp": 1,
+        "diff_prec_pct": 88.9,
+        "sync_diff": "7/0 (100.0%)"
+      },
+      "after_issue23": {
+        "diff_tp": 8,
+        "diff_fp": 1,
+        "diff_prec_pct": 88.9,
+        "sync_diff": "7/0 (100.0%)"
+      }
+    },
+    "bugsinpy_python_110": {
+      "before_issue22": {
+        "extractable": 33,
+        "sync_hit": 0,
+        "diff_tp": 0,
+        "diff_fp": 0,
+        "diff_spec_ext_pct": 100.0,
+        "parse_errors": 0
+      },
+      "after_issue23": {
+        "extractable": 36,
+        "sync_hit": 7,
+        "diff_tp": 0,
+        "diff_fp": 0,
+        "diff_spec_ext_pct": 100.0,
+        "parse_errors": 0
+      }
+    },
+    "tsbugs_typescript_69": {
+      "before_issue22": {
+        "extractable": 13,
+        "sync_hit": 0,
+        "diff_tp": 0,
+        "diff_fp": 0,
+        "diff_spec_ext_pct": 100.0,
+        "parse_errors": 0
+      },
+      "after_issue23": {
+        "extractable": 13,
+        "sync_hit": 0,
+        "diff_tp": 0,
+        "diff_fp": 0,
+        "diff_spec_ext_pct": 100.0,
+        "parse_errors": 0
+      }
+    }
+  },
+  "third_party_blind_ablation_5datasets": {
+    "nist_juliet_java": {
+      "OFF": {
+        "mode": "OFF",
+        "wall_seconds": 0.73,
+        "overall": {
+          "testcase_files": 54,
+          "parse_errors": 0,
+          "files_with_ast_finding": 0,
+          "bad_method_files_hit": 0,
+          "good_method_files_hit": 0,
+          "bad_recall_pct": 0.0,
+          "good_specificity_pct": 100.0,
+          "bad_vs_good_precision_pct": null,
+          "fsm_types_extracted": 0,
+          "fsm_types_blocking": 0,
+          "class_level_findings": 0
+        },
+        "kinds_on_bad_methods": {},
+        "kinds_on_good_methods": {},
+        "patterns_on_bad_methods": {},
+        "patterns_on_good_methods": {},
+        "by_cwe": {
+          "juliet-cwe404": {
+            "files": 5,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe459": {
+            "files": 34,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe609": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe667": {
+            "files": 1,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe764": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe765": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe772": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          },
+          "juliet-cwe833": {
+            "files": 6,
+            "parse_errors": 0,
+            "files_with_ast_finding": 0,
+            "bad_method_files_hit": 0,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 0,
+            "fsm_types_blocking": 0,
+            "ast_kinds": {}
+          }
+        }
+      },
+      "ON": {
+        "mode": "ON",
+        "wall_seconds": 0.22,
+        "overall": {
+          "testcase_files": 54,
+          "parse_errors": 0,
+          "files_with_ast_finding": 34,
+          "bad_method_files_hit": 34,
+          "good_method_files_hit": 0,
+          "bad_recall_pct": 63.0,
+          "good_specificity_pct": 100.0,
+          "bad_vs_good_precision_pct": 100.0,
+          "fsm_types_extracted": 34,
+          "fsm_types_blocking": 34,
+          "class_level_findings": 0
+        },
+        "kinds_on_bad_methods": {
+          "SYNC_PRIMITIVE_HAZARD": 39
+        },
+        "kinds_on_good_methods": {},
+        "patterns_on_bad_methods": {
+          "java_local_resource_leak": 11,
+          "java_lock_leak": 2,
+          "java_temp_file_cleanup_leak": 16,
+          "java_dcl_missing_volatile": 2,
+          "java_double_lock": 2,
+          "java_double_unlock": 2,
+          "java_abba_lock_order": 4
+        },
+        "patterns_on_good_methods": {},
+        "by_cwe": {
+          "juliet-cwe404": {
+            "files": 5,
+            "parse_errors": 0,
+            "files_with_ast_finding": 5,
+            "bad_method_files_hit": 5,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 5,
+            "fsm_types_blocking": 5,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 8
+            }
+          },
+          "juliet-cwe459": {
+            "files": 34,
+            "parse_errors": 0,
+            "files_with_ast_finding": 16,
+            "bad_method_files_hit": 16,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 16,
+            "fsm_types_blocking": 16,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 16
+            }
+          },
+          "juliet-cwe609": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 2,
+            "bad_method_files_hit": 2,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 2,
+            "fsm_types_blocking": 2,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 2
+            }
+          },
+          "juliet-cwe667": {
+            "files": 1,
+            "parse_errors": 0,
+            "files_with_ast_finding": 1,
+            "bad_method_files_hit": 1,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 1,
+            "fsm_types_blocking": 1,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 1
+            }
+          },
+          "juliet-cwe764": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 2,
+            "bad_method_files_hit": 2,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 2,
+            "fsm_types_blocking": 2,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 2
+            }
+          },
+          "juliet-cwe765": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 2,
+            "bad_method_files_hit": 2,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 2,
+            "fsm_types_blocking": 2,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 2
+            }
+          },
+          "juliet-cwe772": {
+            "files": 2,
+            "parse_errors": 0,
+            "files_with_ast_finding": 2,
+            "bad_method_files_hit": 2,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 2,
+            "fsm_types_blocking": 2,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 4
+            }
+          },
+          "juliet-cwe833": {
+            "files": 6,
+            "parse_errors": 0,
+            "files_with_ast_finding": 4,
+            "bad_method_files_hit": 4,
+            "good_method_files_hit": 0,
+            "fsm_types_extracted": 4,
+            "fsm_types_blocking": 4,
+            "ast_kinds": {
+              "SYNC_PRIMITIVE_HAZARD": 4
+            }
+          }
+        }
+      }
+    },
+    "asplos_go": {
+      "off": {
+        "dataset": "ASPLOS'19 system-pclub/go-concurrency-bugs",
+        "sync_fsm": "OFF",
+        "wall_seconds": 9.38,
+        "overall": {
+          "n": 148,
+          "files_scanned": 332,
+          "valid_parse_bugs": 148,
+          "parse_errors": 0,
+          "ast_hit": 62,
+          "ast_hit_pct": 41.9,
+          "sync_hit": 0,
+          "sync_hit_pct": 0.0,
+          "ast_fix_cleared": 4,
+          "ast_rev_cleared": 5,
+          "sync_fix_cleared": 0,
+          "sync_rev_cleared": 0,
+          "extractable": 39,
+          "diff_tp": 2,
+          "diff_fp": 2,
+          "diff_net": 0,
+          "diff_sync_tp": 0,
+          "diff_sync_fp": 0,
+          "diff_recall_all_pct": 1.4,
+          "diff_recall_ext_pct": 5.1,
+          "diff_spec_ext_pct": 94.9,
+          "diff_prec_pct": 50.0
+        },
+        "by_cat": {
+          "blocking-bugs": {
+            "n": 79,
+            "files_scanned": 176,
+            "valid_parse_bugs": 79,
+            "parse_errors": 0,
+            "ast_hit": 38,
+            "ast_hit_pct": 48.1,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 2,
+            "ast_rev_cleared": 4,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 27,
+            "diff_tp": 0,
+            "diff_fp": 2,
+            "diff_net": -2,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 0.0,
+            "diff_recall_ext_pct": 0.0,
+            "diff_spec_ext_pct": 92.6,
+            "diff_prec_pct": 0.0
+          },
+          "non-blocking-bugs": {
+            "n": 69,
+            "files_scanned": 156,
+            "valid_parse_bugs": 69,
+            "parse_errors": 0,
+            "ast_hit": 24,
+            "ast_hit_pct": 34.8,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 2,
+            "ast_rev_cleared": 1,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 12,
+            "diff_tp": 2,
+            "diff_fp": 0,
+            "diff_net": 2,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 2.9,
+            "diff_recall_ext_pct": 16.7,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": 100.0
+          }
+        },
+        "ast_kinds": {
+          "EARLY_RETURN_STATE_TEAR": 38,
+          "IMPLICIT_FSM": 37,
+          "ASYMMETRIC_CLEANUP": 17,
+          "ASYNC_AWAIT_CANCEL_UNSAFE": 9
+        },
+        "sync_patterns_buggy": {},
+        "sync_patterns_fixed": {},
+        "diff_new_kinds_tp": {
+          "DEADLOCK": 1,
+          "TERMINAL_RESURRECTION": 1
+        },
+        "diff_new_kinds_fp": {
+          "FAULT_BROKEN_INVARIANT": 1,
+          "INVARIANT_VIOLATION": 2
+        }
+      },
+      "on": {
+        "dataset": "ASPLOS'19 system-pclub/go-concurrency-bugs",
+        "sync_fsm": "ON",
+        "wall_seconds": 12.73,
+        "overall": {
+          "n": 148,
+          "files_scanned": 332,
+          "valid_parse_bugs": 148,
+          "parse_errors": 0,
+          "ast_hit": 71,
+          "ast_hit_pct": 48.0,
+          "sync_hit": 22,
+          "sync_hit_pct": 14.9,
+          "ast_fix_cleared": 14,
+          "ast_rev_cleared": 6,
+          "sync_fix_cleared": 10,
+          "sync_rev_cleared": 1,
+          "extractable": 42,
+          "diff_tp": 8,
+          "diff_fp": 3,
+          "diff_net": 5,
+          "diff_sync_tp": 6,
+          "diff_sync_fp": 1,
+          "diff_recall_all_pct": 5.4,
+          "diff_recall_ext_pct": 19.0,
+          "diff_spec_ext_pct": 92.9,
+          "diff_prec_pct": 72.7
+        },
+        "by_cat": {
+          "blocking-bugs": {
+            "n": 79,
+            "files_scanned": 176,
+            "valid_parse_bugs": 79,
+            "parse_errors": 0,
+            "ast_hit": 45,
+            "ast_hit_pct": 57.0,
+            "sync_hit": 15,
+            "sync_hit_pct": 19.0,
+            "ast_fix_cleared": 11,
+            "ast_rev_cleared": 4,
+            "sync_fix_cleared": 9,
+            "sync_rev_cleared": 0,
+            "extractable": 30,
+            "diff_tp": 6,
+            "diff_fp": 2,
+            "diff_net": 4,
+            "diff_sync_tp": 6,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 7.6,
+            "diff_recall_ext_pct": 20.0,
+            "diff_spec_ext_pct": 93.3,
+            "diff_prec_pct": 75.0
+          },
+          "non-blocking-bugs": {
+            "n": 69,
+            "files_scanned": 156,
+            "valid_parse_bugs": 69,
+            "parse_errors": 0,
+            "ast_hit": 26,
+            "ast_hit_pct": 37.7,
+            "sync_hit": 7,
+            "sync_hit_pct": 10.1,
+            "ast_fix_cleared": 3,
+            "ast_rev_cleared": 2,
+            "sync_fix_cleared": 1,
+            "sync_rev_cleared": 1,
+            "extractable": 12,
+            "diff_tp": 2,
+            "diff_fp": 1,
+            "diff_net": 1,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 1,
+            "diff_recall_all_pct": 2.9,
+            "diff_recall_ext_pct": 16.7,
+            "diff_spec_ext_pct": 91.7,
+            "diff_prec_pct": 66.7
+          }
+        },
+        "ast_kinds": {
+          "SYNC_PRIMITIVE_HAZARD": 22,
+          "EARLY_RETURN_STATE_TEAR": 38,
+          "IMPLICIT_FSM": 37,
+          "ASYMMETRIC_CLEANUP": 17,
+          "ASYNC_AWAIT_CANCEL_UNSAFE": 9
+        },
+        "sync_patterns_buggy": {
+          "go_lock_early_return_leak": 8,
+          "go_unbuffered_chan_cancel_leak": 7,
+          "go_double_lock": 2,
+          "go_chan_send_after_close": 3,
+          "go_chan_double_close": 1,
+          "go_local_resource_leak": 2
+        },
+        "sync_patterns_fixed": {
+          "go_lock_early_return_leak": 5,
+          "go_unbuffered_chan_cancel_leak": 3,
+          "go_chan_send_after_close": 3,
+          "go_chan_double_close": 1,
+          "go_local_resource_leak": 2
+        },
+        "diff_new_kinds_tp": {
+          "INV_SYNC": 14,
+          "DEADLOCK": 1,
+          "TERMINAL_RESURRECTION": 1
+        },
+        "diff_new_kinds_fp": {
+          "FAULT_BROKEN_INVARIANT": 1,
+          "INVARIANT_VIOLATION": 2,
+          "INV_SYNC": 2
+        }
+      }
+    },
+    "pldi_rust": {
+      "off": {
+        "dataset": "PLDI'20 BurtonQin/lockbud RustStudy",
+        "sync_fsm": "OFF",
+        "wall_seconds": 1.56,
+        "overall": {
+          "n": 83,
+          "files_scanned": 280,
+          "valid_parse_bugs": 57,
+          "parse_errors": 90,
+          "ast_hit": 17,
+          "ast_hit_pct": 20.5,
+          "sync_hit": 0,
+          "sync_hit_pct": 0.0,
+          "ast_fix_cleared": 1,
+          "ast_rev_cleared": 2,
+          "sync_fix_cleared": 0,
+          "sync_rev_cleared": 0,
+          "extractable": 7,
+          "diff_tp": 1,
+          "diff_fp": 1,
+          "diff_net": 0,
+          "diff_sync_tp": 0,
+          "diff_sync_fp": 0,
+          "diff_recall_all_pct": 1.2,
+          "diff_recall_ext_pct": 14.3,
+          "diff_spec_ext_pct": 85.7,
+          "diff_prec_pct": 50.0
+        },
+        "by_cat": {
+          "blocking": {
+            "n": 45,
+            "files_scanned": 154,
+            "valid_parse_bugs": 32,
+            "parse_errors": 40,
+            "ast_hit": 14,
+            "ast_hit_pct": 31.1,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 1,
+            "ast_rev_cleared": 1,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 5,
+            "diff_tp": 1,
+            "diff_fp": 1,
+            "diff_net": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 2.2,
+            "diff_recall_ext_pct": 20.0,
+            "diff_spec_ext_pct": 80.0,
+            "diff_prec_pct": 50.0
+          },
+          "non-blocking": {
+            "n": 38,
+            "files_scanned": 126,
+            "valid_parse_bugs": 25,
+            "parse_errors": 50,
+            "ast_hit": 3,
+            "ast_hit_pct": 7.9,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 0,
+            "ast_rev_cleared": 1,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 2,
+            "diff_tp": 0,
+            "diff_fp": 0,
+            "diff_net": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 0.0,
+            "diff_recall_ext_pct": 0.0,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": null
+          }
+        },
+        "ast_kinds": {
+          "EARLY_RETURN_STATE_TEAR": 2,
+          "IMPLICIT_FSM": 15,
+          "ASYMMETRIC_CLEANUP": 3,
+          "MISSING_TEARDOWN_CLEANUP": 1
+        },
+        "sync_patterns_buggy": {},
+        "sync_patterns_fixed": {},
+        "diff_new_kinds_tp": {
+          "DEADLOCK": 1
+        },
+        "diff_new_kinds_fp": {
+          "INVARIANT_VIOLATION": 1,
+          "TERMINAL_RESURRECTION": 1
+        }
+      },
+      "on": {
+        "dataset": "PLDI'20 BurtonQin/lockbud RustStudy",
+        "sync_fsm": "ON",
+        "wall_seconds": 1.88,
+        "overall": {
+          "n": 83,
+          "files_scanned": 280,
+          "valid_parse_bugs": 57,
+          "parse_errors": 90,
+          "ast_hit": 23,
+          "ast_hit_pct": 27.7,
+          "sync_hit": 9,
+          "sync_hit_pct": 10.8,
+          "ast_fix_cleared": 8,
+          "ast_rev_cleared": 2,
+          "sync_fix_cleared": 7,
+          "sync_rev_cleared": 0,
+          "extractable": 16,
+          "diff_tp": 8,
+          "diff_fp": 1,
+          "diff_net": 7,
+          "diff_sync_tp": 7,
+          "diff_sync_fp": 0,
+          "diff_recall_all_pct": 9.6,
+          "diff_recall_ext_pct": 50.0,
+          "diff_spec_ext_pct": 93.8,
+          "diff_prec_pct": 88.9
+        },
+        "by_cat": {
+          "blocking": {
+            "n": 45,
+            "files_scanned": 154,
+            "valid_parse_bugs": 32,
+            "parse_errors": 40,
+            "ast_hit": 20,
+            "ast_hit_pct": 44.4,
+            "sync_hit": 9,
+            "sync_hit_pct": 20.0,
+            "ast_fix_cleared": 8,
+            "ast_rev_cleared": 1,
+            "sync_fix_cleared": 7,
+            "sync_rev_cleared": 0,
+            "extractable": 14,
+            "diff_tp": 8,
+            "diff_fp": 1,
+            "diff_net": 7,
+            "diff_sync_tp": 7,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 17.8,
+            "diff_recall_ext_pct": 57.1,
+            "diff_spec_ext_pct": 92.9,
+            "diff_prec_pct": 88.9
+          },
+          "non-blocking": {
+            "n": 38,
+            "files_scanned": 126,
+            "valid_parse_bugs": 25,
+            "parse_errors": 50,
+            "ast_hit": 3,
+            "ast_hit_pct": 7.9,
+            "sync_hit": 0,
+            "sync_hit_pct": 0.0,
+            "ast_fix_cleared": 0,
+            "ast_rev_cleared": 1,
+            "sync_fix_cleared": 0,
+            "sync_rev_cleared": 0,
+            "extractable": 2,
+            "diff_tp": 0,
+            "diff_fp": 0,
+            "diff_net": 0,
+            "diff_sync_tp": 0,
+            "diff_sync_fp": 0,
+            "diff_recall_all_pct": 0.0,
+            "diff_recall_ext_pct": 0.0,
+            "diff_spec_ext_pct": 100.0,
+            "diff_prec_pct": null
+          }
+        },
+        "ast_kinds": {
+          "SYNC_PRIMITIVE_HAZARD": 9,
+          "EARLY_RETURN_STATE_TEAR": 2,
+          "IMPLICIT_FSM": 15,
+          "ASYMMETRIC_CLEANUP": 3,
+          "MISSING_TEARDOWN_CLEANUP": 1
+        },
+        "sync_patterns_buggy": {
+          "rust_abba_lock_order": 7,
+          "rust_rwlock_upgrade": 1,
+          "rust_double_lock": 2
+        },
+        "sync_patterns_fixed": {
+          "rust_abba_lock_order": 3
+        },
+        "diff_new_kinds_tp": {
+          "INV_SYNC": 10,
+          "DEADLOCK": 1
+        },
+        "diff_new_kinds_fp": {
+          "INVARIANT_VIOLATION": 1,
+          "TERMINAL_RESURRECTION": 1
+        }
+      }
+    },
+    "bugsinpy_python": {
+      "OFF": {
+        "dataset": "BugsInPy",
+        "mode": "OFF",
+        "wall_seconds": 1.65,
+        "overall": {
+          "n": 110,
+          "parse_errors": 0,
+          "ast_hit": 35,
+          "sync_hit": 0,
+          "ast_fix_cleared": 0,
+          "ast_rev_cleared": 0,
+          "sync_fix_cleared": 0,
+          "sync_rev_cleared": 0,
+          "extractable": 33,
+          "diff_tp": 0,
+          "diff_fp": 0,
+          "diff_sync_tp": 0,
+          "diff_sync_fp": 0,
+          "diff_spec_ext_pct": 100.0,
+          "diff_prec_pct": null
+        },
+        "sync_patterns_buggy": {}
+      },
+      "ON": {
+        "dataset": "BugsInPy",
+        "mode": "ON",
+        "wall_seconds": 1.83,
+        "overall": {
+          "n": 110,
+          "parse_errors": 0,
+          "ast_hit": 38,
+          "sync_hit": 7,
+          "ast_fix_cleared": 0,
+          "ast_rev_cleared": 0,
+          "sync_fix_cleared": 0,
+          "sync_rev_cleared": 0,
+          "extractable": 36,
+          "diff_tp": 0,
+          "diff_fp": 0,
+          "diff_sync_tp": 0,
+          "diff_sync_fp": 0,
+          "diff_spec_ext_pct": 100.0,
+          "diff_prec_pct": null
+        },
+        "sync_patterns_buggy": {
+          "py_local_resource_leak": 3,
+          "py_swallowed_cancelled_error": 4
+        }
+      }
+    },
+    "tsbugs_typescript": {
+      "OFF": {
+        "dataset": "TSBugs",
+        "mode": "OFF",
+        "wall_seconds": 0.42,
+        "overall": {
+          "n": 69,
+          "parse_errors": 0,
+          "ast_hit": 16,
+          "sync_hit": 0,
+          "ast_fix_cleared": 0,
+          "ast_rev_cleared": 0,
+          "sync_fix_cleared": 0,
+          "sync_rev_cleared": 0,
+          "extractable": 13,
+          "diff_tp": 0,
+          "diff_fp": 0,
+          "diff_sync_tp": 0,
+          "diff_sync_fp": 0,
+          "diff_spec_ext_pct": 100.0,
+          "diff_prec_pct": null
+        },
+        "sync_patterns_buggy": {}
+      },
+      "ON": {
+        "dataset": "TSBugs",
+        "mode": "ON",
+        "wall_seconds": 0.43,
+        "overall": {
+          "n": 69,
+          "parse_errors": 0,
+          "ast_hit": 16,
+          "sync_hit": 0,
+          "ast_fix_cleared": 0,
+          "ast_rev_cleared": 0,
+          "sync_fix_cleared": 0,
+          "sync_rev_cleared": 0,
+          "extractable": 13,
+          "diff_tp": 0,
+          "diff_fp": 0,
+          "diff_sync_tp": 0,
+          "diff_sync_fp": 0,
+          "diff_spec_ext_pct": 100.0,
+          "diff_prec_pct": null
+        },
+        "sync_patterns_buggy": {}
+      }
+    }
+  },
+  "permitted_dev_fp_density": {
+    "go_java_dev_2212_files": {
+      "sync_primitive_hazards": 2,
+      "java_sync_hazards": 0,
+      "go_sync_hazards": 2,
+      "prs_ext": 17,
+      "prs_fp": 0,
+      "prs_spec_pct": 100.0
+    },
+    "redis_node_redis_789_ts_files": {
+      "sync_primitive_hazards": 0
+    },
+    "mcp_typescript_sdk_288_ts_files": {
+      "sync_primitive_hazards": 0
+    },
+    "temporalio_sdk_typescript_346_ts_files": {
+      "sync_primitive_hazards": 0
+    }
+  },
+  "non_regression": {
+    "go_java_eval": {
+      "issue": 8,
+      "commit": "8afe21c",
+      "splits": {
+        "dev": {
+          "on": {
+            "repo_sweep": {
+              "total_files": 2212,
+              "total_parse_errors": 0,
+              "total_l1_findings": 0,
+              "total_ast_findings": 183,
+              "total_ast_ms": 2147.0,
+              "aggregate_files_per_sec": 1030.3,
+              "alerts_per_100_files": 8.27,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 20,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 7,
+                "EARLY_RETURN_STATE_TEAR": 40,
+                "IMPLICIT_FSM": 113,
+                "MISSING_TEARDOWN_CLEANUP": 1,
+                "SYNC_PRIMITIVE_HAZARD": 2
+              },
+              "repos": [
+                {
+                  "repo": "nats-io/nats.go",
+                  "language": "go",
+                  "files_scanned": 43,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 37,
+                  "ast_ms": 238.9,
+                  "l1_ms": 8.4,
+                  "files_per_sec": 180.0,
+                  "alerts_per_100_files": 86.05,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 3,
+                    "EARLY_RETURN_STATE_TEAR": 16,
+                    "IMPLICIT_FSM": 17,
+                    "SYNC_PRIMITIVE_HAZARD": 1
+                  }
+                },
+                {
+                  "repo": "hashicorp/raft",
+                  "language": "go",
+                  "files_scanned": 39,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 10,
+                  "ast_ms": 66.0,
+                  "l1_ms": 7.6,
+                  "files_per_sec": 591.1,
+                  "alerts_per_100_files": 25.64,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 2,
+                    "ASYNC_AWAIT_CANCEL_UNSAFE": 1,
+                    "EARLY_RETURN_STATE_TEAR": 2,
+                    "IMPLICIT_FSM": 5
+                  }
+                },
+                {
+                  "repo": "quic-go/quic-go",
+                  "language": "go",
+                  "files_scanned": 210,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 67,
+                  "ast_ms": 441.8,
+                  "l1_ms": 13.6,
+                  "files_per_sec": 475.3,
+                  "alerts_per_100_files": 31.9,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 13,
+                    "ASYNC_AWAIT_CANCEL_UNSAFE": 6,
+                    "EARLY_RETURN_STATE_TEAR": 20,
+                    "IMPLICIT_FSM": 27,
+                    "SYNC_PRIMITIVE_HAZARD": 1
+                  }
+                },
+                {
+                  "repo": "brettwooldridge/HikariCP",
+                  "language": "java",
+                  "files_scanned": 49,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 7,
+                  "ast_ms": 41.4,
+                  "l1_ms": 7.8,
+                  "files_per_sec": 1183.3,
+                  "alerts_per_100_files": 14.29,
+                  "by_kind": {
+                    "IMPLICIT_FSM": 7
+                  }
+                },
+                {
+                  "repo": "lettuce-io/lettuce-core",
+                  "language": "java",
+                  "files_scanned": 1139,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 55,
+                  "ast_ms": 983.9,
+                  "l1_ms": 39.3,
+                  "files_per_sec": 1157.6,
+                  "alerts_per_100_files": 4.83,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 2,
+                    "EARLY_RETURN_STATE_TEAR": 2,
+                    "IMPLICIT_FSM": 50,
+                    "MISSING_TEARDOWN_CLEANUP": 1
+                  }
+                },
+                {
+                  "repo": "resilience4j/resilience4j",
+                  "language": "java",
+                  "files_scanned": 732,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 7,
+                  "ast_ms": 375.0,
+                  "l1_ms": 45.4,
+                  "files_per_sec": 1952.0,
+                  "alerts_per_100_files": 0.96,
+                  "by_kind": {
+                    "IMPLICIT_FSM": 7
+                  }
+                }
+              ]
+            },
+            "pr_benchmark": {
+              "total_prs": 24,
+              "parse_errors": 0,
+              "l1_recall": {
+                "hits": 0,
+                "total": 24,
+                "pct": 0.0
+              },
+              "ast_recall": {
+                "expected_hits": 10,
+                "any_target_hits": 10,
+                "fix_cleared": 0,
+                "total": 24,
+                "pct": 41.7
+              },
+              "bfs_diff_k2": {
+                "extractable": 17,
+                "tp": 0,
+                "fp": 0,
+                "recall_pct": 0.0,
+                "specificity_pct": 100.0,
+                "precision_pct": 100.0,
+                "suggest_extractable": 17,
+                "suggest_total_candidates": 39
+              },
+              "cegar_verify_repro": {
+                "confirmed": 0,
+                "refuted": 0,
+                "inconclusive": 22
+              },
+              "by_language": {
+                "go": {
+                  "total": 12,
+                  "l1_hits": 0,
+                  "ast_hits": 7,
+                  "bfs_ext": 9,
+                  "bfs_tp": 0,
+                  "bfs_fp": 0
+                },
+                "java": {
+                  "total": 12,
+                  "l1_hits": 0,
+                  "ast_hits": 3,
+                  "bfs_ext": 8,
+                  "bfs_tp": 0,
+                  "bfs_fp": 0
+                }
+              },
+              "details": [
+                {
+                  "id": "nats-go-2299",
+                  "language": "go",
+                  "target_type": "js",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "nats-go-2298",
+                  "language": "go",
+                  "target_type": "js",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "nats-go-2297",
+                  "language": "go",
+                  "target_type": "jetStreamMsg",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "nats-go-2236",
+                  "language": "go",
+                  "target_type": "ObjectInfo",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "raft-591",
+                  "language": "go",
+                  "target_type": "NetworkTransport",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "ASYMMETRIC_CLEANUP",
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "ASYMMETRIC_CLEANUP",
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "raft-581",
+                  "language": "go",
+                  "target_type": "Raft",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "raft-570",
+                  "language": "go",
+                  "target_type": "Raft",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "raft-471",
+                  "language": "go",
+                  "target_type": "Raft",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "quic-go-6396",
+                  "language": "go",
+                  "target_type": "sentPacketHandler",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "ASYMMETRIC_CLEANUP",
+                    "EARLY_RETURN_STATE_TEAR",
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "ASYMMETRIC_CLEANUP",
+                    "EARLY_RETURN_STATE_TEAR",
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "quic-go-6409",
+                  "language": "go",
+                  "target_type": "rawConn",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "ASYMMETRIC_CLEANUP",
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "ASYMMETRIC_CLEANUP",
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "quic-go-6345",
+                  "language": "go",
+                  "target_type": "SendStream",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "ASYMMETRIC_CLEANUP",
+                    "EARLY_RETURN_STATE_TEAR",
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "ASYMMETRIC_CLEANUP",
+                    "EARLY_RETURN_STATE_TEAR",
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "quic-go-6368",
+                  "language": "go",
+                  "target_type": "Conn",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "ASYMMETRIC_CLEANUP",
+                    "ASYNC_AWAIT_CANCEL_UNSAFE",
+                    "EARLY_RETURN_STATE_TEAR",
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "ASYMMETRIC_CLEANUP",
+                    "ASYNC_AWAIT_CANCEL_UNSAFE",
+                    "EARLY_RETURN_STATE_TEAR",
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "HikariCP-2346",
+                  "language": "java",
+                  "target_type": "ProxyConnection",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "HikariCP-2243",
+                  "language": "java",
+                  "target_type": "ProxyDatabaseMetaData",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "HikariCP-2157",
+                  "language": "java",
+                  "target_type": "HikariPool",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "HikariCP-2199",
+                  "language": "java",
+                  "target_type": "ProxyConnection",
+                  "l1_hit": false,
+                  "ast_hit": true,
+                  "ast_kinds_pre": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "ast_kinds_post": [
+                    "IMPLICIT_FSM"
+                  ],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "lettuce-core-3867",
+                  "language": "java",
+                  "target_type": "NodeSelectionAsyncCommands",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "lettuce-core-3959",
+                  "language": "java",
+                  "target_type": "ReplayOutput",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "lettuce-core-3958",
+                  "language": "java",
+                  "target_type": "CipherCodec",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": false,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "lettuce-core-3943",
+                  "language": "java",
+                  "target_type": "RedisPublisher",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "resilience4j-2507",
+                  "language": "java",
+                  "target_type": "ThreadPoolBulkheadConfig",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "resilience4j-2510",
+                  "language": "java",
+                  "target_type": "TimerImpl",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "resilience4j-2490",
+                  "language": "java",
+                  "target_type": "SemaphoreBasedRateLimiter",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                },
+                {
+                  "id": "resilience4j-2488",
+                  "language": "java",
+                  "target_type": "CircuitBreakerStateMachine",
+                  "l1_hit": false,
+                  "ast_hit": false,
+                  "ast_kinds_pre": [],
+                  "ast_kinds_post": [],
+                  "bfs_extracted": true,
+                  "bfs_tp": false,
+                  "bfs_fp": false
+                }
+              ]
+            }
+          }
+        },
+        "holdout": {
+          "on": {
+            "repo_sweep": {
+              "total_files": 2825,
+              "total_parse_errors": 0,
+              "total_l1_findings": 0,
+              "total_ast_findings": 387,
+              "total_ast_ms": 2065.9,
+              "aggregate_files_per_sec": 1367.4,
+              "alerts_per_100_files": 13.7,
+              "by_kind": {
+                "ASYMMETRIC_CLEANUP": 23,
+                "ASYNC_AWAIT_CANCEL_UNSAFE": 14,
+                "EARLY_RETURN_STATE_TEAR": 91,
+                "IMPLICIT_FSM": 218,
+                "MISSING_TEARDOWN_CLEANUP": 3,
+                "SYNC_PRIMITIVE_HAZARD": 38
+              },
+              "repos": [
+                {
+                  "repo": "redis/go-redis",
+                  "language": "go",
+                  "files_scanned": 210,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 98,
+                  "ast_ms": 425.0,
+                  "l1_ms": 20.2,
+                  "files_per_sec": 494.1,
+                  "alerts_per_100_files": 46.67,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 5,
+                    "EARLY_RETURN_STATE_TEAR": 46,
+                    "IMPLICIT_FSM": 46,
+                    "SYNC_PRIMITIVE_HAZARD": 1
+                  }
+                },
+                {
+                  "repo": "grpc/grpc-go",
+                  "language": "go",
+                  "files_scanned": 585,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 143,
+                  "ast_ms": 505.6,
+                  "l1_ms": 269.7,
+                  "files_per_sec": 1156.9,
+                  "alerts_per_100_files": 24.44,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 10,
+                    "ASYNC_AWAIT_CANCEL_UNSAFE": 12,
+                    "EARLY_RETURN_STATE_TEAR": 34,
+                    "IMPLICIT_FSM": 69,
+                    "MISSING_TEARDOWN_CLEANUP": 2,
+                    "SYNC_PRIMITIVE_HAZARD": 16
+                  }
+                },
+                {
+                  "repo": "hashicorp/yamux",
+                  "language": "go",
+                  "files_scanned": 6,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 10,
+                  "ast_ms": 9.7,
+                  "l1_ms": 3.8,
+                  "files_per_sec": 615.5,
+                  "alerts_per_100_files": 166.67,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 1,
+                    "ASYNC_AWAIT_CANCEL_UNSAFE": 2,
+                    "EARLY_RETURN_STATE_TEAR": 4,
+                    "IMPLICIT_FSM": 2,
+                    "SYNC_PRIMITIVE_HAZARD": 1
+                  }
+                },
+                {
+                  "repo": "redis/jedis",
+                  "language": "java",
+                  "files_scanned": 562,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 33,
+                  "ast_ms": 391.8,
+                  "l1_ms": 252.5,
+                  "files_per_sec": 1434.2,
+                  "alerts_per_100_files": 5.87,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 2,
+                    "IMPLICIT_FSM": 27,
+                    "MISSING_TEARDOWN_CLEANUP": 1,
+                    "SYNC_PRIMITIVE_HAZARD": 3
+                  }
+                },
+                {
+                  "repo": "apache/httpcomponents-client",
+                  "language": "java",
+                  "files_scanned": 663,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 48,
+                  "ast_ms": 324.7,
+                  "l1_ms": 37.6,
+                  "files_per_sec": 2041.6,
+                  "alerts_per_100_files": 7.24,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 2,
+                    "EARLY_RETURN_STATE_TEAR": 6,
+                    "IMPLICIT_FSM": 31,
+                    "SYNC_PRIMITIVE_HAZARD": 9
+                  }
+                },
+                {
+                  "repo": "eclipse-vertx/vert.x",
+                  "language": "java",
+                  "files_scanned": 799,
+                  "parse_errors": 0,
+                  "l1_findings": 0,
+                  "ast_findings": 55,
+                  "ast_ms": 409.0,
+                  "l1_ms": 33.9,
+                  "files_per_sec": 1953.7,
+                  "alerts_per_100_files": 6.88,
+                  "by_kind": {
+                    "ASYMMETRIC_CLEANUP": 3,
+                    "EARLY_RETURN_STATE_TEAR": 1,
+                    "IMPLICIT_FSM": 43,
+                    "SYNC_PRIMITIVE_HAZARD": 8
+                  }
+                }
+              ]
+            },
+            "pr_benchmark": {
+              "total_prs": 24,
+              "parse_errors": 0,
+              "l1_recall": {
+                "hits": 0,
+                "total": 24,
+                "pct": 0.0
+              },
+              "ast_recall": {
+                "expected_hits": 10,
+                "any_target_hits": 11,
+                "fix_cleared": 0,
+                "total": 24,
+                "pct": 41.7
+              },
+              "bfs_diff_k2": {
+                "extractable": 18,
+                "tp": 1,
+                "fp": 0,
+                "recall_pct": 5.6,
+                "specificity_pct": 100.0,
+                "precision_pct": 100.0,
+                "suggest_extractable": 18,
+                "suggest_total_candidates": 10
+              },
+              "cegar_verify_repro": {
+                "confirmed": 0,
+                "refuted": 0,
+                "inconclusive": 20
+              },
+              "by_language": {
+                "go": {
+                  "total": 12,
+                  "l1_hits": 0,
+                  "ast_hits": 6,
+                  "bfs_ext": 9,
+                  "bfs_tp": 0,
+                  "bfs_fp": 0
+                },
+                "java": {
+                  "total": 12,
+                  "l1_hits": 0,
+                  "ast_hits": 4,
+                  "bfs_ext": 9,
+                  "bfs_tp": 1,
+                  "bfs_fp": 0
+                }
+              },
+              "details": []
+            }
+          }
+        }
+      },
+      "wall_seconds": 61.23
+    },
+    "suite1_historical_prs": {
+      "dev": {
+        "extractable": 22,
+        "k2_tp": 0,
+        "k2_fp": 0,
+        "k2_spec_pct": 100.0
+      },
+      "val1": {
+        "extractable": 13,
+        "k2_tp": 3,
+        "k2_fp": 0,
+        "k2_spec_pct": 100.0
+      },
+      "holdout2_blind": {
+        "extractable": 12,
+        "k2_tp": 0,
+        "k2_fp": 1,
+        "k2_spec_pct": 91.7
+      },
+      "dev_val1_auto_lock_k2": {
+        "ext": 35,
+        "tp": 4,
+        "fp": 0,
+        "prec_pct": 100.0
+      }
+    },
+    "suite2_agent_closed_loop": {
+      "tier_a_tp": 4,
+      "tier_b1_tp": 8,
+      "tier_b2_tp": 12,
+      "tier_c_tp": 20,
+      "tier_c_fp": 0,
+      "tier_c_recall_pct": 100.0,
+      "tier_c_spec_pct": 100.0
+    }
+  }
+}

@@ -42,6 +42,7 @@ pub(super) fn extract_ts_fsm(
     matrix: &TypeStateMatrix,
     v06_enabled: bool,
     v06_frontend: bool,
+    sync_fsm_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     // Collect workspace TS enums (`enum`, string-literal unions, and `as const` object enums)
     // and object-type schemas (`interface` / `type Foo = { ... }`) for CEGAR constructor/factory synthesis.
@@ -87,8 +88,24 @@ pub(super) fn extract_ts_fsm(
         }
     }
 
+    // Find target file early so protocol/sync FSM analysis works even on sync-only classes
+    let target_norm = normalize_rel_path(&matrix.file);
+    let (_, src) = all_files
+        .iter()
+        .copied()
+        .find(|(p, _)| normalize_rel_path(p) == target_norm)
+        .ok_or_else(|| format!("source file `{}` not found", matrix.file))?;
+    let sync_analysis_opt = if sync_fsm_enabled {
+        crate::protocol_fsm::analyze_ts_type_in_source(&matrix.file, src, &matrix.type_name)
+    } else {
+        None
+    };
+    let has_sync_fsm = sync_analysis_opt
+        .as_ref()
+        .is_some_and(|a| a.has_any_closable_chan_or_lock_ops());
+
     let mut fields = build_extracted_fields(&matrix.state_fields, &workspace_enums, &extra_enum_fields);
-    if fields.is_empty() {
+    if fields.is_empty() && !has_sync_fsm {
         return Err(format!(
             "class `{}` has no extractable finite state fields",
             matrix.type_name
@@ -115,8 +132,7 @@ pub(super) fn extract_ts_fsm(
         .map(|m| (m.method_name.as_str(), m))
         .collect();
 
-    // Find target file and resolve 1-hop superclass file if present
-    let target_norm = normalize_rel_path(&matrix.file);
+    // Resolve 1-hop superclass file if present
     let mut stem_to_src: BTreeMap<String, (&str, &str)> = BTreeMap::new();
     for &(p, s) in all_files {
         let stem = ts_file_stem(p);
@@ -124,12 +140,6 @@ pub(super) fn extract_ts_fsm(
             stem_to_src.insert(stem, (p, s));
         }
     }
-
-    let (_, src) = all_files
-        .iter()
-        .copied()
-        .find(|(p, _)| normalize_rel_path(p) == target_norm)
-        .ok_or_else(|| format!("source file `{}` not found", matrix.file))?;
 
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(&matrix.file).unwrap_or_else(|_| SourceType::ts());
@@ -621,7 +631,7 @@ pub(super) fn extract_ts_fsm(
         }
         flows.truncate(MAX_FLOWS_PER_TYPE);
 
-        return Ok(ExtractedFsm {
+        let mut fsm = ExtractedFsm {
             file: matrix.file.clone(),
             line: matrix.line,
             language: Language::TypeScript,
@@ -639,7 +649,17 @@ pub(super) fn extract_ts_fsm(
             adopted_fields: BTreeSet::new(),
             overwritten_presence_fields: BTreeSet::new(),
             ilvm_source: String::new(),
-        });
+        };
+        if let Some(ref sa) = sync_analysis_opt {
+            crate::sync_fsm::inject_sync_into_extracted_fsm(&mut fsm, sa);
+        }
+        if fsm.fields.is_empty() {
+            return Err(format!(
+                "class `{}` has no extractable finite state fields",
+                matrix.type_name
+            ));
+        }
+        return Ok(fsm);
     }
 
     // Fallback: extract top-level closure factory / React Hook / Vue composable `StateUnit`
@@ -668,7 +688,7 @@ pub(super) fn extract_ts_fsm(
     }
     flows.truncate(MAX_FLOWS_PER_TYPE);
 
-    Ok(ExtractedFsm {
+    let mut fsm = ExtractedFsm {
         file: matrix.file.clone(),
         line: matrix.line,
         language: Language::TypeScript,
@@ -686,7 +706,17 @@ pub(super) fn extract_ts_fsm(
         adopted_fields: BTreeSet::new(),
         overwritten_presence_fields: BTreeSet::new(),
         ilvm_source: String::new(),
-    })
+    };
+    if let Some(ref sa) = sync_analysis_opt {
+        crate::sync_fsm::inject_sync_into_extracted_fsm(&mut fsm, sa);
+    }
+    if fsm.fields.is_empty() {
+        return Err(format!(
+            "class `{}` has no extractable finite state fields",
+            matrix.type_name
+        ));
+    }
+    Ok(fsm)
 }
 
 pub(super) fn collect_ts_object_type_schemas(

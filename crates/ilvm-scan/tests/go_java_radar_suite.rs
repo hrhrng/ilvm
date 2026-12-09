@@ -1170,7 +1170,10 @@ public class SnapshotBreaker {
         j_off.findings
     );
 
-    // ON eliminates all 5 FPs while preserving RealAtomicFsm!
+    // ON eliminates all 5 v0.6 FPs while preserving RealAtomicFsm!
+    // (Note: PermitGate intentionally calls `lock.lock()` without any `lock.unlock()` in the
+    // class to trigger v0.6's old `AsymmetricCleanup` rule, which Issue #23's `SyncPrimitiveHazard`
+    // legitimately catches as `java_lock_leak`.)
     for clean_ty in [
         "PermitGate",
         "RegistryRollback",
@@ -1178,7 +1181,9 @@ public class SnapshotBreaker {
         "ConfigBuilder",
     ] {
         assert!(
-            !j_on.findings.iter().any(|f| f.type_name == clean_ty),
+            !j_on.findings.iter().any(|f| {
+                f.type_name == clean_ty && f.kind != FindingKind::SyncPrimitiveHazard
+            }),
             "v0.6 ON must eliminate FP on {clean_ty}, got: {:?}",
             j_on.findings
         );

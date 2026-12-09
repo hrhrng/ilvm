@@ -43,15 +43,27 @@ pub fn compute_signal_score(finding: &AstFinding) -> u16 {
         FindingKind::SyncPrimitiveHazard => {
             if has_pattern("go_double_lock")
                 || has_pattern("rust_double_lock")
+                || has_pattern("java_double_lock")
+                || has_pattern("py_double_lock")
                 || has_pattern("go_rwlock_upgrade")
                 || has_pattern("rust_rwlock_upgrade")
+                || has_pattern("java_rwlock_upgrade")
                 || has_pattern("go_abba_lock_order")
                 || has_pattern("rust_abba_lock_order")
+                || has_pattern("java_abba_lock_order")
+                || has_pattern("py_abba_lock_order")
             {
                 94
             } else if has_pattern("go_lock_early_return_leak")
+                || has_pattern("java_lock_leak")
+                || has_pattern("java_double_unlock")
+                || has_pattern("py_lock_leak")
                 || has_pattern("rust_sync_lock_across_await")
+                || has_pattern("py_blocking_lock_across_await")
                 || has_pattern("go_chan_double_close")
+                || has_pattern("go_unbuffered_chan_cancel_leak")
+                || has_pattern("ts_unsettled_promise")
+                || has_pattern("py_swallowed_cancelled_error")
             {
                 90
             } else {
