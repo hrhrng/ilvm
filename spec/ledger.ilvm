@@ -1,52 +1,411 @@
-// Self-Dogfooded Compiled Formal Verification Ledger (`INV-ILVM-37`)
-// Single Source of Truth for ILVM's verified specifications and anti-vacuity proof floors.
-// Verify directly with: `ilvm check spec/ledger.ilvm --root .`
-// Render Markdown view: `ilvm build spec/ledger.ilvm --emit markdown`
+// Compiled Formal Verification Ledger — Single Source of Truth (`INV-ILVM-37`, `INV-ILVM-43`)
+//
+// All ILVM compiler, verifier, scanner, multi-language codegen, and self-hosting obligations
+// live in this compiled `.ilvm` ledger. `spec/invariants.md` is an auto-rendered read-only view.
+//
+// Verify directly (lex/parse/type/path/BFS/liveness/mutation/zero-drift view):
+//   ilvm check spec/ledger.ilvm --root . --require-prefix INV-ILVM --verify-markdown spec/invariants.md
+// Regenerate read-only Markdown view:
+//   ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md
 
-ledger ilvm_self_dogfood version 1
+ledger ilvm_invariants version 1
 
-obligation INV-SELF-1 {
-  category: SelfHosting,
-  description: "Self-hosted CEGAR verifier decision core satisfies safety, SF liveness, and 100% mutation kill score",
-  spec: "spec/cegar_verifier.ilvm",
-  min_mutation: 100,
-  anti_vacuity: "test_self_hosted_cegar_verifier_zero_drift_100pct_mutation_and_cli_bidirectional_diff",
-}
-
-obligation INV-SELF-2 {
+obligation INV-ILVM-1 {
   category: Safety,
-  description: "MinIO EC Quorum Write + Heal satisfies all safety invariants, SF liveness, and 100% mutation kill score",
-  spec: "examples/minio_ec_quorum_heal.ilvm",
-  min_mutation: 100,
-  anti_vacuity: "test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_oracle",
+  description: "核心编译与检验器零 I/O、完全确定性",
+  formal: "`ilvm-core` has zero filesystem, network, clock, RNG, or `HashMap` iteration nondeterminism",
+  modules: ["crates/ilvm-core/src/lib.rs"],
+  gate: "`ilvm fsm-scan --purity-check` + determinism test",
+  anti_vacuity: "test_deterministic_check_output",
 }
 
-obligation INV-SELF-3 {
+obligation INV-ILVM-2 {
   category: Safety,
-  description: "Ray Plasma shared-memory object lifecycle prevents SIGBUS/leaks with >= 85% mutation kill score",
-  spec: "examples/ray_plasma_lifecycle.ilvm",
-  min_mutation: 85,
-  anti_vacuity: "test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_oracle",
+  description: "漏处理写操作 `Ambiguous` 未知异常绝不放行",
+  formal: "Any `perform` of a `mutating` effect without an explicit `Ambiguous` (or `_`) arm is rejected at compile time",
+  modules: ["crates/ilvm-core/src/validate.rs"],
+  gate: "Unit + negative compiler test",
+  anti_vacuity: "test_neg_missing_ambiguous_arm_rejected",
 }
 
-obligation INV-SELF-4 {
-  category: Concurrency,
-  description: "Structured quorum(k of n) write satisfies Fail-Closed Ambiguous and 100% mutation kill score",
+obligation INV-ILVM-3 {
+  category: Safety,
+  description: "声明为 `monotonic` 的单调字段绝不允许倒退",
+  formal: "Decrementing or resetting a `monotonic` field fails static validation and BFS transition checks",
+  modules: ["crates/ilvm-core/src/validate.rs", "crates/ilvm-core/src/checker.rs"],
+  gate: "Static check + BFS check",
+  anti_vacuity: "test_neg_monotonic_decrease_rejected",
+}
+
+obligation INV-ILVM-4 {
+  category: Safety,
+  description: "漏围栏导致的双活/不变量违背必被 BFS 捕获并输出最短反例",
+  formal: "Multi-shot BFS explores `Ok`, `Rejected`, `Ambiguous(unapplied)`, `Ambiguous(applied)`, and `Cancel` at every `@label`",
+  modules: ["crates/ilvm-core/src/checker.rs", "examples/sandbox_migrate_v1.ilvm"],
+  spec: "examples/sandbox_migrate_v1.ilvm",
+  gate: "Anti-vacuity dual test on `examples/sandbox_migrate_v1_buggy.ilvm`",
+  anti_vacuity: "test_neg_buggy_migration_catches_dual_active",
+}
+
+obligation INV-ILVM-5 {
+  category: Upgrade,
+  description: "跨版本删除或破坏挂起断点必被 `ilvm diff` 拦截",
+  formal: "Every reachable `v1` `@label` must exist in `v2` or map via `migrate v1 -> v2`, and migrated states must satisfy all `v2` invariants",
+  modules: ["crates/ilvm-core/src/upgrade.rs"],
+  gate: "Upgrade diff tests",
+  anti_vacuity: "test_neg_unmapped_checkpoint_rejected",
+}
+
+obligation INV-ILVM-6 {
+  category: Soundness,
+  description: "生成的 Rust 状态机代码零依赖且可直接通过 `rustc` 编译并执行",
+  formal: "`emit::rust` produces valid Rust deriving `Clone, Eq, Hash` with working `step()` and `check_invariants()`",
+  modules: ["crates/ilvm-core/src/emit/rust.rs"],
+  gate: "End-to-end `rustc` compile + run test",
+  anti_vacuity: "test_emit_all_targets_and_rustc_executes_generated_rust",
+}
+
+obligation INV-ILVM-7 {
+  category: Equivalence,
+  description: "同一份语言无关 JSON Trace 在 Rust 与 TypeScript 后端逐 step 回放输出完全一致",
+  formal: "Generated Rust and TypeScript FSMs produce identical checkpoints, effects, state projections, and completion results on all exported JSON trace vectors",
+  modules: ["crates/ilvm-core/src/traces.rs", "crates/ilvm-core/src/emit/rust.rs", "crates/ilvm-core/src/emit/typescript.rs"],
+  gate: "Cross-language DRT replay (`rustc` + `node`)",
+  anti_vacuity: "test_cross_language_json_trace_differential_replay_rust_vs_typescript",
+}
+
+obligation INV-ILVM-8 {
+  category: Observability,
+  description: "可视化 Mermaid 状态图必包含所有断点并在存在反例时高亮违背路径",
+  formal: "`emit::mermaid` renders all checkpoints/edges and highlights `VIOLATION` styling whenever BFS finds a counterexample",
+  modules: ["crates/ilvm-core/src/emit/mermaid.rs"],
+  gate: "Mermaid graph test",
+  anti_vacuity: "test_mermaid_visual_highlights_counterexample",
+}
+
+obligation INV-ILVM-9 {
+  category: Conformance,
+  description: "零侵入 CI 轨迹校验必捕获真实代码的跳步越权、状态漂移与单调倒退",
+  formal: "`trace_check::validate_jsonl_trace` accepts conforming JSONL logs (including `effect_cancel`) and rejects out-of-order effects, state drift, and monotonic decreases",
+  modules: ["crates/ilvm-core/src/trace_check.rs"],
+  gate: "Positive + 3 negative trace-check tests",
+  anti_vacuity: "test_zero_intrusion_trace_check_valid_and_catches_skipped_fence_and_drift",
+}
+
+obligation INV-ILVM-10 {
+  category: Governance,
+  description: "不变量账本校验必捕获重复 ID、缺失反例与断链路径",
+  formal: "`ledger::check_ledger_markdown` + `verify_ledger_paths` rejects duplicate IDs, missing required prefixes, blank/TBD anti-vacuity cells, and missing referenced files",
+  modules: ["crates/ilvm-core/src/ledger.rs"],
+  gate: "Self-dogfood `spec/invariants.md` + negative ledger tests",
+  anti_vacuity: "test_ledger_check_dogfood_and_negatives",
+}
+
+obligation INV-ILVM-11 {
+  category: Purity,
+  description: "状态机雷达与纯核门禁必捕获隐式多布尔状态与禁用 I/O/锁，且忽略注释/原始字符串与测试块",
+  formal: "`fsm_scan` strips `//`, nested `/* */`, `\"...\"`, `r#\"...\"#`, and `#[cfg(test)]`, flags impure constructs in core, and detects multi-flag implicit FSM structs",
+  modules: ["crates/ilvm-core/src/fsm_scan.rs"],
+  gate: "Self-dogfood purity check on `crates/ilvm-core/src/` + negative tests",
+  anti_vacuity: "test_fsm_scan_purity_and_implicit_flag_radar",
+}
+
+obligation INV-ILVM-12 {
+  category: Coverage,
+  description: "轨迹覆盖率门禁必识破“只测快乐路径”的空洞日志并准确统计故障/取消分支覆盖率",
+  formal: "`compute_trace_coverage` compares validated JSONL logs (including `effect_cancel`) against the exact BFS-reachable checkpoint & outcome universe, rejecting invalid traces",
+  modules: ["crates/ilvm-core/src/trace_check.rs", "crates/ilvm-core/src/checker.rs"],
+  gate: "Trace-coverage positive + invalid-trace negative tests",
+  anti_vacuity: "test_trace_coverage_happy_vs_fault_and_cancel_paths",
+}
+
+obligation INV-ILVM-13 {
+  category: "Radar (AST+CFG)",
+  description: "Rust (`syn`) 与 TypeScript (`oxc_parser`) 真 AST/CFG 雷达必捕获不对称清理、早退撕裂与跨 `await` 取消泄漏，且对干净代码零误报",
+  formal: "`ilvm-scan` catches `ImplicitMultiFlagStateMachine`, `AsymmetricCleanup`, `EarlyReturnStateTear`, and `AsyncAwaitCancelUnsafe` across Rust & TS while yielding 0 false positives on guarded/DTO code",
+  modules: ["crates/ilvm-scan/src/rust_ast.rs", "crates/ilvm-scan/src/ts_ast.rs"],
+  gate: "Golden OSS recall suite (`quinn#2857`, `mcp#2547`, async cancel) + clean FP control",
+  anti_vacuity: "test_rust_recall_quinn_2857_early_return_tear_before_and_after_fix",
+}
+
+obligation INV-ILVM-14 {
+  category: Mining,
+  description: "零依赖动态轨迹挖矿必准确聚类真实 JSONL 迁移边、归纳单调字段并暴露规约外漂移",
+  formal: "`trace_mine::mine_jsonl_traces` clusters edges into Mermaid, detects non-decreasing numeric fields, emits starter `.ilvm`, and flags spec divergences",
+  modules: ["crates/ilvm-core/src/trace_mine.rs"],
+  gate: "Trace-mine conforming + divergent trace tests",
+  anti_vacuity: "test_dynamic_trace_mine_clusters_edges_and_infers_monotonic",
+}
+
+obligation INV-ILVM-15 {
+  category: Anti-Vacuity,
+  description: "规约变异测试与死断点检测必识破空洞不变量与不可达流程",
+  formal: "`mutate::mutate_module` kills real protocol mutants on sound specs and scores 0% on vacuous invariants; `CheckReport::unreachable_checkpoints` flags dead flows",
+  modules: ["crates/ilvm-core/src/mutate.rs", "crates/ilvm-core/src/checker.rs"],
+  gate: "Sound-spec mutation + vacuous-spec negative tests",
+  anti_vacuity: "test_spec_mutation_kills_real_mutants_and_catches_vacuous_spec",
+}
+
+obligation INV-ILVM-16 {
+  category: CEGIS,
+  description: "BFS 反例导出为 JSONL 后必可被 `trace-check` 直接重放并 100% 复现不变量违背",
+  formal: "`checker::counterexample_to_jsonl` produces canonical JSONL replayed deterministically by `validate_jsonl_trace` in `<1ms`",
+  modules: ["crates/ilvm-core/src/checker.rs", "crates/ilvm-core/src/trace_check.rs"],
+  gate: "CEGIS JSONL roundtrip + JSON diagnostic test",
+  anti_vacuity: "test_cegis_counterexample_jsonl_roundtrip_and_dead_checkpoint_detection",
+}
+
+obligation INV-ILVM-17 {
+  category: "Workspace Index",
+  description: "仓库级多文件轻量 AST 索引必零编译解析跨文件 `impl`/`Drop`、`Arc<Mutex<Inner>>` 与 TS/Python 跨文件继承及 `super.*` 清理，且保持同名跨模块隔离与 Alpha 不变性",
+  formal: "`ilvm-scan` 2-pass workspace index resolves split-file Rust `impl`/`Drop` & wrapper-`Inner` fields and cross-file TS/Python superclasses/`super` calls without cross-module name bleed",
+  modules: ["crates/ilvm-scan/src/workspace.rs", "crates/ilvm-scan/src/lib.rs"],
+  gate: "Multi-file Rust/TS/Python workspace + alpha-invariance test",
+  anti_vacuity: "test_workspace_multifile_ast_index_rust_ts_python_and_alpha_invariance",
+}
+
+obligation INV-ILVM-18 {
+  category: "Code-First BFS Lint",
+  description: "纯核与非纯核 Rust/TS/Python 代码必可零 TLA+ 直接抽象为合法 `.ilvm`，并由原生 BFS 发现隐式状态、互斥标志聚类、状态爆炸、死锁、终态复活与契约漂移（且保持 Alpha 不变性）",
+  formal: "`ilvm-scan::extract` + `ilvm-core::graph_lint` abstract impure I/O (`?`/`throw`/`raise`/`.await`/`CancelledError`) into valid `.ilvm`, report `STATE_SPACE_EXPLOSION`/`GHOST_STATE_RATIO`/`DEADLOCK`/`TERMINAL_RESURRECTION`/cancel tears with `EXACT` vs `SYMBOLIC` grading, and detect `--sync` drift",
+  modules: ["crates/ilvm-scan/src/extract.rs", "crates/ilvm-core/src/graph_lint.rs"],
+  gate: "Multi-language impure extraction + graph-lint + alpha-invariance tests",
+  anti_vacuity: "test_code_first_impure_extract_and_bfs_lint_rust_python_ts_and_alpha_invariance",
+}
+
+obligation INV-ILVM-19 {
+  category: "Concrete CEGAR & Replay",
+  description: "零生产侵入的真代码具体化与无 `Clone`/`Hash` 重放层必可在 Rust/TS/Python 上实锤真缺陷、证伪不可能的 `SYMBOLIC` 假路径，并捕获抽象层不可见的纯数据面算术缺陷",
+  formal: "`ilvm-scan::repro` emits directly runnable Rust (`rustc`), Node (`.mjs`), and Python (`asyncio`) CEGAR repro & Stateless Replay/DST harnesses requiring zero `Clone + Hash + Eq` or production edits, distinguishing `CONFIRMED_REAL_BUG` vs `SPURIOUS_ABSTRACT_PATH` (`--verify-repro`) and catching concrete arithmetic panics",
+  modules: ["crates/ilvm-scan/src/repro.rs", "crates/ilvm-scan/src/extract.rs"],
+  gate: "Live 3-language (`rustc` + `node` + `python3`) concrete repro, one-command `--verify-repro` CEGAR & zero-`Clone` replay E2E suite",
+  anti_vacuity: "test_concrete_repro_cegar_and_stateless_replay_live_rust_python_js",
+}
+
+obligation INV-ILVM-20 {
+  category: "Concurrency & DST",
+  description: "原生多任务并发交错（对称归约）必捕获跨 `.await`/`@checkpoint` 的异步竞态，且种子化原生 DST 必可确定性复现截断后的深层违背",
+  formal: "`checker::next_transitions` interleaves up to `max_concurrent_frames` canonically sorted `ActiveFrame`s (`--concurrency K`), catching concurrent close/re-entrancy TOCTOU races on both `.ilvm` specs and extracted impure code; SplitMix64 `run_seeded_dst` (`--seed u64`) deterministically finds deep violations beyond BFS truncation",
+  modules: ["crates/ilvm-core/src/checker.rs", "crates/ilvm-core/src/graph_lint.rs"],
+  gate: "Concurrent async close race (buggy vs fixed) + deterministic seeded DST tests",
+  anti_vacuity: "test_concurrency_multiframe_interleaving_catches_async_close_race",
+}
+
+obligation INV-ILVM-21 {
+  category: "Liveness (Tarjan SCC)",
+  description: "原生纯 Rust Tarjan SCC 活性检验必捕获不可逃逸死锁与多状态活锁环，且对公平重试协议零误报",
+  formal: "Iterative $O(V+E)$ `liveness::tarjan_sccs` checks `eventually` (`<> Q` and `P ~> Q` Leads-To under Strong Fairness) and automatic `LIVELOCK_TRAP` bottom SCCs without external TLA+/TLC/JVM, outputting stem + cycle lasso counterexamples while passing fair fault-retry loops",
+  modules: ["crates/ilvm-core/src/liveness.rs", "crates/ilvm-core/src/graph_lint.rs"],
+  spec: "examples/liveness_retry_ok.ilvm",
+  gate: "Safe retry + livelock cycle + deadlock sink + automatic `LIVELOCK_TRAP` SCC tests",
+  anti_vacuity: "test_tarjan_scc_liveness_eventually_leads_to_and_livelock_trap",
+}
+
+obligation INV-ILVM-22 {
+  category: "Zero-Alloc & 4-Way TV",
+  description: "生成的 `u64` 位图热路径、`--no-std` 与 `--layout fvdd` 五文件纯核必与参考解释器及 TS 后端四路语义完全一致，且热路径严格零堆分配",
+  formal: "`emit::rust` lowers `set<Enum>` (`|E|<=64`) to `Copy` `u64` bitmask sets, emits zero-alloc `step_into`/`step_batch`/`observe` RV monitor + thin `Port`/`InMemoryPort` TCK in single-file, `--layout fvdd`, and `#![no_std]` profiles, verified by 4-way translation validation and counting `#[global_allocator]` asserting 0 allocs across 50,000 steps",
+  modules: ["crates/ilvm-core/src/emit/rust.rs"],
+  gate: "4-way translation validation (`interpreter == single-Rust == FVDD-5-file-Rust == TS`) + `#![no_std]` rlib compile + `#[global_allocator]` 0-alloc proof",
+  anti_vacuity: "test_v03_zero_alloc_hot_path_and_nostd_compilation",
+}
+
+obligation INV-ILVM-23 {
+  category: "Quorum, StaleRead & Rollback",
+  description: "`quorum(k of n)` 结构化并发、`readonly stale_allowed` 对抗陈旧读与双向金丝雀回滚（`v1 ↔ v2`）必严格 Fail-Closed 且零堆分配编译",
+  formal: "`quorum(k of n)` (`1/N`=race, `N/N`=parallel, `k/N`=quorum) enforces Fail-Closed `Ambiguous`, models partial-write `Ambiguous(applied=true)` in BFS, and compiles to `u64` bitmask `#![no_std]` Rust (`ResumeBranch`); `readonly stale_allowed` injects adversarial `StaleRead` catching Informer TOCTOU; `verify_bidirectional_upgrade` proves both `v1 -> v2` and rollback `v2 -> v1`",
+  modules: ["crates/ilvm-core/src/checker.rs", "crates/ilvm-core/src/upgrade.rs", "crates/ilvm-core/src/emit/rust.rs"],
   spec: "examples/quorum_ec_write.ilvm",
   min_mutation: 100,
+  gate: "Quorum partial-write + `#![no_std]` codegen + adversarial `StaleRead` + bidirectional rollback tests",
   anti_vacuity: "test_v03_quorum_bfs_fail_closed_race_parallel_and_nostd_rust_codegen",
 }
 
-obligation INV-SELF-5 {
-  category: Security,
-  description: "Codex Agent Harness enforces secret<T> non-leakage, capability gates, and tool cancellation safety",
+obligation INV-ILVM-24 {
+  category: "Pragmatic Self-Hosting",
+  description: "`ilvm-cli` 的 `--verify-repro` CEGAR 决策核心必由 `ilvm` 自身从 `spec/cegar_verifier.ilvm` 验证并自举生成，且零漂移、100% 变异杀死、运行期在线 RV FailFast 守护",
+  formal: "`spec/cegar_verifier.ilvm` passes BFS Safety + Tarjan SCC Liveness + 100% `ilvm mutate`, compiles via `ilvm build --emit rust --layout fvdd` byte-for-byte into `crates/ilvm-cli/src/cegar_verifier_v1/` (0 purity violations), and drives `ilvm-cli --verify-repro` via `CegarStatePort` + `observe(OnViolation::FailFast)`",
+  modules: ["spec/cegar_verifier.ilvm", "crates/ilvm-cli/src/cegar_verifier_v1/mod.rs", "crates/ilvm-cli/src/main.rs"],
+  spec: "spec/cegar_verifier.ilvm",
+  min_mutation: 100,
+  gate: "Self-hosting zero-drift byte-for-byte check + 100% mutation gate + live `--verify-repro` CEGAR E2E",
+  anti_vacuity: "test_self_hosted_cegar_verifier_zero_drift_100pct_mutation_and_cli_bidirectional_diff",
+}
+
+obligation INV-ILVM-25 {
+  category: "Value Model & Secret Flow",
+  description: "`struct`、`map<K, V>`、`secret<T>`、纯 `fn` 与有界量词 `forall`/`exists` 必可静态拦截密钥泄漏并跨 BFS/Rust/TS 语义一致",
+  formal: "`validate.rs` rejects `secret<T>` leakage into non-secret sinks (`E_SECRET_LEAK`); emitted Rust `Secret<T>` redacts `Debug` as `<REDACTED>`; `struct`/`map`/pure `fn`/`forall`/`exists` verify in BFS and compile/run cleanly across Rust & TypeScript (`examples/codex_agent_harness.ilvm`)",
+  modules: ["crates/ilvm-core/src/validate.rs", "crates/ilvm-core/src/checker.rs", "crates/ilvm-core/src/emit/rust.rs", "crates/ilvm-core/src/emit/typescript.rs"],
   spec: "examples/codex_agent_harness.ilvm",
+  gate: "`secret<T>` leak rejection + `<REDACTED>` Debug + `forall` unauthorized tool catch + live Rust/TS Codex harness",
   anti_vacuity: "test_v03_value_types_secret_non_leakage_pure_fn_and_quantifiers",
 }
 
-obligation INV-SELF-6 {
-  category: Upgrade,
-  description: "Sandbox migration v1 fencing protocol prevents dual-active split-brain under Ambiguous faults",
-  spec: "examples/sandbox_migrate_v1.ilvm",
-  anti_vacuity: "test_neg_buggy_migration_catches_dual_active",
+obligation INV-ILVM-26 {
+  category: "Effects, Leases, Interrupts & TCK",
+  description: "`mutating idempotent(key)`、`Rejected(code)`、`requires_cap`、TrueTime 三态 `lease` 漂移、检查点中断 `on <sig> while @cp` 与 `ilvm test-harness` 崩溃点模拟必严密防回归",
+  formal: "BFS enforces at-most-once `idempotent(key)` vs double-apply without it, forks typed `Rejected(code)` variants, injects `@clock Valid -> Uncertain -> Expired` drift on `lease` fields, explores `on <sig> while @cp` interrupts, and `emit::test_harness` runs Outbox crash-point recovery + counterexample export on Rust & TS",
+  modules: ["crates/ilvm-core/src/checker.rs", "crates/ilvm-core/src/emit/test_harness.rs", "crates/ilvm-cli/src/main.rs"],
+  gate: "Idempotent vs double-charge dual + `E_MISSING_CAPABILITY` + TrueTime lease split-brain + interrupt cleanup + live Rust/TS `test-harness --run`",
+  anti_vacuity: "test_v03_idempotent_requires_cap_truetime_lease_and_interrupts",
+}
+
+obligation INV-ILVM-27 {
+  category: "Fairness & Swarm DST",
+  description: "`None` / 弱公平 (`WF`) / 强公平 (`SF`, Anvil ESR) 活性判定必严格分离，对抗故障永不视作公平进展，且 Swarm DST 必种子可复现",
+  formal: "Emerson-Lei Streett SCC refinement in `liveness.rs` distinguishes `None` (unfair cycle), `Weak` (continuous enablement), and `Strong` (intermittent Anvil ESR convergence), rejects adversarial-only escapes (`LIVENESS_SF_VIOLATION`), and Groce-style Swarm DST (`--swarm --seed`) deterministically reproduces deep bugs and runs 100k+ steps",
+  modules: ["crates/ilvm-core/src/liveness.rs", "crates/ilvm-core/src/checker.rs"],
+  gate: "5-case `None`/`WF`/`SF`/adversarial-escape separation + 100k-step MinIO/Ray Plasma Swarm DST",
+  anti_vacuity: "test_v04_wf_vs_sf_vs_unfair_liveness_separation_and_anvil_esr",
+}
+
+obligation INV-ILVM-28 {
+  category: "Distributed Cluster & Symmetry",
+  description: "原生多节点 `cluster` 校验器必覆盖丢包/重放/乱序/分区/崩溃重启，精确 $S_N$ 对称归约不得漏报任何分裂脑缺陷",
+  formal: "`distributed::check_cluster` verifies multi-node routed `broadcast`/`unicast`/`reply` protocols under adversarial network faults with exact $S_N$ node-ID & partition-polarity canonicalization (`>5x` reduction on 3-node Raft), catching Raft §5.2 volatile-vote split-brain identically with and without symmetry reduction",
+  modules: ["crates/ilvm-core/src/distributed.rs", "examples/distributed_leader_lease.ilvm"],
+  gate: "3-node Raft safe (`sym` vs `nosym`) + volatile-vote crash split-brain + cluster `SF` liveness",
+  anti_vacuity: "test_v04_distributed_cluster_raft_safety_symmetry_and_crash_split_brain",
+}
+
+obligation INV-ILVM-29 {
+  category: "Assume-Guarantee & Pair Check",
+  description: "跨模块 Assume-Guarantee 组合与零侵入 `--pair TypeA,TypeB` 必捕获跨服务前置条件违约与联合不变量破坏",
+  formal: "`compose::check_composition` links caller effects to callee flows under `Ok`/`Rejected`/`Ambiguous(applied=false|true)`, catches `AG_ASSUMPTION_VIOLATED` under `--strict-ag` and joint invariant violations (`a.x => b.y`), and auto-discovers pair links on extracted Rust/TS/Python classes",
+  modules: ["crates/ilvm-core/src/compose.rs", "crates/ilvm-cli/src/main.rs"],
+  gate: "Safe composition + strict AG violation + Ambiguous joint violation + CLI `--pair` on Rust code",
+  anti_vacuity: "test_v04_assume_guarantee_composition_and_ag_precondition_violation",
+}
+
+obligation INV-ILVM-30 {
+  category: "Dual-Trace Hyperproperties",
+  description: "多租户无干扰、崩溃/休眠透明性与参考-优化核等价性双迹检验必捕获信息泄漏、易失状态漂移与优化偏差",
+  formal: "`hyper::{check_non_interference, check_crash_transparency, check_refinement_equivalence}` runs self-composition & product-automaton BFS returning concrete dual-trace counterexamples on high-to-low leaks, volatile post-crash divergence, or behavioral drift",
+  modules: ["crates/ilvm-core/src/hyper.rs"],
+  gate: "Clean vs leaky paired tests across all 3 hyperproperties + CLI `hyper-check`",
+  anti_vacuity: "test_v04_dual_trace_hyperproperties_non_interference_crash_and_equivalence",
+}
+
+obligation INV-ILVM-31 {
+  category: "Invariant Gap Radar",
+  description: "Daikon-on-BFS 不变量缺口雷达必识别裸奔状态机与故障打破隐式契约，且对纯 DTO 零误报",
+  formal: "`invariant_gap::analyze_invariant_gaps` separates Happy-Path vs Full-Adversarial idle states to surface `FAULT_BROKEN_CANDIDATE` (with violating trace), anti-vacuity mutant-killing `LOCK_CANDIDATE`s, and `LOW_MUTATION_KILL_SCORE` gaps while staying silent on trivial 1-field DTOs",
+  modules: ["crates/ilvm-core/src/invariant_gap.rs", "crates/ilvm-cli/src/main.rs"],
+  gate: "Naked Ray Plasma mining + Ambiguous fault-broken discovery + vacuous invariant + DTO zero-noise",
+  anti_vacuity: "test_v04_invariant_gap_radar_daikon_on_bfs_and_agent_loop",
+}
+
+obligation INV-ILVM-32 {
+  category: "v0.4 Benchmarks & Cross-Oracle",
+  description: "MinIO EC 仲裁写+自愈与 Ray Plasma `#![no_std]` Pin/Evict/Spill 基准必通过安全+活性+100k Swarm DST+`#![no_std]` 编译+TLA+/独立参考 Oracle 交叉一致",
+  formal: "`examples/minio_ec_quorum_heal.ilvm` (100% mutation) and `examples/ray_plasma_lifecycle.ilvm` (>=85% mutation, SIGBUS negative test) pass Safety + `SF` Liveness + 100k Swarm DST + live `rustc` `#![no_std]` compilation + `emit::tla` (`.tla`+`.cfg`) + independent brute-force oracle cross-check",
+  modules: ["examples/minio_ec_quorum_heal.ilvm", "examples/ray_plasma_lifecycle.ilvm", "crates/ilvm-core/src/emit/tla.rs"],
+  specs: [
+    "examples/minio_ec_quorum_heal.ilvm": 100,
+    "examples/ray_plasma_lifecycle.ilvm": 85,
+  ],
+  gate: "6-spec cross-oracle agreement + live `#![no_std]` `rustc` + SIGBUS anti-vacuity + TLA+ `.tla`/`.cfg`",
+  anti_vacuity: "test_v04_exit_criteria_minio_and_ray_plasma_nostd_zero_alloc_and_tla_cross_oracle",
+}
+
+obligation INV-ILVM-33 {
+  category: "Multi-Language (Go & Java)",
+  description: "Go 与 Java 全栈支持（Tier 1 `tree-sitter` 跨文件 CFG 雷达、Tier 2 `.ilvm` 抽取与 BFS、Tier 2.8 CEGAR/Stateless Replay、Tier 3 零依赖代码生成与 Outbox 崩溃点 TCK）必满足零词表 Alpha 不变性与零语法错误",
+  formal: "`go_parser`/`go_ast`/`java_parser`/`java_ast` resolve split-file Go methods/embeds/`defer`/`select` and cross-file Java `extends`/`super.*`/`try-finally`/`InterruptedException` with zero wordlists and alpha-invariance; `extract.rs`/`repro.rs` extract valid `.ilvm` + CEGAR/Replay harnesses; zero-dep `emit::go`, `emit::java`, and `emit::test_harness` emit deterministic, tree-sitter syntax-error-free Go 1.21+ & Java 11+ code across all core primitives",
+  modules: ["crates/ilvm-core/src/emit/go.rs", "crates/ilvm-core/src/emit/java.rs", "crates/ilvm-scan/src/go_ast.rs", "crates/ilvm-scan/src/java_ast.rs"],
+  gate: "Go/Java multi-file radar + alpha-invariance + BFS/CEGAR E2E + 20-artifact tree-sitter 0-syntax-error parse",
+  anti_vacuity: "test_emitted_go_and_java_codegen_and_harnesses_parse_with_zero_tree_sitter_syntax_errors",
+}
+
+obligation INV-ILVM-34 {
+  category: "Contract Monotonicity",
+  description: "防篡改差异门禁必通过语义蕴含检验拦截任何契约弱化、活性公平性放松、变异杀死集退化、`EXACT -> SYMBOLIC` 精度回退与外部效应删减，并输出具体见证状态与 Seam 评审卡",
+  formal: "`contract_diff::analyze_contract_diff` checks logical entailment $\\Phi_{\\text{head}} \\models \\Phi_{\\text{base}}$ returning concrete witness state $s^*$ on `CONTRACT_WEAKENED`, enforces liveness fairness monotonicity (`None > Weak > Strong`), mutant kill-set monotonicity, and abstraction/effect-alphabet monotonicity (`EXACT -> SYMBOLIC` never classified as `FIXED`), supports canonical line-independent fingerprints, bidirectional non-vacuous `--verify-repro`, and `--format seam` Markdown+Mermaid cards",
+  modules: ["crates/ilvm-core/src/contract_diff.rs", "crates/ilvm-cli/src/main.rs"],
+  gate: "Core semantic-entailment unit suite + CLI red-team agent-gaming E2E + live bidirectional `--verify-repro`",
+  anti_vacuity: "test_v05_semantic_entailment_anti_weakening_and_coverage_guards",
+}
+
+obligation INV-ILVM-35 {
+  category: "Relational Parity",
+  description: "同语言重构/ADT 折叠与跨语言平行迁移必共享统一带类型 `EquivLens` 与步顿不变 $\\tau$-闭包内核，并支持有界具体双跑差分",
+  formal: "`hyper::check_equivalence_with_lens` verifies stutter-invariant observational bisimulation (`--mode bisim`) and Abadi-Lamport refinement + happy-path bisimulation (`--mode refine` with `eliminated_fault_states`) via typed `EquivLens` (`field_map`/`flow_map`/`variant_map`/`right_projections`); `ilvm-scan::parity_replay` emits runnable same-language in-process & cross-language JSONL dual-run harnesses and `--parity-manifest` dual-change CI gates",
+  modules: ["crates/ilvm-core/src/hyper.rs", "crates/ilvm-scan/src/parity_replay.rs", "crates/ilvm-cli/src/v05_cli.rs"],
+  gate: "Stutter bisimulation + ADT-folding refinement + live Rust<->Rust & Python<->Rust dual-run E2E",
+  anti_vacuity: "test_v05_stutter_invariant_bisim_and_abadi_lamport_refinement",
+}
+
+obligation INV-ILVM-36 {
+  category: "Shadow RV & Zero-PII",
+  description: "影子流量静态无干扰检验必拒绝写副作用泄漏，且零 PII 轨迹商化必在万级轨迹上精确聚合等价类、识别因果前缀遮蔽并支持特征分层 A/B 清零",
+  formal: "`validate::check_shadow_safety` rejects unallowed `mutating` effects on shadow flows; `trace_diff::{diff_shadow_traces, compare_ab_shadow_clearance}` checks I/O Automata `env_outcome` replay boundary, redacts `secret<T>`/PII payloads to zero-PII structural digests, quotients by first-divergent-checkpoint equivalence class with causal prefix-masking detection, exports work orders, and `emit::rust` optionally emits `observe_shadow_jsonl` (`--shadow-probe`)",
+  modules: ["crates/ilvm-core/src/trace_diff.rs", "crates/ilvm-core/src/validate.rs", "crates/ilvm-core/src/emit/rust.rs"],
+  gate: "Static shadow-safety rejection + 10,000-trace zero-PII quotienting, prefix-masking & A/B clearance test",
+  anti_vacuity: "test_v05_shadow_safety_zero_pii_10k_quotienting_and_ab_clearance",
+}
+
+obligation INV-ILVM-37 {
+  category: "Compiled Ledger & Subtyping",
+  description: "强类型可编译 `.ilvm` 账本与 Liskov-Wing 行为子类型检验必跨 5 语言解析实现类，且在绑定目标匹配 0 个实现时严格 Fail-Closed",
+  formal: "`ledger_ilvm::{parse_and_validate_ledger, check_behavioral_subtyping, render_ledger_markdown}` and `ilvm-scan::subtype` parse/validate `ledger <name> version <u64>`, resolve Rust/TS/Python/Go/Java `implements`/`extends`/`type`/`path` bindings, verify implementing classes against standard `.ilvm` contracts, fail closed with `E_VACUOUS_CONTRACT_SCOPE` on 0 targets, and self-dogfood `spec/ledger.ilvm`",
+  modules: ["crates/ilvm-core/src/ledger_ilvm.rs", "crates/ilvm-scan/src/subtype.rs", "spec/ledger.ilvm"],
+  gate: "Compiled ledger + self-dogfood `spec/ledger.ilvm` + Liskov-Wing positive/negative + `E_VACUOUS_CONTRACT_SCOPE` E2E",
+  anti_vacuity: "test_v05_compiled_ledger_and_liskov_wing_behavioral_subtyping",
+}
+
+obligation INV-ILVM-38 {
+  category: "6-Verb CLI Consolidation",
+  description: "奥卡姆剃刀 6 动词 CLI 收敛（`check`/`diff`/`trace`/`extract`/`build`/`inspect`）必完整承载所有 v0.1–v0.5 能力且 100% 兼容全部 20 个旧子命令别名",
+  formal: "`crates/ilvm-cli/src/v05_cli.rs` and `main.rs` consolidate all single-target, relational, trace, extraction, build, and inspection workflows under 6 canonical verbs while retaining all 20 legacy subcommands as backward-compatible aliases",
+  modules: ["crates/ilvm-cli/src/v05_cli.rs", "crates/ilvm-cli/src/main.rs"],
+  gate: "Full 6-verb CLI matrix + 20-legacy-alias zero-regression test suite",
+  anti_vacuity: "test_v05_cli_compiled_ledger_liskov_wing_and_6_verb_matrix",
+}
+
+obligation INV-ILVM-39 {
+  category: "Minimal-TCB Pillar 9",
+  description: "4 语言真实生成源码翻译验证（`syn`/`oxc_parser`/`tree-sitter`）、事件标记认证 CPS 下沉（`lower.rs`）与 6 独立内核偏执级证明校验必零 `sorryAx` 且拒绝源码篡改/故障注入/伪造公理",
+  formal: "`tv.rs` + `emit/lean_tv.rs` + `ilvm-scan/src/tv_extract/` prove real emitted Rust/TS/Go/Java strongly bisimulate specs (16/16 + 6 target mutations rejected); `emit/lean_lowering.rs` proves event-labeled `AstStep <-> IrStepLbl` bisimulation (5/5 + 3 faults rejected); `pillar9_cli.rs` attests exported cones across 6 independent proof kernels (`Lean paranoid`, `lean4lean`, `nanoda`, `con-leche`, `con-ron`, `Lean default`) rejecting `sorryAx` & forged axioms",
+  modules: ["crates/ilvm-core/src/tv.rs", "crates/ilvm-core/src/emit/lean_tv.rs", "crates/ilvm-core/src/emit/lean_lowering.rs", "crates/ilvm-cli/src/pillar9_cli.rs"],
+  gate: "Live 4-lang real-source TV + 6 mutations + 5-spec lowering + 3 faults + 6-kernel CLI attestation E2E",
+  anti_vacuity: "pillar9_cli_tv_check_and_lowering_and_6kernel_attestation",
+}
+
+obligation INV-ILVM-40 {
+  category: "Iterative CEGAR",
+  description: "迭代 CEGAR 轨迹抽象精化环（$M \\times \\mathcal{A}_{\\neg \\Pi}$）必将真代码证伪的 `SYMBOLIC` 路径前缀从抽象模型中减去并重跑 BFS，绝不因较短假反例掩盖深层真缺陷",
+  formal: "`graph_lint::{CegarRefinementRule, lift_cegar_refinement_rule}` subtracts concretely refuted `SYMBOLIC` trace prefixes via stutter-invariant product automaton $M \\times \\mathcal{A}_{\\neg \\Pi}$ while refusing to refute `EXACT` traces; `ilvm-cli --verify-repro --cegar-max-iters N` loops via self-hosted `cegar_verifier_v1` until deeper real bugs are unmasked & confirmed on live code",
+  modules: ["crates/ilvm-core/src/graph_lint.rs", "crates/ilvm-cli/src/main.rs"],
+  gate: "Multi-iteration trace-subtraction unit test + live compiled Rust `rustc` depth-3 bug unmasking E2E",
+  anti_vacuity: "test_cli_iterative_cegar_unmasks_real_deeper_rust_bug",
+}
+
+obligation INV-ILVM-41 {
+  category: "Consistency & Middleware",
+  description: "公理化历史检验器（Adya DSG + Viotti-Vukolić）与抽象中间件预设必精确分离 `RC`/`SI`/`SER`/`Linearizable` 异常并实跑一致性类型端口 TCK",
+  formal: "`consistency::check_consistency` detects Adya `G0`/`G1a`/`G1b`/`G1c`/`G-SI`/`G2-item` (permitting Write Skew under `SI`, catching under `SER`) and Viotti-Vukolić `RYW`/`MR`/`MW`/`WFR`/`Causal`/`Sequential`/`Linearizable` with minimal cycles; `middleware.rs` compiles 11 paired weak/strong `.ilvm` presets (`Storage`/`Cache`/`Queue`) and emits `rustc`-verified `GuardedPort<P>` + `verify_serializable_port_conformance` TCK",
+  modules: ["crates/ilvm-core/src/consistency.rs", "crates/ilvm-core/src/middleware.rs"],
+  gate: "Full Adya + Viotti-Vukolić dual suite + 11 middleware presets + live `rustc` port conformance TCK",
+  anti_vacuity: "test_axiomatic_consistency_adya_dsg_viotti_vukolic_and_middleware_presets",
+}
+
+obligation INV-ILVM-42 {
+  category: "Real-Time LSP Loop",
+  description: "零依赖 Stdio LSP 服务器（`ilvm lsp`）必在打开/编辑 `.ilvm` 与多语言源码时实时推送诊断、悬停摘要、快速修复与高亮 Mermaid 状态图",
+  formal: "`crates/ilvm-cli/src/lsp.rs` implements standard `Content-Length` JSON-RPC 2.0 LSP (`initialize`, `didOpen`/`didChange`/`didSave`/`didClose`, `hover`, `codeAction`, `workspace/executeCommand` `ilvm.mermaidGraph`, `shutdown`/`exit`) over stdin/stdout with zero extra crates",
+  modules: ["crates/ilvm-cli/src/lsp.rs", "crates/ilvm-cli/src/v05_cli.rs"],
+  gate: "Live spawned `ilvm lsp` binary JSON-RPC pipe E2E covering `.ilvm` + Rust diagnostics, quickfixes, hover & Mermaid",
+  anti_vacuity: "test_cli_stdio_lsp_server_live_diagnostics_hover_codeaction_mermaid",
+}
+
+obligation INV-ILVM-43 {
+  category: "Expanded Self-Hosting & Ledger Takeover",
+  description: "全量 `INV-ILVM-*` 必以编译型 `spec/ledger.ilvm` 为单一真源并与只读 `spec/invariants.md` 零漂移，且 `ilvm diff` Fail-Closed 决策核心必由 `spec/diff_gate.ilvm` 自举生成并满足 100% 变异杀伤与在线 RV FailFast 守护",
+  formal: "`spec/ledger.ilvm` is the compiled single source of truth for 100% of `INV-ILVM-*` obligations with byte-for-byte zero-drift Markdown view `spec/invariants.md` (`--verify-markdown`); `spec/diff_gate.ilvm` passes BFS Safety + Tarjan SCC Liveness + 100% `ilvm mutate` (9/9), compiles via `ilvm build --emit rust --layout fvdd` byte-for-byte into `crates/ilvm-cli/src/diff_gate_v1/` (0 purity violations), and drives `ilvm diff --base` via `DiffGateStatePort` + `observe(OnViolation::FailFast)`",
+  modules: ["spec/diff_gate.ilvm", "crates/ilvm-cli/src/diff_gate_v1/mod.rs", "crates/ilvm-cli/src/cmd/fsm_diff.rs", "spec/ledger.ilvm", "spec/invariants.md"],
+  spec: "spec/diff_gate.ilvm",
+  min_mutation: 100,
+  gate: "Compiled ledger takeover + `spec/invariants.md` zero-drift check + `diff_gate_v1` 100% mutation & byte-for-byte zero-drift CI gate",
+  anti_vacuity: "test_self_hosted_diff_gate_and_compiled_ledger_zero_drift",
 }

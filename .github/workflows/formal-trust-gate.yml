@@ -20,7 +20,7 @@ env:
 
 jobs:
   workspace-gates:
-    name: "1. Workspace Gates (cargo test, ledger-check, purity-check, INV-ILVM-24)"
+    name: "1. Workspace Gates (cargo test, compiled spec/ledger.ilvm, purity, INV-ILVM-24/43)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,14 +33,22 @@ jobs:
       - name: Build release ilvm binary
         run: cargo build --release -p ilvm-cli
 
-      - name: Run full workspace test suite (incl. INV-ILVM-24 zero drift)
+      - name: Run full workspace test suite (incl. INV-ILVM-24 & INV-ILVM-43 zero drift)
         run: cargo test --workspace
 
-      - name: Run invariant ledger check (INV-ILVM)
-        run: ./target/release/ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+      - name: Run compiled formal ledger takeover & zero-drift Markdown view gate (INV-ILVM-37/43)
+        run: |
+          ./target/release/ilvm check spec/ledger.ilvm --root . --require-prefix INV-ILVM --verify-markdown spec/invariants.md
+          ./target/release/ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md --check
+          ./target/release/ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+          ./target/release/ilvm check spec/cegar_verifier.ilvm --mutate --min-score 100
+          ./target/release/ilvm check spec/diff_gate.ilvm --mutate --min-score 100
 
-      - name: Run pure-core purity gate (ilvm-core)
-        run: ./target/release/ilvm fsm-scan crates/ilvm-core/src --purity-check
+      - name: Run pure-core & self-hosted decision-core purity gate
+        run: |
+          ./target/release/ilvm fsm-scan crates/ilvm-core/src --purity-check
+          ./target/release/ilvm fsm-scan crates/ilvm-cli/src/cegar_verifier_v1 --purity-check
+          ./target/release/ilvm fsm-scan crates/ilvm-cli/src/diff_gate_v1 --purity-check
 
       - name: Record ilvm binary SHA-256
         run: sha256sum target/release/ilvm | tee ilvm_binary.sha256

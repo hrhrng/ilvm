@@ -21,8 +21,9 @@ use ilvm_core::hyper::{
     format_lens_equivalence_json,
 };
 use ilvm_core::ledger_ilvm::{
-    ContractBindTarget, check_behavioral_subtyping, format_ledger_json, is_ledger_ilvm_source,
-    parse_and_validate_ledger, render_ledger_markdown,
+    ContractBindTarget, check_behavioral_subtyping, check_ledger_markdown_drift, format_ledger_json,
+    is_ledger_ilvm_source, parse_and_validate_ledger, render_ledger_markdown,
+    verify_compiled_ledger_paths,
 };
 use ilvm_core::middleware::{
     MiddlewarePreset, emit_middleware_port_rust, emit_middleware_preset_ilvm,
@@ -1144,7 +1145,7 @@ pub(crate) fn cmd_trace_diff(args: &[String]) -> ExitCode {
 pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm check <ledger.ilvm> [--root <dir>] [--require-prefix INV-A,INV-B] [--format text|json]"
+            "usage: ilvm check <ledger.ilvm> [--root <dir>] [--require-prefix INV-A,INV-B] [--verify-markdown <view.md>] [--format text|json]"
         );
         return ExitCode::FAILURE;
     };
@@ -1158,6 +1159,7 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from("."));
     let mut explicit_root = false;
     let mut required_prefixes: Vec<String> = Vec::new();
+    let mut verify_markdown_path: Option<PathBuf> = None;
     let mut json_output = false;
 
     let mut i = 1;
@@ -1182,6 +1184,15 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                     i += 2;
                     continue;
                 }
+            }
+            "--verify-markdown" | "--check-view" => {
+                if let Some(v) = args.get(i + 1) {
+                    verify_markdown_path = Some(PathBuf::from(v));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: {} requires a Markdown file path", args[i]);
+                return ExitCode::FAILURE;
             }
             "--format" => {
                 if let Some(v) = args.get(i + 1) {
@@ -1217,7 +1228,17 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
     let mut failures: Vec<String> = Vec::new();
     let mut specs_verified = 0usize;
     let mut subtype_checks_passed = 0usize;
+    let total_path_refs: usize = ledger
+        .obligations
+        .iter()
+        .map(|o| o.referenced_paths().len())
+        .sum();
     let check_cfg = CheckConfig::default();
+
+    // 0. Fail-Closed path existence check across every module, spec, and contract reference
+    for diag in verify_compiled_ledger_paths(&ledger, |rel| root_dir.join(rel).exists()) {
+        failures.push(format!("{diag}"));
+    }
 
     // Lazily load workspace source files only if any obligation declares a `bind:` contract
     let needs_workspace = ledger.obligations.iter().any(|o| o.bind.is_some());
@@ -1232,17 +1253,14 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
         .collect();
 
     for ob in &ledger.obligations {
-        // 1. Verify standalone `.ilvm` spec + optional anti-vacuity mutation floor
-        if let Some(spec_rel) = &ob.spec {
+        // 1. Verify standalone `.ilvm` specs (`spec:` + `specs: [...]`) + anti-vacuity mutation floors
+        for sc in ob.all_spec_checks() {
+            let spec_rel = &sc.path;
             let spec_path = root_dir.join(spec_rel);
             let spec_src = match fs::read_to_string(&spec_path) {
                 Ok(s) => s,
-                Err(e) => {
-                    failures.push(format!(
-                        "[{}] failed to read spec '{}': {e}",
-                        ob.id,
-                        spec_path.display()
-                    ));
+                Err(_) => {
+                    // Already reported as `E_LEDGER_BROKEN_PATH` above; skip redundant I/O error
                     continue;
                 }
             };
@@ -1268,7 +1286,7 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                         ));
                     } else {
                         specs_verified += 1;
-                        if let Some(min_mut) = ob.min_mutation {
+                        if let Some(min_mut) = sc.min_mutation {
                             match mutate_module(&ir, &check_cfg) {
                                 Ok(mrep) if mrep.mutation_score_pct() < min_mut => {
                                     failures.push(format!(
@@ -1298,12 +1316,8 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
             let contract_path = root_dir.join(contract_rel);
             let contract_src = match fs::read_to_string(&contract_path) {
                 Ok(s) => s,
-                Err(e) => {
-                    failures.push(format!(
-                        "[{}] failed to read contract '{}': {e}",
-                        ob.id,
-                        contract_path.display()
-                    ));
+                Err(_) => {
+                    // Already reported as `E_LEDGER_BROKEN_PATH` above
                     continue;
                 }
             };
@@ -1388,17 +1402,44 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
         }
     }
 
+    // 3. Optional byte-for-byte zero-drift check against generated read-only Markdown view
+    if let Some(view_path) = &verify_markdown_path {
+        let resolved = if view_path.exists() {
+            view_path.clone()
+        } else {
+            root_dir.join(view_path)
+        };
+        match fs::read_to_string(&resolved) {
+            Ok(existing_md) => {
+                if let Some(drift_diag) = check_ledger_markdown_drift(&ledger, &existing_md) {
+                    failures.push(format!("{drift_diag}"));
+                }
+            }
+            Err(e) => {
+                failures.push(format!(
+                    "E_LEDGER_VIEW_MISSING: failed to read Markdown view '{}': {e}",
+                    resolved.display()
+                ));
+            }
+        }
+    }
+
     if json_output {
         println!("{}", format_ledger_json(&ledger));
     }
 
     if failures.is_empty() {
         if !json_output {
+            let view_suffix = match &verify_markdown_path {
+                Some(vp) => format!(", view '{}' zero-drift verified", vp.display()),
+                None => String::new(),
+            };
             println!(
-                "OK ledger `{}` v{}: {} obligation(s) compiled ({} spec(s) verified, {} Liskov-Wing subtype check(s) passed, {} audited exemption(s)).",
+                "OK ledger `{}` v{}: {} obligation(s) compiled ({} path ref(s) verified, {} spec(s) verified, {} Liskov-Wing subtype check(s) passed, {} audited exemption(s){view_suffix}).",
                 ledger.name,
                 ledger.version,
                 ledger.obligations.len(),
+                total_path_refs,
                 specs_verified,
                 subtype_checks_passed,
                 ledger.exemptions.len()
@@ -1430,6 +1471,7 @@ fn cmd_build_ledger_markdown(path: &str, src: &str, rest: &[String]) -> ExitCode
         }
     };
     let mut out_path: Option<PathBuf> = None;
+    let mut check_only = false;
     let mut i = 0;
     while i < rest.len() {
         if rest[i] == "--out"
@@ -1437,6 +1479,11 @@ fn cmd_build_ledger_markdown(path: &str, src: &str, rest: &[String]) -> ExitCode
         {
             out_path = Some(PathBuf::from(v));
             i += 2;
+            continue;
+        }
+        if rest[i] == "--check" {
+            check_only = true;
+            i += 1;
             continue;
         }
         i += 1;
@@ -1449,6 +1496,25 @@ fn cmd_build_ledger_markdown(path: &str, src: &str, rest: &[String]) -> ExitCode
             } else {
                 p
             };
+            if check_only {
+                match fs::read_to_string(&dest) {
+                    Ok(existing) => {
+                        if let Some(drift) = check_ledger_markdown_drift(&ledger, &existing) {
+                            eprintln!("{drift}");
+                            return ExitCode::FAILURE;
+                        }
+                        println!(
+                            "OK zero-drift: {} matches compiled ledger `{path}` byte-for-byte.",
+                            dest.display()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to read '{}': {e}", dest.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if let Some(parent) = dest.parent()
                 && !parent.as_os_str().is_empty()
             {

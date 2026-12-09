@@ -13,8 +13,9 @@ use ilvm_core::hyper::{
     format_lens_equivalence_json,
 };
 use ilvm_core::ledger_ilvm::{
-    SubtypeCheckMode, check_behavioral_subtyping, is_ledger_ilvm_source,
-    parse_and_validate_ledger, render_ledger_markdown,
+    SubtypeCheckMode, check_behavioral_subtyping, check_ledger_markdown_drift,
+    is_ledger_ilvm_source, parse_and_validate_ledger, render_ledger_markdown,
+    verify_compiled_ledger_paths,
 };
 use ilvm_core::trace_diff::{
     AbFingerprintVerdict, ShadowDiffConfig, compare_ab_shadow_clearance, diff_shadow_traces,
@@ -675,6 +676,64 @@ flow close() { closed = true; }
         canonical_fingerprint("Conn", "CONTRACT_WEAKENED", "INV_1"),
         "fp:Conn::CONTRACT_WEAKENED::INV_1"
     );
+
+    // Rich compiled ledger schema (`formal`, `modules`, `gate`, `specs`), path verification,
+    // zero-drift Markdown view checking, and Fail-Closed `E_VACUOUS_CONTRACT_SCOPE` on empty lists.
+    let rich_ledger = r#"
+ledger demo_rich version 1
+
+obligation INV-DEMO-1 {
+  category: "Self-Hosting & Core",
+  description: "Rich compiled obligation with modules and multi-spec floors",
+  formal: "All referenced modules and specs are checked fail-closed",
+  modules: ["crates/ilvm-core/src/lib.rs", "spec/cegar_verifier.ilvm"],
+  specs: [
+    "spec/cegar_verifier.ilvm": 100,
+    "spec/diff_gate.ilvm": 100,
+  ],
+  gate: "Compiled ledger gate",
+  anti_vacuity: "test_rich_ledger_negative",
+}
+"#;
+    let parsed_rich = parse_and_validate_ledger(rich_ledger, &["INV-DEMO".to_string()])
+        .expect("parse rich ledger");
+    assert_eq!(parsed_rich.obligations.len(), 1);
+    assert_eq!(parsed_rich.obligations[0].all_spec_checks().len(), 2);
+    assert_eq!(parsed_rich.obligations[0].referenced_paths().len(), 3);
+
+    let broken = verify_compiled_ledger_paths(&parsed_rich, |p| p != "spec/diff_gate.ilvm");
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].code, "E_LEDGER_BROKEN_PATH");
+
+    let rendered = render_ledger_markdown(&parsed_rich);
+    assert!(check_ledger_markdown_drift(&parsed_rich, &rendered).is_none());
+    let drifted = format!("{rendered}\nextra drift\n");
+    let drift_diag = check_ledger_markdown_drift(&parsed_rich, &drifted)
+        .expect("drifted markdown must be flagged");
+    assert_eq!(drift_diag.code, "E_LEDGER_VIEW_DRIFT");
+
+    // Fail-Closed negative controls for empty `modules: []` / `specs: []` and bad `min_mutation`
+    let vacuous_lists = r#"
+ledger bad_scopes version 1
+obligation INV-VAC-1 {
+  category: Safety,
+  description: "empty modules scope",
+  modules: [],
+  anti_vacuity: "test_neg",
+}
+obligation INV-VAC-2 {
+  category: Safety,
+  description: "empty specs scope",
+  specs: [],
+  min_mutation: 105,
+  anti_vacuity: "test_neg",
+}
+"#;
+    let vac_errs = parse_and_validate_ledger(vacuous_lists, &[])
+        .expect_err("empty modules/specs and invalid min_mutation must fail closed");
+    let vac_codes: BTreeSet<&str> = vac_errs.iter().map(|d| d.code.as_str()).collect();
+    assert!(vac_codes.contains("E_VACUOUS_CONTRACT_SCOPE"), "got {vac_codes:?}");
+    assert!(vac_codes.contains("E_LEDGER_MUTATION_WITHOUT_SPEC"), "got {vac_codes:?}");
 }
 
 #[test]

@@ -36,7 +36,7 @@ Full reproducible methodology, discrepancy ledger (`D1–D14`), honest minimal-T
 | **[`docs/code-first-and-cegar.md`](docs/code-first-and-cegar.md)** | Tiers 1 → 2 → 2.8 deep dive: AST+CFG radar, impure `.ilvm` extraction, implicit-state discovery, `--verify-repro` CEGAR, Zero-`Clone` Stateless Replay/DST, and honest comparison vs. TLA+/Stateright/CodeQL/Turmoil/Loom |
 | **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `opaque` Wolper types, `--concurrency K` symmetry reduction, Emerson-Lei `WF`/`SF` Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Phased architecture, 6 irreducible core primitives, self-verification ladder & v0.1–v1.0 milestones |
-| **[`spec/invariants.md`](spec/invariants.md)** & **[`spec/ledger.ilvm`](spec/ledger.ilvm)** | Self-dogfooded compiler & verifier invariant ledger (`INV-ILVM-1..42`), compiled `.ilvm` obligation ledger & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) |
+| **[`spec/ledger.ilvm`](spec/ledger.ilvm)** & **[`spec/invariants.md`](spec/invariants.md)** | Compiled `.ilvm` Single Source of Truth (`INV-ILVM-1..43`) + zero-drift read-only Markdown view & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) / [`spec/diff_gate.ilvm`](spec/diff_gate.ilvm) |
 | **[`benchmarks/oss_eval/README.md`](benchmarks/oss_eval/README.md)** | 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days & [CodeQL 2.27.6 head-to-head + `fsm-check` benchmark](benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) |
 | **[`integrations/codeql/README.md`](integrations/codeql/README.md)** | Companion `ilvm-ql` CodeQL state-lifecycle query packs (26 queries across Rust / TS / Python / Go / Java) |
 
@@ -111,9 +111,9 @@ Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Ho
 cargo build --release -p ilvm-cli
 ILVM=target/release/ilvm
 
-# Tier 1 & v0.5/v0.6: Compiled ledger + tamper-resistant diff + SARIF 2.1.0 + multi-file LSP
-$ILVM check spec/ledger.ilvm --root .
-$ILVM check spec/invariants.md --root . --require-prefix INV-ILVM
+# Tier 1 & v0.5/v0.6/v0.7: Compiled ledger takeover + self-hosted diff gate + SARIF 2.1.0 + multi-file LSP
+$ILVM check spec/ledger.ilvm --root . --require-prefix INV-ILVM --verify-markdown spec/invariants.md
+$ILVM build spec/ledger.ilvm --emit markdown --out spec/invariants.md --check
 $ILVM check crates/ilvm-core/src --purity-check --format sarif
 $ILVM check --middleware storage:si    # catches Write Skew; `storage:ser` passes
 $ILVM trace consistency history.jsonl --model ser
@@ -140,6 +140,7 @@ $ILVM check examples/quorum_ec_write.ilvm && $ILVM check examples/quorum_ec_writ
 $ILVM check examples/async_close_race.ilvm --concurrency 2
 $ILVM check examples/liveness_retry_ok.ilvm
 $ILVM check spec/cegar_verifier.ilvm && $ILVM check spec/cegar_verifier.ilvm --mutate --min-score 100
+$ILVM check spec/diff_gate.ilvm && $ILVM check spec/diff_gate.ilvm --mutate --min-score 100
 $ILVM diff examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm --bidirectional
 $ILVM test-harness examples/codex_agent_harness.ilvm --lang ts --out out/harness_ts --run
 $ILVM build examples/sandbox_migrate_v1.ilvm --emit rust,ts,go,java --out out/
@@ -184,14 +185,14 @@ $ILVM attest-lean out/lean_tv/sandbox_migrate_v1_rust_tv.lean --theorems Sandbox
 - [`benchmarks/frontend_playwright/`](benchmarks/frontend_playwright/) — Zero-mock live Chromium Playwright suite verifying real React 18 `<StrictMode>`, Vue 3 `effectScope`, DOM timers, `AbortController`, and WHATWG `WebSocket` lifecycle bugs (`6/6` RED → `6/6` GREEN)
 - [`benchmarks/tlc_oracle/`](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md) — Reproducible 9-pillar verification harness (`run_cross_oracle.py`, `render_ci_summary.py`), hand-written native TLA+ anchors, verbatim SHA-256 pinned `tlaplus/Examples` corpus, and raw JSON reports
 - [`benchmarks/oss_eval/`](benchmarks/oss_eval/README.md) — 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days, and CodeQL 2.27.6 head-to-head evaluation
-- [`spec/invariants.md`](spec/invariants.md) & [`spec/ledger.ilvm`](spec/ledger.ilvm) — ILVM's own compiler & verifier invariants (`INV-ILVM-1..42`) + self-dogfooded compiled `.ilvm` obligation ledger
-- [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) — **Pragmatic Self-Hosting**: formal spec for `ilvm-cli --verify-repro`'s CEGAR decision core, verified with 100% mutation score and compiled into `crates/ilvm-cli/src/cegar_verifier_v1/` (zero-drift CI gated via `INV-ILVM-24`)
+- [`spec/ledger.ilvm`](spec/ledger.ilvm) & [`spec/invariants.md`](spec/invariants.md) — Compiled `.ilvm` Single Source of Truth for all ILVM invariants (`INV-ILVM-1..43`) + auto-rendered zero-drift read-only Markdown view
+- [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) & [`spec/diff_gate.ilvm`](spec/diff_gate.ilvm) — **Pragmatic Self-Hosting**: formal specs for `ilvm-cli --verify-repro` (`cegar_verifier_v1`, 100% mutation, `INV-ILVM-24`) and the Fail-Closed `ilvm diff --base` PR gate (`diff_gate_v1`, 100% mutation, `INV-ILVM-43`), compiled via `--emit rust --layout fvdd` and CI-gated on byte-for-byte zero drift + `OnViolation::FailFast` online RV
 - [`examples/`](examples/) — Runnable specs covering MinIO EC Quorum+Heal (`minio_ec_quorum_heal.ilvm`), Ray Plasma `#![no_std]` (`ray_plasma_lifecycle.ilvm`), 3-node Raft §5.2 (`distributed_leader_lease.ilvm`), Agent Harness (`codex_agent_harness.ilvm`), Frontend Checkout with `opaque` Wolper types (`frontend_checkout_flow.ilvm`), concurrency races, `WF`/`SF` liveness, rolling upgrades, and runtime JSONL traces
 - [`docs/`](docs/roadmap.md) — [`roadmap.md`](docs/roadmap.md), [`cli-reference.md`](docs/cli-reference.md), [`language-guide.md`](docs/language-guide.md), [`code-first-and-cegar.md`](docs/code-first-and-cegar.md)
 - `crates/ilvm-core/` — 100% pure, zero-I/O, zero-external-dependency compiler, multi-frame & distributed `S_N` BFS verifier, Emerson-Lei/Tarjan `WF`/`SF` liveness engine, Swarm DST, contract diff, shadow RV, compiled ledger, consistency/middleware checkers, multi-target codegen, cluster TLA+ emitter, and unbounded Lean 4 proof emitters (`lean.rs`, `lean_cluster.rs`, `lean_cluster_param.rs`, `lean_liveness.rs`, `lean_refinement.rs`, `lean_lowering.rs`, `lean_tv.rs`) (`#![forbid(unsafe_code)]`)
 - `crates/ilvm-scan/` — Workspace multi-file AST + CFG radar, code-first `.ilvm` extractor, Liskov-Wing subtyping resolver, and Tier 2.8 concrete CEGAR / Zero-`Clone` Stateless Replay / Parity Replay harness emitter for Rust (`syn`), TypeScript/JS (`oxc_parser`), Python (`rustpython-parser`), Go (`tree-sitter-go`), and Java (`tree-sitter-java`) (`#![forbid(unsafe_code)]`)
 - `integrations/codeql/` — Companion state-machine lifecycle CodeQL Query Packs (`ilvm-ql`) for Rust, TypeScript/JS, Python, Go, and Java (26 queries)
-- `crates/ilvm-cli/` — Thin CLI shell exposing the **6 canonical verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`) + all 20 legacy aliases (with self-hosted `cegar_verifier_v1` FVDD pure core)
+- `crates/ilvm-cli/` — Thin CLI shell exposing the **6 canonical verbs** (`check`, `diff`, `trace`, `extract`, `build`, `inspect`) + all 20 legacy aliases (with self-hosted `cegar_verifier_v1` and `diff_gate_v1` FVDD pure cores)
 
 ## License
 

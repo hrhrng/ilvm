@@ -1,0 +1,125 @@
+{
+  "issue": 15,
+  "title": "[Self-Hosting] Full Compiled spec/ledger.ilvm Takeover & Expanded Core Self-Hosting",
+  "generated_at": "2026-12-09T05:57:00Z",
+  "baseline_ref": "v0.6.0 (17ea405)",
+  "environment": {
+    "os": "macOS (arm64)",
+    "binary": "release (ilvm-cli)",
+    "timing_runs": 5
+  },
+  "before_after_summary": {
+    "inv_ilvm_migrated_in_compiled_ledger": {
+      "before": "0/42 (0.0%)",
+      "after": "43/43 (100.0%; all 42 migrated + INV-ILVM-43)",
+      "delta": "+43 obligations (+100.0pp)"
+    },
+    "compiled_ledger_total_obligations": {
+      "before": 6,
+      "after": 43,
+      "delta": "+37"
+    },
+    "compiled_ledger_verified_specs": {
+      "before": 6,
+      "after": 8,
+      "delta": "+2"
+    },
+    "compiled_ledger_verified_path_refs": {
+      "before": 6,
+      "after": 95,
+      "delta": "+89"
+    },
+    "invariants_md_zero_drift_enforced": {
+      "before": false,
+      "after": true,
+      "delta": "hand-maintained -> 0-byte drift generated view"
+    },
+    "legacy_ledger_check_backward_compat": {
+      "before": "PASS (42 INV-ILVM, 101 path refs)",
+      "after": "PASS (43 INV-ILVM, 118 path refs)",
+      "delta": "0 regressions (+1 invariant, +17 path refs)"
+    },
+    "self_hosted_control_plane_cores": {
+      "before": 1,
+      "after": 2,
+      "delta": "+1 (diff_gate_v1 wired into ilvm diff --base)"
+    },
+    "self_hosted_mutation_kill_score_pct": {
+      "before": "100% (3/3 on cegar_verifier.ilvm)",
+      "after": "100% (3/3 on cegar_verifier.ilvm; 9/9 on diff_gate.ilvm; 12/12 total)",
+      "delta": "+9 killed mutants (100% maintained)"
+    },
+    "compiled_ledger_check_median_ms": {
+      "before": 99.29,
+      "after": 106.65,
+      "delta_ms": 7.36
+    },
+    "workspace_tests_passed": 137,
+    "clippy_warnings": 0
+  },
+  "self_hosted_cores": [
+    {
+      "name": "cegar_verifier_v1",
+      "invariant": "INV-ILVM-24",
+      "spec": "spec/cegar_verifier.ilvm",
+      "generated_dir": "crates/ilvm-cli/src/cegar_verifier_v1",
+      "runtime_host": "crates/ilvm-cli/src/cmd/cegar.rs + fsm_check.rs (--verify-repro)",
+      "online_rv_policy": "OnViolation::FailFast",
+      "mutation_killed": 3,
+      "mutation_total": 3,
+      "mutation_score_pct": 100,
+      "zero_drift_bytes": 0,
+      "purity_violations": 0,
+      "mutation_median_ms": 2.52,
+      "purity_median_ms": 2.39
+    },
+    {
+      "name": "diff_gate_v1",
+      "invariant": "INV-ILVM-43",
+      "spec": "spec/diff_gate.ilvm",
+      "generated_dir": "crates/ilvm-cli/src/diff_gate_v1",
+      "runtime_host": "crates/ilvm-cli/src/cmd/fsm_diff.rs (ilvm diff --base)",
+      "online_rv_policy": "OnViolation::FailFast",
+      "states_explored": 92,
+      "edges_explored": 180,
+      "safety_invariants": 7,
+      "liveness_properties": 2,
+      "unreachable_checkpoints": 0,
+      "mutation_killed": 9,
+      "mutation_total": 9,
+      "mutation_score_pct": 100,
+      "zero_drift_bytes": 0,
+      "purity_violations": 0,
+      "mutation_median_ms": 8.98,
+      "purity_median_ms": 2.33
+    }
+  ],
+  "local_gate_latencies_ms": {
+    "before": {
+      "ilvm_check_ledger_ilvm": 99.29,
+      "ilvm_ledger_check_invariants_md": 2.46,
+      "ilvm_mutate_cegar_verifier": 2.64,
+      "ilvm_purity_ilvm_core": 35.94
+    },
+    "after": {
+      "ilvm_check_ledger_ilvm_with_verify_markdown": 106.65,
+      "ilvm_build_ledger_markdown_check": 2.6,
+      "ilvm_ledger_check_invariants_md": 2.56,
+      "ilvm_mutate_cegar_verifier": 2.52,
+      "ilvm_mutate_diff_gate": 8.98,
+      "ilvm_purity_ilvm_core": 36.09,
+      "ilvm_purity_cegar_verifier_v1": 2.39,
+      "ilvm_purity_diff_gate_v1": 2.33
+    }
+  },
+  "compiled_ledger_verified_specs": [
+    { "id": "INV-ILVM-4", "spec": "examples/sandbox_migrate_v1.ilvm", "min_mutation": null },
+    { "id": "INV-ILVM-21", "spec": "examples/liveness_retry_ok.ilvm", "min_mutation": null },
+    { "id": "INV-ILVM-23", "spec": "examples/quorum_ec_write.ilvm", "min_mutation": 100 },
+    { "id": "INV-ILVM-24", "spec": "spec/cegar_verifier.ilvm", "min_mutation": 100 },
+    { "id": "INV-ILVM-25", "spec": "examples/codex_agent_harness.ilvm", "min_mutation": null },
+    { "id": "INV-ILVM-32", "spec": "examples/minio_ec_quorum_heal.ilvm", "min_mutation": 100 },
+    { "id": "INV-ILVM-32", "spec": "examples/ray_plasma_lifecycle.ilvm", "min_mutation": 85 },
+    { "id": "INV-ILVM-43", "spec": "spec/diff_gate.ilvm", "min_mutation": 100 }
+  ]
+}

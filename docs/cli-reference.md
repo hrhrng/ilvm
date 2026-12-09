@@ -58,11 +58,11 @@ ilvm trace diff <old.jsonl> <new.jsonl> \
 ### Compiled `.ilvm` Ledger & Liskov-Wing Behavioral Subtyping
 
 ```bash
-# Verify compiled ledger obligations + 5-language trait/interface behavioral subtyping (Fail-Closed on 0 targets)
-ilvm check spec/ledger.ilvm --root . [--format text|json]
+# Verify compiled ledger obligations + paths + specs + 5-language trait/interface behavioral subtyping + zero-drift Markdown view (Fail-Closed on 0 targets)
+ilvm check spec/ledger.ilvm --root . [--require-prefix INV-ILVM] [--verify-markdown spec/invariants.md] [--format text|json]
 
-# Render read-only Markdown view from compiled ledger.ilvm
-ilvm build spec/ledger.ilvm --emit markdown --out spec/ledger_view.md
+# Render or zero-drift check the read-only Markdown view from compiled ledger.ilvm
+ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md [--check]
 ```
 
 ---

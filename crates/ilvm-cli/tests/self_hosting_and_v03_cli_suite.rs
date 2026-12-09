@@ -4,6 +4,9 @@ use std::process::Command;
 
 use ilvm_core::checker::CheckConfig;
 use ilvm_core::emit::rust::RustEmitOptions;
+use ilvm_core::ledger_ilvm::{
+    check_ledger_markdown_drift, parse_and_validate_ledger, verify_compiled_ledger_paths,
+};
 use ilvm_core::{check_source, emit_rust_fvdd_from_source, mutate_source};
 
 fn repo_root() -> PathBuf {
@@ -1404,6 +1407,293 @@ class CleanAsyncCm:
         "Python CleanAsyncCm with assert precondition guard must pass CLEAN!\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out_py_cm.stdout),
         String::from_utf8_lossy(&out_py_cm.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// INV-ILVM-43: Expanded Control-Plane Self-Hosting (`spec/diff_gate.ilvm` -> `diff_gate_v1/`)
+/// and Full Compiled `spec/ledger.ilvm` Takeover + Zero-Drift `spec/invariants.md` CI Gate.
+///
+/// Proves that:
+/// 1. `spec/diff_gate.ilvm` passes Multi-shot BFS Safety + Tarjan SCC Liveness with 0 dead checkpoints.
+/// 2. `spec/diff_gate.ilvm` achieves 100% anti-vacuity mutation kill score (9/9 mutants killed).
+/// 3. `crates/ilvm-cli/src/diff_gate_v1/` (actively wired into `ilvm diff --base` with `FailFast` RV)
+///    matches `ilvm build spec/diff_gate.ilvm --emit rust --layout fvdd` BYTE-FOR-BYTE (zero drift!).
+/// 4. `ilvm fsm-scan crates/ilvm-cli/src/diff_gate_v1 --purity-check` passes with 0 violations.
+/// 5. Real `ilvm diff --base` runtime fails closed on invalid `--ledger` and invalid `--base` ref.
+/// 6. Compiled `spec/ledger.ilvm` holds 100% of `INV-ILVM-1..=43`, passes path verification,
+///    matches `spec/invariants.md` byte-for-byte, and rejects tampered views (`E_LEDGER_VIEW_DRIFT`),
+///    broken module paths (`E_LEDGER_BROKEN_PATH`), and vacuous scopes (`E_VACUOUS_CONTRACT_SCOPE`).
+#[test]
+fn test_self_hosted_diff_gate_and_compiled_ledger_zero_drift() {
+    let root = repo_root();
+    let bin = env!("CARGO_BIN_EXE_ilvm");
+
+    // 1. Formal Safety + Tarjan SCC Liveness check on self-hosted `spec/diff_gate.ilvm`
+    let diff_spec_path = root.join("spec/diff_gate.ilvm");
+    let diff_spec_src = fs::read_to_string(&diff_spec_path).expect("read spec/diff_gate.ilvm");
+    let (ir, report) =
+        check_source(&diff_spec_src, &CheckConfig::default()).expect("check diff_gate.ilvm");
+    assert!(
+        report.is_ok(),
+        "self-hosted spec/diff_gate.ilvm must pass Safety + Liveness: {report:?}"
+    );
+    assert!(
+        report.unreachable_checkpoints(&ir).is_empty(),
+        "spec/diff_gate.ilvm must have 0 unreachable checkpoints"
+    );
+
+    // 2. 100% Anti-Vacuity Mutation Testing on `spec/diff_gate.ilvm`
+    let (_, mrep) =
+        mutate_source(&diff_spec_src, &CheckConfig::default()).expect("mutate diff_gate.ilvm");
+    assert_eq!(
+        mrep.mutation_score_pct(),
+        100,
+        "self-hosted spec/diff_gate.ilvm must kill 100% of mutants: {mrep:?}"
+    );
+    assert!(
+        mrep.killed >= 9,
+        "expected at least 9 killed mutants on spec/diff_gate.ilvm, got {}",
+        mrep.killed
+    );
+
+    // 3. Byte-for-byte zero-drift check against `crates/ilvm-cli/src/diff_gate_v1/`
+    let (_, generated_files) =
+        emit_rust_fvdd_from_source(&diff_spec_src, RustEmitOptions::default())
+            .expect("emit fvdd diff_gate_v1");
+    let checked_in_dir = root.join("crates/ilvm-cli/src/diff_gate_v1");
+    for (fname, expected_content) in &generated_files {
+        let actual_path = checked_in_dir.join(fname);
+        let actual_content = fs::read_to_string(&actual_path)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "missing self-hosted file `{}`: {e} (regenerate via `ilvm build spec/diff_gate.ilvm --emit rust --layout fvdd --out crates/ilvm-cli/src/`)",
+                    actual_path.display()
+                )
+            })
+            .replace("\r\n", "\n");
+        assert_eq!(
+            &actual_content,
+            expected_content,
+            "ZERO-DRIFT VIOLATION: `{}` drifted from `spec/diff_gate.ilvm`! Regenerate with `ilvm build spec/diff_gate.ilvm --emit rust --layout fvdd --out crates/ilvm-cli/src/`.",
+            actual_path.display()
+        );
+    }
+
+    // 4. Purity check on self-hosted `diff_gate_v1` pure core
+    let purity = Command::new(bin)
+        .args([
+            "fsm-scan",
+            checked_in_dir.to_str().unwrap(),
+            "--purity-check",
+        ])
+        .output()
+        .expect("run ilvm fsm-scan --purity-check on diff_gate_v1");
+    assert!(
+        purity.status.success(),
+        "self-hosted diff_gate_v1 must pass --purity-check!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&purity.stdout),
+        String::from_utf8_lossy(&purity.stderr)
+    );
+
+    // 5. Full compiled `spec/ledger.ilvm` takeover & zero-drift `spec/invariants.md`
+    let ledger_src =
+        fs::read_to_string(root.join("spec/ledger.ilvm")).expect("read spec/ledger.ilvm");
+    let ledger = parse_and_validate_ledger(&ledger_src, &["INV-ILVM".to_string()])
+        .expect("spec/ledger.ilvm must parse and validate cleanly");
+    assert!(
+        ledger.obligations.len() >= 43,
+        "expected >= 43 INV-ILVM obligations in spec/ledger.ilvm, found {}",
+        ledger.obligations.len()
+    );
+    for n in 1..=43 {
+        let expected_id = format!("INV-ILVM-{n}");
+        assert!(
+            ledger.obligations.iter().any(|o| o.id == expected_id),
+            "missing `{expected_id}` in compiled spec/ledger.ilvm"
+        );
+    }
+    let broken_paths = verify_compiled_ledger_paths(&ledger, |rel| root.join(rel).exists());
+    assert!(
+        broken_paths.is_empty(),
+        "compiled spec/ledger.ilvm has broken paths: {broken_paths:?}"
+    );
+    let invariants_md =
+        fs::read_to_string(root.join("spec/invariants.md")).expect("read spec/invariants.md");
+    assert!(
+        check_ledger_markdown_drift(&ledger, &invariants_md).is_none(),
+        "spec/invariants.md drifted from compiled spec/ledger.ilvm!"
+    );
+
+    // 6. Negative anti-vacuity checks via live CLI binary
+    let tmp = std::env::temp_dir().join(format!("ilvm_diff_gate_ledger_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 6a. Tampered Markdown view MUST fail closed with E_LEDGER_VIEW_DRIFT
+    let tampered_md = tmp.join("tampered_invariants.md");
+    fs::write(
+        &tampered_md,
+        format!("{invariants_md}\n| `INV-FAKE-1` | drift |\n"),
+    )
+    .unwrap();
+    let drift_out = Command::new(bin)
+        .args([
+            "check",
+            root.join("spec/ledger.ilvm").to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--verify-markdown",
+            tampered_md.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ledger check with tampered view");
+    assert!(
+        !drift_out.status.success()
+            && String::from_utf8_lossy(&drift_out.stderr).contains("E_LEDGER_VIEW_DRIFT"),
+        "tampered Markdown view must fail closed with E_LEDGER_VIEW_DRIFT!\nstderr:\n{}",
+        String::from_utf8_lossy(&drift_out.stderr)
+    );
+
+    // 6b. Broken module path in compiled ledger MUST fail closed with E_LEDGER_BROKEN_PATH
+    let broken_ledger = tmp.join("broken_path.ilvm");
+    fs::write(
+        &broken_ledger,
+        r#"
+ledger broken_paths version 1
+obligation INV-ILVM-999 {
+  category: Safety,
+  description: "References missing module",
+  modules: ["crates/ilvm-core/src/does_not_exist_999.rs"],
+  anti_vacuity: "test_neg_broken_path",
+}
+"#,
+    )
+    .unwrap();
+    let broken_out = Command::new(bin)
+        .args([
+            "check",
+            broken_ledger.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ledger check on broken module path");
+    assert!(
+        !broken_out.status.success()
+            && String::from_utf8_lossy(&broken_out.stderr).contains("E_LEDGER_BROKEN_PATH"),
+        "missing module path must fail closed with E_LEDGER_BROKEN_PATH!\nstderr:\n{}",
+        String::from_utf8_lossy(&broken_out.stderr)
+    );
+
+    // 6c. Empty `modules: []` scope MUST fail closed with E_VACUOUS_CONTRACT_SCOPE
+    let vac_ledger = tmp.join("vacuous_modules.ilvm");
+    fs::write(
+        &vac_ledger,
+        r#"
+ledger vacuous_mod version 1
+obligation INV-ILVM-998 {
+  category: Safety,
+  description: "Empty modules list",
+  modules: [],
+  anti_vacuity: "test_neg_vacuous_modules",
+}
+"#,
+    )
+    .unwrap();
+    let vac_out = Command::new(bin)
+        .args([
+            "check",
+            vac_ledger.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ledger check on vacuous modules");
+    assert!(
+        !vac_out.status.success()
+            && String::from_utf8_lossy(&vac_out.stderr).contains("E_VACUOUS_CONTRACT_SCOPE"),
+        "empty modules list must fail closed with E_VACUOUS_CONTRACT_SCOPE!\nstderr:\n{}",
+        String::from_utf8_lossy(&vac_out.stderr)
+    );
+
+    // 6d. Self-hosted `diff_gate_v1` live Fail-Closed checks on `ilvm diff --base`:
+    //     invalid compiled `--ledger` and invalid `--base` ref MUST fail closed!
+    let clean_rs = tmp.join("clean_gate.rs");
+    fs::write(
+        &clean_rs,
+        r#"
+pub struct Gate { pub closed: bool }
+impl Gate { pub fn close(&mut self) { self.closed = true; } }
+"#,
+    )
+    .unwrap();
+    let bad_exempt_ledger = tmp.join("invalid_exempt.ilvm");
+    fs::write(
+        &bad_exempt_ledger,
+        r#"
+ledger bad_ex version 1
+obligation INV-X-1 {
+  category: Safety,
+  description: "bad",
+  modules: ["crates/ilvm-core/src/lib.rs"],
+  anti_vacuity: "TBD",
+}
+"#,
+    )
+    .unwrap();
+    let diff_bad_ledger = Command::new(bin)
+        .args([
+            "diff",
+            clean_rs.to_str().unwrap(),
+            "--base",
+            clean_rs.to_str().unwrap(),
+            "--ledger",
+            bad_exempt_ledger.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ilvm diff with invalid ledger");
+    assert!(
+        !diff_bad_ledger.status.success()
+            && String::from_utf8_lossy(&diff_bad_ledger.stderr)
+                .contains("E_LEDGER_VACUOUS_NEGATIVE"),
+        "ilvm diff with invalid compiled ledger must fail closed via diff_gate_v1!\nstderr:\n{}",
+        String::from_utf8_lossy(&diff_bad_ledger.stderr)
+    );
+
+    let diff_bad_base = Command::new(bin)
+        .args([
+            "diff",
+            clean_rs.to_str().unwrap(),
+            "--base",
+            "nonexistent-git-ref-or-path-99999",
+        ])
+        .output()
+        .expect("run ilvm diff with invalid base");
+    assert!(
+        !diff_bad_base.status.success(),
+        "ilvm diff with invalid --base must fail closed via diff_gate_v1!"
+    );
+
+    // 6e. Backward-compatibility check: legacy `ledger-check` passes generated `spec/invariants.md`
+    let legacy_out = Command::new(bin)
+        .args([
+            "ledger-check",
+            root.join("spec/invariants.md").to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--require-prefix",
+            "INV-ILVM",
+        ])
+        .output()
+        .expect("run legacy ledger-check");
+    assert!(
+        legacy_out.status.success()
+            && String::from_utf8_lossy(&legacy_out.stdout).contains("INV-ILVM=43"),
+        "legacy ledger-check must stay 100% compatible with generated spec/invariants.md!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&legacy_out.stdout),
+        String::from_utf8_lossy(&legacy_out.stderr)
     );
 
     let _ = fs::remove_dir_all(&tmp);

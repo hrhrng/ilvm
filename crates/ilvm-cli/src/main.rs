@@ -1,5 +1,6 @@
 mod cegar_verifier_v1;
 mod cmd;
+mod diff_gate_v1;
 mod lsp;
 mod pillar9_cli;
 mod repro_runner;

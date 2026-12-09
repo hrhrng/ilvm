@@ -539,13 +539,17 @@ fn test_v05_cli_compiled_ledger_liskov_wing_and_6_verb_matrix() {
     let root = repo_root();
     let tmp = make_tmp_dir("ledger_and_6verb");
 
-    // 1. Self-dogfood `spec/ledger.ilvm` via canonical `ilvm check`!
+    // 1. Self-dogfood `spec/ledger.ilvm` via canonical `ilvm check` (including zero-drift view check)!
     let out_self_ledger = Command::new(bin)
         .args([
             "check",
             root.join("spec/ledger.ilvm").to_str().unwrap(),
             "--root",
             root.to_str().unwrap(),
+            "--require-prefix",
+            "INV-ILVM",
+            "--verify-markdown",
+            root.join("spec/invariants.md").to_str().unwrap(),
         ])
         .output()
         .expect("run ilvm check spec/ledger.ilvm");
@@ -572,7 +576,38 @@ fn test_v05_cli_compiled_ledger_liskov_wing_and_6_verb_matrix() {
         .expect("render ledger markdown");
     assert!(out_md.status.success() && rendered_md.exists());
     let md_text = fs::read_to_string(&rendered_md).unwrap();
-    assert!(md_text.contains("INV-SELF-1") && md_text.contains("cegar_verifier.ilvm"));
+    let checked_in_md = fs::read_to_string(root.join("spec/invariants.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        md_text.contains("INV-ILVM-1")
+            && md_text.contains("INV-ILVM-24")
+            && md_text.contains("INV-ILVM-43")
+            && md_text.contains("cegar_verifier.ilvm")
+            && md_text.contains("diff_gate.ilvm")
+    );
+    assert_eq!(
+        md_text, checked_in_md,
+        "spec/invariants.md must match `ilvm build spec/ledger.ilvm --emit markdown` byte-for-byte"
+    );
+
+    let out_md_check = Command::new(bin)
+        .args([
+            "build",
+            root.join("spec/ledger.ilvm").to_str().unwrap(),
+            "--emit",
+            "markdown",
+            "--out",
+            root.join("spec/invariants.md").to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .expect("check ledger markdown zero-drift");
+    assert!(
+        out_md_check.status.success(),
+        "ilvm build --emit markdown --check must succeed on zero-drift spec/invariants.md!\nstderr:\n{}",
+        String::from_utf8_lossy(&out_md_check.stderr)
+    );
 
     // 2. Liskov-Wing Behavioral Subtyping (`bind: implements Transport`) across real Rust classes!
     let ws = tmp.join("liskov_ws");

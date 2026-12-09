@@ -71,17 +71,66 @@ impl SubtypeCheckMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecCheckTarget {
+    pub path: String,
+    pub min_mutation: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormalObligation {
     pub id: String,
     pub line: usize,
     pub category: String,
     pub description: String,
+    pub formal: Option<String>,
+    pub modules: Vec<String>,
+    pub modules_declared: bool,
+    pub gate: Option<String>,
     pub spec: Option<String>,
     pub min_mutation: Option<usize>,
+    pub extra_specs: Vec<SpecCheckTarget>,
+    pub specs_declared: bool,
     pub contract: Option<String>,
     pub bind: Option<ContractBindTarget>,
     pub mode: SubtypeCheckMode,
     pub anti_vacuity: String,
+}
+
+impl FormalObligation {
+    /// Return every `.ilvm` spec bound to this obligation (`spec:` + `specs: [...]`).
+    pub fn all_spec_checks(&self) -> Vec<SpecCheckTarget> {
+        let mut out = Vec::new();
+        if let Some(s) = &self.spec {
+            out.push(SpecCheckTarget {
+                path: s.clone(),
+                min_mutation: self.min_mutation,
+            });
+        }
+        out.extend(self.extra_specs.iter().cloned());
+        out
+    }
+
+    /// Return all unique workspace file paths referenced by this obligation (`modules`, `spec`/`specs`, `contract`).
+    pub fn referenced_paths(&self) -> Vec<String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out = Vec::new();
+        for sc in self.all_spec_checks() {
+            if seen.insert(sc.path.clone()) {
+                out.push(sc.path);
+            }
+        }
+        if let Some(c) = &self.contract
+            && seen.insert(c.clone())
+        {
+            out.push(c.clone());
+        }
+        for m in &self.modules {
+            if seen.insert(m.clone()) {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +442,123 @@ pub fn check_behavioral_subtyping(
     }
 }
 
+/// Pure helper to verify every module, spec, and contract path referenced in a compiled `.ilvm`
+/// ledger resolves under the caller's workspace root (keeps `ilvm-core` 100% pure / zero-I/O).
+pub fn verify_compiled_ledger_paths<F>(ledger: &CompiledLedger, mut exists: F) -> Vec<Diagnostic>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut errors = Vec::new();
+    for ob in &ledger.obligations {
+        for path in ob.referenced_paths() {
+            if !exists(&path) {
+                errors.push(Diagnostic::new(
+                    None,
+                    "E_LEDGER_BROKEN_PATH",
+                    format!(
+                        "line {}: obligation '{}' references missing path '{}'",
+                        ob.line, ob.id, path
+                    ),
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// Pure helper to verify an on-disk read-only Markdown view (e.g., `spec/invariants.md`)
+/// matches `render_ledger_markdown(ledger)` byte-for-byte after LF line-ending normalization.
+pub fn check_ledger_markdown_drift(
+    ledger: &CompiledLedger,
+    existing_markdown: &str,
+) -> Option<Diagnostic> {
+    let expected = render_ledger_markdown(ledger);
+    let normalized = existing_markdown.replace("\r\n", "\n");
+    if normalized == expected {
+        return None;
+    }
+    let exp_lines: Vec<&str> = expected.lines().collect();
+    let act_lines: Vec<&str> = normalized.lines().collect();
+    let first_diff = exp_lines
+        .iter()
+        .zip(act_lines.iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| exp_lines.len().min(act_lines.len()));
+    Some(Diagnostic::new(
+        None,
+        "E_LEDGER_VIEW_DRIFT",
+        format!(
+            "Markdown view drifted from compiled ledger '{}' v{} at line {} (expected {} lines, found {} lines); regenerate with `ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md`",
+            ledger.name,
+            ledger.version,
+            first_diff + 1,
+            exp_lines.len(),
+            act_lines.len()
+        ),
+    ))
+}
+
+fn escape_md_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_code = false;
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            in_code = !in_code;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '|' && !in_code {
+            out.push_str("\\|");
+            i += 1;
+            continue;
+        }
+        if ch == '\n' || ch == '\r' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn format_obligation_targets(ob: &FormalObligation) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+
+    for sc in ob.all_spec_checks() {
+        covered.insert(sc.path.clone());
+        if let Some(m) = sc.min_mutation {
+            parts.push(format!("`{}` (mutate >= {m}%)", sc.path));
+        } else {
+            parts.push(format!("`{}`", sc.path));
+        }
+    }
+    if let Some(c) = &ob.contract {
+        covered.insert(c.clone());
+        if let Some(b) = &ob.bind {
+            parts.push(format!("`{c}` (`{}` / `{}`)", b.describe(), ob.mode.as_str()));
+        } else {
+            parts.push(format!("`{c}`"));
+        }
+    }
+    for m in &ob.modules {
+        if covered.insert(m.clone()) {
+            parts.push(format!("`{m}`"));
+        }
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Render a compiled `.ilvm` formal ledger into a read-only Markdown table view
 /// (Single Source of Truth: `.ilvm` -> Markdown).
 pub fn render_ledger_markdown(ledger: &CompiledLedger) -> String {
@@ -404,32 +570,59 @@ pub fn render_ledger_markdown(ledger: &CompiledLedger) -> String {
     );
     let _ = writeln!(
         out,
-        "> Auto-rendered read-only view from compiled `.ilvm` ledger. Edit the `.ilvm` source and verify with `ilvm check`.\n"
+        "> Auto-rendered read-only view from compiled `.ilvm` ledger. Edit the `.ilvm` source, verify with `ilvm check`, and regenerate with `ilvm build --emit markdown`.\n"
     );
-    let _ = writeln!(
-        out,
-        "| ID | Category | Guarantee | Formal Target | Anti-Vacuity Proof |"
-    );
-    let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
-    for ob in &ledger.obligations {
-        let target = match (&ob.spec, &ob.contract, &ob.bind) {
-            (Some(s), _, _) => {
-                if let Some(m) = ob.min_mutation {
-                    format!("`{s}` (mutate >= {m}%)")
-                } else {
-                    format!("`{s}`")
-                }
-            }
-            (None, Some(c), Some(b)) => format!("`{c}` (`{}` / `{}`)", b.describe(), ob.mode.as_str()),
-            (None, Some(c), None) => format!("`{c}`"),
-            (None, None, _) => "—".to_string(),
-        };
+
+    let rich_view = ledger
+        .obligations
+        .iter()
+        .any(|ob| ob.formal.is_some() || ob.gate.is_some());
+
+    if rich_view {
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {} | `{}` |",
-            ob.id, ob.category, ob.description, target, ob.anti_vacuity
+            "| ID | Category | Plain-Language Guarantee | Formal Statement | Core Module / Formal Target | Verification Gate | Negative Anti-Vacuity Test |"
         );
+        let _ = writeln!(
+            out,
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+        );
+        for ob in &ledger.obligations {
+            let target = format_obligation_targets(ob);
+            let formal = ob.formal.as_deref().unwrap_or(&ob.description);
+            let gate = ob.gate.as_deref().unwrap_or("Compiled ledger check");
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} | {} | {} | `{}` |",
+                ob.id,
+                escape_md_cell(&ob.category),
+                escape_md_cell(&ob.description),
+                escape_md_cell(formal),
+                target,
+                escape_md_cell(gate),
+                ob.anti_vacuity
+            );
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "| ID | Category | Guarantee | Formal Target | Anti-Vacuity Proof |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
+        for ob in &ledger.obligations {
+            let target = format_obligation_targets(ob);
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} | `{}` |",
+                ob.id,
+                escape_md_cell(&ob.category),
+                escape_md_cell(&ob.description),
+                target,
+                ob.anti_vacuity
+            );
+        }
     }
+
     if !ledger.exemptions.is_empty() {
         let _ = writeln!(out, "\n## Audited Exemptions\n");
         let _ = writeln!(out, "| Fingerprint | Owner | Tracking | Reason |");
@@ -441,7 +634,7 @@ pub fn render_ledger_markdown(ledger: &CompiledLedger) -> String {
                 ex.fingerprint,
                 ex.owner,
                 ex.tracking.as_deref().unwrap_or("—"),
-                ex.reason
+                escape_md_cell(&ex.reason)
             );
         }
     }
@@ -449,11 +642,23 @@ pub fn render_ledger_markdown(ledger: &CompiledLedger) -> String {
 }
 
 pub fn format_ledger_json(ledger: &CompiledLedger) -> String {
+    let spec_checks: usize = ledger
+        .obligations
+        .iter()
+        .map(|o| o.all_spec_checks().len())
+        .sum();
+    let path_refs: usize = ledger
+        .obligations
+        .iter()
+        .map(|o| o.referenced_paths().len())
+        .sum();
     let mut out = String::new();
     out.push_str("{\n");
     let _ = writeln!(out, "  \"name\": \"{}\",", json_esc(&ledger.name));
     let _ = writeln!(out, "  \"version\": {},", ledger.version);
     let _ = writeln!(out, "  \"obligations\": {},", ledger.obligations.len());
+    let _ = writeln!(out, "  \"spec_checks\": {},", spec_checks);
+    let _ = writeln!(out, "  \"path_refs\": {},", path_refs);
     let _ = writeln!(out, "  \"exemptions\": {}", ledger.exemptions.len());
     out.push_str("}\n");
     out
@@ -486,12 +691,115 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         let pref = inv_prefix(&ob.id);
         seen_prefixes.insert(pref);
 
-        if ob.description.trim().is_empty() {
+        if is_placeholder_cell(&ob.category) {
+            errors.push(Diagnostic::new(
+                None,
+                "E_LEDGER_EMPTY_CATEGORY",
+                format!(
+                    "line {}: obligation '{}' requires non-empty category",
+                    ob.line, ob.id
+                ),
+            ));
+        }
+        if is_placeholder_cell(&ob.description) {
             errors.push(Diagnostic::new(
                 None,
                 "E_LEDGER_EMPTY_DESC",
-                format!("line {}: obligation '{}' requires non-empty description", ob.line, ob.id),
+                format!(
+                    "line {}: obligation '{}' requires non-empty description",
+                    ob.line, ob.id
+                ),
             ));
+        }
+        if let Some(formal) = &ob.formal
+            && is_placeholder_cell(formal)
+        {
+            errors.push(Diagnostic::new(
+                None,
+                "E_LEDGER_EMPTY_FORMAL",
+                format!(
+                    "line {}: obligation '{}' has blank/placeholder formal statement",
+                    ob.line, ob.id
+                ),
+            ));
+        }
+        if let Some(gate) = &ob.gate
+            && is_placeholder_cell(gate)
+        {
+            errors.push(Diagnostic::new(
+                None,
+                "E_LEDGER_EMPTY_GATE",
+                format!(
+                    "line {}: obligation '{}' has blank/placeholder verification gate",
+                    ob.line, ob.id
+                ),
+            ));
+        }
+        if ob.modules_declared && ob.modules.is_empty() {
+            errors.push(Diagnostic::new(
+                None,
+                "E_VACUOUS_CONTRACT_SCOPE",
+                format!(
+                    "line {}: obligation '{}' declares empty `modules: []` scope",
+                    ob.line, ob.id
+                ),
+            ));
+        }
+        for m in &ob.modules {
+            if is_placeholder_cell(m) {
+                errors.push(Diagnostic::new(
+                    None,
+                    "E_LEDGER_EMPTY_MODULE",
+                    format!(
+                        "line {}: obligation '{}' has blank/placeholder module path '{}'",
+                        ob.line, ob.id, m
+                    ),
+                ));
+            }
+        }
+        if ob.specs_declared && ob.extra_specs.is_empty() {
+            errors.push(Diagnostic::new(
+                None,
+                "E_VACUOUS_CONTRACT_SCOPE",
+                format!(
+                    "line {}: obligation '{}' declares empty `specs: []` scope",
+                    ob.line, ob.id
+                ),
+            ));
+        }
+        if ob.min_mutation.is_some() && ob.spec.is_none() {
+            errors.push(Diagnostic::new(
+                None,
+                "E_LEDGER_MUTATION_WITHOUT_SPEC",
+                format!(
+                    "line {}: obligation '{}' declares `min_mutation:` without a `spec:` .ilvm file",
+                    ob.line, ob.id
+                ),
+            ));
+        }
+        for sc in ob.all_spec_checks() {
+            if is_placeholder_cell(&sc.path) {
+                errors.push(Diagnostic::new(
+                    None,
+                    "E_LEDGER_EMPTY_SPEC",
+                    format!(
+                        "line {}: obligation '{}' has blank/placeholder spec path '{}'",
+                        ob.line, ob.id, sc.path
+                    ),
+                ));
+            }
+            if let Some(m) = sc.min_mutation
+                && m > 100
+            {
+                errors.push(Diagnostic::new(
+                    None,
+                    "E_LEDGER_INVALID_MUTATION",
+                    format!(
+                        "line {}: obligation '{}' spec '{}' has invalid min_mutation {} (must be 0..=100)",
+                        ob.line, ob.id, sc.path, m
+                    ),
+                ));
+            }
         }
         if is_placeholder_cell(&ob.anti_vacuity) {
             errors.push(Diagnostic::new(
@@ -523,12 +831,16 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
                 ),
             ));
         }
-        if ob.spec.is_none() && ob.contract.is_none() {
+        if ob.spec.is_none()
+            && ob.extra_specs.is_empty()
+            && ob.contract.is_none()
+            && ob.modules.is_empty()
+        {
             errors.push(Diagnostic::new(
                 None,
                 "E_LEDGER_UNBOUND_OBLIGATION",
                 format!(
-                    "line {}: obligation '{}' must specify either `spec:` or `contract:` + `bind:`",
+                    "line {}: obligation '{}' must specify at least one of `spec:`/`specs:`, `contract:` + `bind:`, or `modules:`",
                     ob.line, ob.id
                 ),
             ));
@@ -573,6 +885,20 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
 }
 
 fn inv_prefix(id: &str) -> String {
+    if let Some(rest) = id.strip_prefix("INV-") {
+        if let Some((head, tail)) = rest.rsplit_once('-')
+            && tail.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("INV-{head}");
+        }
+        let alpha: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        if !alpha.is_empty() {
+            return format!("INV-{alpha}");
+        }
+    }
     let parts: Vec<&str> = id.split('-').collect();
     if parts.len() >= 2 {
         format!("{}-{}", parts[0], parts[1])
@@ -609,6 +935,8 @@ enum LTokKind {
     U64(u64),
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Colon,
     Comma,
 }
@@ -653,6 +981,20 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
             '}' => {
                 out.push(LTok {
                     kind: LTokKind::RBrace,
+                    line,
+                });
+                i += 1;
+            }
+            '[' => {
+                out.push(LTok {
+                    kind: LTokKind::LBracket,
+                    line,
+                });
+                i += 1;
+            }
+            ']' => {
+                out.push(LTok {
+                    kind: LTokKind::RBracket,
                     line,
                 });
                 i += 1;
@@ -912,6 +1254,76 @@ impl LedgerParser {
         })
     }
 
+    fn expect_ident_or_str(&mut self, what: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+        match self.next() {
+            Some(LTok {
+                kind: LTokKind::Ident(s) | LTokKind::Str(s),
+                line,
+            }) => Ok((s, line)),
+            Some(tok) => Err(vec![Diagnostic::new(
+                None,
+                "E_LEDGER_PARSE",
+                format!(
+                    "line {}: expected {what} (ident or string), found {:?}",
+                    tok.line, tok.kind
+                ),
+            )]),
+            None => Err(vec![Diagnostic::new(
+                None,
+                "E_LEDGER_PARSE",
+                format!("unexpected EOF while expecting {what}"),
+            )]),
+        }
+    }
+
+    fn parse_string_list(&mut self, what: &str) -> Result<Vec<String>, Vec<Diagnostic>> {
+        if matches!(self.peek().map(|t| &t.kind), Some(LTokKind::Str(_))) {
+            let (single, _) = self.expect_str(what)?;
+            return Ok(vec![single]);
+        }
+        self.expect_punct(LTokKind::LBracket, "[")?;
+        let mut items = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok.kind == LTokKind::RBracket {
+                self.pos += 1;
+                return Ok(items);
+            }
+            let (s, _) = self.expect_str(what)?;
+            items.push(s);
+            self.consume_optional_comma();
+        }
+        Err(vec![Diagnostic::new(
+            None,
+            "E_LEDGER_PARSE",
+            format!("unexpected EOF while parsing list of {what}"),
+        )])
+    }
+
+    fn parse_spec_list(&mut self) -> Result<Vec<SpecCheckTarget>, Vec<Diagnostic>> {
+        self.expect_punct(LTokKind::LBracket, "[")?;
+        let mut items = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok.kind == LTokKind::RBracket {
+                self.pos += 1;
+                return Ok(items);
+            }
+            let (path, _) = self.expect_str("spec path")?;
+            let min_mutation = if matches!(self.peek().map(|t| &t.kind), Some(LTokKind::Colon)) {
+                self.pos += 1;
+                Some(self.expect_u64("min_mutation percentage")? as usize)
+            } else {
+                None
+            };
+            items.push(SpecCheckTarget { path, min_mutation });
+            self.consume_optional_comma();
+        }
+        Err(vec![Diagnostic::new(
+            None,
+            "E_LEDGER_PARSE",
+            "unexpected EOF while parsing `specs: [...]` list",
+        )])
+    }
+
     fn parse_obligation(&mut self) -> Result<FormalObligation, Vec<Diagnostic>> {
         let line = self.expect_kw("obligation")?;
         let (id, _) = self.expect_ident("obligation ID")?;
@@ -919,8 +1331,14 @@ impl LedgerParser {
 
         let mut category = "Safety".to_string();
         let mut description = String::new();
+        let mut formal = None;
+        let mut modules = Vec::new();
+        let mut modules_declared = false;
+        let mut gate = None;
         let mut spec = None;
         let mut min_mutation = None;
+        let mut extra_specs = Vec::new();
+        let mut specs_declared = false;
         let mut contract = None;
         let mut bind = None;
         let mut mode = SubtypeCheckMode::Subtyping;
@@ -935,16 +1353,32 @@ impl LedgerParser {
             self.expect_punct(LTokKind::Colon, ":")?;
             match attr.as_str() {
                 "category" => {
-                    let (v, _) = self.expect_ident("category")?;
+                    let (v, _) = self.expect_ident_or_str("category")?;
                     category = v;
                 }
                 "description" => {
                     let (v, _) = self.expect_str("description")?;
                     description = v;
                 }
+                "formal" => {
+                    let (v, _) = self.expect_str("formal statement")?;
+                    formal = Some(v);
+                }
+                "modules" => {
+                    modules_declared = true;
+                    modules = self.parse_string_list("module path")?;
+                }
+                "gate" => {
+                    let (v, _) = self.expect_str("verification gate")?;
+                    gate = Some(v);
+                }
                 "spec" => {
                     let (v, _) = self.expect_str("spec path")?;
                     spec = Some(v);
+                }
+                "specs" => {
+                    specs_declared = true;
+                    extra_specs = self.parse_spec_list()?;
                 }
                 "min_mutation" => {
                     let n = self.expect_u64("min_mutation percentage")?;
@@ -1016,8 +1450,14 @@ impl LedgerParser {
             line,
             category,
             description,
+            formal,
+            modules,
+            modules_declared,
+            gate,
             spec,
             min_mutation,
+            extra_specs,
+            specs_declared,
             contract,
             bind,
             mode,

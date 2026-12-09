@@ -1,0 +1,185 @@
+// Pragmatic Control-Plane Self-Hosting Spec for `ilvm diff` Fail-Closed PR Gate (`INV-ILVM-43`).
+//
+// `ilvm` verifies this spec with Multi-shot BFS + Tarjan SCC Liveness + 100% Mutation Testing,
+// then compiles it via `ilvm build spec/diff_gate.ilvm --emit rust --layout fvdd` into
+// `crates/ilvm-cli/src/diff_gate_v1/` and drives it directly at runtime in `ilvm diff --base`
+// through `DiffGateStatePort` + `observe(OnViolation::FailFast)`.
+
+module diff_gate version 1
+
+type GatePhase = enum {
+  Idle,
+  ContextReady,
+  ContractsChecked,
+  Pass,
+  Fixed,
+  Blocked,
+  FailClosedError,
+}
+
+type ContractAudit = enum {
+  Preserved,
+  Exempted,
+  ContractWeakened,
+  CoverageRegressed,
+}
+
+type ViolationAudit = enum {
+  Clean,
+  VerifiedFix,
+  ExemptedOnly,
+  NewBlocking,
+  BidirCegarFailed,
+}
+
+state DiffGateState {
+  phase: GatePhase = Idle,
+  ledger_requested: bool = false,
+  context_verified: bool = false,
+  ledger_verified: bool = false,
+  contracts_verified: bool = false,
+  violations_verified: bool = false,
+  contract_outcome: ContractAudit = Preserved,
+  violation_outcome: ViolationAudit = Clean,
+  gate_fault: bool = false,
+  monotonic gate_epoch: u64 = 0,
+}
+
+effects {
+  mutating prepare_diff_context() -> () apply { context_verified = true; };
+  mutating validate_exemption_ledger() -> () apply { ledger_verified = true; };
+  mutating seal_contract_analysis() -> () apply { contracts_verified = true; };
+  mutating read_contract_outcome() -> ContractAudit;
+  mutating seal_violation_analysis() -> () apply { violations_verified = true; };
+  mutating read_violation_outcome() -> ViolationAudit;
+}
+
+invariant INV_DIFF_FAIL_CLOSED_ON_FAULT "any ledger, workspace, contract-analysis, or CEGAR fault must fail closed to FailClosedError (never Pass, Fixed, or Blocked)" {
+  gate_fault == true => (phase != Pass && phase != Fixed && phase != Blocked)
+}
+
+invariant INV_DIFF_CONTRACT_WEAKENED_BLOCKS "unexempted semantic contract or liveness weakening must never Pass or report Fixed" {
+  contract_outcome == ContractWeakened => (phase != Pass && phase != Fixed)
+}
+
+invariant INV_DIFF_COVERAGE_REGRESSED_BLOCKS "unexempted mutation kill-set, effect-alphabet, tracked-field, or EXACT->SYMBOLIC precision regression must never Pass or report Fixed" {
+  contract_outcome == CoverageRegressed => (phase != Pass && phase != Fixed)
+}
+
+invariant INV_DIFF_NEW_VIOLATION_OR_CEGAR_BLOCKS "any unexempted new blocking violation or bidirectional CEGAR vacuity failure must never Pass or report Fixed" {
+  (violation_outcome == NewBlocking || violation_outcome == BidirCegarFailed) => (phase != Pass && phase != Fixed)
+}
+
+invariant INV_DIFF_FIXED_REQUIRES_VERIFIED_FIX "a Fixed verdict requires a genuinely verified fix with preserved/exempted contracts and zero blocking violations" {
+  phase == Fixed => (violation_outcome == VerifiedFix && (contract_outcome == Preserved || contract_outcome == Exempted))
+}
+
+invariant INV_DIFF_EXEMPTION_REQUIRES_VERIFIED_LEDGER "audited exemptions may only allow Pass or Fixed when an exemption ledger was supplied and verified cleanly" {
+  ((phase == Pass || phase == Fixed) && (contract_outcome == Exempted || violation_outcome == ExemptedOnly)) => (ledger_requested == true && ledger_verified == true)
+}
+
+invariant INV_DIFF_ALL_STAGES_BEFORE_ALLOW "Pass or Fixed verdicts require context preparation, ledger policy audit, contract monotonicity analysis, and violation classification to have completed cleanly" {
+  (phase == Pass || phase == Fixed) => (context_verified == true && ledger_verified == true && contracts_verified == true && violations_verified == true)
+}
+
+eventually LIVE_DIFF_CONTEXT_DECIDES "once diff context preparation succeeds, the diff gate always reaches a terminal verdict" {
+  phase == ContextReady ~> (phase == Pass || phase == Fixed || phase == Blocked || phase == FailClosedError)
+}
+
+eventually LIVE_DIFF_CONTRACTS_DECIDES "once contract monotonicity analysis succeeds, the diff gate always reaches a terminal verdict" {
+  phase == ContractsChecked ~> (phase == Pass || phase == Fixed || phase == Blocked || phase == FailClosedError)
+}
+
+flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
+  ledger_requested = use_ledger;
+  gate_epoch = gate_epoch + 1;
+
+  @prepare_context
+  perform prepare_diff_context() on {
+    Rejected | Ambiguous => {
+      gate_fault = true;
+      phase = FailClosedError;
+      return Err("diff_context_failed");
+    }
+  };
+
+  phase = ContextReady;
+
+  @audit_ledger
+  perform validate_exemption_ledger() on {
+    Rejected | Ambiguous => {
+      gate_fault = true;
+      phase = FailClosedError;
+      return Err("ledger_validation_failed");
+    }
+  };
+
+  @seal_contracts
+  perform seal_contract_analysis() on {
+    Rejected | Ambiguous => {
+      gate_fault = true;
+      phase = FailClosedError;
+      return Err("contract_analysis_failed");
+    }
+  };
+
+  @read_contracts
+  let c_out = perform read_contract_outcome() on {
+    Rejected | Ambiguous => {
+      gate_fault = true;
+      phase = FailClosedError;
+      return Err("contract_outcome_ambiguous");
+    }
+  };
+
+  contract_outcome = c_out;
+  if contract_outcome == Exempted && ledger_requested == false {
+    gate_fault = true;
+    phase = FailClosedError;
+    return Err("unverified_contract_exemption");
+  }
+
+  phase = ContractsChecked;
+
+  @seal_violations
+  perform seal_violation_analysis() on {
+    Rejected | Ambiguous => {
+      gate_fault = true;
+      phase = FailClosedError;
+      return Err("violation_analysis_failed");
+    }
+  };
+
+  @read_violations
+  let v_out = perform read_violation_outcome() on {
+    Rejected | Ambiguous => {
+      gate_fault = true;
+      phase = FailClosedError;
+      return Err("violation_outcome_ambiguous");
+    }
+  };
+
+  violation_outcome = v_out;
+  if violation_outcome == ExemptedOnly && ledger_requested == false {
+    gate_fault = true;
+    phase = FailClosedError;
+    return Err("unverified_violation_exemption");
+  }
+
+  if contract_outcome == ContractWeakened
+    || contract_outcome == CoverageRegressed
+    || violation_outcome == NewBlocking
+    || violation_outcome == BidirCegarFailed
+  {
+    phase = Blocked;
+    return Ok();
+  } else {
+    if violation_outcome == VerifiedFix {
+      phase = Fixed;
+      return Ok();
+    } else {
+      phase = Pass;
+      return Ok();
+    }
+  }
+}

@@ -85,14 +85,21 @@ jobs:
           T1=$(date +%s)
           echo "seconds=$((T1 - T0))" >> "$GITHUB_OUTPUT"
 
-      - name: Ledger, purity, and SARIF 2.1.0 gates
+      - name: Compiled ledger takeover, self-hosted zero-drift, purity, and SARIF 2.1.0 gates
+        id: ledger_gates
         shell: bash
         run: |
           set -euo pipefail
+          T0=$(date +%s)
           BIN="./${{ matrix.bin }}"
-          "$BIN" check spec/ledger.ilvm --root .
+          "$BIN" check spec/ledger.ilvm --root . --require-prefix INV-ILVM --verify-markdown spec/invariants.md
+          "$BIN" build spec/ledger.ilvm --emit markdown --out spec/invariants.md --check
           "$BIN" ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
+          "$BIN" check spec/cegar_verifier.ilvm --mutate --min-score 100
+          "$BIN" check spec/diff_gate.ilvm --mutate --min-score 100
           "$BIN" fsm-scan crates/ilvm-core/src --purity-check
+          "$BIN" fsm-scan crates/ilvm-cli/src/cegar_verifier_v1 --purity-check
+          "$BIN" fsm-scan crates/ilvm-cli/src/diff_gate_v1 --purity-check
           "$BIN" fsm-scan crates/ilvm-core/src --purity-check --format sarif > purity.sarif
           node -e '
             const fs = require("fs");
@@ -105,6 +112,8 @@ jobs:
             }
             console.log("OK SARIF 2.1.0 validated:", s.runs[0].tool.driver.name, s.runs[0].tool.driver.version);
           '
+          T1=$(date +%s)
+          echo "seconds=$((T1 - T0))" >> "$GITHUB_OUTPUT"
 
       - name: Record cross-platform CI metrics
         shell: bash
@@ -118,7 +127,8 @@ jobs:
             "clippy_seconds": ${{ steps.clippy.outputs.seconds }},
             "release_build_seconds": ${{ steps.build.outputs.seconds }},
             "stripped_binary_bytes": ${{ steps.build.outputs.bytes }},
-            "workspace_test_seconds": ${{ steps.tests.outputs.seconds }}
+            "workspace_test_seconds": ${{ steps.tests.outputs.seconds }},
+            "ledger_and_self_hosting_gate_seconds": ${{ steps.ledger_gates.outputs.seconds }}
           }
           EOF
           cat "ci-metrics/${{ matrix.label }}.json"
@@ -130,6 +140,7 @@ jobs:
             echo "| Release Build | ${{ steps.build.outputs.seconds }}s |"
             echo "| Stripped Binary Size | ${{ steps.build.outputs.bytes }} bytes |"
             echo "| Workspace Tests | ${{ steps.tests.outputs.seconds }}s |"
+            echo "| Compiled Ledger & Self-Hosting Gates | ${{ steps.ledger_gates.outputs.seconds }}s |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
