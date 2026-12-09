@@ -10,12 +10,20 @@ pub(crate) mod smt;
 pub(crate) mod spec_check;
 pub(crate) mod traces;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ilvm_core::ast::Diagnostic;
+use ilvm_core::checker::{CheckConfig, CheckReport, check_module};
 use ilvm_core::compact_grammar_card;
+use ilvm_core::diagnostics::render_diagnostics;
+use ilvm_core::imports::{SourceResolver, normalize_virtual_path};
+use ilvm_core::ir::IrModule;
+use ilvm_core::compile_source_with_resolver;
 use ilvm_scan::detect_language;
 
 pub(crate) fn env_disable_v06_extractor() -> bool {
@@ -55,6 +63,163 @@ pub(crate) fn read_src(path: &str) -> Result<String, ExitCode> {
         eprintln!("error: failed to read '{path}': {e}");
         ExitCode::FAILURE
     })
+}
+
+/// Thin OS-filesystem `SourceResolver` adapter for `ilvm-core`'s pure multi-file `.ilvm`
+/// import engine (`Issue #16`). Keeps `ilvm-core` 100% zero-I/O while enabling transparent
+/// multi-file `import "..."` resolution across CLI and LSP (with optional unsaved-buffer overrides).
+pub(crate) struct FsSourceResolver {
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) open_overrides: BTreeMap<String, String>,
+    pub(crate) loaded_sources: RefCell<BTreeMap<String, String>>,
+}
+
+impl FsSourceResolver {
+    pub(crate) fn new(workspace_root: Option<PathBuf>) -> Self {
+        Self {
+            workspace_root,
+            open_overrides: BTreeMap::new(),
+            loaded_sources: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn with_overrides(
+        workspace_root: Option<PathBuf>,
+        open_overrides: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            workspace_root,
+            open_overrides,
+            loaded_sources: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn into_loaded_sources(self) -> BTreeMap<String, String> {
+        self.loaded_sources.into_inner()
+    }
+}
+
+impl SourceResolver for FsSourceResolver {
+    fn resolve(&self, from_path: &str, import_path: &str) -> Result<(String, String), String> {
+        let virtual_target = normalize_virtual_path(from_path, import_path);
+        // 1. Check in-memory unsaved buffer overrides (for live LSP editing)
+        if let Some(src) = self.open_overrides.get(&virtual_target) {
+            self.loaded_sources
+                .borrow_mut()
+                .insert(virtual_target.clone(), src.clone());
+            return Ok((virtual_target, src.clone()));
+        }
+
+        // 2. Try relative to importing file on disk
+        let candidate = PathBuf::from(&virtual_target);
+        if candidate.is_file() {
+            let src = fs::read_to_string(&candidate)
+                .map_err(|e| format!("failed to read imported file '{}': {e}", candidate.display()))?;
+            self.loaded_sources
+                .borrow_mut()
+                .insert(virtual_target.clone(), src.clone());
+            return Ok((virtual_target, src));
+        }
+
+        // 3. Fallback: try relative to workspace root (if configured)
+        if let Some(ref root) = self.workspace_root {
+            let root_rel = root.join(import_path);
+            let root_norm = normalize_virtual_path("", &root_rel.to_string_lossy());
+            if let Some(src) = self.open_overrides.get(&root_norm) {
+                self.loaded_sources
+                    .borrow_mut()
+                    .insert(root_norm.clone(), src.clone());
+                return Ok((root_norm, src.clone()));
+            }
+            if root_rel.is_file() {
+                let src = fs::read_to_string(&root_rel).map_err(|e| {
+                    format!("failed to read imported file '{}': {e}", root_rel.display())
+                })?;
+                self.loaded_sources
+                    .borrow_mut()
+                    .insert(root_norm.clone(), src.clone());
+                return Ok((root_norm, src));
+            }
+        }
+
+        Err(format!(
+            "imported file '{import_path}' (resolved to '{virtual_target}') not found"
+        ))
+    }
+}
+
+pub(crate) fn eprint_rendered_diagnostics(
+    diags: &[Diagnostic],
+    primary_src: Option<&str>,
+    primary_file: Option<&str>,
+    extra_sources: &BTreeMap<String, String>,
+) {
+    let mut sources = extra_sources.clone();
+    if let (Some(f), Some(s)) = (primary_file, primary_src) {
+        let norm = normalize_virtual_path("", f);
+        sources.entry(norm).or_insert_with(|| s.to_string());
+        sources.entry(f.to_string()).or_insert_with(|| s.to_string());
+    }
+    for d in diags {
+        if let Some(f) = d.file()
+            && !sources.contains_key(f)
+            && let Ok(text) = fs::read_to_string(f)
+        {
+            sources.insert(f.to_string(), text);
+        }
+        for sec in d.secondary_spans() {
+            if let Some(ref f) = sec.file
+                && !sources.contains_key(f)
+                && let Ok(text) = fs::read_to_string(f)
+            {
+                sources.insert(f.clone(), text);
+            }
+        }
+    }
+    eprint!("{}", render_diagnostics(diags, primary_src, primary_file, &sources));
+}
+
+pub(crate) type SourceMap = BTreeMap<String, String>;
+
+pub(crate) fn compile_file_with_imports_raw(
+    path: &str,
+    src: &str,
+) -> Result<(IrModule, SourceMap), (Vec<Diagnostic>, SourceMap)> {
+    let resolver = FsSourceResolver::new(None);
+    match compile_source_with_resolver(path, src, &resolver) {
+        Ok((ir, sources)) => Ok((ir, sources)),
+        Err(diags) => {
+            let mut sources = resolver.into_loaded_sources();
+            let norm = normalize_virtual_path("", path);
+            sources.insert(norm, src.to_string());
+            Err((diags, sources))
+        }
+    }
+}
+
+pub(crate) fn compile_file_with_imports(
+    path: &str,
+    src: &str,
+) -> Result<(IrModule, BTreeMap<String, String>), ExitCode> {
+    compile_file_with_imports_raw(path, src).map_err(|(diags, sources)| {
+        eprint_rendered_diagnostics(&diags, Some(src), Some(path), &sources);
+        ExitCode::FAILURE
+    })
+}
+
+pub(crate) fn check_file_with_imports(
+    path: &str,
+    src: &str,
+    cfg: &CheckConfig,
+) -> Result<(IrModule, CheckReport, BTreeMap<String, String>), ExitCode> {
+    let (ir, sources) = compile_file_with_imports(path, src)?;
+    match check_module(&ir, cfg) {
+        Ok(report) => Ok((ir, report, sources)),
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(src), Some(path), &sources);
+            Err(ExitCode::FAILURE)
+        }
+    }
 }
 
 

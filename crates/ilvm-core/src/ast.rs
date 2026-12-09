@@ -13,35 +13,136 @@ impl fmt::Display for Span {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondarySpan {
+    pub file: Option<String>,
+    pub span: Span,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticExtra {
+    pub span_len: Option<usize>,
+    pub file: Option<String>,
+    pub secondary_spans: Vec<SecondarySpan>,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub span: Option<Span>,
     pub code: String,
     pub message: String,
+    /// Boxed optional rich metadata (file path, underline length, secondary spans, fix hints)
+    /// so `size_of::<Diagnostic>()` stays compact (80 bytes) on hot `Result<T, Diagnostic>` paths.
+    pub extra: Option<Box<DiagnosticExtra>>,
 }
 
 impl Diagnostic {
     pub fn new(span: Option<Span>, code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        let hint = crate::diagnostics::default_hint_for_code(&code).map(str::to_string);
+        let extra = hint.map(|h| {
+            Box::new(DiagnosticExtra {
+                hint: Some(h),
+                ..DiagnosticExtra::default()
+            })
+        });
         Self {
             span,
-            code: code.into(),
+            code,
             message: message.into(),
+            extra,
         }
+    }
+
+    fn extra_mut(&mut self) -> &mut DiagnosticExtra {
+        self.extra
+            .get_or_insert_with(|| Box::new(DiagnosticExtra::default()))
+    }
+
+    pub fn span_len(&self) -> Option<usize> {
+        self.extra.as_deref().and_then(|e| e.span_len)
+    }
+
+    pub fn file(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.file.as_deref())
+    }
+
+    pub fn secondary_spans(&self) -> &[SecondarySpan] {
+        self.extra
+            .as_deref()
+            .map(|e| e.secondary_spans.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.hint.as_deref())
+    }
+
+    pub fn with_len(mut self, len: usize) -> Self {
+        self.extra_mut().span_len = Some(len.max(1));
+        self
+    }
+
+    pub fn with_file(mut self, file: impl Into<String>) -> Self {
+        self.extra_mut().file = Some(file.into());
+        self
+    }
+
+    pub fn with_secondary(
+        mut self,
+        file: Option<String>,
+        span: Span,
+        label: impl Into<String>,
+    ) -> Self {
+        self.extra_mut().secondary_spans.push(SecondarySpan {
+            file,
+            span,
+            label: label.into(),
+        });
+        self
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.extra_mut().hint = Some(hint.into());
+        self
     }
 }
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.span {
-            Some(span) => write!(f, "[{}] at {}: {}", self.code, span, self.message),
-            None => write!(f, "[{}] {}", self.code, self.message),
+        match (self.file(), self.span) {
+            (Some(file), Some(span)) => {
+                write!(f, "[{}] at {}:{}: {}", self.code, file, span, self.message)?;
+            }
+            (None, Some(span)) => {
+                write!(f, "[{}] at {}: {}", self.code, span, self.message)?;
+            }
+            (Some(file), None) => {
+                write!(f, "[{}] in {}: {}", self.code, file, self.message)?;
+            }
+            (None, None) => {
+                write!(f, "[{}] {}", self.code, self.message)?;
+            }
         }
+        if let Some(hint) = self.hint() {
+            write!(f, "\n  help: {hint}")?;
+        }
+        Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub name: String,
     pub version: u64,
+    pub imports: Vec<ImportDecl>,
     pub types: Vec<TypeDecl>,
     pub structs: Vec<StructDecl>,
     pub opaques: Vec<OpaqueDecl>,

@@ -17,8 +17,9 @@ use ilvm_core::hyper::{
     HyperConfig, check_crash_transparency, check_non_interference, check_refinement_equivalence,
     format_hyper_report_json,
 };
-use ilvm_core::{check_cluster_source, compile_source, compose_sources};
-use super::read_src;
+use ilvm_core::compose::check_composition;
+use ilvm_core::distributed::check_cluster;
+use super::{compile_file_with_imports, eprint_rendered_diagnostics, read_src};
 
 pub(crate) fn cmd_cluster_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
@@ -219,12 +220,13 @@ pub(crate) fn cmd_cluster_check(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    let (ir, report) = match check_cluster_source(&src, &cfg) {
+    let Ok((ir, sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
+    };
+    let report = match check_cluster(&ir, &cfg) {
         Ok(res) => res,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
             return ExitCode::FAILURE;
         }
     };
@@ -428,12 +430,17 @@ pub(crate) fn cmd_compose(args: &[String]) -> ExitCode {
     let Ok(src_b) = read_src(path_b) else {
         return ExitCode::FAILURE;
     };
-    let (_, _, report) = match compose_sources(&src_a, &src_b, &cfg) {
+    let Ok((ir_a, src_a_map)) = compile_file_with_imports(path_a, &src_a) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok((ir_b, mut src_b_map)) = compile_file_with_imports(path_b, &src_b) else {
+        return ExitCode::FAILURE;
+    };
+    src_b_map.extend(src_a_map);
+    let report = match check_composition(&ir_a, &ir_b, &cfg) {
         Ok(r) => r,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&src_a), Some(path_a), &src_b_map);
             return ExitCode::FAILURE;
         }
     };
@@ -623,14 +630,8 @@ pub(crate) fn cmd_hyper_check(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    let ir = match compile_source(&src) {
-        Ok(m) => m,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            return ExitCode::FAILURE;
-        }
+    let Ok((ir, _sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
     };
 
     let report_res = match mode_str.as_str() {
@@ -644,14 +645,8 @@ pub(crate) fn cmd_hyper_check(args: &[String]) -> ExitCode {
             let Ok(other_src) = read_src(op) else {
                 return ExitCode::FAILURE;
             };
-            let opt_ir = match compile_source(&other_src) {
-                Ok(m) => m,
-                Err(diags) => {
-                    for d in diags {
-                        eprintln!("{d}");
-                    }
-                    return ExitCode::FAILURE;
-                }
+            let Ok((opt_ir, _opt_sources)) = compile_file_with_imports(op, &other_src) else {
+                return ExitCode::FAILURE;
             };
             check_refinement_equivalence(&ir, &opt_ir, &obs, &cfg)
         }

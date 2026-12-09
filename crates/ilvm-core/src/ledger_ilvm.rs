@@ -15,9 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ast::Diagnostic;
+use crate::ast::{Diagnostic, Span};
 use crate::checker::{CheckConfig, check_module, json_esc};
 use crate::contract_diff::collect_expr_idents;
+use crate::diagnostics::suggest_similar;
 use crate::hyper::{EquivLens, EquivalenceMode, HyperConfig, check_equivalence_with_lens};
 use crate::ir::IrModule;
 
@@ -80,6 +81,7 @@ pub struct SpecCheckTarget {
 pub struct FormalObligation {
     pub id: String,
     pub line: usize,
+    pub span: Span,
     pub category: String,
     pub description: String,
     pub formal: Option<String>,
@@ -137,6 +139,7 @@ impl FormalObligation {
 pub struct FormalExemption {
     pub fingerprint: String,
     pub line: usize,
+    pub span: Span,
     pub owner: String,
     pub reason: String,
     pub tracking: Option<String>,
@@ -195,14 +198,27 @@ pub fn is_ledger_ilvm_source(src: &str) -> bool {
     false
 }
 
+/// Parse a compiled `.ilvm` formal ledger into its AST without semantic validation (used by `ilvm fmt`).
+pub fn parse_ledger_ast(src: &str) -> Result<CompiledLedger, Vec<Diagnostic>> {
+    let tokens = tokenize_ledger(src)?;
+    let last_span = tokens
+        .last()
+        .map(|t| t.span())
+        .unwrap_or(Span { line: 1, col: 1 });
+    let mut p = LedgerParser {
+        tokens,
+        pos: 0,
+        last_span,
+    };
+    p.parse_ledger()
+}
+
 /// Parse and statically validate a compiled `.ilvm` formal ledger.
 pub fn parse_and_validate_ledger(
     src: &str,
     required_prefixes: &[String],
 ) -> Result<CompiledLedger, Vec<Diagnostic>> {
-    let tokens = tokenize_ledger(src)?;
-    let mut p = LedgerParser { tokens, pos: 0 };
-    let ledger = p.parse_ledger()?;
+    let ledger = parse_ledger_ast(src)?;
     let errors = validate_ledger(&ledger, required_prefixes);
     if errors.is_empty() {
         Ok(ledger)
@@ -248,6 +264,12 @@ pub fn check_behavioral_subtyping(
     }
     for rf in required_fields {
         if contract_fields.contains(rf.as_str()) && !impl_fields.contains(rf.as_str()) {
+            let field_span = contract_ir
+                .fields
+                .iter()
+                .find(|f| f.name == rf)
+                .map(|f| f.span)
+                .unwrap_or(Span { line: 1, col: 1 });
             return SubtypeCheckResult {
                 obligation_id: obligation_id.to_string(),
                 impl_type_name: impl_type_name.to_string(),
@@ -257,7 +279,7 @@ pub fn check_behavioral_subtyping(
                 invariants_checked: 0,
                 liveness_checked: 0,
                 failure: Some(Diagnostic::new(
-                    None,
+                    Some(field_span),
                     "E_SUBTYPE_MISSING_FIELD",
                     format!(
                         "[{obligation_id}] implementing type `{impl_type_name}` lacks state field `{rf}` required by behavioral contract `{}` (available: {})",
@@ -323,6 +345,12 @@ pub fn check_behavioral_subtyping(
     };
 
     if let Some(cex) = report.violation {
+        let inv_span = contract_ir
+            .invariants
+            .iter()
+            .find(|i| i.id == cex.invariant_id || format!("CONTRACT_{}", i.id) == cex.invariant_id)
+            .map(|i| i.span)
+            .unwrap_or(Span { line: 1, col: 1 });
         return SubtypeCheckResult {
             obligation_id: obligation_id.to_string(),
             impl_type_name: impl_type_name.to_string(),
@@ -332,7 +360,7 @@ pub fn check_behavioral_subtyping(
             invariants_checked: contract_ir.invariants.len(),
             liveness_checked: contract_ir.liveness.len(),
             failure: Some(Diagnostic::new(
-                None,
+                Some(inv_span),
                 "E_SUBTYPE_SAFETY_VIOLATED",
                 format!(
                     "[{obligation_id}] `{impl_type_name}` violated behavioral contract `{}` invariant `{}` ({}): {} (trace len {})",
@@ -347,6 +375,12 @@ pub fn check_behavioral_subtyping(
     }
 
     if let Some(lcex) = report.liveness_violation {
+        let live_span = contract_ir
+            .liveness
+            .iter()
+            .find(|l| l.id == lcex.property_id || format!("CONTRACT_{}", l.id) == lcex.property_id)
+            .map(|l| l.span)
+            .unwrap_or(Span { line: 1, col: 1 });
         return SubtypeCheckResult {
             obligation_id: obligation_id.to_string(),
             impl_type_name: impl_type_name.to_string(),
@@ -356,7 +390,7 @@ pub fn check_behavioral_subtyping(
             invariants_checked: contract_ir.invariants.len(),
             liveness_checked: contract_ir.liveness.len(),
             failure: Some(Diagnostic::new(
-                None,
+                Some(live_span),
                 "E_SUBTYPE_LIVENESS_VIOLATED",
                 format!(
                     "[{obligation_id}] `{impl_type_name}` violated behavioral contract `{}` liveness `{}` ({}): {:?} (cycle len {})",
@@ -404,7 +438,7 @@ pub fn check_behavioral_subtyping(
                     invariants_checked: contract_ir.invariants.len(),
                     liveness_checked: contract_ir.liveness.len(),
                     failure: Some(Diagnostic::new(
-                        None,
+                        Some(Span { line: 1, col: 1 }),
                         "E_SUBTYPE_REFINEMENT_VIOLATED",
                         format!(
                             "[{obligation_id}] `{impl_type_name}` failed {} against behavioral contract `{}`: {desc}",
@@ -453,7 +487,7 @@ where
         for path in ob.referenced_paths() {
             if !exists(&path) {
                 errors.push(Diagnostic::new(
-                    None,
+                    Some(ob.span),
                     "E_LEDGER_BROKEN_PATH",
                     format!(
                         "line {}: obligation '{}' references missing path '{}'",
@@ -485,7 +519,10 @@ pub fn check_ledger_markdown_drift(
         .position(|(a, b)| a != b)
         .unwrap_or_else(|| exp_lines.len().min(act_lines.len()));
     Some(Diagnostic::new(
-        None,
+        Some(Span {
+            line: first_diff + 1,
+            col: 1,
+        }),
         "E_LEDGER_VIEW_DRIFT",
         format!(
             "Markdown view drifted from compiled ledger '{}' v{} at line {} (expected {} lines, found {} lines); regenerate with `ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md`",
@@ -668,32 +705,35 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
     let mut errors = Vec::new();
     if ledger.obligations.is_empty() {
         errors.push(Diagnostic::new(
-            None,
+            Some(Span { line: 1, col: 1 }),
             "E_LEDGER_EMPTY",
             format!("compiled ledger '{}' declares 0 obligations", ledger.name),
         ));
     }
 
-    let mut seen_ids: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut seen_ids: BTreeMap<&str, Span> = BTreeMap::new();
     let mut seen_prefixes: BTreeSet<String> = BTreeSet::new();
 
     for ob in &ledger.obligations {
-        if let Some(prev) = seen_ids.insert(ob.id.as_str(), ob.line) {
-            errors.push(Diagnostic::new(
-                None,
-                "E_LEDGER_DUP_ID",
-                format!(
-                    "line {}: duplicate obligation ID '{}' (first defined on line {prev})",
-                    ob.line, ob.id
-                ),
-            ));
+        if let Some(prev) = seen_ids.insert(ob.id.as_str(), ob.span) {
+            errors.push(
+                Diagnostic::new(
+                    Some(ob.span),
+                    "E_LEDGER_DUP_ID",
+                    format!(
+                        "line {}: duplicate obligation ID '{}' (first defined on line {})",
+                        ob.line, ob.id, prev.line
+                    ),
+                )
+                .with_secondary(None, prev, format!("first declared `{}` here", ob.id)),
+            );
         }
         let pref = inv_prefix(&ob.id);
         seen_prefixes.insert(pref);
 
         if is_placeholder_cell(&ob.category) {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_EMPTY_CATEGORY",
                 format!(
                     "line {}: obligation '{}' requires non-empty category",
@@ -703,7 +743,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if is_placeholder_cell(&ob.description) {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_EMPTY_DESC",
                 format!(
                     "line {}: obligation '{}' requires non-empty description",
@@ -715,7 +755,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
             && is_placeholder_cell(formal)
         {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_EMPTY_FORMAL",
                 format!(
                     "line {}: obligation '{}' has blank/placeholder formal statement",
@@ -727,7 +767,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
             && is_placeholder_cell(gate)
         {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_EMPTY_GATE",
                 format!(
                     "line {}: obligation '{}' has blank/placeholder verification gate",
@@ -737,7 +777,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if ob.modules_declared && ob.modules.is_empty() {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_VACUOUS_CONTRACT_SCOPE",
                 format!(
                     "line {}: obligation '{}' declares empty `modules: []` scope",
@@ -748,7 +788,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         for m in &ob.modules {
             if is_placeholder_cell(m) {
                 errors.push(Diagnostic::new(
-                    None,
+                    Some(ob.span),
                     "E_LEDGER_EMPTY_MODULE",
                     format!(
                         "line {}: obligation '{}' has blank/placeholder module path '{}'",
@@ -759,7 +799,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if ob.specs_declared && ob.extra_specs.is_empty() {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_VACUOUS_CONTRACT_SCOPE",
                 format!(
                     "line {}: obligation '{}' declares empty `specs: []` scope",
@@ -769,7 +809,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if ob.min_mutation.is_some() && ob.spec.is_none() {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_MUTATION_WITHOUT_SPEC",
                 format!(
                     "line {}: obligation '{}' declares `min_mutation:` without a `spec:` .ilvm file",
@@ -780,7 +820,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         for sc in ob.all_spec_checks() {
             if is_placeholder_cell(&sc.path) {
                 errors.push(Diagnostic::new(
-                    None,
+                    Some(ob.span),
                     "E_LEDGER_EMPTY_SPEC",
                     format!(
                         "line {}: obligation '{}' has blank/placeholder spec path '{}'",
@@ -792,7 +832,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
                 && m > 100
             {
                 errors.push(Diagnostic::new(
-                    None,
+                    Some(ob.span),
                     "E_LEDGER_INVALID_MUTATION",
                     format!(
                         "line {}: obligation '{}' spec '{}' has invalid min_mutation {} (must be 0..=100)",
@@ -803,7 +843,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if is_placeholder_cell(&ob.anti_vacuity) {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_VACUOUS_NEGATIVE",
                 format!(
                     "line {}: obligation '{}' has blank/placeholder anti_vacuity ('{}')",
@@ -813,7 +853,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if ob.bind.is_some() && ob.contract.is_none() {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_BIND_WITHOUT_CONTRACT",
                 format!(
                     "line {}: obligation '{}' declares `bind:` without a `contract:` .ilvm file",
@@ -823,7 +863,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
         if ob.contract.is_some() && ob.bind.is_none() {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_CONTRACT_WITHOUT_BIND",
                 format!(
                     "line {}: obligation '{}' declares `contract:` without a `bind:` scope target",
@@ -837,7 +877,7 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
             && ob.modules.is_empty()
         {
             errors.push(Diagnostic::new(
-                None,
+                Some(ob.span),
                 "E_LEDGER_UNBOUND_OBLIGATION",
                 format!(
                     "line {}: obligation '{}' must specify at least one of `spec:`/`specs:`, `contract:` + `bind:`, or `modules:`",
@@ -850,28 +890,38 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
     for req in required_prefixes {
         if !seen_prefixes.contains(req) {
             errors.push(Diagnostic::new(
-                None,
+                Some(Span { line: 1, col: 1 }),
                 "E_LEDGER_MISSING_PREFIX",
-                format!("required obligation prefix '{req}' not found in ledger '{}'", ledger.name),
+                format!(
+                    "required obligation prefix '{req}' not found in ledger '{}'",
+                    ledger.name
+                ),
             ));
         }
     }
 
-    let mut seen_exempts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut seen_exempts: BTreeMap<&str, Span> = BTreeMap::new();
     for ex in &ledger.exemptions {
-        if let Some(prev) = seen_exempts.insert(ex.fingerprint.as_str(), ex.line) {
-            errors.push(Diagnostic::new(
-                None,
-                "E_EXEMPT_DUP",
-                format!(
-                    "line {}: duplicate exemption for '{}' (first on line {prev})",
-                    ex.line, ex.fingerprint
+        if let Some(prev) = seen_exempts.insert(ex.fingerprint.as_str(), ex.span) {
+            errors.push(
+                Diagnostic::new(
+                    Some(ex.span),
+                    "E_EXEMPT_DUP",
+                    format!(
+                        "line {}: duplicate exemption for '{}' (first on line {})",
+                        ex.line, ex.fingerprint, prev.line
+                    ),
+                )
+                .with_secondary(
+                    None,
+                    prev,
+                    format!("first exemption for `{}` here", ex.fingerprint),
                 ),
-            ));
+            );
         }
         if is_placeholder_cell(&ex.owner) || is_placeholder_cell(&ex.reason) {
             errors.push(Diagnostic::new(
-                None,
+                Some(ex.span),
                 "E_EXEMPT_UNAUDITED",
                 format!(
                     "line {}: exemption '{}' requires non-empty `owner` and `reason`",
@@ -945,6 +995,16 @@ enum LTokKind {
 struct LTok {
     kind: LTokKind,
     line: usize,
+    col: usize,
+}
+
+impl LTok {
+    fn span(&self) -> Span {
+        Span {
+            line: self.line,
+            col: self.col,
+        }
+    }
 }
 
 fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
@@ -952,75 +1012,94 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let mut line = 1usize;
+    let mut col = 1usize;
 
     while i < chars.len() {
         let ch = chars[i];
         if ch == '\n' {
             line += 1;
+            col = 1;
             i += 1;
             continue;
         }
         if ch.is_whitespace() {
+            col += 1;
             i += 1;
             continue;
         }
         if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
+                col += 1;
             }
             continue;
         }
+        let start_col = col;
         match ch {
             '{' => {
                 out.push(LTok {
                     kind: LTokKind::LBrace,
                     line,
+                    col: start_col,
                 });
                 i += 1;
+                col += 1;
             }
             '}' => {
                 out.push(LTok {
                     kind: LTokKind::RBrace,
                     line,
+                    col: start_col,
                 });
                 i += 1;
+                col += 1;
             }
             '[' => {
                 out.push(LTok {
                     kind: LTokKind::LBracket,
                     line,
+                    col: start_col,
                 });
                 i += 1;
+                col += 1;
             }
             ']' => {
                 out.push(LTok {
                     kind: LTokKind::RBracket,
                     line,
+                    col: start_col,
                 });
                 i += 1;
+                col += 1;
             }
             ':' => {
                 out.push(LTok {
                     kind: LTokKind::Colon,
                     line,
+                    col: start_col,
                 });
                 i += 1;
+                col += 1;
             }
             ',' => {
                 out.push(LTok {
                     kind: LTokKind::Comma,
                     line,
+                    col: start_col,
                 });
                 i += 1;
+                col += 1;
             }
             '"' => {
                 let start_line = line;
                 i += 1;
+                col += 1;
                 let mut s = String::new();
                 let mut closed = false;
                 while i < chars.len() {
                     let c = chars[i];
                     i += 1;
+                    col += 1;
                     if c == '"' {
                         closed = true;
                         break;
@@ -1028,6 +1107,7 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
                     if c == '\\' && i < chars.len() {
                         let esc = chars[i];
                         i += 1;
+                        col += 1;
                         match esc {
                             '"' => s.push('"'),
                             '\\' => s.push('\\'),
@@ -1038,13 +1118,17 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
                     } else {
                         if c == '\n' {
                             line += 1;
+                            col = 1;
                         }
                         s.push(c);
                     }
                 }
                 if !closed {
                     return Err(vec![Diagnostic::new(
-                        None,
+                        Some(Span {
+                            line: start_line,
+                            col: start_col,
+                        }),
                         "E_LEDGER_LEX",
                         format!("line {start_line}: unterminated string literal"),
                     )]);
@@ -1052,17 +1136,22 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
                 out.push(LTok {
                     kind: LTokKind::Str(s),
                     line: start_line,
+                    col: start_col,
                 });
             }
             c if c.is_ascii_digit() => {
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
+                    col += 1;
                 }
                 let raw: String = chars[start..i].iter().collect();
                 let n = raw.parse::<u64>().map_err(|_| {
                     vec![Diagnostic::new(
-                        None,
+                        Some(Span {
+                            line,
+                            col: start_col,
+                        }),
                         "E_LEDGER_LEX",
                         format!("line {line}: invalid u64 literal '{raw}'"),
                     )]
@@ -1070,6 +1159,7 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
                 out.push(LTok {
                     kind: LTokKind::U64(n),
                     line,
+                    col: start_col,
                 });
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
@@ -1078,16 +1168,21 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
                     && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-'))
                 {
                     i += 1;
+                    col += 1;
                 }
                 let ident: String = chars[start..i].iter().collect();
                 out.push(LTok {
                     kind: LTokKind::Ident(ident),
                     line,
+                    col: start_col,
                 });
             }
             other => {
                 return Err(vec![Diagnostic::new(
-                    None,
+                    Some(Span {
+                        line,
+                        col: start_col,
+                    }),
                     "E_LEDGER_LEX",
                     format!("line {line}: unexpected character '{other}' in ledger.ilvm"),
                 )]);
@@ -1101,6 +1196,7 @@ fn tokenize_ledger(src: &str) -> Result<Vec<LTok>, Vec<Diagnostic>> {
 struct LedgerParser {
     tokens: Vec<LTok>,
     pos: usize,
+    last_span: Span,
 }
 
 impl LedgerParser {
@@ -1118,57 +1214,56 @@ impl LedgerParser {
         }
     }
 
-    fn expect_kw(&mut self, kw: &str) -> Result<usize, Vec<Diagnostic>> {
+    fn expect_kw(&mut self, kw: &str) -> Result<Span, Vec<Diagnostic>> {
         match self.next() {
-            Some(LTok {
-                kind: LTokKind::Ident(s),
-                line,
-            }) if s == kw => Ok(line),
+            Some(tok) if matches!(&tok.kind, LTokKind::Ident(s) if s == kw) => Ok(tok.span()),
             Some(tok) => Err(vec![Diagnostic::new(
-                None,
+                Some(tok.span()),
                 "E_LEDGER_PARSE",
                 format!("line {}: expected keyword '{kw}', found {:?}", tok.line, tok.kind),
             )]),
             None => Err(vec![Diagnostic::new(
-                None,
+                Some(self.last_span),
                 "E_LEDGER_PARSE",
                 format!("unexpected EOF while expecting keyword '{kw}'"),
             )]),
         }
     }
 
-    fn expect_ident(&mut self, what: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+    fn expect_ident(&mut self, what: &str) -> Result<(String, Span), Vec<Diagnostic>> {
         match self.next() {
             Some(LTok {
                 kind: LTokKind::Ident(s),
                 line,
-            }) => Ok((s, line)),
+                col,
+            }) => Ok((s, Span { line, col })),
             Some(tok) => Err(vec![Diagnostic::new(
-                None,
+                Some(tok.span()),
                 "E_LEDGER_PARSE",
                 format!("line {}: expected {what}, found {:?}", tok.line, tok.kind),
             )]),
             None => Err(vec![Diagnostic::new(
-                None,
+                Some(self.last_span),
                 "E_LEDGER_PARSE",
                 format!("unexpected EOF while expecting {what}"),
             )]),
         }
     }
 
-    fn expect_str(&mut self, what: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+    fn expect_str(&mut self, what: &str) -> Result<(String, Span), Vec<Diagnostic>> {
         match self.next() {
             Some(LTok {
                 kind: LTokKind::Str(s),
                 line,
-            }) => Ok((s, line)),
+                col,
+            }) => Ok((s, Span { line, col })),
             Some(tok) => Err(vec![Diagnostic::new(
-                None,
+                Some(tok.span()),
                 "E_LEDGER_PARSE",
                 format!("line {}: expected string {what}, found {:?}", tok.line, tok.kind),
             )]),
             None => Err(vec![Diagnostic::new(
-                None,
+                Some(self.last_span),
                 "E_LEDGER_PARSE",
                 format!("unexpected EOF while expecting string {what}"),
             )]),
@@ -1182,12 +1277,12 @@ impl LedgerParser {
                 ..
             }) => Ok(n),
             Some(tok) => Err(vec![Diagnostic::new(
-                None,
+                Some(tok.span()),
                 "E_LEDGER_PARSE",
                 format!("line {}: expected u64 {what}, found {:?}", tok.line, tok.kind),
             )]),
             None => Err(vec![Diagnostic::new(
-                None,
+                Some(self.last_span),
                 "E_LEDGER_PARSE",
                 format!("unexpected EOF while expecting u64 {what}"),
             )]),
@@ -1198,12 +1293,12 @@ impl LedgerParser {
         match self.next() {
             Some(tok) if tok.kind == expected => Ok(()),
             Some(tok) => Err(vec![Diagnostic::new(
-                None,
+                Some(tok.span()),
                 "E_LEDGER_PARSE",
                 format!("line {}: expected '{sym}', found {:?}", tok.line, tok.kind),
             )]),
             None => Err(vec![Diagnostic::new(
-                None,
+                Some(self.last_span),
                 "E_LEDGER_PARSE",
                 format!("unexpected EOF while expecting '{sym}'"),
             )]),
@@ -1235,7 +1330,7 @@ impl LedgerParser {
                 }
                 other => {
                     return Err(vec![Diagnostic::new(
-                        None,
+                        Some(tok.span()),
                         "E_LEDGER_PARSE",
                         format!(
                             "line {}: expected `obligation` or `exempt`, found {:?}",
@@ -1254,14 +1349,15 @@ impl LedgerParser {
         })
     }
 
-    fn expect_ident_or_str(&mut self, what: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+    fn expect_ident_or_str(&mut self, what: &str) -> Result<(String, Span), Vec<Diagnostic>> {
         match self.next() {
             Some(LTok {
                 kind: LTokKind::Ident(s) | LTokKind::Str(s),
                 line,
-            }) => Ok((s, line)),
+                col,
+            }) => Ok((s, Span { line, col })),
             Some(tok) => Err(vec![Diagnostic::new(
-                None,
+                Some(tok.span()),
                 "E_LEDGER_PARSE",
                 format!(
                     "line {}: expected {what} (ident or string), found {:?}",
@@ -1269,7 +1365,7 @@ impl LedgerParser {
                 ),
             )]),
             None => Err(vec![Diagnostic::new(
-                None,
+                Some(self.last_span),
                 "E_LEDGER_PARSE",
                 format!("unexpected EOF while expecting {what}"),
             )]),
@@ -1293,7 +1389,7 @@ impl LedgerParser {
             self.consume_optional_comma();
         }
         Err(vec![Diagnostic::new(
-            None,
+            Some(self.last_span),
             "E_LEDGER_PARSE",
             format!("unexpected EOF while parsing list of {what}"),
         )])
@@ -1318,14 +1414,15 @@ impl LedgerParser {
             self.consume_optional_comma();
         }
         Err(vec![Diagnostic::new(
-            None,
+            Some(self.last_span),
             "E_LEDGER_PARSE",
             "unexpected EOF while parsing `specs: [...]` list",
         )])
     }
 
     fn parse_obligation(&mut self) -> Result<FormalObligation, Vec<Diagnostic>> {
-        let line = self.expect_kw("obligation")?;
+        let span = self.expect_kw("obligation")?;
+        let line = span.line;
         let (id, _) = self.expect_ident("obligation ID")?;
         self.expect_punct(LTokKind::LBrace, "{")?;
 
@@ -1344,12 +1441,27 @@ impl LedgerParser {
         let mut mode = SubtypeCheckMode::Subtyping;
         let mut anti_vacuity = String::new();
 
+        const OB_ATTRS: &[&str] = &[
+            "category",
+            "description",
+            "formal",
+            "modules",
+            "gate",
+            "spec",
+            "specs",
+            "min_mutation",
+            "contract",
+            "bind",
+            "mode",
+            "anti_vacuity",
+        ];
+
         while let Some(tok) = self.peek() {
             if tok.kind == LTokKind::RBrace {
                 self.pos += 1;
                 break;
             }
-            let (attr, attr_line) = self.expect_ident("obligation field")?;
+            let (attr, attr_span) = self.expect_ident("obligation field")?;
             self.expect_punct(LTokKind::Colon, ":")?;
             match attr.as_str() {
                 "category" => {
@@ -1389,7 +1501,7 @@ impl LedgerParser {
                     contract = Some(v);
                 }
                 "bind" => {
-                    let (kind_kw, kline) = self.expect_ident("bind kind")?;
+                    let (kind_kw, kspan) = self.expect_ident("bind kind")?;
                     bind = Some(match kind_kw.as_str() {
                         "implements" => {
                             let (t, _) = self.expect_ident("trait/interface name")?;
@@ -1409,23 +1521,25 @@ impl LedgerParser {
                         }
                         other => {
                             return Err(vec![Diagnostic::new(
-                                None,
+                                Some(kspan),
                                 "E_LEDGER_PARSE",
                                 format!(
-                                    "line {kline}: unknown bind target '{other}' (expected implements | extends | type | path)"
+                                    "line {}: unknown bind target '{other}' (expected implements | extends | type | path)",
+                                    kspan.line
                                 ),
                             )]);
                         }
                     });
                 }
                 "mode" => {
-                    let (m_str, mline) = self.expect_ident("mode")?;
+                    let (m_str, mspan) = self.expect_ident("mode")?;
                     mode = SubtypeCheckMode::parse(&m_str).ok_or_else(|| {
                         vec![Diagnostic::new(
-                            None,
+                            Some(mspan),
                             "E_LEDGER_PARSE",
                             format!(
-                                "line {mline}: unknown mode '{m_str}' (expected subtyping | refine | bisim)"
+                                "line {}: unknown mode '{m_str}' (expected subtyping | refine | bisim)",
+                                mspan.line
                             ),
                         )]
                     })?;
@@ -1435,11 +1549,15 @@ impl LedgerParser {
                     anti_vacuity = v;
                 }
                 other => {
-                    return Err(vec![Diagnostic::new(
-                        None,
+                    let mut d = Diagnostic::new(
+                        Some(attr_span),
                         "E_LEDGER_UNKNOWN_ATTR",
-                        format!("line {attr_line}: unknown obligation attribute '{other}'"),
-                    )]);
+                        format!("line {}: unknown obligation attribute '{other}'", attr_span.line),
+                    );
+                    if let Some(cand) = suggest_similar(other, OB_ATTRS.iter().copied()) {
+                        d = d.with_hint(format!("did you mean `{cand}:`?"));
+                    }
+                    return Err(vec![d]);
                 }
             }
             self.consume_optional_comma();
@@ -1448,6 +1566,7 @@ impl LedgerParser {
         Ok(FormalObligation {
             id,
             line,
+            span,
             category,
             description,
             formal,
@@ -1466,20 +1585,22 @@ impl LedgerParser {
     }
 
     fn parse_exemption(&mut self) -> Result<FormalExemption, Vec<Diagnostic>> {
-        let line = self.expect_kw("exempt")?;
+        let span = self.expect_kw("exempt")?;
+        let line = span.line;
         let (fingerprint, _) = self.expect_str("exemption fingerprint")?;
         self.expect_punct(LTokKind::LBrace, "{")?;
 
         let mut owner = String::new();
         let mut reason = String::new();
         let mut tracking = None;
+        const EX_ATTRS: &[&str] = &["owner", "reason", "tracking"];
 
         while let Some(tok) = self.peek() {
             if tok.kind == LTokKind::RBrace {
                 self.pos += 1;
                 break;
             }
-            let (attr, attr_line) = self.expect_ident("exempt field")?;
+            let (attr, attr_span) = self.expect_ident("exempt field")?;
             self.expect_punct(LTokKind::Colon, ":")?;
             match attr.as_str() {
                 "owner" => {
@@ -1495,11 +1616,15 @@ impl LedgerParser {
                     tracking = Some(v);
                 }
                 other => {
-                    return Err(vec![Diagnostic::new(
-                        None,
+                    let mut d = Diagnostic::new(
+                        Some(attr_span),
                         "E_LEDGER_UNKNOWN_ATTR",
-                        format!("line {attr_line}: unknown exempt attribute '{other}'"),
-                    )]);
+                        format!("line {}: unknown exempt attribute '{other}'", attr_span.line),
+                    );
+                    if let Some(cand) = suggest_similar(other, EX_ATTRS.iter().copied()) {
+                        d = d.with_hint(format!("did you mean `{cand}:`?"));
+                    }
+                    return Err(vec![d]);
                 }
             }
             self.consume_optional_comma();
@@ -1508,6 +1633,7 @@ impl LedgerParser {
         Ok(FormalExemption {
             fingerprint,
             line,
+            span,
             owner,
             reason,
             tracking,

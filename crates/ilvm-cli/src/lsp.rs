@@ -29,14 +29,18 @@ use std::time::{Duration, Instant};
 use ilvm_core::checker::{CheckConfig, check_module};
 use ilvm_core::compile_source;
 use ilvm_core::emit::mermaid::emit_mermaid;
+use ilvm_core::fmt::format_ilvm_source;
 use ilvm_core::graph_lint::{GraphLintConfig, TraceConfidence, analyze_state_graph};
+use ilvm_core::imports::{normalize_virtual_path, resolve_and_merge_module};
 use ilvm_core::invariant_gap::{AdtRefactorSuggestion, InvariantGapConfig, analyze_invariant_gaps};
 use ilvm_core::ledger_ilvm::{
     CompiledLedger, ContractBindTarget, check_behavioral_subtyping, is_ledger_ilvm_source,
     parse_and_validate_ledger,
 };
-use ilvm_core::parser::parse_module;
+use ilvm_core::lower::lower_module;
+use ilvm_core::parser::parse_module_with_options;
 use ilvm_core::validate::validate_module;
+use crate::cmd::FsSourceResolver;
 use ilvm_scan::detect_language;
 use ilvm_scan::extract::{
     extract_fsm_from_sources_with_options, extract_fsms_for_file_from_report,
@@ -360,6 +364,15 @@ impl LspShared {
                         }
                     }
                 }
+                // Also re-analyze any open `.ilvm` spec that uses multi-file `import "..."`
+                for (open_uri, open_doc) in &self.open_docs {
+                    if open_uri != uri
+                        && open_doc.rel_path.ends_with(".ilvm")
+                        && open_doc.text.contains("import \"")
+                    {
+                        dep_uris.insert(open_uri.clone());
+                    }
+                }
             } else {
                 for dep_rel in self.index.dependent_paths(&rel) {
                     if let Some(dep_uri) = self.rel_to_uri.get(&dep_rel)
@@ -414,17 +427,73 @@ impl LspShared {
         let mut suggested_invariants = Vec::new();
         let mut adt_refactors = Vec::new();
 
-        let ast = match parse_module(text) {
-            Ok(m) => m,
-            Err(d) => {
-                diagnostics.push(LspDiagnostic {
-                    line: d.span.map(|s| s.line.saturating_sub(1)).unwrap_or(0),
-                    col: d.span.map(|s| s.col.saturating_sub(1)).unwrap_or(0),
-                    severity: 1,
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                });
-                let _ = write!(hover, "**ILVM Parse Error** (`{}`): {}", d.code, d.message);
+        let fs_path_str = uri_to_fs_path(uri).to_string_lossy().to_string();
+        let mut open_overrides = BTreeMap::new();
+        for (open_uri, doc) in &self.open_docs {
+            if doc.rel_path.ends_with(".ilvm") {
+                let norm = normalize_virtual_path("", &uri_to_fs_path(open_uri).to_string_lossy());
+                open_overrides.insert(norm, doc.text.clone());
+            }
+        }
+        let resolver = FsSourceResolver::with_overrides(self.root_raw.clone(), open_overrides);
+
+        let resolved = match resolve_and_merge_module(&fs_path_str, text, &resolver) {
+            Ok(r) => r,
+            Err(diags) => {
+                // Shared `.ilvm` library files may intentionally omit `state { ... }` and export
+                // reusable `type`/`struct`/`opaque`/`fn`/`effects` definitions.
+                if diags.len() == 1
+                    && diags[0].code == "E_PARSE_NO_STATE"
+                    && let Ok(lib_mod) = parse_module_with_options(text, false)
+                    && (!lib_mod.types.is_empty()
+                        || !lib_mod.structs.is_empty()
+                        || !lib_mod.opaques.is_empty()
+                        || !lib_mod.functions.is_empty()
+                        || !lib_mod.effects.is_empty())
+                {
+                    let _ = write!(
+                        hover,
+                        "**ILVM Shared Library Module `{}` v{}**\n\n- Exported: {} type(s), {} struct(s), {} opaque(s), {} pure fn(s), {} effect(s)",
+                        lib_mod.name,
+                        lib_mod.version,
+                        lib_mod.types.len(),
+                        lib_mod.structs.len(),
+                        lib_mod.opaques.len(),
+                        lib_mod.functions.len(),
+                        lib_mod.effects.len()
+                    );
+                    return OpenDoc {
+                        uri: uri.to_string(),
+                        rel_path: rel_path.to_string(),
+                        text: text.to_string(),
+                        diagnostics,
+                        hover_markdown: hover,
+                        mermaid,
+                        mermaid_by_type,
+                        suggested_invariants,
+                        adt_refactors,
+                        analysis_ms: 0.0,
+                        slice_files: 1,
+                    };
+                }
+                for d in &diags {
+                    let msg = match d.hint() {
+                        Some(h) => format!("{} (help: {h})", d.message),
+                        None => d.message.clone(),
+                    };
+                    diagnostics.push(LspDiagnostic {
+                        line: d.span.map(|s| s.line.saturating_sub(1)).unwrap_or(0),
+                        col: d.span.map(|s| s.col.saturating_sub(1)).unwrap_or(0),
+                        severity: 1,
+                        code: d.code.clone(),
+                        message: msg,
+                    });
+                }
+                let _ = write!(
+                    hover,
+                    "**ILVM Parse/Import Error**: {} error(s)",
+                    diagnostics.len()
+                );
                 return OpenDoc {
                     uri: uri.to_string(),
                     rel_path: rel_path.to_string(),
@@ -441,37 +510,45 @@ impl LspShared {
             }
         };
 
-        if let Err(diags) = validate_module(&ast) {
-            for d in diags {
-                diagnostics.push(LspDiagnostic {
-                    line: d.span.map(|s| s.line.saturating_sub(1)).unwrap_or(0),
-                    col: d.span.map(|s| s.col.saturating_sub(1)).unwrap_or(0),
-                    severity: 1,
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                });
+        let slice_files = 1 + resolved.loaded_files.len();
+        let env = match validate_module(&resolved.module) {
+            Ok(e) => e,
+            Err(diags) => {
+                for d in diags {
+                    let msg = match d.hint() {
+                        Some(h) => format!("{} (help: {h})", d.message),
+                        None => d.message.clone(),
+                    };
+                    diagnostics.push(LspDiagnostic {
+                        line: d.span.map(|s| s.line.saturating_sub(1)).unwrap_or(0),
+                        col: d.span.map(|s| s.col.saturating_sub(1)).unwrap_or(0),
+                        severity: 1,
+                        code: d.code.clone(),
+                        message: msg,
+                    });
+                }
+                let _ = write!(
+                    hover,
+                    "**ILVM Static Validation Failed**: {} error(s)",
+                    diagnostics.len()
+                );
+                return OpenDoc {
+                    uri: uri.to_string(),
+                    rel_path: rel_path.to_string(),
+                    text: text.to_string(),
+                    diagnostics,
+                    hover_markdown: hover,
+                    mermaid,
+                    mermaid_by_type,
+                    suggested_invariants,
+                    adt_refactors,
+                    analysis_ms: 0.0,
+                    slice_files,
+                };
             }
-            let _ = write!(
-                hover,
-                "**ILVM Static Validation Failed**: {} error(s)",
-                diagnostics.len()
-            );
-            return OpenDoc {
-                uri: uri.to_string(),
-                rel_path: rel_path.to_string(),
-                text: text.to_string(),
-                diagnostics,
-                hover_markdown: hover,
-                mermaid,
-                mermaid_by_type,
-                suggested_invariants,
-                adt_refactors,
-                analysis_ms: 0.0,
-                slice_files: 1,
-            };
-        }
+        };
 
-        match compile_source(text) {
+        match lower_module(&resolved.module, &env) {
             Ok(ir) => {
                 let cfg = CheckConfig {
                     max_states: 10_000,
@@ -615,16 +692,18 @@ impl LspShared {
                     }
                 }
             }
-            Err(diags) => {
-                for d in diags {
-                    diagnostics.push(LspDiagnostic {
-                        line: d.span.map(|s| s.line.saturating_sub(1)).unwrap_or(0),
-                        col: d.span.map(|s| s.col.saturating_sub(1)).unwrap_or(0),
-                        severity: 1,
-                        code: d.code,
-                        message: d.message,
-                    });
-                }
+            Err(d) => {
+                let msg = match d.hint() {
+                    Some(h) => format!("{} (help: {h})", d.message),
+                    None => d.message.clone(),
+                };
+                diagnostics.push(LspDiagnostic {
+                    line: d.span.map(|s| s.line.saturating_sub(1)).unwrap_or(0),
+                    col: d.span.map(|s| s.col.saturating_sub(1)).unwrap_or(0),
+                    severity: 1,
+                    code: d.code,
+                    message: msg,
+                });
             }
         }
 
@@ -639,7 +718,7 @@ impl LspShared {
             suggested_invariants,
             adt_refactors,
             analysis_ms: 0.0,
-            slice_files: 1,
+            slice_files,
         }
     }
 
@@ -1233,7 +1312,7 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                 }
                 if let Some(id) = id_raw {
                     let resp = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"refactor.rewrite\"]}},\"executeCommandProvider\":{{\"commands\":[\"ilvm.mermaidGraph\",\"ilvm.previewAdtRefactor\",\"ilvm.workspaceStatus\"]}}}},\"serverInfo\":{{\"name\":\"ilvm-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"refactor.rewrite\"]}},\"executeCommandProvider\":{{\"commands\":[\"ilvm.mermaidGraph\",\"ilvm.previewAdtRefactor\",\"ilvm.workspaceStatus\"]}}}},\"serverInfo\":{{\"name\":\"ilvm-lsp\",\"version\":\"{}\"}}}}}}",
                         env!("CARGO_PKG_VERSION")
                     );
                     write_shared(&writer_arc, &resp)
@@ -1402,6 +1481,44 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                     };
                     write_many_shared(&writer_arc, &pending_notifs)
                         .and_then(|_| write_shared(&writer_arc, &resp))
+                } else {
+                    Ok(())
+                }
+            }
+            "textDocument/formatting" => {
+                if let Some(id) = id_raw {
+                    let resp = {
+                        let (lock, _) = &*shared;
+                        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(uri) = extract_text_doc_uri(&msg)
+                            && let Some(doc) = st.open_docs.get(&uri)
+                            && doc.rel_path.ends_with(".ilvm")
+                        {
+                            match format_ilvm_source(&doc.text) {
+                                Ok(formatted) if formatted == doc.text => {
+                                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}")
+                                }
+                                Ok(formatted) => {
+                                    let end_line = doc.text.lines().count();
+                                    let last_line_len = doc
+                                        .text
+                                        .rsplit_once('\n')
+                                        .map(|(_, tail)| tail.encode_utf16().count())
+                                        .unwrap_or_else(|| doc.text.encode_utf16().count());
+                                    format!(
+                                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":{last_line_len}}}}},\"newText\":\"{}\"}}]}}",
+                                        json_esc(&formatted)
+                                    )
+                                }
+                                Err(_) => {
+                                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}")
+                                }
+                            }
+                        } else {
+                            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[]}}")
+                        }
+                    };
+                    write_shared(&writer_arc, &resp)
                 } else {
                     Ok(())
                 }

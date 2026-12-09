@@ -9,7 +9,7 @@ mod v05_cli;
 use std::env;
 use std::process::ExitCode;
 
-pub(crate) use cmd::build_inspect::{cmd_build, cmd_graph, cmd_inspect, cmd_test_harness};
+pub(crate) use cmd::build_inspect::{cmd_build, cmd_fmt, cmd_graph, cmd_inspect, cmd_test_harness};
 pub(crate) use cmd::cegar::{
     CegarRunResult, discover_python_env, extract_concise_error, find_ancestor_file,
     parse_cegar_verdicts,
@@ -48,6 +48,7 @@ fn main() -> ExitCode {
         "tv-check" => pillar9_cli::cmd_tv_check(&args[1..]),
         "attest-lean" => pillar9_cli::cmd_attest_lean(&args[1..]),
         "smt" => cmd_smt(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
         "lsp" => lsp::cmd_lsp(&args[1..]),
         // 100% Backward-Compatible Legacy Subcommand Aliases
         "validate" => cmd_validate(&args[1..]),
@@ -95,6 +96,8 @@ fn print_usage() {
            ilvm build   <target>   Forward verified codegen, TCK harnesses, diagrams & rendered ledger views:\n\
                                    --emit rust,ts,go,java,quint,tla,lean,smt,mermaid,traces,harness,markdown [--adapter react,effect] [--layout single|fvdd] [--no-std] [--shadow-probe] [--run] [--out <dir>]\n\
            ilvm inspect <target>   Read-only FlowIR / compiled ledger inspection, or `ilvm inspect --grammar` (<400-token LLM card)\n\
+           ilvm fmt     <paths>    Canonical AST-based formatter for `.ilvm` specs, libraries, and `ledger.ilvm` [--check] [--stdout]\n\
+           ilvm lsp                Zero-dependency project-wide stdio LSP (diagnostics, hover, quick-fixes, `textDocument/formatting`)\n\
          \n\
          LEGACY ALIASES (100% preserved for existing CI scripts):\n\
            validate, cluster-check, compose, hyper-check, mutate, graph, traces, test-harness,\n\

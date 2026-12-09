@@ -3,10 +3,9 @@ use std::io::Write;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use ilvm_core::compile_source;
 use ilvm_core::emit::smt::{SmtMode, emit_smt2};
 
-use super::read_src;
+use super::{compile_file_with_imports, read_src};
 
 fn json_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -131,14 +130,8 @@ pub(crate) fn cmd_smt(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    let ir = match compile_source(&src) {
-        Ok(ir) => ir,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            return ExitCode::FAILURE;
-        }
+    let Ok((ir, _sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
     };
 
     let t0 = Instant::now();

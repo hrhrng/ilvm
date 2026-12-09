@@ -1,0 +1,234 @@
+{
+  "issue": 16,
+  "title": "Multi-File .ilvm Imports, Canonical ilvm fmt (+ LSP) & Rich Source-Span Diagnostics",
+  "binary": "/Volumes/Media/cargo-target/shared/release/ilvm",
+  "pillar1_multifile_imports": {
+    "diamond_4_files": {
+      "ok": true,
+      "wall_ms": 9.04
+    },
+    "transitive_chain_20_files": {
+      "ok": true,
+      "wall_ms": 5.69
+    },
+    "negative_controls": {
+      "cycle_rejected": true,
+      "conflict_rejected": true,
+      "shadow_rejected": true,
+      "missing_rejected": true
+    },
+    "negative_controls_passed": 4,
+    "negative_controls_total": 4
+  },
+  "pillar2_canonical_formatter": {
+    "files_tested": 16,
+    "idempotent_passed": 16,
+    "idempotent_pct": 100.0,
+    "comments_preserved_passed": 16,
+    "comments_preserved_pct": 100.0,
+    "semantic_equivalent_passed": 16,
+    "semantic_equivalent_pct": 100.0,
+    "avg_fmt_ms": 2.3,
+    "max_fmt_ms": 2.85,
+    "cases": [
+      {
+        "file": "examples/async_close_race.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 7,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.79
+      },
+      {
+        "file": "examples/codex_agent_harness.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 4,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.85
+      },
+      {
+        "file": "examples/distributed_leader_lease.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 8,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.43
+      },
+      {
+        "file": "examples/frontend_checkout_flow.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 11,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.26
+      },
+      {
+        "file": "examples/liveness_livelock_buggy.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 5,
+        "semantic_equivalent": true,
+        "fmt_ms": 1.85
+      },
+      {
+        "file": "examples/liveness_retry_ok.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 5,
+        "semantic_equivalent": true,
+        "fmt_ms": 1.72
+      },
+      {
+        "file": "examples/minio_ec_quorum_heal.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 11,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.26
+      },
+      {
+        "file": "examples/quorum_ec_write.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 5,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.53
+      },
+      {
+        "file": "examples/ray_plasma_lifecycle.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 14,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.25
+      },
+      {
+        "file": "examples/sandbox_migrate_v1.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 3,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.15
+      },
+      {
+        "file": "examples/sandbox_migrate_v1_buggy.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 4,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.28
+      },
+      {
+        "file": "examples/sandbox_migrate_v2.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 2,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.12
+      },
+      {
+        "file": "examples/stale_read_buggy.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 4,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.35
+      },
+      {
+        "file": "spec/cegar_verifier.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 5,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.24
+      },
+      {
+        "file": "spec/diff_gate.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 6,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.34
+      },
+      {
+        "file": "spec/ledger.ilvm",
+        "idempotent": true,
+        "comments_preserved": true,
+        "comment_count": 9,
+        "semantic_equivalent": true,
+        "fmt_ms": 2.37
+      }
+    ]
+  },
+  "pillar3_static_diagnostics_coverage": {
+    "before_b959a94": {
+      "total_sites": 201,
+      "with_span": 152,
+      "span_coverage_pct": 75.6,
+      "with_hint": 0,
+      "hint_coverage_pct": 0.0,
+      "rustc_style_snippet_renderer": false
+    },
+    "after_issue16": {
+      "total_sites": 205,
+      "with_span": 205,
+      "span_coverage_pct": 100.0,
+      "with_hint": 205,
+      "hint_coverage_pct": 100.0,
+      "rustc_style_snippet_renderer": true,
+      "per_module": {
+        "crates/ilvm-core/src/lexer.rs": {
+          "total": 6,
+          "with_span": 6,
+          "with_hint": 6,
+          "span_pct": 100.0,
+          "hint_pct": 100.0
+        },
+        "crates/ilvm-core/src/parser.rs": {
+          "total": 26,
+          "with_span": 26,
+          "with_hint": 26,
+          "span_pct": 100.0,
+          "hint_pct": 100.0
+        },
+        "crates/ilvm-core/src/validate.rs": {
+          "total": 121,
+          "with_span": 121,
+          "with_hint": 121,
+          "span_pct": 100.0,
+          "hint_pct": 100.0
+        },
+        "crates/ilvm-core/src/lower.rs": {
+          "total": 1,
+          "with_span": 1,
+          "with_hint": 1,
+          "span_pct": 100.0,
+          "hint_pct": 100.0
+        },
+        "crates/ilvm-core/src/imports.rs": {
+          "total": 4,
+          "with_span": 4,
+          "with_hint": 4,
+          "span_pct": 100.0,
+          "hint_pct": 100.0
+        },
+        "crates/ilvm-core/src/ledger_ilvm.rs": {
+          "total": 47,
+          "with_span": 47,
+          "with_hint": 47,
+          "span_pct": 100.0,
+          "hint_pct": 100.0
+        }
+      }
+    },
+    "delta": {
+      "span_coverage_pp": 24.4,
+      "hint_coverage_pp": 100.0
+    }
+  },
+  "pillar4_core_purity_guardrail": {
+    "ilvm_core_purity_ok": true,
+    "output": "fsm-scan `/Users/botty/.t3/projects/ilvm/crates/ilvm-core/src`: 50 Rust prod file(s) scanned (50 in pure core)\n  explicit state-machine enums: 3 total (3 in pure core, 0 in shell/outer)\n  by group: checker.rs=1, consistency.rs=1, mutate.rs=1\n  implicit state-machine suspects outside pure core: 0 (0 HIGH confirmed-mutated)\nOK purity-check: 0 forbidden impure constructs across 50 pure-core file(s)."
+  }
+}

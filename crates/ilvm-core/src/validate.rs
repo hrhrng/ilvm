@@ -4,6 +4,7 @@ use crate::ast::{
     BinOp, ClusterInvariantKind, Diagnostic, EffectDecl, EffectKind, Expr, FnDecl, Module, Param,
     QuantifierDomain, Span, StateField, Stmt, TypeExpr, UnaryOp,
 };
+use crate::diagnostics::suggest_similar;
 
 #[derive(Debug, Clone)]
 pub struct TypeEnv {
@@ -108,12 +109,15 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     }
 
     for fd in &module.functions {
-        if functions.contains_key(&fd.name) {
-            errors.push(Diagnostic::new(
-                Some(fd.span),
-                "E_DUP_FN",
-                format!("duplicate pure function '{}'", fd.name),
-            ));
+        if let Some(prev) = functions.get(&fd.name) {
+            errors.push(
+                Diagnostic::new(
+                    Some(fd.span),
+                    "E_DUP_FN",
+                    format!("duplicate pure function '{}'", fd.name),
+                )
+                .with_secondary(None, prev.span, format!("first declared `{}` here", fd.name)),
+            );
             continue;
         }
         for p in &fd.params {
@@ -161,12 +165,19 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                 ));
             }
         }
-        if fields.contains_key(&field.name) {
-            errors.push(Diagnostic::new(
-                Some(field.span),
-                "E_DUP_FIELD",
-                format!("duplicate state field '{}'", field.name),
-            ));
+        if let Some(prev) = fields.get(&field.name) {
+            errors.push(
+                Diagnostic::new(
+                    Some(field.span),
+                    "E_DUP_FIELD",
+                    format!("duplicate state field '{}'", field.name),
+                )
+                .with_secondary(
+                    None,
+                    prev.span,
+                    format!("first declared `{}` here", field.name),
+                ),
+            );
         } else {
             fields.insert(field.name.clone(), field.clone());
         }
@@ -183,14 +194,28 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                 ));
             } else {
                 match fields.get(lock_name) {
-                    None => errors.push(Diagnostic::new(
-                        Some(field.span),
-                        "E_GUARDED_BY_UNKNOWN_LOCK",
-                        format!(
-                            "field '{}' declares guarded_by({lock_name}), but state has no field '{lock_name}'",
-                            field.name
-                        ),
-                    )),
+                    None => {
+                        let mut d = Diagnostic::new(
+                            Some(field.span),
+                            "E_GUARDED_BY_UNKNOWN_LOCK",
+                            format!(
+                                "field '{}' declares guarded_by({lock_name}), but state has no field '{lock_name}'",
+                                field.name
+                            ),
+                        );
+                        if let Some(cand) = suggest_similar(
+                            lock_name,
+                            fields
+                                .values()
+                                .filter(|f| f.ty == TypeExpr::Bool)
+                                .map(|f| f.name.as_str()),
+                        ) {
+                            d = d.with_hint(format!(
+                                "did you mean `guarded_by({cand})`? Otherwise declare `bool` lock field `{lock_name}` in `state`"
+                            ));
+                        }
+                        errors.push(d);
+                    }
                     Some(lf) if lf.ty != TypeExpr::Bool => errors.push(Diagnostic::new(
                         Some(field.span),
                         "E_GUARDED_BY_LOCK_TYPE",
@@ -268,12 +293,19 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                 ));
             }
         }
-        if effects.contains_key(&eff.name) {
-            errors.push(Diagnostic::new(
-                Some(eff.span),
-                "E_DUP_EFFECT",
-                format!("duplicate effect '{}'", eff.name),
-            ));
+        if let Some(prev) = effects.get(&eff.name) {
+            errors.push(
+                Diagnostic::new(
+                    Some(eff.span),
+                    "E_DUP_EFFECT",
+                    format!("duplicate effect '{}'", eff.name),
+                )
+                .with_secondary(
+                    None,
+                    prev.span,
+                    format!("first declared `{}` here", eff.name),
+                ),
+            );
         } else {
             effects.insert(eff.name.clone(), eff.clone());
         }
@@ -359,14 +391,19 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     }
 
     // Validate invariants
-    let mut inv_ids = BTreeSet::new();
+    let mut inv_ids: BTreeMap<String, Span> = BTreeMap::new();
     for inv in &module.invariants {
-        if !inv_ids.insert(inv.id.clone()) {
-            errors.push(Diagnostic::new(
-                Some(inv.span),
-                "E_DUP_INVARIANT",
-                format!("duplicate invariant '{}'", inv.id),
-            ));
+        if let Some(&prev_span) = inv_ids.get(&inv.id) {
+            errors.push(
+                Diagnostic::new(
+                    Some(inv.span),
+                    "E_DUP_INVARIANT",
+                    format!("duplicate invariant '{}'", inv.id),
+                )
+                .with_secondary(None, prev_span, format!("first declared `{}` here", inv.id)),
+            );
+        } else {
+            inv_ids.insert(inv.id.clone(), inv.span);
         }
         match infer_expr(&inv.expr, &env, &empty_locals, Some(&TypeExpr::Bool), inv.span) {
             Ok(TypeExpr::Bool) => {}
@@ -381,12 +418,21 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
 
     // Validate liveness properties (`eventually`)
     for prop in &module.liveness {
-        if !inv_ids.insert(prop.id.clone()) {
-            errors.push(Diagnostic::new(
-                Some(prop.span),
-                "E_DUP_LIVENESS",
-                format!("duplicate property/invariant '{}'", prop.id),
-            ));
+        if let Some(&prev_span) = inv_ids.get(&prop.id) {
+            errors.push(
+                Diagnostic::new(
+                    Some(prop.span),
+                    "E_DUP_LIVENESS",
+                    format!("duplicate property/invariant '{}'", prop.id),
+                )
+                .with_secondary(
+                    None,
+                    prev_span,
+                    format!("first declared `{}` here", prop.id),
+                ),
+            );
+        } else {
+            inv_ids.insert(prop.id.clone(), prop.span);
         }
         if let Some(trig) = &prop.trigger {
             match infer_expr(trig, &env, &empty_locals, Some(&TypeExpr::Bool), prop.span) {
@@ -423,16 +469,25 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
     }
 
     // Validate flows
-    let mut flow_names = BTreeSet::new();
+    let mut flow_names: BTreeMap<String, Span> = BTreeMap::new();
     let mut global_labels = BTreeSet::new();
     let mut cp_locals: BTreeMap<String, BTreeMap<String, TypeExpr>> = BTreeMap::new();
     for flow in &module.flows {
-        if !flow_names.insert(flow.name.clone()) {
-            errors.push(Diagnostic::new(
-                Some(flow.span),
-                "E_DUP_FLOW",
-                format!("duplicate flow '{}'", flow.name),
-            ));
+        if let Some(&prev_span) = flow_names.get(&flow.name) {
+            errors.push(
+                Diagnostic::new(
+                    Some(flow.span),
+                    "E_DUP_FLOW",
+                    format!("duplicate flow '{}'", flow.name),
+                )
+                .with_secondary(
+                    None,
+                    prev_span,
+                    format!("first declared `{}` here", flow.name),
+                ),
+            );
+        } else {
+            flow_names.insert(flow.name.clone(), flow.span);
         }
         let mut locals = BTreeMap::new();
         for p in &flow.params {
@@ -766,11 +821,22 @@ fn check_type_exists(
         }
         TypeExpr::Named(name) => {
             if !enums.contains_key(name) && !structs.contains_key(name) && !opaques.contains(name) {
-                errors.push(Diagnostic::new(
+                let mut d = Diagnostic::new(
                     Some(span),
                     "E_UNKNOWN_TYPE",
                     format!("unknown type '{name}'"),
-                ));
+                );
+                let all_types = enums
+                    .keys()
+                    .chain(structs.keys())
+                    .chain(opaques.iter())
+                    .map(String::as_str);
+                if let Some(cand) = suggest_similar(name, all_types) {
+                    d = d.with_hint(format!(
+                        "did you mean type `{cand}`? Otherwise declare or `import` `{name}`"
+                    ));
+                }
+                errors.push(d);
             }
         }
     }
@@ -799,11 +865,17 @@ fn validate_stmts(
             }
             Stmt::Assign { field, expr, span } => {
                 let Some(sf) = env.fields.get(field) else {
-                    errors.push(Diagnostic::new(
+                    let mut d = Diagnostic::new(
                         Some(*span),
                         "E_UNKNOWN_FIELD",
                         format!("unknown state field '{field}'"),
-                    ));
+                    );
+                    if let Some(cand) =
+                        suggest_similar(field, env.fields.keys().map(String::as_str))
+                    {
+                        d = d.with_hint(format!("did you mean state field `{cand}`?"));
+                    }
+                    errors.push(d);
                     continue;
                 };
                 // Static CALM monotonicity check
@@ -832,11 +904,17 @@ fn validate_stmts(
             }
             Stmt::SetInsert { field, expr, span } => {
                 let Some(sf) = env.fields.get(field) else {
-                    errors.push(Diagnostic::new(
+                    let mut d = Diagnostic::new(
                         Some(*span),
                         "E_UNKNOWN_FIELD",
                         format!("unknown state field '{field}'"),
-                    ));
+                    );
+                    if let Some(cand) =
+                        suggest_similar(field, env.fields.keys().map(String::as_str))
+                    {
+                        d = d.with_hint(format!("did you mean state field `{cand}`?"));
+                    }
+                    errors.push(d);
                     continue;
                 };
                 match &sf.ty {
@@ -869,11 +947,17 @@ fn validate_stmts(
                 span,
             } => {
                 let Some(sf) = env.fields.get(field) else {
-                    errors.push(Diagnostic::new(
+                    let mut d = Diagnostic::new(
                         Some(*span),
                         "E_UNKNOWN_FIELD",
                         format!("unknown state field '{field}'"),
-                    ));
+                    );
+                    if let Some(cand) =
+                        suggest_similar(field, env.fields.keys().map(String::as_str))
+                    {
+                        d = d.with_hint(format!("did you mean state field `{cand}`?"));
+                    }
+                    errors.push(d);
                     continue;
                 };
                 match &sf.ty {
@@ -910,11 +994,17 @@ fn validate_stmts(
             }
             Stmt::SetRemove { field, expr, span } => {
                 let Some(sf) = env.fields.get(field) else {
-                    errors.push(Diagnostic::new(
+                    let mut d = Diagnostic::new(
                         Some(*span),
                         "E_UNKNOWN_FIELD",
                         format!("unknown state field '{field}'"),
-                    ));
+                    );
+                    if let Some(cand) =
+                        suggest_similar(field, env.fields.keys().map(String::as_str))
+                    {
+                        d = d.with_hint(format!("did you mean state field `{cand}`?"));
+                    }
+                    errors.push(d);
                     continue;
                 };
                 match &sf.ty {
@@ -1012,13 +1102,21 @@ fn validate_stmts(
                 }
                 cp_locals.insert(label.clone(), locals.clone());
                 let Some(eff) = env.effects.get(effect) else {
-                    errors.push(Diagnostic::new(
+                    let mut d = Diagnostic::new(
                         Some(*span),
                         "E_UNDECLARED_EFFECT",
                         format!(
                             "effect '{effect}' is not declared in 'effects {{ ... }}' whitelist"
                         ),
-                    ));
+                    );
+                    if let Some(cand) =
+                        suggest_similar(effect, env.effects.keys().map(String::as_str))
+                    {
+                        d = d.with_hint(format!(
+                            "did you mean effect `{cand}`? Otherwise declare `{effect}` in `effects {{ ... }}`"
+                        ));
+                    }
+                    errors.push(d);
                     continue;
                 };
                 if let Some(ref req_cap) = eff.requires_cap
@@ -1484,11 +1582,17 @@ pub fn infer_expr(
         }
         Expr::FnCall { name, args } => {
             let Some(fdecl) = env.functions.get(name) else {
-                return Err(Diagnostic::new(
+                let mut d = Diagnostic::new(
                     Some(span),
                     "E_UNKNOWN_FN",
                     format!("unknown pure function '{name}'"),
-                ));
+                );
+                if let Some(cand) =
+                    suggest_similar(name, env.functions.keys().map(String::as_str))
+                {
+                    d = d.with_hint(format!("did you mean pure function `{cand}`?"));
+                }
+                return Err(d);
             };
             if args.len() != fdecl.params.len() {
                 return Err(Diagnostic::new(
@@ -1602,26 +1706,47 @@ pub fn infer_expr(
             if let Some(ename) = env.unique_variants.get(name) {
                 return Ok(TypeExpr::Named(ename.clone()));
             }
-            Err(Diagnostic::new(
+            let mut d = Diagnostic::new(
                 Some(span),
                 "E_UNKNOWN_IDENT",
                 format!("unknown identifier '{name}'"),
-            ))
+            );
+            let candidates = locals
+                .keys()
+                .chain(env.fields.keys())
+                .chain(env.unique_variants.keys())
+                .map(String::as_str);
+            if let Some(cand) = suggest_similar(name, candidates) {
+                d = d.with_hint(format!("did you mean `{cand}`?"));
+            }
+            Err(d)
         }
         Expr::EnumVariant { enum_name, variant } => {
             let Some(variants) = env.enums.get(enum_name) else {
-                return Err(Diagnostic::new(
+                let mut d = Diagnostic::new(
                     Some(span),
                     "E_UNKNOWN_TYPE",
                     format!("unknown enum '{enum_name}'"),
-                ));
+                );
+                if let Some(cand) = suggest_similar(enum_name, env.enums.keys().map(String::as_str))
+                {
+                    d = d.with_hint(format!("did you mean enum `{cand}`?"));
+                }
+                return Err(d);
             };
             if !variants.iter().any(|v| v == variant) {
-                return Err(Diagnostic::new(
+                let mut d = Diagnostic::new(
                     Some(span),
                     "E_UNKNOWN_VARIANT",
                     format!("enum '{enum_name}' has no variant '{variant}'"),
-                ));
+                );
+                if let Some(cand) = suggest_similar(variant, variants.iter().map(String::as_str)) {
+                    d = d.with_hint(format!(
+                        "did you mean `{enum_name}::{cand}`? (variants: {})",
+                        variants.join(", ")
+                    ));
+                }
+                return Err(d);
             }
             Ok(TypeExpr::Named(enum_name.clone()))
         }
@@ -1806,14 +1931,21 @@ pub fn check_shadow_safety(
         let known_flows: BTreeSet<&str> = ir.flows.iter().map(|f| f.name.as_str()).collect();
         for sf in &flow_filter {
             if !known_flows.contains(sf) {
-                errors.push(Diagnostic::new(
-                    None,
+                let mut d = Diagnostic::new(
+                    Some(Span { line: 1, col: 1 }),
                     "E_SHADOW_UNKNOWN_FLOW",
                     format!(
                         "shadow safety check references unknown flow '{sf}' on module '{}'",
                         ir.name
                     ),
-                ));
+                );
+                if let Some(cand) = suggest_similar(sf, known_flows.iter().copied()) {
+                    d = d.with_hint(format!(
+                        "did you mean `--shadow-flow {cand}`? (available flows: {})",
+                        known_flows.iter().copied().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                errors.push(d);
             }
         }
     }

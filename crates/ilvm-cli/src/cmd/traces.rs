@@ -3,12 +3,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ilvm_core::checker::CheckConfig;
+use ilvm_core::trace_check::{compute_trace_coverage, validate_jsonl_trace};
 use ilvm_core::trace_ingest::{IngestConfig, IngestFormat, IngestTarget, ingest_production_traces};
-use ilvm_core::{
-    compile_source, trace_coverage_from_source, trace_mine_from_traces, traces_from_source,
-    validate_trace_from_source,
-};
-use super::read_src;
+use ilvm_core::trace_mine_from_traces;
+use ilvm_core::traces::{format_trace_suite_json, generate_trace_suite};
+use super::{compile_file_with_imports, eprint_rendered_diagnostics, read_src};
 
 pub(crate) fn cmd_trace_ingest(args: &[String]) -> ExitCode {
     let Some(input_path) = args.first() else {
@@ -90,14 +89,8 @@ pub(crate) fn cmd_trace_ingest(args: &[String]) -> ExitCode {
         let Ok(spec_src) = read_src(sp) else {
             return ExitCode::FAILURE;
         };
-        let ir = match compile_source(&spec_src) {
-            Ok(ir) => ir,
-            Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
-                return ExitCode::FAILURE;
-            }
+        let Ok((ir, _sources)) = compile_file_with_imports(sp, &spec_src) else {
+            return ExitCode::FAILURE;
         };
         cfg = cfg.with_spec_secrets(&ir);
     }
@@ -172,33 +165,33 @@ pub(crate) fn cmd_trace_check(args: &[String]) -> ExitCode {
     let Ok(jsonl) = read_src(&args[1]) else {
         return ExitCode::FAILURE;
     };
-    match validate_trace_from_source(&spec_src, &jsonl) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            ExitCode::FAILURE
+    let Ok((ir, sources)) = compile_file_with_imports(&args[0], &spec_src) else {
+        return ExitCode::FAILURE;
+    };
+    let report = match validate_jsonl_trace(&ir, &jsonl) {
+        Ok(r) => r,
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&spec_src), Some(&args[0]), &sources);
+            return ExitCode::FAILURE;
         }
-        Ok((ir, report)) => {
-            if let Some(fail) = report.failure {
-                eprintln!("FAIL trace-check against `{}` v{}:", ir.name, ir.version);
-                eprintln!("  {fail}");
-                eprintln!("  state at failure: {}", report.final_state_summary);
-                ExitCode::FAILURE
-            } else {
-                println!(
-                    "OK trace-check `{}` v{}: {} events verified, final state: {}",
-                    ir.name, ir.version, report.lines_checked, report.final_state_summary
-                );
-                if !report.checkpoints_observed.is_empty() {
-                    println!(
-                        "   checkpoints traversed: @{}",
-                        report.checkpoints_observed.join(" -> @")
-                    );
-                }
-                ExitCode::SUCCESS
-            }
+    };
+    if let Some(fail) = report.failure {
+        eprintln!("FAIL trace-check against `{}` v{}:", ir.name, ir.version);
+        eprintln!("  {fail}");
+        eprintln!("  state at failure: {}", report.final_state_summary);
+        ExitCode::FAILURE
+    } else {
+        println!(
+            "OK trace-check `{}` v{}: {} events verified, final state: {}",
+            ir.name, ir.version, report.lines_checked, report.final_state_summary
+        );
+        if !report.checkpoints_observed.is_empty() {
+            println!(
+                "   checkpoints traversed: @{}",
+                report.checkpoints_observed.join(" -> @")
+            );
         }
+        ExitCode::SUCCESS
     }
 }
 
@@ -222,31 +215,32 @@ pub(crate) fn cmd_traces(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    match traces_from_source(&src, &CheckConfig::default()) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            ExitCode::FAILURE
+    let Ok((ir, sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
+    };
+    let suite = match generate_trace_suite(&ir, &CheckConfig::default()) {
+        Ok(s) => s,
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
+            return ExitCode::FAILURE;
         }
-        Ok((ir, suite, json)) => {
-            if let Some(dest) = out_path {
-                if let Err(e) = fs::write(&dest, json) {
-                    eprintln!("error: failed to write '{dest}': {e}");
-                    return ExitCode::FAILURE;
-                }
-                println!(
-                    "emitted {} language-agnostic trace cases for `{}` v{} to {dest}",
-                    suite.cases.len(),
-                    ir.name,
-                    ir.version
-                );
-            } else {
-                print!("{json}");
-            }
-            ExitCode::SUCCESS
+    };
+    let json = format_trace_suite_json(&suite);
+    if let Some(dest) = out_path {
+        if let Err(e) = fs::write(&dest, json) {
+            eprintln!("error: failed to write '{dest}': {e}");
+            return ExitCode::FAILURE;
         }
+        println!(
+            "emitted {} language-agnostic trace cases for `{}` v{} to {dest}",
+            suite.cases.len(),
+            ir.name,
+            ir.version
+        );
+    } else {
+        print!("{json}");
     }
+    ExitCode::SUCCESS
 }
 
 pub(crate) fn cmd_trace_coverage(args: &[String]) -> ExitCode {
@@ -311,14 +305,15 @@ pub(crate) fn cmd_trace_coverage(args: &[String]) -> ExitCode {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    match trace_coverage_from_source(&spec_src, &refs, &CheckConfig::default()) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+    let Ok((ir, sources)) = compile_file_with_imports(spec_path, &spec_src) else {
+        return ExitCode::FAILURE;
+    };
+    match compute_trace_coverage(&ir, &refs, &CheckConfig::default()) {
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&spec_src), Some(spec_path), &sources);
             ExitCode::FAILURE
         }
-        Ok((ir, rep)) => {
+        Ok(rep) => {
             if !rep.is_valid() {
                 eprintln!(
                     "FAIL trace-coverage `{}` v{}: {} invalid trace(s):",

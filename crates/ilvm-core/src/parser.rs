@@ -1,17 +1,24 @@
 use crate::ast::{
     BinOp, ClusterDecl, ClusterInvariantDecl, ClusterInvariantKind, ClusterLivenessDecl,
     ClusterQuantifier, ClusterRouteDecl, Diagnostic, EffectDecl, EffectKind, Expr, FairnessMode,
-    FlowDecl, FnDecl, InterruptDecl, InvariantDecl, LivenessDecl, MigrateDecl, MigrateRule,
-    Module, OpaqueDecl, OutcomeArm, OutcomePattern, Param, QuantifierDomain, QuantifierKind,
-    QuorumArm, QuorumBranch, QuorumOutcomePattern, ReturnValue, RouteDelivery, Span, StateDecl,
-    StateField, Stmt, StructDecl, TypeDecl, TypeExpr, UnaryOp,
+    FlowDecl, FnDecl, ImportDecl, InterruptDecl, InvariantDecl, LivenessDecl, MigrateDecl,
+    MigrateRule, Module, OpaqueDecl, OutcomeArm, OutcomePattern, Param, QuantifierDomain,
+    QuantifierKind, QuorumArm, QuorumBranch, QuorumOutcomePattern, ReturnValue, RouteDelivery,
+    Span, StateDecl, StateField, Stmt, StructDecl, TypeDecl, TypeExpr, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind, tokenize};
 
 pub fn parse_module(src: &str) -> Result<Module, Diagnostic> {
+    parse_module_with_options(src, true)
+}
+
+/// Parse an `.ilvm` module or shared library module (when `require_state` is `false`, a missing
+/// `state { ... }` block synthesizes an empty placeholder state so imported library files can
+/// declare only shared `type`, `struct`, `opaque`, `fn`, and `effects`).
+pub fn parse_module_with_options(src: &str, require_state: bool) -> Result<Module, Diagnostic> {
     let tokens = tokenize(src)?;
     let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_module()
+    parser.parse_module(require_state)
 }
 
 /// Parse a standalone ILVM boolean/value expression (used for CLI `--joint-invariant` and composition specs).
@@ -171,12 +178,13 @@ impl Parser {
         }
     }
 
-    fn parse_module(&mut self) -> Result<Module, Diagnostic> {
-        self.expect(&TokenKind::Module, "'module'")?;
+    fn parse_module(&mut self, require_state: bool) -> Result<Module, Diagnostic> {
+        let mod_span = self.expect(&TokenKind::Module, "'module'")?;
         let (name, _) = self.expect_ident("module name")?;
         self.expect(&TokenKind::Version, "'version'")?;
         let (version, _) = self.expect_int("module version")?;
 
+        let mut imports = Vec::new();
         let mut types = Vec::new();
         let mut structs = Vec::new();
         let mut opaques = Vec::new();
@@ -192,6 +200,14 @@ impl Parser {
 
         while !matches!(self.peek_kind(), TokenKind::Eof) {
             match self.peek_kind() {
+                TokenKind::Ident(s) if s == "import" => {
+                    let span = self.bump().span;
+                    let (path, _) = self.expect_str("import file path string")?;
+                    if matches!(self.peek_kind(), TokenKind::Semi) {
+                        self.bump();
+                    }
+                    imports.push(ImportDecl { path, span });
+                }
                 TokenKind::Type => match self.parse_type_or_struct_decl()? {
                     ParsedType::Enum(td) => types.push(td),
                     ParsedType::Struct(sd) => structs.push(sd),
@@ -244,7 +260,7 @@ impl Parser {
                         Some(tok.span),
                         "E_PARSE",
                         format!(
-                            "unexpected top-level token {:?} (expected type, fn, state, effects, invariant, eventually, flow, on, migrate, or cluster)",
+                            "unexpected top-level token {:?} (expected import, type, fn, state, effects, invariant, eventually, flow, on, migrate, or cluster)",
                             tok.kind
                         ),
                     ));
@@ -252,17 +268,26 @@ impl Parser {
             }
         }
 
-        let state = state.ok_or_else(|| {
-            Diagnostic::new(
-                None,
-                "E_PARSE_NO_STATE",
-                "module must declare a 'state { ... }' block",
-            )
-        })?;
+        let state = match state {
+            Some(s) => s,
+            None if !require_state => StateDecl {
+                name: format!("{name}LibState"),
+                fields: Vec::new(),
+                span: mod_span,
+            },
+            None => {
+                return Err(Diagnostic::new(
+                    Some(mod_span),
+                    "E_PARSE_NO_STATE",
+                    "module must declare a 'state { ... }' block",
+                ));
+            }
+        };
 
         Ok(Module {
             name,
             version,
+            imports,
             types,
             structs,
             opaques,

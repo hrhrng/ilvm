@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ilvm_core::ast::FairnessMode;
-use ilvm_core::checker::{CheckConfig, counterexample_to_jsonl, format_check_report_json};
+use ilvm_core::checker::{CheckConfig, check_module, counterexample_to_jsonl, format_check_report_json};
 use ilvm_core::emit::lean::{
     emit_lean_concurrent_with_hints, emit_lean_with_config, emit_lean_with_hints,
 };
@@ -11,17 +11,18 @@ use ilvm_core::emit::lean_liveness::emit_lean_liveness;
 use ilvm_core::emit::lean_lowering::emit_lean_certified_lowering;
 use ilvm_core::emit::lean_refinement::emit_lean_refinement;
 use ilvm_core::emit::tla::{emit_tla_cfg_with_config, emit_tla_with_config};
-use ilvm_core::invariant_gap::{InvariantGapConfig, format_invariant_gap_json};
+use ilvm_core::imports::resolve_and_merge_module;
+use ilvm_core::invariant_gap::{InvariantGapConfig, analyze_invariant_gaps, format_invariant_gap_json};
 use ilvm_core::ledger::{LedgerCheckConfig, check_ledger_markdown, verify_ledger_paths};
 use ilvm_core::middleware::{MiddlewareEnvSpec, compose_module_with_env};
-use ilvm_core::mutate::MutantStatus;
-use ilvm_core::parser::parse_module;
-use ilvm_core::{
-    check_source, compile_source, diff_bidirectional_sources, diff_sources, mutate_source,
-    suggest_invariants_source, validate_trace_from_source,
-};
+use ilvm_core::mutate::{MutantStatus, mutate_module};
+use ilvm_core::trace_check::validate_jsonl_trace;
+use ilvm_core::upgrade::{verify_bidirectional_upgrade, verify_upgrade};
 use super::fsm_check::print_invariant_gap_text;
-use super::read_src;
+use super::{
+    FsSourceResolver, check_file_with_imports, compile_file_with_imports,
+    eprint_rendered_diagnostics, read_src,
+};
 
 pub(crate) fn cmd_validate(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
@@ -31,29 +32,22 @@ pub(crate) fn cmd_validate(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    match compile_source(&src) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            ExitCode::FAILURE
-        }
-        Ok(ir) => {
-            println!(
-                "OK validate `{}` v{}: {} state field(s), {} pure fn(s), {} effect(s), {} invariant(s), {} liveness, {} flow(s), {} checkpoint(s).",
-                ir.name,
-                ir.version,
-                ir.fields.len(),
-                ir.functions.len(),
-                ir.effects.len(),
-                ir.invariants.len(),
-                ir.liveness.len(),
-                ir.flows.len(),
-                ir.all_checkpoints().len()
-            );
-            ExitCode::SUCCESS
-        }
-    }
+    let Ok((ir, _sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
+    };
+    println!(
+        "OK validate `{}` v{}: {} state field(s), {} pure fn(s), {} effect(s), {} invariant(s), {} liveness, {} flow(s), {} checkpoint(s).",
+        ir.name,
+        ir.version,
+        ir.fields.len(),
+        ir.functions.len(),
+        ir.effects.len(),
+        ir.invariants.len(),
+        ir.liveness.len(),
+        ir.flows.len(),
+        ir.all_checkpoints().len()
+    );
+    ExitCode::SUCCESS
 }
 
 
@@ -276,14 +270,15 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
             max_concurrent_frames: cfg.max_concurrent_frames,
             ..InvariantGapConfig::default()
         };
-        return match suggest_invariants_source(&src, &gap_cfg) {
-            Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
+        let Ok((ir, sources)) = compile_file_with_imports(path, &src) else {
+            return ExitCode::FAILURE;
+        };
+        return match analyze_invariant_gaps(&ir, &gap_cfg) {
+            Err(d) => {
+                eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
                 ExitCode::FAILURE
             }
-            Ok((_, gap)) => {
+            Ok(gap) => {
                 if json_output {
                     print!("{}", format_invariant_gap_json(&gap));
                 } else {
@@ -298,6 +293,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
     if let Some(dir) = &cex_dir
         && dir.is_dir()
         && let Ok(entries) = fs::read_dir(dir)
+        && let Ok((cegis_ir, _)) = compile_file_with_imports(path, &src)
     {
         let mut bank: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|de| de.path()))
@@ -306,7 +302,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         bank.sort();
         for cex_file in bank {
             if let Ok(jsonl) = fs::read_to_string(&cex_file)
-                && let Ok((_, rep)) = validate_trace_from_source(&src, &jsonl)
+                && let Ok(rep) = validate_jsonl_trace(&cegis_ir, &jsonl)
                 && let Some(fail) = rep.failure
                 && (fail.code == "E_TRACE_INVARIANT" || fail.code == "E_TRACE_MONOTONIC")
             {
@@ -321,25 +317,31 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
     }
 
     let check_res = if let Some(ref env) = env_spec {
-        compile_source(&src).and_then(|base_ir| {
-            let composed = compose_module_with_env(&base_ir, env);
-            cfg.max_concurrent_frames = cfg
-                .max_concurrent_frames
-                .max(composed.recommended_concurrency);
-            let rep = ilvm_core::checker::check_module(&composed.ir, &cfg).map_err(|d| vec![d])?;
-            Ok((composed.ir, rep))
-        })
+        match compile_file_with_imports(path, &src) {
+            Err(code) => return code,
+            Ok((base_ir, sources)) => {
+                let composed = compose_module_with_env(&base_ir, env);
+                cfg.max_concurrent_frames = cfg
+                    .max_concurrent_frames
+                    .max(composed.recommended_concurrency);
+                match check_module(&composed.ir, &cfg) {
+                    Ok(rep) => Ok((composed.ir, rep)),
+                    Err(d) => {
+                        eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
     } else {
-        check_source(&src, &cfg)
+        match check_file_with_imports(path, &src, &cfg) {
+            Ok((ir, rep, _)) => Ok((ir, rep)),
+            Err(code) => return code,
+        }
     };
 
     match check_res {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            ExitCode::FAILURE
-        }
+        Err(()) => ExitCode::FAILURE,
         Ok((ir, report)) => {
             if let Some(dir) = &emit_tla_dir {
                 if let Err(e) = fs::create_dir_all(dir) {
@@ -410,10 +412,12 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
                     eprintln!("error: cannot create Lean lowering output dir `{}`: {e}", dir.display());
                     return ExitCode::FAILURE;
                 }
-                let raw_ast = match parse_module(&src) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        eprintln!("error: cannot parse raw AST for certified lowering: {e}");
+                let resolver = FsSourceResolver::new(None);
+                let raw_ast = match resolve_and_merge_module(path, &src, &resolver) {
+                    Ok(res) => res.module,
+                    Err(diags) => {
+                        let extra = resolver.into_loaded_sources();
+                        eprint_rendered_diagnostics(&diags, Some(&src), Some(path), &extra);
                         return ExitCode::FAILURE;
                     }
                 };
@@ -558,12 +562,18 @@ pub(crate) fn cmd_diff(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let Ok((v1_ir, v1_sources)) = compile_file_with_imports(&args[0], &v1_src) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok((v2_ir, mut v2_sources)) = compile_file_with_imports(&args[1], &v2_src) else {
+        return ExitCode::FAILURE;
+    };
+    v2_sources.extend(v1_sources);
+
     if bidirectional {
-        return match diff_bidirectional_sources(&v1_src, &v2_src, &CheckConfig::default()) {
-            Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
+        return match verify_bidirectional_upgrade(&v1_ir, &v2_ir, &CheckConfig::default()) {
+            Err(d) => {
+                eprint_rendered_diagnostics(&[d], Some(&v2_src), Some(&args[1]), &v2_sources);
                 ExitCode::FAILURE
             }
             Ok(report) => {
@@ -624,11 +634,9 @@ pub(crate) fn cmd_diff(args: &[String]) -> ExitCode {
         };
     }
 
-    match diff_sources(&v1_src, &v2_src, &CheckConfig::default()) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+    match verify_upgrade(&v1_ir, &v2_ir, &CheckConfig::default()) {
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&v2_src), Some(&args[1]), &v2_sources);
             ExitCode::FAILURE
         }
         Ok(report) => {
@@ -770,14 +778,15 @@ pub(crate) fn cmd_mutate(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    match mutate_source(&src, &CheckConfig::default()) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+    let Ok((ir, sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
+    };
+    match mutate_module(&ir, &CheckConfig::default()) {
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
             ExitCode::FAILURE
         }
-        Ok((_, rep)) => {
+        Ok(rep) => {
             let score = rep.mutation_score_pct();
             println!(
                 "mutate `{}`: {}/{} mutants killed ({score}%)",

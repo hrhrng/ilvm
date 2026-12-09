@@ -1,17 +1,21 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use ilvm_core::checker::CheckConfig;
+use ilvm_core::checker::{CheckConfig, check_module};
 use ilvm_core::emit::mermaid::emit_mermaid;
 use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
-use ilvm_core::emit::test_harness::HarnessLang;
+use ilvm_core::emit::test_harness::{HarnessLang, emit_test_harness_files};
 use ilvm_core::emit::tla::emit_tla_cfg;
 use ilvm_core::emit::typescript::{TsAdapter, emit_ts_adapter};
 use ilvm_core::emit::{Target, emit_target};
-use ilvm_core::{check_source, compile_source, test_harness_from_source};
-use super::read_src;
+use ilvm_core::fmt::format_ilvm_source;
+use ilvm_core::traces::generate_trace_suite;
+use super::{
+    check_file_with_imports, compile_file_with_imports, eprint_rendered_diagnostics, read_src,
+};
 
 pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
@@ -57,15 +61,25 @@ pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    let (ir, files, cex) = match test_harness_from_source(&src, lang, &CheckConfig::default()) {
+    let Ok((ir, sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
+    };
+    let report = match check_module(&ir, &CheckConfig::default()) {
         Ok(r) => r,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
             return ExitCode::FAILURE;
         }
     };
+    let suite = match generate_trace_suite(&ir, &CheckConfig::default()) {
+        Ok(s) => s,
+        Err(d) => {
+            eprint_rendered_diagnostics(&[d], Some(&src), Some(path), &sources);
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = emit_test_harness_files(&ir, &suite, report.violation.as_ref(), lang);
+    let cex = report.violation;
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("error: cannot create '{}': {e}", out_dir.display());
         return ExitCode::FAILURE;
@@ -244,14 +258,11 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    match compile_source(&src) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            ExitCode::FAILURE
-        }
-        Ok(ir) => {
+    let Ok((ir, _sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
+    };
+    {
+        {
             println!("module {} v{}", ir.name, ir.version);
             println!("state {} ({} fields):", ir.state_name, ir.fields.len());
             for f in &ir.fields {
@@ -394,14 +405,9 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     // Always verify safety invariants & liveness before emitting production artifacts (Fail-Closed)
-    let (ir, report) = match check_source(&src, &CheckConfig::default()) {
-        Ok(res) => res,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            return ExitCode::FAILURE;
-        }
+    let Ok((ir, report, _sources)) = check_file_with_imports(path, &src, &CheckConfig::default())
+    else {
+        return ExitCode::FAILURE;
     };
     if let Some(cex) = report.violation {
         eprintln!(
@@ -501,14 +507,12 @@ pub(crate) fn cmd_graph(args: &[String]) -> ExitCode {
     let Ok(src) = read_src(path) else {
         return ExitCode::FAILURE;
     };
-    match check_source(&src, &CheckConfig::default()) {
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            ExitCode::FAILURE
-        }
-        Ok((ir, report)) => {
+    let Ok((ir, report, _sources)) = check_file_with_imports(path, &src, &CheckConfig::default())
+    else {
+        return ExitCode::FAILURE;
+    };
+    {
+        {
             let mmd = emit_mermaid(&ir, report.violation.as_ref());
             if let Some(dest) = out_path {
                 if let Err(e) = fs::write(&dest, mmd) {
@@ -522,5 +526,146 @@ pub(crate) fn cmd_graph(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn collect_ilvm_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        if path.extension().and_then(|e| e.to_str()) == Some("ilvm") {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
+    children.sort();
+    for child in children {
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if child.is_dir() {
+            if matches!(name, "target" | ".git" | "node_modules" | "dist" | "build") {
+                continue;
+            }
+            collect_ilvm_files(&child, out);
+        } else if child.extension().and_then(|e| e.to_str()) == Some("ilvm") {
+            out.push(child);
+        }
+    }
+}
+
+pub(crate) fn cmd_fmt(args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "usage: ilvm fmt <file-or-dir.ilvm>... [--check] [--stdout]\n\
+             Canonical AST-based formatter for `.ilvm` specs, shared libraries, and `ledger.ilvm`."
+        );
+        return if args.is_empty() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    let mut check_only = false;
+    let mut to_stdout = false;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--stdout" => to_stdout = true,
+            other if other.starts_with("--") => {
+                eprintln!("error: unknown `ilvm fmt` option '{other}'");
+                return ExitCode::FAILURE;
+            }
+            path_arg => {
+                let p = PathBuf::from(path_arg);
+                if !p.exists() {
+                    eprintln!("error: path '{path_arg}' does not exist");
+                    return ExitCode::FAILURE;
+                }
+                if p.is_file() {
+                    inputs.push(p);
+                } else {
+                    collect_ilvm_files(&p, &mut inputs);
+                }
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        eprintln!("error: no `.ilvm` files found");
+        return ExitCode::FAILURE;
+    }
+    if to_stdout && inputs.len() > 1 {
+        eprintln!("error: `--stdout` only accepts a single `.ilvm` file");
+        return ExitCode::FAILURE;
+    }
+
+    let mut unformatted: Vec<String> = Vec::new();
+    let mut rewritten = 0usize;
+    let mut failed = false;
+
+    for path in &inputs {
+        let path_str = path.to_string_lossy().to_string();
+        let Ok(src) = read_src(&path_str) else {
+            failed = true;
+            continue;
+        };
+        let formatted = match format_ilvm_source(&src) {
+            Ok(f) => f,
+            Err(diags) => {
+                eprint_rendered_diagnostics(&diags, Some(&src), Some(&path_str), &BTreeMap::new());
+                failed = true;
+                continue;
+            }
+        };
+        if to_stdout {
+            print!("{formatted}");
+            continue;
+        }
+        if formatted != src {
+            if check_only {
+                unformatted.push(path_str);
+            } else {
+                if let Err(e) = fs::write(path, &formatted) {
+                    eprintln!("error: failed to write '{path_str}': {e}");
+                    failed = true;
+                    continue;
+                }
+                rewritten += 1;
+            }
+        }
+    }
+
+    if failed {
+        return ExitCode::FAILURE;
+    }
+    if to_stdout {
+        return ExitCode::SUCCESS;
+    }
+    if check_only {
+        if unformatted.is_empty() {
+            println!("OK fmt --check: {} file(s) canonically formatted.", inputs.len());
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "FAIL fmt --check: {} of {} file(s) need formatting:",
+            unformatted.len(),
+            inputs.len()
+        );
+        for f in &unformatted {
+            eprintln!("  - {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "OK fmt: {} file(s) checked, {} file(s) reformatted.",
+        inputs.len(),
+        rewritten
+    );
+    ExitCode::SUCCESS
 }
 

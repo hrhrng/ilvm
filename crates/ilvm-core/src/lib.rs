@@ -9,11 +9,14 @@ pub mod checker;
 pub mod compose;
 pub mod consistency;
 pub mod contract_diff;
+pub mod diagnostics;
 pub mod distributed;
 pub mod emit;
+pub mod fmt;
 pub mod fsm_scan;
 pub mod graph_lint;
 pub mod hyper;
+pub mod imports;
 pub mod invariant_gap;
 pub mod ir;
 pub mod ledger;
@@ -61,6 +64,32 @@ pub fn compile_source(src: &str) -> Result<IrModule, Vec<Diagnostic>> {
     let ast = parse_module(src).map_err(|d| vec![d])?;
     let env = validate_module(&ast)?;
     lower_module(&ast, &env).map_err(|d| vec![d])
+}
+
+/// Parse, resolve multi-file `.ilvm` imports via an injected pure `SourceResolver`,
+/// statically validate, and CPS-lower into deterministic `IrModule`.
+/// Also returns the loaded source map (`canonical_path -> source`) for rich multi-file diagnostics.
+pub fn compile_source_with_resolver(
+    entry_path: &str,
+    src: &str,
+    resolver: &dyn crate::imports::SourceResolver,
+) -> Result<(IrModule, std::collections::BTreeMap<String, String>), Vec<Diagnostic>> {
+    let resolved = crate::imports::resolve_and_merge_module(entry_path, src, resolver)?;
+    let env = validate_module(&resolved.module)?;
+    let ir = lower_module(&resolved.module, &env).map_err(|d| vec![d])?;
+    Ok((ir, resolved.file_sources))
+}
+
+/// Compile and run bounded Multi-shot BFS model checking with multi-file `.ilvm` import resolution.
+pub fn check_source_with_resolver(
+    entry_path: &str,
+    src: &str,
+    resolver: &dyn crate::imports::SourceResolver,
+    cfg: &CheckConfig,
+) -> Result<(IrModule, CheckReport, std::collections::BTreeMap<String, String>), Vec<Diagnostic>> {
+    let (ir, sources) = compile_source_with_resolver(entry_path, src, resolver)?;
+    let report = check_module(&ir, cfg).map_err(|d| vec![d])?;
+    Ok((ir, report, sources))
 }
 
 /// Compile and run bounded Multi-shot BFS model checking (including `Ok`, `Rejected`,

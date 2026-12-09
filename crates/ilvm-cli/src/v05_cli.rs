@@ -44,6 +44,9 @@ use ilvm_scan::model::ScanOptions;
 use ilvm_scan::parity_replay::{ParityReplayOptions, emit_parity_replay_harnesses};
 use ilvm_scan::subtype::{ScopeMatcher, find_types_matching_scope};
 
+use crate::cmd::{
+    compile_file_with_imports, compile_file_with_imports_raw, eprint_rendered_diagnostics,
+};
 use crate::{
     cmd_build, cmd_check, cmd_cluster_check, cmd_compose, cmd_diff, cmd_fsm_check, cmd_fsm_extract,
     cmd_fsm_scan, cmd_grammar, cmd_hyper_check, cmd_inspect, cmd_ledger_check, cmd_mutate,
@@ -497,9 +500,7 @@ pub(crate) fn cmd_unified_inspect(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
+                eprint_rendered_diagnostics(&diags, Some(&src), Some(path), &BTreeMap::new());
                 return ExitCode::FAILURE;
             }
         }
@@ -555,14 +556,8 @@ fn cmd_check_shadow_safety(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let ir = match compile_source(&src) {
-        Ok(ir) => ir,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
-            return ExitCode::FAILURE;
-        }
+    let Ok((ir, _sources)) = compile_file_with_imports(path, &src) else {
+        return ExitCode::FAILURE;
     };
 
     let errors = check_shadow_safety(&ir, &shadow_flows, &allowed_caps);
@@ -611,7 +606,7 @@ fn load_side_ir_and_fsm(
 
     if path.ends_with(".ilvm") {
         let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-        let ir = compile_source(&src).map_err(|diags| {
+        let (ir, _) = compile_file_with_imports_raw(path, &src).map_err(|(diags, _)| {
             diags
                 .iter()
                 .map(|d| d.to_string())
@@ -1084,15 +1079,10 @@ pub(crate) fn cmd_trace_diff(args: &[String]) -> ExitCode {
         let Ok(ssrc) = read_src(sp) else {
             return ExitCode::FAILURE;
         };
-        match compile_source(&ssrc) {
-            Ok(ir) => cfg = cfg.with_spec_secrets(&ir),
-            Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
-                return ExitCode::FAILURE;
-            }
-        }
+        let Ok((ir, _)) = compile_file_with_imports(sp, &ssrc) else {
+            return ExitCode::FAILURE;
+        };
+        cfg = cfg.with_spec_secrets(&ir);
     }
     if let Some(lp) = &ledger_path {
         let Ok(lsrc) = read_src(lp) else {
@@ -1101,9 +1091,7 @@ pub(crate) fn cmd_trace_diff(args: &[String]) -> ExitCode {
         match parse_and_validate_ledger(&lsrc, &[]) {
             Ok(ledger) => cfg.known_issues = ledger.exemption_map(),
             Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
+                eprint_rendered_diagnostics(&diags, Some(&lsrc), Some(lp), &BTreeMap::new());
                 return ExitCode::FAILURE;
             }
         }
@@ -1299,9 +1287,7 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
     let ledger = match parse_and_validate_ledger(&src, &required_prefixes) {
         Ok(l) => l,
         Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+            eprint_rendered_diagnostics(&diags, Some(&src), Some(path), &BTreeMap::new());
             return ExitCode::FAILURE;
         }
     };
@@ -1345,8 +1331,13 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                     continue;
                 }
             };
-            match check_source(&spec_src, &check_cfg) {
-                Err(diags) => {
+            let spec_path_str = spec_path.to_string_lossy();
+            match compile_file_with_imports_raw(&spec_path_str, &spec_src).and_then(|(ir, _)| {
+                ilvm_core::checker::check_module(&ir, &check_cfg)
+                    .map(|rep| (ir, rep))
+                    .map_err(|d| (vec![d], BTreeMap::new()))
+            }) {
+                Err((diags, _)) => {
                     let msg = diags
                         .iter()
                         .map(|d| d.to_string())
@@ -1402,9 +1393,10 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                     continue;
                 }
             };
-            let contract_ir = match compile_source(&contract_src) {
-                Ok(ir) => ir,
-                Err(diags) => {
+            let contract_path_str = contract_path.to_string_lossy();
+            let contract_ir = match compile_file_with_imports_raw(&contract_path_str, &contract_src) {
+                Ok((ir, _)) => ir,
+                Err((diags, _)) => {
                     let msg = diags
                         .iter()
                         .map(|d| d.to_string())
@@ -1545,9 +1537,7 @@ fn cmd_build_ledger_markdown(path: &str, src: &str, rest: &[String]) -> ExitCode
     let ledger = match parse_and_validate_ledger(src, &[]) {
         Ok(l) => l,
         Err(diags) => {
-            for d in diags {
-                eprintln!("{d}");
-            }
+            eprint_rendered_diagnostics(&diags, Some(src), Some(path), &BTreeMap::new());
             return ExitCode::FAILURE;
         }
     };
@@ -1761,14 +1751,8 @@ fn cmd_trace_consistency(args: &[String]) -> ExitCode {
         let Ok(spec_src) = read_src(&sp) else {
             return ExitCode::FAILURE;
         };
-        let ir = match compile_source(&spec_src) {
-            Ok(m) => m,
-            Err(diags) => {
-                for d in diags {
-                    eprintln!("{d}");
-                }
-                return ExitCode::FAILURE;
-            }
+        let Ok((ir, _sources)) = compile_file_with_imports(&sp, &spec_src) else {
+            return ExitCode::FAILURE;
         };
         let rep = match ground_middleware_assumption(
             &ir,
