@@ -98,9 +98,12 @@ pub struct StructSyncAnalysis {
     pub unguarded_send_methods: BTreeMap<String, BTreeSet<String>>,
     /// Methods performing guarded `close(s.ch)` (via `sync.Once`, `select`, bool/atomic/nil guard).
     pub guarded_close_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Methods spawning a goroutine with an unguarded blocking send onto a function-local
+    /// unbuffered `make(chan T)` channel that can be orphaned on an early exit / competing `select`.
+    pub chan_cancel_leak_methods: BTreeMap<String, BTreeSet<String>>,
     /// True if any method on this struct has a `bool`/atomic/enum closed/stop guard in the same struct.
     pub has_lifecycle_guard_field: bool,
-    /// All methods that acquire at least one tracked lock or close/send on a tracked channel.
+    /// All methods that acquire at least one tracked lock or close/send/spawn on a tracked channel.
     pub touching_methods: BTreeMap<String, usize>,
 }
 
@@ -114,12 +117,14 @@ impl StructSyncAnalysis {
             || !self.lock_across_await_methods.is_empty()
             || !self.unguarded_close_methods.is_empty()
             || !self.unguarded_send_methods.is_empty()
+            || !self.chan_cancel_leak_methods.is_empty()
     }
 
     pub fn has_any_closable_chan_or_lock_ops(&self) -> bool {
         self.has_material_sync_activity()
             || !self.closable_channels.is_empty()
             || !self.lock_order_edges.is_empty()
+            || !self.touching_methods.is_empty()
     }
 }
 
@@ -1365,7 +1370,45 @@ pub(crate) fn analyze_go_struct_sync(
         has_lifecycle_guard_field: has_lifecycle_flag,
         ..StructSyncAnalysis::default()
     };
-    if sync_fields.is_empty() || methods.is_empty() {
+    if methods.is_empty() {
+        return analysis;
+    }
+
+    // Pass 0: Zero-wordlist Go function-local unbuffered `make(chan T)` + `go func()` cancel-leak FSM.
+    // Runs on ALL methods of the struct (even when the struct itself has no mutex/chan fields!).
+    for (mfile, func) in methods {
+        let local_chan_res = analyze_go_func_unbuffered_chan_leaks(func);
+        if local_chan_res.saw_any_local_chan_spawn {
+            analysis
+                .touching_methods
+                .entry(func.name.clone())
+                .or_insert(func.line);
+        }
+        for leak in local_chan_res.leaks {
+            analysis
+                .chan_cancel_leak_methods
+                .entry(func.name.clone())
+                .or_default()
+                .insert(leak.chan_var.clone());
+            analysis.hazards.push(SyncHazardRecord {
+                pattern: "go_unbuffered_chan_cancel_leak",
+                file: mfile.clone(),
+                line: leak.spawn_line,
+                method: func.name.clone(),
+                fields: vec![leak.chan_var.clone()],
+                summary: format!(
+                    "Go `(*{}).{}()` spawns a goroutine performing an unguarded blocking send on unbuffered local channel `{}` (line {}), while an exit path returns without receiving `<-{}` (goroutine leaks permanently)",
+                    st.name, func.name, leak.chan_var, leak.decl_line, leak.chan_var
+                ),
+                fix_hint: format!(
+                    "Buffer `{}` (`make(chan ..., 1)`) or wrap the goroutine's send `{}` in a `select` with a cancellation arm.",
+                    leak.chan_var, leak.chan_var
+                ),
+            });
+        }
+    }
+
+    if sync_fields.is_empty() {
         return analysis;
     }
 
@@ -1651,6 +1694,790 @@ pub fn scan_go_sync_primitives(files: &[(&str, &str)], report: &mut AstScanRepor
             );
         }
     }
+
+    // Standalone package-level Go functions & receiver methods whose struct definition lives
+    // in another file not present in this scan slice: check zero-wordlist local unbuffered
+    // `make(chan T)` + `go func()` cancel-safety leaks!
+    for (path, gf_opt) in &parsed {
+        let Some(gf) = gf_opt.as_ref() else {
+            continue;
+        };
+        let pkey = go_package_key(path, &gf.package);
+        for func in &gf.funcs {
+            let already_handled_by_struct = func.receiver.as_ref().is_some_and(|r| {
+                pkg_structs
+                    .get(&pkey)
+                    .is_some_and(|m| m.contains_key(&r.type_name))
+            });
+            if already_handled_by_struct {
+                continue;
+            }
+            let local_chan_res = analyze_go_func_unbuffered_chan_leaks(func);
+            let owner = func
+                .receiver
+                .as_ref()
+                .map(|r| r.type_name.clone())
+                .unwrap_or_else(|| gf.package.clone());
+            for leak in local_chan_res.leaks {
+                report.findings.push(AstFinding {
+                    severity: Severity::High,
+                    kind: FindingKind::SyncPrimitiveHazard,
+                    patterns: vec!["go_unbuffered_chan_cancel_leak".to_string()],
+                    language: Language::Go,
+                    file: path.clone(),
+                    line: leak.spawn_line,
+                    type_name: owner.clone(),
+                    method_name: Some(func.name.clone()),
+                    caller_scope: None,
+                    fields: vec![leak.chan_var.clone()],
+                    summary: format!(
+                        "Go `{}()` spawns a goroutine performing an unguarded blocking send on unbuffered local channel `{}` (line {}), while an exit path returns without receiving `<-{}` (goroutine leaks permanently)",
+                        func.name, leak.chan_var, leak.decl_line, leak.chan_var
+                    ),
+                    fix_hint: format!(
+                        "Buffer `{}` (`make(chan ..., 1)`) or wrap the goroutine's send in a `select` with a cancellation arm.",
+                        leak.chan_var
+                    ),
+                });
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// PART A2: Zero-Wordlist Go Local Unbuffered `make(chan T)` Cancel-Leak FSM
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+struct GoUnbufferedChanLeak {
+    chan_var: String,
+    decl_line: usize,
+    spawn_line: usize,
+}
+
+#[derive(Debug, Default)]
+struct GoLocalChanAnalysis {
+    saw_any_local_chan_spawn: bool,
+    leaks: Vec<GoUnbufferedChanLeak>,
+}
+
+fn is_go_chan_type_syntax(ty: &str) -> bool {
+    let t = ty.trim();
+    t == "chan"
+        || t.starts_with("chan ")
+        || t.starts_with("chan\t")
+        || t.starts_with("chan<-")
+        || t.starts_with("<-chan")
+}
+
+/// Classify `make(chan T)` / `make(chan T, cap)` purely by Go builtin syntax (zero wordlists).
+/// Returns `Some(true)` if unbuffered (`args.len() == 1` or explicit `0` capacity),
+/// `Some(false)` if buffered (`args.len() >= 2` with non-zero capacity), `None` if not a channel `make`.
+fn classify_go_make_chan(expr: &GoExpr) -> Option<bool> {
+    let GoExpr::Call { callee, args, .. } = expr else {
+        return None;
+    };
+    if !matches!(callee.as_ref(), GoExpr::Ident { name, .. } if name == "make") {
+        return None;
+    }
+    let is_chan = match args.first()? {
+        GoExpr::TypeExpr { ty, .. } => is_go_chan_type_syntax(ty),
+        GoExpr::Ident { name, .. } => is_go_chan_type_syntax(name),
+        _ => false,
+    };
+    if !is_chan {
+        return None;
+    }
+    let unbuffered = match args.len() {
+        1 => true,
+        2 => matches!(&args[1], GoExpr::Int { raw, .. } if raw.trim() == "0"),
+        _ => false,
+    };
+    Some(unbuffered)
+}
+
+fn go_expr_mentions_ident(expr: &GoExpr, target: &str) -> bool {
+    match expr {
+        GoExpr::Ident { name, .. } => name == target,
+        GoExpr::Selector { base, .. } => go_expr_mentions_ident(base, target),
+        GoExpr::Index { base, index, .. } => {
+            go_expr_mentions_ident(base, target) || go_expr_mentions_ident(index, target)
+        }
+        GoExpr::Slice { base, low, high, .. } => {
+            go_expr_mentions_ident(base, target)
+                || low.as_deref().is_some_and(|e| go_expr_mentions_ident(e, target))
+                || high.as_deref().is_some_and(|e| go_expr_mentions_ident(e, target))
+        }
+        GoExpr::Call { callee, args, .. } => {
+            go_expr_mentions_ident(callee, target)
+                || args.iter().any(|a| go_expr_mentions_ident(a, target))
+        }
+        GoExpr::Unary { expr, .. } | GoExpr::TypeAssert { base: expr, .. } => {
+            go_expr_mentions_ident(expr, target)
+        }
+        GoExpr::Binary { left, right, .. } => {
+            go_expr_mentions_ident(left, target) || go_expr_mentions_ident(right, target)
+        }
+        GoExpr::CompositeLit { fields, .. } => {
+            fields.iter().any(|(_, v)| go_expr_mentions_ident(v, target))
+        }
+        GoExpr::FuncLit { body, .. } => go_stmts_mention_ident(body, target),
+        GoExpr::Bool { .. }
+        | GoExpr::Nil { .. }
+        | GoExpr::Int { .. }
+        | GoExpr::Float { .. }
+        | GoExpr::Str { .. }
+        | GoExpr::TypeExpr { .. } => false,
+    }
+}
+
+fn go_stmts_mention_ident(stmts: &[GoStmt], target: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        GoStmt::Block { stmts, .. } => go_stmts_mention_ident(stmts, target),
+        GoStmt::VarDecl { values, .. } | GoStmt::ShortVarDecl { rhs: values, .. } => {
+            values.iter().any(|e| go_expr_mentions_ident(e, target))
+        }
+        GoStmt::Assign { lhs, rhs, .. } => {
+            lhs.iter().any(|e| go_expr_mentions_ident(e, target))
+                || rhs.iter().any(|e| go_expr_mentions_ident(e, target))
+        }
+        GoStmt::IncDec { expr, .. } | GoStmt::Expr { expr, .. } => {
+            go_expr_mentions_ident(expr, target)
+        }
+        GoStmt::Send { chan, value, .. } => {
+            go_expr_mentions_ident(chan, target) || go_expr_mentions_ident(value, target)
+        }
+        GoStmt::If {
+            init,
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            init.as_deref()
+                .is_some_and(|st| go_stmts_mention_ident(std::slice::from_ref(st), target))
+                || go_expr_mentions_ident(cond, target)
+                || go_stmts_mention_ident(then_body, target)
+                || go_stmts_mention_ident(else_body, target)
+        }
+        GoStmt::For {
+            init,
+            cond,
+            post,
+            range_expr,
+            body,
+            ..
+        } => {
+            init.as_deref()
+                .is_some_and(|st| go_stmts_mention_ident(std::slice::from_ref(st), target))
+                || cond.as_ref().is_some_and(|e| go_expr_mentions_ident(e, target))
+                || post
+                    .as_deref()
+                    .is_some_and(|st| go_stmts_mention_ident(std::slice::from_ref(st), target))
+                || range_expr
+                    .as_ref()
+                    .is_some_and(|e| go_expr_mentions_ident(e, target))
+                || go_stmts_mention_ident(body, target)
+        }
+        GoStmt::Switch {
+            init, tag, cases, ..
+        } => {
+            init.as_deref()
+                .is_some_and(|st| go_stmts_mention_ident(std::slice::from_ref(st), target))
+                || tag.as_ref().is_some_and(|e| go_expr_mentions_ident(e, target))
+                || cases.iter().any(|c| {
+                    c.exprs.iter().any(|e| go_expr_mentions_ident(e, target))
+                        || go_stmts_mention_ident(&c.body, target)
+                })
+        }
+        GoStmt::Select { cases, .. } => cases.iter().any(|c| {
+            c.comm
+                .as_deref()
+                .is_some_and(|st| go_stmts_mention_ident(std::slice::from_ref(st), target))
+                || go_stmts_mention_ident(&c.body, target)
+        }),
+        GoStmt::Defer { call, .. } | GoStmt::GoSpawn { call, .. } => {
+            go_expr_mentions_ident(call, target)
+        }
+        GoStmt::Return { values, .. } => values.iter().any(|e| go_expr_mentions_ident(e, target)),
+        GoStmt::Branch { .. } => false,
+    })
+}
+
+fn go_expr_receives_chan(expr: &GoExpr, target: &str) -> bool {
+    match expr {
+        GoExpr::Unary { op, expr, .. } if op == "<-" => {
+            matches!(expr.as_ref(), GoExpr::Ident { name, .. } if name == target)
+        }
+        GoExpr::Unary { expr, .. } | GoExpr::TypeAssert { base: expr, .. } => {
+            go_expr_receives_chan(expr, target)
+        }
+        GoExpr::Selector { base, .. } => go_expr_receives_chan(base, target),
+        GoExpr::Index { base, index, .. } => {
+            go_expr_receives_chan(base, target) || go_expr_receives_chan(index, target)
+        }
+        GoExpr::Slice { base, low, high, .. } => {
+            go_expr_receives_chan(base, target)
+                || low.as_deref().is_some_and(|e| go_expr_receives_chan(e, target))
+                || high.as_deref().is_some_and(|e| go_expr_receives_chan(e, target))
+        }
+        GoExpr::Call { callee, args, .. } => {
+            go_expr_receives_chan(callee, target)
+                || args.iter().any(|a| go_expr_receives_chan(a, target))
+        }
+        GoExpr::Binary { left, right, .. } => {
+            go_expr_receives_chan(left, target) || go_expr_receives_chan(right, target)
+        }
+        GoExpr::CompositeLit { fields, .. } => {
+            fields.iter().any(|(_, v)| go_expr_receives_chan(v, target))
+        }
+        GoExpr::FuncLit { body, .. } => go_stmts_receive_chan_anywhere(body, target),
+        _ => false,
+    }
+}
+
+fn go_stmt_directly_receives_chan(stmt: &GoStmt, target: &str) -> bool {
+    match stmt {
+        GoStmt::Expr { expr, .. } => go_expr_receives_chan(expr, target),
+        GoStmt::VarDecl { values, .. } | GoStmt::ShortVarDecl { rhs: values, .. } => {
+            values.iter().any(|e| go_expr_receives_chan(e, target))
+        }
+        GoStmt::Assign { rhs, .. } => rhs.iter().any(|e| go_expr_receives_chan(e, target)),
+        GoStmt::Return { values, .. } => values.iter().any(|e| go_expr_receives_chan(e, target)),
+        GoStmt::For { range_expr, .. } => {
+            matches!(range_expr.as_ref(), Some(GoExpr::Ident { name, .. }) if name == target)
+        }
+        _ => false,
+    }
+}
+
+fn go_stmts_receive_chan_anywhere(stmts: &[GoStmt], target: &str) -> bool {
+    stmts.iter().any(|s| {
+        go_stmt_directly_receives_chan(s, target)
+            || match s {
+                GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+                    go_stmts_receive_chan_anywhere(stmts, target)
+                }
+                GoStmt::If {
+                    init,
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    init.as_deref()
+                        .is_some_and(|st| go_stmt_directly_receives_chan(st, target))
+                        || go_expr_receives_chan(cond, target)
+                        || go_stmts_receive_chan_anywhere(then_body, target)
+                        || go_stmts_receive_chan_anywhere(else_body, target)
+                }
+                GoStmt::Switch { cases, .. } => cases
+                    .iter()
+                    .any(|c| go_stmts_receive_chan_anywhere(&c.body, target)),
+                GoStmt::Select { cases, .. } => cases.iter().any(|c| {
+                    c.comm
+                        .as_deref()
+                        .is_some_and(|st| go_stmt_directly_receives_chan(st, target))
+                        || go_stmts_receive_chan_anywhere(&c.body, target)
+                }),
+                GoStmt::Defer { call, .. } | GoStmt::GoSpawn { call, .. } => {
+                    go_expr_receives_chan(call, target)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// True if local channel `ch` escapes the function (returned, stored to a field/container,
+/// passed to an external call outside `go func()`, or reassigned). Zero wordlists!
+fn go_local_chan_escapes(stmts: &[GoStmt], ch: &str, decl_line: usize) -> bool {
+    fn expr_escapes(e: &GoExpr, ch: &str) -> bool {
+        match e {
+            GoExpr::Call { callee, args, .. } => {
+                // Builtin `close(ch)` / `len(ch)` / `cap(ch)` do not escape ownership
+                let is_non_escaping_builtin = matches!(
+                    callee.as_ref(),
+                    GoExpr::Ident { name, .. } if matches!(name.as_str(), "close" | "len" | "cap")
+                );
+                if !is_non_escaping_builtin
+                    && args
+                        .iter()
+                        .any(|a| matches!(a, GoExpr::Ident { name, .. } if name == ch))
+                {
+                    return true;
+                }
+                expr_escapes(callee, ch) || args.iter().any(|a| expr_escapes(a, ch))
+            }
+            GoExpr::CompositeLit { fields, .. } => fields
+                .iter()
+                .any(|(_, v)| matches!(v, GoExpr::Ident { name, .. } if name == ch) || expr_escapes(v, ch)),
+            GoExpr::Unary { expr, .. } | GoExpr::TypeAssert { base: expr, .. } => {
+                expr_escapes(expr, ch)
+            }
+            GoExpr::Binary { left, right, .. } => expr_escapes(left, ch) || expr_escapes(right, ch),
+            GoExpr::Selector { base, .. } => expr_escapes(base, ch),
+            GoExpr::Index { base, index, .. } => expr_escapes(base, ch) || expr_escapes(index, ch),
+            _ => false,
+        }
+    }
+
+    for s in stmts {
+        match s {
+            GoStmt::Return { values, .. } => {
+                if values.iter().any(|v| {
+                    matches!(v, GoExpr::Ident { name, .. } if name == ch) || expr_escapes(v, ch)
+                }) {
+                    return true;
+                }
+            }
+            GoStmt::Assign { line, lhs, rhs, .. } => {
+                // Reassigning `ch = ...` or storing `s.field = ch` / `m[k] = ch`
+                if *line != decl_line
+                    && lhs
+                        .iter()
+                        .any(|l| matches!(l, GoExpr::Ident { name, .. } if name == ch))
+                {
+                    return true;
+                }
+                if rhs
+                    .iter()
+                    .any(|r| matches!(r, GoExpr::Ident { name, .. } if name == ch) || expr_escapes(r, ch))
+                {
+                    return true;
+                }
+            }
+            GoStmt::ShortVarDecl { line, rhs, .. } => {
+                if *line != decl_line
+                    && rhs.iter().any(|r| expr_escapes(r, ch))
+                {
+                    return true;
+                }
+            }
+            GoStmt::VarDecl { line, values, .. } => {
+                if *line != decl_line && values.iter().any(|r| expr_escapes(r, ch)) {
+                    return true;
+                }
+            }
+            GoStmt::Expr { expr, .. } => {
+                if expr_escapes(expr, ch) {
+                    return true;
+                }
+            }
+            GoStmt::Send { value, .. } => {
+                if matches!(value, GoExpr::Ident { name, .. } if name == ch)
+                    || expr_escapes(value, ch)
+                {
+                    return true;
+                }
+            }
+            GoStmt::GoSpawn {
+                call: GoExpr::Call { callee, args, .. },
+                ..
+            } => {
+                // Passing `ch` directly to a non-FuncLit external goroutine `go worker(ch)`
+                // transfers channel lifecycle to `worker` (unknown whether it sends or drains).
+                if !matches!(callee.as_ref(), GoExpr::FuncLit { .. }) {
+                    if args
+                        .iter()
+                        .any(|a| matches!(a, GoExpr::Ident { name, .. } if name == ch))
+                    {
+                        return true;
+                    }
+                } else if let GoExpr::FuncLit { body, .. } = callee.as_ref() {
+                    // Another spawned goroutine draining `<-ch` means `ch` has a live async consumer
+                    if go_stmts_receive_chan_anywhere(body, ch) {
+                        return true;
+                    }
+                }
+            }
+            GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+                if go_local_chan_escapes(stmts, ch, decl_line) {
+                    return true;
+                }
+            }
+            GoStmt::If {
+                init,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if init
+                    .as_deref()
+                    .is_some_and(|st| go_local_chan_escapes(std::slice::from_ref(st), ch, decl_line))
+                    || go_local_chan_escapes(then_body, ch, decl_line)
+                    || go_local_chan_escapes(else_body, ch, decl_line)
+                {
+                    return true;
+                }
+            }
+            GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. }
+                if cases
+                    .iter()
+                    .any(|c| go_local_chan_escapes(&c.body, ch, decl_line)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True if a spawned goroutine body contains an unguarded blocking `Send` (`c <- expr`) on any
+/// identifier in `bound_names` — i.e., NOT the comm of a multi-case `select` (`cases.len() >= 2`).
+fn go_spawn_body_has_unguarded_send(stmts: &[GoStmt], bound_names: &BTreeSet<String>) -> bool {
+    for s in stmts {
+        match s {
+            GoStmt::Send { chan, .. } => {
+                if let GoExpr::Ident { name, .. } = chan
+                    && bound_names.contains(name)
+                {
+                    return true;
+                }
+            }
+            GoStmt::Select { cases, .. } => {
+                let has_escape_arm = cases.len() >= 2;
+                for c in cases {
+                    // Only a 1-case `select { case ch <- v: }` has no escape arm!
+                    if !has_escape_arm
+                        && let Some(comm) = c.comm.as_deref()
+                        && go_spawn_body_has_unguarded_send(std::slice::from_ref(comm), bound_names)
+                    {
+                        return true;
+                    }
+                    // A send inside a select case BODY (after receiving/matching) IS unguarded!
+                    if go_spawn_body_has_unguarded_send(&c.body, bound_names) {
+                        return true;
+                    }
+                }
+            }
+            GoStmt::Block { stmts, .. } | GoStmt::For { body: stmts, .. } => {
+                if go_spawn_body_has_unguarded_send(stmts, bound_names) {
+                    return true;
+                }
+            }
+            GoStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if go_spawn_body_has_unguarded_send(then_body, bound_names)
+                    || go_spawn_body_has_unguarded_send(else_body, bound_names)
+                {
+                    return true;
+                }
+            }
+            GoStmt::Switch { cases, .. }
+                if cases
+                    .iter()
+                    .any(|c| go_spawn_body_has_unguarded_send(&c.body, bound_names)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn go_spawn_targets_chan_with_unguarded_send(call: &GoExpr, ch: &str) -> (bool, bool) {
+    let GoExpr::Call { callee, args, .. } = call else {
+        return (false, false);
+    };
+    let GoExpr::FuncLit { params, body, .. } = callee.as_ref() else {
+        return (false, false);
+    };
+    let mut bound = BTreeSet::new();
+    let shadowed = params.iter().any(|p| p.name == ch);
+    if !shadowed {
+        bound.insert(ch.to_string());
+    }
+    for (idx, a) in args.iter().enumerate() {
+        if matches!(a, GoExpr::Ident { name, .. } if name == ch)
+            && let Some(p) = params.get(idx)
+            && !p.name.is_empty()
+        {
+            bound.insert(p.name.clone());
+        }
+    }
+    if bound.is_empty() {
+        return (false, false);
+    }
+    let mentions = bound.iter().any(|b| go_stmts_mention_ident(body, b));
+    let unguarded_send = mentions && go_spawn_body_has_unguarded_send(body, &bound);
+    (mentions, unguarded_send)
+}
+
+#[derive(Debug, Clone, Default)]
+struct GoChanConsumeState {
+    received: bool,
+    deferred_recv: bool,
+}
+
+/// Path-sensitive CFG walk checking whether ANY reachable exit path from `stmts` exits
+/// without consuming `<-ch` (after an unguarded blocking send goroutine was spawned).
+/// Returns `(definitely_returned, found_unconsumed_exit)`.
+fn go_stmts_can_exit_without_recv(
+    stmts: &[GoStmt],
+    ch: &str,
+    state: &mut GoChanConsumeState,
+) -> (bool, bool) {
+    let mut leaked = false;
+    for s in stmts {
+        match s {
+            GoStmt::Block { stmts, .. } => {
+                let (ret, l) = go_stmts_can_exit_without_recv(stmts, ch, state);
+                leaked |= l;
+                if ret {
+                    return (true, leaked);
+                }
+            }
+            GoStmt::Defer { call, .. } => {
+                if go_expr_receives_chan(call, ch) {
+                    state.deferred_recv = true;
+                }
+            }
+            GoStmt::Expr { .. }
+            | GoStmt::VarDecl { .. }
+            | GoStmt::ShortVarDecl { .. }
+            | GoStmt::Assign { .. } => {
+                if go_stmt_directly_receives_chan(s, ch) {
+                    state.received = true;
+                }
+            }
+            GoStmt::Return { values, .. } => {
+                if values.iter().any(|v| go_expr_receives_chan(v, ch)) {
+                    state.received = true;
+                }
+                if !state.received && !state.deferred_recv {
+                    leaked = true;
+                }
+                return (true, leaked);
+            }
+            GoStmt::If {
+                init,
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(ist) = init
+                    && go_stmt_directly_receives_chan(ist, ch)
+                {
+                    state.received = true;
+                }
+                if go_expr_receives_chan(cond, ch) {
+                    state.received = true;
+                }
+                let mut ts = state.clone();
+                let mut es = state.clone();
+                let (t_ret, t_leak) = go_stmts_can_exit_without_recv(then_body, ch, &mut ts);
+                let (e_ret, e_leak) = if else_body.is_empty() {
+                    (false, false)
+                } else {
+                    go_stmts_can_exit_without_recv(else_body, ch, &mut es)
+                };
+                leaked |= t_leak || e_leak;
+                if t_ret && e_ret {
+                    return (true, leaked);
+                } else if t_ret {
+                    *state = es;
+                } else if e_ret {
+                    *state = ts;
+                } else {
+                    state.received = ts.received && es.received;
+                    state.deferred_recv = ts.deferred_recv && es.deferred_recv;
+                }
+            }
+            GoStmt::Select { cases, .. } => {
+                let mut all_ret = !cases.is_empty();
+                let mut non_ret_all_recv = true;
+                let mut any_non_ret = false;
+                for c in cases {
+                    let mut cs = state.clone();
+                    if let Some(comm) = c.comm.as_deref()
+                        && go_stmt_directly_receives_chan(comm, ch)
+                    {
+                        cs.received = true;
+                    }
+                    let (c_ret, c_leak) = go_stmts_can_exit_without_recv(&c.body, ch, &mut cs);
+                    leaked |= c_leak;
+                    if !c_ret {
+                        all_ret = false;
+                        any_non_ret = true;
+                        non_ret_all_recv &= cs.received;
+                    }
+                }
+                if all_ret {
+                    return (true, leaked);
+                }
+                if any_non_ret && non_ret_all_recv {
+                    state.received = true;
+                }
+            }
+            GoStmt::Switch {
+                init, tag, cases, ..
+            } => {
+                if let Some(ist) = init
+                    && go_stmt_directly_receives_chan(ist, ch)
+                {
+                    state.received = true;
+                }
+                if tag.as_ref().is_some_and(|e| go_expr_receives_chan(e, ch)) {
+                    state.received = true;
+                }
+                let has_default = cases.iter().any(|c| c.is_default);
+                let mut all_ret = has_default && !cases.is_empty();
+                for c in cases {
+                    let mut cs = state.clone();
+                    let (c_ret, c_leak) = go_stmts_can_exit_without_recv(&c.body, ch, &mut cs);
+                    leaked |= c_leak;
+                    if !c_ret {
+                        all_ret = false;
+                    }
+                }
+                if all_ret {
+                    return (true, leaked);
+                }
+            }
+            GoStmt::For {
+                init,
+                cond,
+                post,
+                range_expr,
+                body,
+                ..
+            } => {
+                if matches!(range_expr.as_ref(), Some(GoExpr::Ident { name, .. }) if name == ch) {
+                    state.received = true;
+                }
+                let mut fs = state.clone();
+                let (_, f_leak) = go_stmts_can_exit_without_recv(body, ch, &mut fs);
+                leaked |= f_leak;
+                if init.is_none()
+                    && cond.is_none()
+                    && post.is_none()
+                    && range_expr.is_none()
+                    && !go_stmts_has_any_break(body)
+                {
+                    return (true, leaked);
+                }
+            }
+            _ => {}
+        }
+    }
+    (false, leaked)
+}
+
+fn scan_go_block_for_unbuffered_chan_leaks(
+    stmts: &[GoStmt],
+    out: &mut GoLocalChanAnalysis,
+    seen: &mut BTreeSet<(String, usize)>,
+) {
+    // 1. Inspect block-local `ch := make(chan T)` declarations inside this slice
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let mut decls: Vec<(String, usize, bool)> = Vec::new();
+        match stmt {
+            GoStmt::ShortVarDecl { line, lhs, rhs } if lhs.len() == rhs.len() => {
+                for (name, val) in lhs.iter().zip(rhs.iter()) {
+                    if let Some(unbuffered) = classify_go_make_chan(val) {
+                        decls.push((name.clone(), *line, unbuffered));
+                    }
+                }
+            }
+            GoStmt::VarDecl {
+                line,
+                names,
+                values,
+                ..
+            } if names.len() == values.len() => {
+                for (name, val) in names.iter().zip(values.iter()) {
+                    if let Some(unbuffered) = classify_go_make_chan(val) {
+                        decls.push((name.clone(), *line, unbuffered));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let after_decl = &stmts[idx + 1..];
+        for (ch_var, decl_line, is_unbuffered) in decls {
+            // Check if any subsequent `go func()` in this block spawns on `ch_var`
+            let mut spawn_info: Option<(usize, usize, bool)> = None;
+            for (rel_j, st2) in after_decl.iter().enumerate() {
+                if let GoStmt::GoSpawn { line, call } = st2 {
+                    let (mentions, unguarded_send) =
+                        go_spawn_targets_chan_with_unguarded_send(call, &ch_var);
+                    if mentions {
+                        out.saw_any_local_chan_spawn = true;
+                        if unguarded_send && spawn_info.is_none() {
+                            spawn_info = Some((rel_j, *line, true));
+                        }
+                    }
+                }
+            }
+
+            if !is_unbuffered {
+                continue;
+            }
+            let Some((spawn_rel_idx, spawn_line, true)) = spawn_info else {
+                continue;
+            };
+            if go_local_chan_escapes(after_decl, &ch_var, decl_line) {
+                continue;
+            }
+            // Check if any `defer` BEFORE the spawn already registers `<-ch_var`
+            let mut cstate = GoChanConsumeState::default();
+            for pre in &after_decl[..spawn_rel_idx] {
+                if let GoStmt::Defer { call, .. } = pre
+                    && go_expr_receives_chan(call, &ch_var)
+                {
+                    cstate.deferred_recv = true;
+                }
+            }
+            let after_spawn = &after_decl[spawn_rel_idx + 1..];
+            let (def_ret, mut leaked) =
+                go_stmts_can_exit_without_recv(after_spawn, &ch_var, &mut cstate);
+            if !def_ret && !cstate.received && !cstate.deferred_recv {
+                leaked = true;
+            }
+            if leaked && seen.insert((ch_var.clone(), spawn_line)) {
+                out.leaks.push(GoUnbufferedChanLeak {
+                    chan_var: ch_var,
+                    decl_line,
+                    spawn_line,
+                });
+            }
+        }
+
+        // 2. Recurse into nested statement blocks for inner-scoped `make(chan T)`
+        match stmt {
+            GoStmt::Block { stmts: inner, .. } | GoStmt::For { body: inner, .. } => {
+                scan_go_block_for_unbuffered_chan_leaks(inner, out, seen);
+            }
+            GoStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_go_block_for_unbuffered_chan_leaks(then_body, out, seen);
+                scan_go_block_for_unbuffered_chan_leaks(else_body, out, seen);
+            }
+            GoStmt::Switch { cases, .. } | GoStmt::Select { cases, .. } => {
+                for c in cases {
+                    scan_go_block_for_unbuffered_chan_leaks(&c.body, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn analyze_go_func_unbuffered_chan_leaks(func: &GoFuncDecl) -> GoLocalChanAnalysis {
+    let mut out = GoLocalChanAnalysis::default();
+    let mut seen = BTreeSet::new();
+    scan_go_block_for_unbuffered_chan_leaks(&func.body, &mut out, &mut seen);
+    out
 }
 
 // ===========================================================================
@@ -2637,6 +3464,23 @@ fn emit_sync_analysis_to_report(
                 });
             }
         }
+        if state_fields.is_empty() && !analysis.chan_cancel_leak_methods.is_empty() {
+            let mut populated = BTreeSet::new();
+            let mut cleared = BTreeSet::new();
+            for m in analysis.chan_cancel_leak_methods.keys() {
+                populated.insert(m.clone());
+                cleared.insert(m.clone());
+            }
+            state_fields.push(AstStateField {
+                name: "sync_chan_cancel_leak".to_string(),
+                ty: "chan".to_string(),
+                kind: "sync_chan".to_string(),
+                populated_in: populated,
+                cleared_in: cleared,
+                read_in: BTreeSet::new(),
+                guarded_in: BTreeSet::new(),
+            });
+        }
         if !state_fields.is_empty() {
             let bits = state_fields.len().clamp(1, 30) as u32;
             report.matrices.push(TypeStateMatrix {
@@ -2733,27 +3577,18 @@ fn ensure_sync_invariant(fsm: &mut ExtractedFsm, id: &str, description: &str, ex
     }
 }
 
-fn ensure_flow_mut<'a>(
+fn ensure_sync_flow_mut<'a>(
     fsm: &'a mut ExtractedFsm,
-    method_name: &str,
+    sync_ilvm_name: &str,
+    source_method: &str,
     line: usize,
 ) -> &'a mut ExtractedFlow {
-    if let Some(pos) = fsm
-        .flows
-        .iter()
-        .position(|f| f.source_name == method_name || f.ilvm_name == sanitize_lower_ident(method_name, "m"))
-    {
+    if let Some(pos) = fsm.flows.iter().position(|f| f.ilvm_name == sync_ilvm_name) {
         return &mut fsm.flows[pos];
     }
-    let mut ilvm_name = sanitize_lower_ident(method_name, "m");
-    let mut suffix = 2usize;
-    while fsm.flows.iter().any(|f| f.ilvm_name == ilvm_name) {
-        ilvm_name = format!("{}_{suffix}", sanitize_lower_ident(method_name, "m"));
-        suffix += 1;
-    }
     fsm.flows.push(ExtractedFlow {
-        source_name: method_name.to_string(),
-        ilvm_name,
+        source_name: source_method.to_string(),
+        ilvm_name: sync_ilvm_name.to_string(),
         line,
         is_async: false,
         is_teardown: false,
@@ -2766,11 +3601,13 @@ fn ensure_flow_mut<'a>(
         ext_params: Vec::new(),
         body: Vec::new(),
     });
-    fsm.flows.last_mut().expect("just pushed flow")
+    fsm.flows.last_mut().expect("just pushed sync flow")
 }
 
-/// Project discovered synchronization primitive state machines & invariants directly onto an
-/// [`ExtractedFsm`] so `ilvm-core`'s existing BFS + `--concurrency 2` verifies them natively.
+/// Project discovered synchronization primitive state machines & invariants orthogonally onto an
+/// [`ExtractedFsm`] via dedicated `sync_check_*` flows + `<sync:*>` ghost fields so `ilvm-core`'s
+/// existing BFS + `--concurrency 2` verifies them natively with ZERO perturbation to business-state
+/// checks (`LIVELOCK_TRAP`, `TERMINAL_RESURRECTION`, `DEADLOCK`, `FAULT_BROKEN_INVARIANT`).
 pub(crate) fn inject_sync_into_extracted_fsm(
     fsm: &mut ExtractedFsm,
     analysis: &StructSyncAnalysis,
@@ -2781,9 +3618,7 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         return;
     }
 
-    // 1. AB-BA Lock-Order Deadlock -> Native `--concurrency 2` BFS `@checkpoint` interleaving!
-    // Emitted BEFORE early-return lock leak assignments so an early-return leak on the same
-    // method never masks the `if !lock_<A>` guard of the AB-BA interleaving protocol.
+    // 1. AB-BA Lock-Order Deadlock -> Orthogonal `sync_check_abba_*` flows + `--concurrency 2` BFS!
     for (a, b) in &analysis.abba_pairs {
         let sa = sanitize_lower_ident(a, "a");
         let sb = sanitize_lower_ident(b, "b");
@@ -2818,7 +3653,10 @@ pub(crate) fn inject_sync_into_extracted_fsm(
             .find(|e| &e.outer == b && &e.inner == a)
             .cloned();
 
-        for (edge_opt, first_lock, want_field) in [(e_ab, &lock_a, &want_ab), (e_ba, &lock_b, &want_ba)] {
+        for (edge_opt, first_lock, want_field, dir_tag) in [
+            (e_ab, &lock_a, &want_ab, format!("{sa}_to_{sb}")),
+            (e_ba, &lock_b, &want_ba, format!("{sb}_to_{sa}")),
+        ] {
             let Some(edge) = edge_opt else { continue };
             let mut inner_stmts = vec![
                 AbsStmt::Assign {
@@ -2872,16 +3710,13 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                 then_body: inner_stmts,
                 else_body: Vec::new(),
             }];
-            // Wrap in outer gate lock(s) if present so gate-locked code is proved deadlock-free!
             for gate in &edge.gate_locks {
                 let glock = format!("lock_{}", sanitize_lower_ident(gate, "g"));
                 ensure_sync_field(fsm, &glock, &format!("<sync:lock:{gate}>"), "false");
-                inner_stmts = vec![
-                    AbsStmt::Assign {
-                        ilvm_field: glock.clone(),
-                        expr: "true".to_string(),
-                    },
-                ];
+                inner_stmts = vec![AbsStmt::Assign {
+                    ilvm_field: glock.clone(),
+                    expr: "true".to_string(),
+                }];
                 inner_stmts.extend(guarded);
                 inner_stmts.push(AbsStmt::Assign {
                     ilvm_field: glock.clone(),
@@ -2896,20 +3731,25 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                     else_body: Vec::new(),
                 }];
             }
-            let fl = ensure_flow_mut(fsm, &edge.method, edge.line);
+            let flow_name = format!(
+                "sync_check_abba_{}_{dir_tag}",
+                sanitize_lower_ident(&edge.method, "m")
+            );
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, &edge.method, edge.line);
             inject_stmts_before_return(&mut fl.body, guarded);
         }
     }
 
-    // 2. Go Early-Return Lock Leaks -> `lock_<f>: bool = false` + `INV_SYNC_LOCK_BALANCED_<F>`
+    // 2. Go Early-Return Lock Leaks -> `ghost lock_<f>` + `INV_SYNC_LOCK_BALANCED_<F>`
     let mut leaked_locks: BTreeSet<String> = BTreeSet::new();
     for (mname, locks) in &analysis.lock_leak_methods {
         let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+        let flow_name = format!("sync_check_leak_{}", sanitize_lower_ident(mname, "m"));
         for lk in locks {
             leaked_locks.insert(lk.clone());
             let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
             ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             inject_stmts_before_return(
                 &mut fl.body,
                 vec![AbsStmt::Assign {
@@ -2921,7 +3761,10 @@ pub(crate) fn inject_sync_into_extracted_fsm(
     }
     for lk in &leaked_locks {
         let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
-        let inv_id = format!("INV_SYNC_LOCK_BALANCED_{}", sanitize_lower_ident(lk, "mu").to_ascii_uppercase());
+        let inv_id = format!(
+            "INV_SYNC_LOCK_BALANCED_{}",
+            sanitize_lower_ident(lk, "mu").to_ascii_uppercase()
+        );
         ensure_sync_invariant(
             fsm,
             &inv_id,
@@ -2930,7 +3773,7 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         );
     }
 
-    // 3. Double-Lock Deadlock -> `ghost sync_double_lock: bool = false` + `INV_SYNC_NO_DOUBLE_LOCK`
+    // 3. Double-Lock Deadlock -> `ghost sync_double_lock` + `INV_SYNC_NO_DOUBLE_LOCK`
     if !analysis.double_lock_methods.is_empty() {
         ensure_sync_field(fsm, "sync_double_lock", "<sync:monitor:double_lock>", "false");
         ensure_sync_invariant(
@@ -2945,7 +3788,8 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                 let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
                 ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
             }
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let flow_name = format!("sync_check_dlock_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             inject_stmts_before_return(
                 &mut fl.body,
                 vec![AbsStmt::Assign {
@@ -2971,7 +3815,8 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                 let fname = format!("lock_{}", sanitize_lower_ident(lk, "rw"));
                 ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
             }
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let flow_name = format!("sync_check_rwlock_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             inject_stmts_before_return(
                 &mut fl.body,
                 vec![AbsStmt::Assign {
@@ -3002,7 +3847,8 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                 let fname = format!("lock_{}", sanitize_lower_ident(lk, "mu"));
                 ensure_sync_field(fsm, &fname, &format!("<sync:lock:{lk}>"), "false");
             }
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let flow_name = format!("sync_check_await_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             inject_stmts_before_return(
                 &mut fl.body,
                 vec![AbsStmt::Assign {
@@ -3013,7 +3859,7 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         }
     }
 
-    // 6. Go Channel Double-Close -> `chan_closed_<ch>: bool = false` + `INV_SYNC_NO_DOUBLE_CLOSE`
+    // 6. Go Channel Double-Close -> `ghost chan_closed_<ch>` + `INV_SYNC_NO_DOUBLE_CLOSE`
     if !analysis.unguarded_close_methods.is_empty() || !analysis.unguarded_send_methods.is_empty() {
         for ch in &analysis.closable_channels {
             let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
@@ -3030,7 +3876,8 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         );
         for (mname, chs) in &analysis.unguarded_close_methods {
             let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let flow_name = format!("sync_check_close_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             let mut stmts = Vec::new();
             for ch in chs {
                 let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
@@ -3054,8 +3901,7 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         }
     }
 
-    // Guarded closes set `chan_closed_<ch> = true` under `if !chan_closed_<ch>` (idempotent, 0 FP)
-    // so Send-on-Closed-Channel can still detect unguarded sends after a guarded close!
+    // 7. Go Send-on-Closed-Channel -> `ghost sync_send_closed_chan` + `INV_SYNC_NO_SEND_CLOSED_CHAN`
     if !analysis.unguarded_send_methods.is_empty() {
         ensure_sync_field(
             fsm,
@@ -3071,7 +3917,8 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         );
         for (mname, chs) in &analysis.guarded_close_methods {
             let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let flow_name = format!("sync_check_gclose_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             let mut stmts = Vec::new();
             for ch in chs {
                 let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
@@ -3091,7 +3938,8 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         }
         for (mname, chs) in &analysis.unguarded_send_methods {
             let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
-            let fl = ensure_flow_mut(fsm, mname, line);
+            let flow_name = format!("sync_check_send_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
             let mut stmts = Vec::new();
             for ch in chs {
                 let cf = format!("chan_closed_{}", sanitize_lower_ident(ch, "ch"));
@@ -3111,9 +3959,37 @@ pub(crate) fn inject_sync_into_extracted_fsm(
         }
     }
 
-    // If the struct had no other extractable finite-state fields (only Mutex/RwLock/chan),
-    // materialize its touched lock/channel ghost state so healthy/fixed versions still extract
-    // cleanly for `ilvm diff <buggy> --base <fixed>` with zero false positives.
+    // 8. Go Local Unbuffered `make(chan T)` + `go func()` Cancel-Leak -> `INV_SYNC_NO_CHAN_CANCEL_LEAK`
+    if !analysis.chan_cancel_leak_methods.is_empty() {
+        ensure_sync_field(
+            fsm,
+            "sync_chan_cancel_leak",
+            "<sync:monitor:chan_cancel_leak>",
+            "false",
+        );
+        ensure_sync_invariant(
+            fsm,
+            "INV_SYNC_NO_CHAN_CANCEL_LEAK",
+            "Spawned goroutine must not block permanently on an unbuffered local channel when the enclosing method exits early",
+            "!sync_chan_cancel_leak",
+        );
+        for mname in analysis.chan_cancel_leak_methods.keys() {
+            let line = analysis.touching_methods.get(mname).copied().unwrap_or(fsm.line);
+            let flow_name = format!("sync_check_chan_leak_{}", sanitize_lower_ident(mname, "m"));
+            let fl = ensure_sync_flow_mut(fsm, &flow_name, mname, line);
+            inject_stmts_before_return(
+                &mut fl.body,
+                vec![AbsStmt::Assign {
+                    ilvm_field: "sync_chan_cancel_leak".to_string(),
+                    expr: "true".to_string(),
+                }],
+            );
+        }
+    }
+
+    // Healthy sync-only scaffold: if the struct had no other extractable finite-state fields
+    // (only Mutex/RwLock/chan or local channel goroutine ops), materialize minimal ghost state
+    // so fixed versions extract cleanly for `ilvm diff <buggy> --base <fixed>` with 0 FP.
     if fsm.fields.is_empty() && !analysis.touching_methods.is_empty() {
         for decl in analysis.sync_fields.values() {
             match decl.kind {
@@ -3128,12 +4004,22 @@ pub(crate) fn inject_sync_into_extracted_fsm(
                 SyncFieldKind::Once => {}
             }
         }
+        if fsm.fields.is_empty() {
+            ensure_sync_field(
+                fsm,
+                "sync_chan_cancel_leak",
+                "<sync:monitor:chan_cancel_leak>",
+                "false",
+            );
+        }
         if fsm.flows.is_empty() {
-            for (mname, &line) in &analysis.touching_methods {
-                let fl = ensure_flow_mut(fsm, mname, line);
-                if fl.body.is_empty() {
-                    fl.body.push(AbsStmt::ReturnOk);
-                }
+            let first = analysis.touching_methods.iter().next();
+            let (mname, line) = first
+                .map(|(m, l)| (m.as_str(), *l))
+                .unwrap_or(("sync_noop", fsm.line));
+            let fl = ensure_sync_flow_mut(fsm, "sync_check_healthy", mname, line);
+            if fl.body.is_empty() {
+                fl.body.push(AbsStmt::ReturnOk);
             }
         }
     }

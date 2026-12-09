@@ -1050,7 +1050,48 @@ pub(super) fn lower_go_stmts(
                 }
             }
             GoStmt::Select { line, cases } => {
-                if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
+                // By Go Language Specification, a `select` with a `default:` arm is strictly
+                // non-blocking (cannot suspend or be cancelled mid-wait). Lower it as a pure
+                // synchronous conditional branch rather than a phantom blocking I/O checkpoint.
+                let has_default = cases.iter().any(|c| c.is_default);
+                if has_default {
+                    let mut case_body = Vec::new();
+                    let mut def_body = Vec::new();
+                    for c in cases {
+                        if c.is_default {
+                            let mut dd = defers.clone();
+                            lower_go_stmts(
+                                &c.body,
+                                env,
+                                current_method,
+                                &mut dd,
+                                binder,
+                                cp_count,
+                                &mut def_body,
+                            );
+                        } else if case_body.is_empty() {
+                            let mut cd = defers.clone();
+                            lower_go_stmts(
+                                &c.body,
+                                env,
+                                current_method,
+                                &mut cd,
+                                binder,
+                                cp_count,
+                                &mut case_body,
+                            );
+                        }
+                    }
+                    if let Some(cond) = binder.bind(format!("go_select_ready_L{line}"))
+                        && branch_is_meaningful(&cond, &case_body, &def_body)
+                    {
+                        out.push(AbsStmt::If {
+                            cond,
+                            then_body: case_body,
+                            else_body: def_body,
+                        });
+                    }
+                } else if *cp_count < MAX_CHECKPOINTS_PER_FLOW {
                     *cp_count += 1;
                     let mut on_cancel = Vec::new();
                     let mut ok_body = Vec::new();

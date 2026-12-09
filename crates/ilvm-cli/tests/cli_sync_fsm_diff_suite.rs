@@ -308,5 +308,127 @@ impl Session {
         "fsm-scan OFF (--no-sync-fsm) must suppress SYNC_PRIMITIVE_HAZARD:\n{scan_off_str}"
     );
 
+    // 5. Issue #22: Go unbuffered local `make(chan T)` + `go func()` cancel-leak paired diff
+    let go_chan_leak_buggy = tmp.join("chan_cancel_buggy.go");
+    let go_chan_leak_fixed = tmp.join("chan_cancel_fixed.go");
+    fs::write(
+        &go_chan_leak_buggy,
+        r#"
+package fetcher
+type Client struct {
+    addr string
+}
+func (c *Client) Fetch(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        x2 <- 99
+    }()
+    select {
+    case <-p1:
+        return -1
+    case v := <-x2:
+        return v
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &go_chan_leak_fixed,
+        r#"
+package fetcher
+type Client struct {
+    addr string
+}
+func (c *Client) Fetch(p1 chan struct{}) int {
+    x2 := make(chan int, 1)
+    go func() {
+        x2 <- 99
+    }()
+    select {
+    case <-p1:
+        return -1
+    case v := <-x2:
+        return v
+    }
+}
+"#,
+    )
+    .unwrap();
+    let (ok_cl_reg, out_cl_reg) =
+        run_diff(&go_chan_leak_buggy, &go_chan_leak_fixed, "Client", &[], false);
+    assert!(
+        !ok_cl_reg && out_cl_reg.contains("INV_SYNC_NO_CHAN_CANCEL_LEAK"),
+        "ON: Go unbuffered chan cancel-leak regression must fail diff, got ok={ok_cl_reg}\n{out_cl_reg}"
+    );
+    let (ok_cl_fix, out_cl_fix) =
+        run_diff(&go_chan_leak_fixed, &go_chan_leak_buggy, "Client", &[], false);
+    assert!(
+        ok_cl_fix,
+        "ON: buffering make(chan int, 1) fix must pass diff with 0 FP, got:\n{out_cl_fix}"
+    );
+    let (_, out_cl_off) = run_diff(
+        &go_chan_leak_buggy,
+        &go_chan_leak_fixed,
+        "Client",
+        &["--no-sync-fsm"],
+        false,
+    );
+    assert!(
+        !out_cl_off.contains("INV_SYNC_NO_CHAN_CANCEL_LEAK"),
+        "OFF (--no-sync-fsm) must suppress INV_SYNC_NO_CHAN_CANCEL_LEAK:\n{out_cl_off}"
+    );
+
+    // 6. Issue #22: Refactoring Go non-blocking `select { ... default: }` to `sync.Mutex.TryLock()`
+    //    must NOT trigger a bogus `EFFECT_CHECKPOINT_DROPPED` guard regression!
+    let go_sel_base = tmp.join("nonblock_select_base.go");
+    let go_sel_head = tmp.join("nonblock_select_head.go");
+    fs::write(
+        &go_sel_base,
+        r#"
+package stream
+type Stream struct {
+    active bool
+    tok    chan struct{}
+}
+func (s *Stream) TrySend() error {
+    select {
+    case s.tok <- struct{}{}:
+        defer func() { <-s.tok }()
+    default:
+        return errBusy
+    }
+    s.active = true
+    return nil
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &go_sel_head,
+        r#"
+package stream
+import "sync"
+type Stream struct {
+    active bool
+    mu     sync.Mutex
+}
+func (s *Stream) TrySend() error {
+    if !s.mu.TryLock() {
+        return errBusy
+    }
+    defer s.mu.Unlock()
+    s.active = true
+    return nil
+}
+"#,
+    )
+    .unwrap();
+    let (ok_nb, out_nb) = run_diff(&go_sel_head, &go_sel_base, "Stream", &[], false);
+    assert!(
+        ok_nb && !out_nb.contains("EFFECT_CHECKPOINT_DROPPED"),
+        "refactoring non-blocking select+default to TryLock must pass diff with 0 FP, got ok={ok_nb}\n{out_nb}"
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }

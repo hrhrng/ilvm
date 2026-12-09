@@ -562,3 +562,224 @@ func (q *Q7) F4() {
     assert!(viols.iter().any(|(_, id)| id.starts_with("INV_SYNC_NO_ABBA_")));
     assert!(viols.iter().any(|(_, id)| id == "INV_SYNC_NO_DOUBLE_CLOSE"));
 }
+
+#[test]
+fn test_go_unbuffered_chan_cancel_leak_zero_wordlist_paired_and_orthogonal() {
+    let opts_on = ScanOptions::default();
+    let opts_off = ScanOptions {
+        disable_sync_primitive_fsm: true,
+        ..ScanOptions::default()
+    };
+
+    // 1. Positive (100% alpha-renamed identifiers: Z9, M7, p1, x2, v4 — ZERO wordlists!)
+    let go_leak_alpha = r#"
+package p9
+type Z9 struct {
+    a1 int
+}
+func (z *Z9) M7(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        x2 <- 42
+    }()
+    select {
+    case <-p1:
+        return 1
+    case v4 := <-x2:
+        return v4
+    }
+}
+func StandaloneK3(q1 chan struct{}) int {
+    y8 := make(chan int, 0)
+    go func() {
+        y8 <- 7
+    }()
+    if len(q1) > 0 {
+        return 0
+    }
+    return <-y8
+}
+"#;
+    let rep_pos = scan_sources_with_options([("z9.go", go_leak_alpha)], opts_on);
+    let leak_hits: Vec<_> = rep_pos
+        .findings
+        .iter()
+        .filter(|f| {
+            f.kind == FindingKind::SyncPrimitiveHazard
+                && f.patterns.iter().any(|p| p == "go_unbuffered_chan_cancel_leak")
+        })
+        .collect();
+    assert_eq!(
+        leak_hits.len(),
+        2,
+        "expected both method Z9.M7 and standalone StandaloneK3 unbuffered chan cancel-leaks, got: {leak_hits:?}"
+    );
+    let (_, viols_pos) = lint_extracted("z9.go", go_leak_alpha, "Z9", 1, opts_on);
+    assert!(
+        viols_pos.iter().any(|(k, id)| *k == GraphLintKind::InvariantViolation
+            && id == "INV_SYNC_NO_CHAN_CANCEL_LEAK"),
+        "expected INV_SYNC_NO_CHAN_CANCEL_LEAK on Z9, got: {viols_pos:?}"
+    );
+    let rep_off = scan_sources_with_options([("z9.go", go_leak_alpha)], opts_off);
+    assert!(
+        !rep_off.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "--no-sync-fsm must suppress go_unbuffered_chan_cancel_leak"
+    );
+
+    // 2. Negative controls (MUST ALL be 0 FP):
+    //    - buffered `make(chan int, 1)`
+    //    - sender wrapped in multi-case `select { case c <- 1: case <-p1: }` or `default:`
+    //    - `defer close(c)` done signal (no blocking send)
+    //    - parent always consumes `<-c` (or `defer func() { <-c }()`)
+    //    - channel escapes via return / external call / sibling consumer goroutine
+    let go_safe = r#"
+package p9
+type SafeZ9 struct {
+    out chan int
+}
+func (z *SafeZ9) Buffered(p1 chan struct{}) int {
+    x2 := make(chan int, 1)
+    go func() {
+        x2 <- 42
+    }()
+    select {
+    case <-p1:
+        return 1
+    case v4 := <-x2:
+        return v4
+    }
+}
+func (z *SafeZ9) SenderSelectAbort(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        select {
+        case x2 <- 42:
+        case <-p1:
+        }
+    }()
+    select {
+    case <-p1:
+        return 1
+    case v4 := <-x2:
+        return v4
+    }
+}
+func (z *SafeZ9) SenderNonBlocking(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        select {
+        case x2 <- 42:
+        default:
+        }
+    }()
+    select {
+    case <-p1:
+        return 1
+    case v4 := <-x2:
+        return v4
+    }
+}
+func (z *SafeZ9) CloseOnlySignal(p1 chan struct{}) int {
+    x2 := make(chan struct{})
+    go func() {
+        defer close(x2)
+    }()
+    select {
+    case <-p1:
+        return 1
+    case <-x2:
+        return 0
+    }
+}
+func (z *SafeZ9) AlwaysConsumed(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        x2 <- 9
+    }()
+    select {
+    case <-p1:
+        // does not return, falls through to consume
+    case v := <-x2:
+        return v
+    }
+    return <-x2
+}
+func (z *SafeZ9) DeferredDrain(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        x2 <- 9
+    }()
+    defer func() { <-x2 }()
+    if len(p1) > 0 {
+        return 1
+    }
+    return 0
+}
+func (z *SafeZ9) EscapesReturn() chan int {
+    x2 := make(chan int)
+    go func() {
+        x2 <- 9
+    }()
+    return x2
+}
+"#;
+    let rep_safe = scan_sources_with_options([("safe.go", go_safe)], opts_on);
+    assert!(
+        !rep_safe.findings.iter().any(|f| f.kind == FindingKind::SyncPrimitiveHazard),
+        "all 7 safe Go channel idioms must be 0 FP, got: {:?}",
+        rep_safe.findings
+    );
+
+    // 3. Strict Formal Product Orthogonality: enabling sync FSM on a struct with a guarded
+    //    idempotent `Close()` + business state MUST NOT perturb ANY non-sync violation!
+    let go_ortho = r#"
+package ortho
+import "sync"
+type Svc struct {
+    mu     sync.Mutex
+    closed bool
+    active bool
+}
+func (s *Svc) Start() {
+    if !s.closed {
+        s.active = true
+    }
+}
+func (s *Svc) Close() {
+    if !s.closed {
+        s.closed = true
+        s.active = false
+    }
+}
+func (s *Svc) BuggySync(p1 chan struct{}) int {
+    x2 := make(chan int)
+    go func() {
+        x2 <- 1
+    }()
+    select {
+    case <-p1:
+        return 1
+    case v := <-x2:
+        return v
+    }
+}
+"#;
+    let (_, viols_off) = lint_extracted("ortho.go", go_ortho, "Svc", 2, opts_off);
+    let (_, viols_on) = lint_extracted("ortho.go", go_ortho, "Svc", 2, opts_on);
+    let non_sync_on: Vec<_> = viols_on
+        .iter()
+        .filter(|(_, id)| {
+            let base = id.strip_prefix("CONCURRENT_").unwrap_or(id);
+            !base.starts_with("INV_SYNC_")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        non_sync_on, viols_off,
+        "orthogonal sync_check_* flows must leave non-sync violations 100% identical to OFF"
+    );
+    assert!(
+        viols_on.iter().any(|(_, id)| id == "INV_SYNC_NO_CHAN_CANCEL_LEAK"),
+        "ON must still catch INV_SYNC_NO_CHAN_CANCEL_LEAK, got: {viols_on:?}"
+    );
+}

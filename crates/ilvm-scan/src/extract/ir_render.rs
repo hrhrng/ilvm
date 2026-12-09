@@ -634,6 +634,55 @@ pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
     }
 
     // 5. Flows
+    // Formal Product Decomposition (100% orthogonal sync verification):
+    // `sync_check_*` flows only touch `<sync:*>` ghost fields and are guarded to run at the
+    // canonical initial business state (`biz_init_pred`), while regular business flows run when
+    // all `<sync:*>` fields remain quiescent (`sync_quiescent_pred`). This guarantees ZERO
+    // state-space multiplication and ZERO perturbation to business-state `LIVELOCK_TRAP`,
+    // `TERMINAL_RESURRECTION`, `DEADLOCK`, or `FAULT_BROKEN_INVARIANT` checks!
+    let has_sync_check_flows = fsm
+        .flows
+        .iter()
+        .any(|f| f.ilvm_name.starts_with("sync_check_"));
+    let sync_quiescent_pred: String = if has_sync_check_flows {
+        fsm.fields
+            .iter()
+            .filter(|f| f.source_name.starts_with("<sync:"))
+            .map(|f| format!("!{}", f.ilvm_name))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    } else {
+        String::new()
+    };
+    let biz_init_pred: String = if has_sync_check_flows {
+        let mut parts: Vec<String> = Vec::new();
+        if fsm.has_teardown {
+            parts.push("!torn_down".to_string());
+        }
+        for f in &fsm.fields {
+            if f.source_name.starts_with("<sync:") {
+                continue;
+            }
+            match &f.domain {
+                ExtractedFieldDomain::Bool
+                | ExtractedFieldDomain::Presence
+                | ExtractedFieldDomain::Occupancy => {
+                    if f.init_expr == "true" {
+                        parts.push(f.ilvm_name.clone());
+                    } else {
+                        parts.push(format!("!{}", f.ilvm_name));
+                    }
+                }
+                ExtractedFieldDomain::Enum { .. } => {
+                    parts.push(format!("{} == {}", f.ilvm_name, f.init_expr));
+                }
+            }
+        }
+        parts.join(" && ")
+    } else {
+        String::new()
+    };
+
     let mut cp_counter = 0usize;
     for flow in &fsm.flows {
         let params_str: Vec<String> = flow
@@ -648,10 +697,22 @@ pub(crate) fn render_extracted_ilvm(fsm: &ExtractedFsm) -> String {
             flow.line,
             if flow.is_async { " [async]" } else { "" }
         );
-        let req_clause = if has_rust_lifetime_end {
-            " requires !dropped"
+        let is_sync_check = flow.ilvm_name.starts_with("sync_check_");
+        let mut req_parts: Vec<String> = Vec::new();
+        if has_rust_lifetime_end {
+            req_parts.push("!dropped".to_string());
+        }
+        if is_sync_check {
+            if !biz_init_pred.is_empty() {
+                req_parts.push(biz_init_pred.clone());
+            }
+        } else if !sync_quiescent_pred.is_empty() {
+            req_parts.push(sync_quiescent_pred.clone());
+        }
+        let req_clause = if req_parts.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(" requires {}", req_parts.join(" && "))
         };
         let ends_rust_lifetime =
             has_rust_lifetime_end && (flow.is_drop || flow.consumes_self_terminally);
