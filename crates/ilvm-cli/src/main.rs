@@ -94,7 +94,7 @@ fn print_usage() {
                                      export <spec.ilvm> [--out <file.json>]\n\
            ilvm extract <target>   Reverse projection from source code or JSONL logs into valid .ilvm [--type <T>] [--scaffold <T>] [--out <f.ilvm>]\n\
            ilvm build   <target>   Forward verified codegen, TCK harnesses, diagrams & rendered ledger views:\n\
-                                   --emit rust,ts,go,java,quint,tla,lean,smt,mermaid,traces,harness,markdown [--adapter react,effect] [--layout single|fvdd] [--no-std] [--shadow-probe] [--run] [--out <dir>]\n\
+                                   --emit rust,ts,python,go,java,quint,tla,lean,smt,mermaid,traces,harness,markdown [--adapter react,effect] [--layout single|fvdd] [--no-std] [--shadow-probe] [--run] [--out <dir>]\n\
            ilvm inspect <target>   Read-only FlowIR / compiled ledger inspection, or `ilvm inspect --grammar` (<400-token LLM card)\n\
            ilvm fmt     <paths>    Canonical AST-based formatter for `.ilvm` specs, libraries, and `ledger.ilvm` [--check] [--stdout]\n\
            ilvm lsp                Zero-dependency project-wide stdio LSP (diagnostics, hover, quick-fixes, `textDocument/formatting`)\n\

@@ -2012,11 +2012,13 @@ def run_pillar4_execution_closure(
     sentinels = {
         "rust": "ILVM_TEST_HARNESS_OK",
         "ts": "ILVM_TEST_HARNESS_TS_OK",
+        "python": "ILVM_TEST_HARNESS_PYTHON_OK",
         "go": "ILVM_TEST_HARNESS_GO_OK",
         "java": "ILVM_TEST_HARNESS_JAVA_OK",
     }
     run_env = os.environ.copy()
     run_env["ILVM_CEGAR_JAVA"] = java_bin
+    run_env["ILVM_CEGAR_PYTHON"] = sys.executable
     if javac_bin:
         run_env["ILVM_CEGAR_JAVAC"] = javac_bin
     if go_bin:
@@ -4183,7 +4185,7 @@ def main() -> int:
     ap.add_argument("--wild-count", type=int, default=0, help="Dedicated unconstrained F6_wild_ast_graph spec count")
     ap.add_argument("--cluster-count", type=int, default=50, help="Random F7_cluster_symmetry spec count")
     ap.add_argument("--closure-count", type=int, default=40, help="Pillar 4 random passing specs for 4-lang TCK closure")
-    ap.add_argument("--closure-langs", type=str, default="rust,ts,go,java", help="Comma-separated Pillar 4 TCK languages")
+    ap.add_argument("--closure-langs", type=str, default="rust,ts,python,go,java", help="Comma-separated Pillar 4 TCK languages")
     ap.add_argument("--run-advanced", action="store_true", help="Run Pillar 5 (compose/hyper-check/diff TLC cross-oracles)")
     ap.add_argument("--run-lean", action="store_true", help="Run Pillar 6 (Unbounded Lean 4 zero-sorry proof closure)")
     ap.add_argument("--run-third-party", action="store_true", help="Run Pillar 7 (Verbatim official tlaplus/Examples 4-way benchmark)")
@@ -4193,7 +4195,7 @@ def main() -> int:
     ap.add_argument("--require-sandbox", action="store_true", help="Enforce Linux bwrap sandboxing for 6-kernel lake check attestation (fail-closed if unavailable)")
     ap.add_argument("--tcb-fuzz-count", type=int, default=0, help="Number of randomized F1-F6 .ilvm specs for Pillar 9d compiler TV & certified lowering fuzzer (plus guarded_by spec)")
     ap.add_argument("--tcb-fuzz-seed", type=int, default=20260409, help="Deterministic PRNG seed for Pillar 9d compiler TV & lowering fuzzer")
-    ap.add_argument("--third-party-langs", type=str, default="rust,ts,go,java", help="Languages for Pillar 7 4-lang TCK closure (or 'none')")
+    ap.add_argument("--third-party-langs", type=str, default="rust,ts,python,go,java", help="Languages for Pillar 7 5-lang TCK closure (or 'none')")
     ap.add_argument("--lean-per-family", type=int, default=6, help="Random passing specs per family for Pillar 6 Lean 4")
     ap.add_argument("--lean-timeout", type=int, default=480, help="Per-proof timeout in seconds for heavy Lean 4 proofs")
     ap.add_argument("--lean-bin", type=str, default=None)
@@ -4431,7 +4433,7 @@ def main() -> int:
         )
         lang_str = ", ".join(f"{lg}={p4.get(f'tck_{lg}_ok', 0)}/{p4['tck_total']}" for lg in langs)
         print(
-            f"  4-Lang TCK Closure    : {p4['tck_matched']}/{p4['tck_total']} PASS ({lang_str})"
+            f"  {len(langs)}-Lang TCK Closure    : {p4['tck_matched']}/{p4['tck_total']} PASS ({lang_str})"
         )
         print(
             f"  CEGIS trace-check     : {p4['cex_replay_matched']}/{p4['cex_replay_total']} PASS "

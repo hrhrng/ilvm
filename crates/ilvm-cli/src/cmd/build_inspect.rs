@@ -19,7 +19,7 @@ use super::{
 
 pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: ilvm test-harness <file.ilvm> [--lang rust|ts|go|java] [--out <dir>] [--run]");
+        eprintln!("usage: ilvm test-harness <file.ilvm> [--lang rust|ts|python|go|java] [--out <dir>] [--run]");
         return ExitCode::FAILURE;
     };
     let mut lang = HarnessLang::Rust;
@@ -36,7 +36,7 @@ pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --lang requires 'rust', 'ts', 'go', or 'java'");
+                eprintln!("error: --lang requires 'rust', 'ts', 'python', 'go', or 'java'");
                 return ExitCode::FAILURE;
             }
             "--out" => {
@@ -171,6 +171,33 @@ pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("error: failed to invoke node: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            HarnessLang::Python => {
+                let py_bin = env::var("ILVM_CEGAR_PYTHON").unwrap_or_else(|_| {
+                    if cfg!(windows) {
+                        "python".to_string()
+                    } else {
+                        "python3".to_string()
+                    }
+                });
+                let run = Command::new(&py_bin).arg(&entry).output();
+                match run {
+                    Ok(out) if out.status.success() => {
+                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                    }
+                    Ok(out) => {
+                        eprintln!(
+                            "FAIL generated Python harness failed:\nstdout:\n{}\nstderr:\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to invoke `{py_bin}`: {e}");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -322,7 +349,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
 pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm build <file.ilvm> --emit rust,ts,go,java,quint,tla,lean,mermaid [--adapter react,effect] [--layout single|fvdd] [--no-std] [--out <dir>]"
+            "usage: ilvm build <file.ilvm> --emit rust,ts,python,go,java,quint,tla,lean,mermaid [--adapter react,effect] [--layout single|fvdd] [--no-std] [--out <dir>]"
         );
         return ExitCode::FAILURE;
     };
@@ -341,7 +368,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 match Target::parse(item) {
                     Some(t) => targets.push(t),
                     None => {
-                        eprintln!("error: unknown emit target '{item}' (expected rust, ts, go, java, quint, tla, lean, mermaid)");
+                        eprintln!("error: unknown emit target '{item}' (expected rust, ts, python, go, java, quint, tla, lean, mermaid)");
                         return ExitCode::FAILURE;
                     }
                 }

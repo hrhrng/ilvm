@@ -8,6 +8,7 @@ pub mod lean_lowering;
 pub mod lean_refinement;
 pub mod lean_tv;
 pub mod mermaid;
+pub mod python;
 pub mod quint;
 pub mod rust;
 pub mod smt;
@@ -22,6 +23,7 @@ use crate::ir::IrModule;
 pub enum Target {
     Rust,
     TypeScript,
+    Python,
     Go,
     Java,
     Quint,
@@ -36,6 +38,7 @@ impl Target {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Self::Rust),
             "ts" | "typescript" => Some(Self::TypeScript),
+            "py" | "python" | "python3" => Some(Self::Python),
             "go" | "golang" => Some(Self::Go),
             "java" => Some(Self::Java),
             "quint" | "qnt" => Some(Self::Quint),
@@ -51,6 +54,7 @@ impl Target {
         match self {
             Self::Rust => "rs",
             Self::TypeScript => "ts",
+            Self::Python => "py",
             Self::Go => "go",
             Self::Java => "java",
             Self::Quint => "qnt",
@@ -73,6 +77,7 @@ pub fn emit_target(ir: &IrModule, target: Target) -> String {
     match target {
         Target::Rust => rust::emit_rust(ir),
         Target::TypeScript => typescript::emit_typescript(ir),
+        Target::Python => python::emit_python(ir),
         Target::Go => go::emit_go(ir),
         Target::Java => java::emit_java(ir),
         Target::Quint => quint::emit_quint(ir),

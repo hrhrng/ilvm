@@ -1,0 +1,298 @@
+{
+  "issue": 19,
+  "title": "Tier-3 Python Codegen (--emit python), Differential TCK & 5-Language Live Execution Closure",
+  "binary": "/Volumes/Media/cargo-target/shared/release/ilvm",
+  "before_3a06711": {
+    "supported_tier3_langs": [
+      "rust",
+      "ts",
+      "go",
+      "java"
+    ],
+    "python_tck_passed": 0,
+    "python_tck_total": 12
+  },
+  "after_issue19": {
+    "supported_tier3_langs": [
+      "rust",
+      "ts",
+      "python",
+      "go",
+      "java"
+    ],
+    "five_language_tck_matrix": {
+      "summary": {
+        "rust": {
+          "passed": 12,
+          "total": 12,
+          "pass_pct": 100.0,
+          "avg_compile_and_run_ms": 411.49,
+          "total_compile_and_run_ms": 4937.93,
+          "failures": []
+        },
+        "ts": {
+          "passed": 12,
+          "total": 12,
+          "pass_pct": 100.0,
+          "avg_compile_and_run_ms": 83.62,
+          "total_compile_and_run_ms": 1003.43,
+          "failures": []
+        },
+        "python": {
+          "passed": 12,
+          "total": 12,
+          "pass_pct": 100.0,
+          "avg_compile_and_run_ms": 26.33,
+          "total_compile_and_run_ms": 315.95,
+          "failures": []
+        },
+        "go": {
+          "passed": 12,
+          "total": 12,
+          "pass_pct": 100.0,
+          "avg_compile_and_run_ms": 455.34,
+          "total_compile_and_run_ms": 5464.07,
+          "failures": []
+        },
+        "java": {
+          "passed": 12,
+          "total": 12,
+          "pass_pct": 100.0,
+          "avg_compile_and_run_ms": 293.65,
+          "total_compile_and_run_ms": 3523.8,
+          "failures": []
+        }
+      },
+      "matrix": [
+        {
+          "spec": "examples/sandbox_migrate_v1.ilvm",
+          "rust_ok": true,
+          "rust_ms": 413.8,
+          "ts_ok": true,
+          "ts_ms": 83.55,
+          "python_ok": true,
+          "python_ms": 25.35,
+          "go_ok": true,
+          "go_ms": 454.6,
+          "java_ok": true,
+          "java_ms": 300.64
+        },
+        {
+          "spec": "examples/sandbox_migrate_v2.ilvm",
+          "rust_ok": true,
+          "rust_ms": 440.22,
+          "ts_ok": true,
+          "ts_ms": 95.1,
+          "python_ok": true,
+          "python_ms": 26.13,
+          "go_ok": true,
+          "go_ms": 475.86,
+          "java_ok": true,
+          "java_ms": 318.73
+        },
+        {
+          "spec": "examples/codex_agent_harness.ilvm",
+          "rust_ok": true,
+          "rust_ms": 556.04,
+          "ts_ok": true,
+          "ts_ms": 82.72,
+          "python_ok": true,
+          "python_ms": 27.05,
+          "go_ok": true,
+          "go_ms": 451.7,
+          "java_ok": true,
+          "java_ms": 298.69
+        },
+        {
+          "spec": "examples/quorum_ec_write.ilvm",
+          "rust_ok": true,
+          "rust_ms": 368.25,
+          "ts_ok": true,
+          "ts_ms": 58.81,
+          "python_ok": true,
+          "python_ms": 27.63,
+          "go_ok": true,
+          "go_ms": 457.96,
+          "java_ok": true,
+          "java_ms": 286.72
+        },
+        {
+          "spec": "examples/minio_ec_quorum_heal.ilvm",
+          "rust_ok": true,
+          "rust_ms": 426.28,
+          "ts_ok": true,
+          "ts_ms": 94.75,
+          "python_ok": true,
+          "python_ms": 40.05,
+          "go_ok": true,
+          "go_ms": 473.86,
+          "java_ok": true,
+          "java_ms": 299.18
+        },
+        {
+          "spec": "examples/ray_plasma_lifecycle.ilvm",
+          "rust_ok": true,
+          "rust_ms": 382.28,
+          "ts_ok": true,
+          "ts_ms": 82.11,
+          "python_ok": true,
+          "python_ms": 26.04,
+          "go_ok": true,
+          "go_ms": 452.23,
+          "java_ok": true,
+          "java_ms": 299.51
+        },
+        {
+          "spec": "examples/frontend_checkout_flow.ilvm",
+          "rust_ok": true,
+          "rust_ms": 400.5,
+          "ts_ok": true,
+          "ts_ms": 91.47,
+          "python_ok": true,
+          "python_ms": 25.06,
+          "go_ok": true,
+          "go_ms": 446.78,
+          "java_ok": true,
+          "java_ms": 303.25
+        },
+        {
+          "spec": "examples/liveness_retry_ok.ilvm",
+          "rust_ok": true,
+          "rust_ms": 367.56,
+          "ts_ok": true,
+          "ts_ms": 81.18,
+          "python_ok": true,
+          "python_ms": 21.91,
+          "go_ok": true,
+          "go_ms": 432.47,
+          "java_ok": true,
+          "java_ms": 255.6
+        },
+        {
+          "spec": "examples/distributed_leader_lease.ilvm",
+          "rust_ok": true,
+          "rust_ms": 381.48,
+          "ts_ok": true,
+          "ts_ms": 78.68,
+          "python_ok": true,
+          "python_ms": 23.33,
+          "go_ok": true,
+          "go_ms": 447.5,
+          "java_ok": true,
+          "java_ms": 284.87
+        },
+        {
+          "spec": "examples/async_close_race.ilvm",
+          "rust_ok": true,
+          "rust_ms": 372.42,
+          "ts_ok": true,
+          "ts_ms": 79.71,
+          "python_ok": true,
+          "python_ms": 22.32,
+          "go_ok": true,
+          "go_ms": 447.47,
+          "java_ok": true,
+          "java_ms": 267.71
+        },
+        {
+          "spec": "spec/cegar_verifier.ilvm",
+          "rust_ok": true,
+          "rust_ms": 387.75,
+          "ts_ok": true,
+          "ts_ms": 80.35,
+          "python_ok": true,
+          "python_ms": 23.25,
+          "go_ok": true,
+          "go_ms": 455.1,
+          "java_ok": true,
+          "java_ms": 281.42
+        },
+        {
+          "spec": "spec/diff_gate.ilvm",
+          "rust_ok": true,
+          "rust_ms": 441.35,
+          "ts_ok": true,
+          "ts_ms": 95.0,
+          "python_ok": true,
+          "python_ms": 27.83,
+          "go_ok": true,
+          "go_ms": 468.54,
+          "java_ok": true,
+          "java_ms": 327.48
+        }
+      ]
+    },
+    "step_throughput_5lang": {
+      "python": {
+        "steps": 100000,
+        "steps_per_sec": 605730.5,
+        "ns_per_step": 1650.9
+      },
+      "ts": {
+        "steps": 250000,
+        "steps_per_sec": 35572630.4,
+        "ns_per_step": 28.1
+      },
+      "rust": {
+        "steps": 1000000,
+        "steps_per_sec": 30725624.0,
+        "ns_per_step": 32.5
+      },
+      "go": {
+        "steps": 1000000,
+        "steps_per_sec": 12592350.6,
+        "ns_per_step": 79.4
+      },
+      "java": {
+        "steps": 1000000,
+        "steps_per_sec": 17045611.9,
+        "ns_per_step": 58.7
+      }
+    },
+    "pillar7_tlaplus_examples_python": {
+      "passed": 7,
+      "total": 7,
+      "total_ms": 159.14,
+      "avg_ms": 22.73,
+      "details": [
+        {
+          "spec": "tp_cigarette_smokers.ilvm",
+          "ok": true,
+          "ms": 20.83
+        },
+        {
+          "spec": "tp_diehard.ilvm",
+          "ok": true,
+          "ms": 21.38
+        },
+        {
+          "spec": "tp_ewd840.ilvm",
+          "ok": true,
+          "ms": 23.65
+        },
+        {
+          "spec": "tp_lock.ilvm",
+          "ok": true,
+          "ms": 21.45
+        },
+        {
+          "spec": "tp_peterson.ilvm",
+          "ok": true,
+          "ms": 22.27
+        },
+        {
+          "spec": "tp_tcommit.ilvm",
+          "ok": true,
+          "ms": 21.4
+        },
+        {
+          "spec": "tp_twophase.ilvm",
+          "ok": true,
+          "ms": 28.16
+        }
+      ]
+    },
+    "estimated_ci_job3_marginal_wall_clock_sec": 0.31,
+    "ilvm_core_purity_ok": true
+  }
+}

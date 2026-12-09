@@ -107,7 +107,7 @@ jobs:
           retention-days: 30
 
   four-language-execution:
-    name: "3. 4-Language Live Execution Closure (Rust, Node 24 TS, Go, Java — Pillars 4 & 7)"
+    name: "3. 5-Language Live Execution Closure (Rust, Node 24 TS, Python 3, Go, Java — Pillars 4 & 7)"
     needs: workspace-gates
     runs-on: ubuntu-latest
     steps:
@@ -134,6 +134,7 @@ jobs:
         run: |
           rustc --version
           node --version
+          python3 --version
           go version
           javac -version
           java -version
@@ -144,13 +145,13 @@ jobs:
           curl -fsSL -o benchmarks/tlc_oracle/.tools/tla2tools.jar "$TLA2TOOLS_URL"
           echo "$TLA2TOOLS_SHA256  benchmarks/tlc_oracle/.tools/tla2tools.jar" | sha256sum -c -
 
-      - name: Run Pillar 4 (40 specs x 4 langs = 160 runs + CEGIS trace-check) & Pillar 7 (7 third-party x 4 langs = 28 runs)
+      - name: Run Pillar 4 (40 specs x 5 langs = 200 runs + CEGIS trace-check) & Pillar 7 (7 third-party x 5 langs = 35 runs)
         run: |
           python3 benchmarks/tlc_oracle/run_cross_oracle.py \
             --ilvm-bin ./target/release/ilvm \
             --seed 20260402 --count 120 --cluster-count 0 \
-            --closure-count 30 --closure-langs rust,ts,go,java \
-            --run-third-party --third-party-langs rust,ts,go,java \
+            --closure-count 30 --closure-langs rust,ts,python,go,java \
+            --run-third-party --third-party-langs rust,ts,python,go,java \
             --skip-p12 --workers 4 \
             --out-json ci-artifacts/four_lang_pillars_4_7_report.json
 

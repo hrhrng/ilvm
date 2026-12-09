@@ -81,9 +81,10 @@ def main() -> int:
         if p4:
             ok = (p4["tck_matched"] == p4["tck_total"]) and (p4["cex_replay_matched"] == p4["cex_replay_total"])
             all_ok &= ok
+            n_langs = len(p4.get("langs", []))
             langs = ", ".join(f"{lg}={p4.get(f'tck_{lg}_ok',0)}/{p4['tck_total']}" for lg in p4.get("langs", []))
             rows.append(
-                f"| Pillar 4 · 4-Lang Live Execution (`{rel.name}`) | "
+                f"| Pillar 4 · {n_langs}-Lang Live Execution (`{rel.name}`) | "
                 f"TCK {p4['tck_matched']}/{p4['tck_total']} ({langs}); CEX {p4['cex_replay_matched']}/{p4['cex_replay_total']} | "
                 f"{'PASS' if ok else 'FAIL'} |"
             )
@@ -139,7 +140,7 @@ def main() -> int:
                 if lean_checked
                 else "Lean4 N/A (verified in Job 4)"
             )
-            t4_str = "" if t4 is None else f"; 4-Lang {t4['tck_matched']}/{t4['tck_total']}"
+            t4_str = "" if t4 is None else f"; {len(t4.get('langs', []))}-Lang {t4['tck_matched']}/{t4['tck_total']}"
             rows.append(
                 f"| Pillar 7 · Official `tlaplus/Examples` (`@{p7['upstream_commit_sha'][:10]}`, `{rel.name}`) | "
                 f"{p7['matched']}/{p7['total']} (ExactStates {p7['exact_state_matched']}/{p7['exact_state_total']}, "
