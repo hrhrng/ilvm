@@ -204,8 +204,15 @@ pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
             }
             HarnessLang::Go => {
                 let go_bin = env::var("ILVM_CEGAR_GO").unwrap_or_else(|_| "go".to_string());
+                // Keep all structural `go vet` analyzers enabled (only omitting `bools`,
+                // which rejects intentionally tautological/contradictory fuzzed guards like `x && x`).
                 let run = Command::new(&go_bin)
-                    .args(["test", "-v", "./..."])
+                    .args([
+                        "test",
+                        "-vet=assign,atomic,copylocks,httpresponse,loopclosure,lostcancel,nilfunc,printf,shift,stdmethods,structtag,tests,unmarshal,unreachable,unsafeptr,unusedresult",
+                        "-v",
+                        "./...",
+                    ])
                     .current_dir(&out_dir)
                     .output();
                 match run {

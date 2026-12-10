@@ -2346,7 +2346,8 @@ flow bump() requires count < 2 { count = count + 1; if count == 1 { ready = true
             "tlc": {"tag": td3["tag"]},
         })
 
-        v2_unmap = v2_bidir.replace("  @bump         => @bump_v2,\n", "")
+        v2_unmap = re.sub(r"[ \t]*@bump[ \t]*=>[ \t]*@bump_v2,\n?", "", v2_bidir)
+        assert v2_unmap != v2_bidir, "ADV-D4 failed to strip @bump => @bump_v2 rule"
         f_v2_um = tdp / "v2_unmap.ilvm"; f_v2_um.write_text(v2_unmap)
         rc, _ = run_cli(["diff", str(v1_path), str(f_v2_um), "--bidirectional"])
         td4 = eval_hw("hw_diff_migrate.tla", 'SPECIFICATION Spec\nCONSTANT MODE = "unmapped_cp"\nINVARIANT BidirLensInv\n')
