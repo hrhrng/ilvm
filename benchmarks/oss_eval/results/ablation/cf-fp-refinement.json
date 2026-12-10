@@ -1,0 +1,246 @@
+{
+  "ablation": "cf_fp_refinement",
+  "flag": "ILVM_CF_FP_FILTER / --no-cf-fp-filter",
+  "oss_splits": {
+    "dev": {
+      "off": {
+        "wall_ms": 355.4,
+        "total_cases": 25,
+        "repos_covered": 13,
+        "ast_cfg_hits": 20,
+        "ast_cfg_recall_pct": 80.0,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 24.0,
+        "causal_field_hits": 3,
+        "causal_field_recall_pct": 12.0,
+        "causal_field_or_line_hits": 4,
+        "causal_field_or_line_recall_pct": 16.0,
+        "field_level_cleared_hits": 3,
+        "field_level_cleared_pct": 12.0,
+        "rust_hits": 13,
+        "rust_total": 15,
+        "ts_hits": 7,
+        "ts_total": 10,
+        "py_hits": 0,
+        "py_total": 0,
+        "l1_lexer_ablation_hits": 3,
+        "l1_lexer_ablation_recall_pct": 12.0,
+        "localized_cfg_fix_cleared": 2,
+        "avg_scan_ms": 4.89
+      },
+      "on": {
+        "wall_ms": 338.8,
+        "total_cases": 25,
+        "repos_covered": 13,
+        "ast_cfg_hits": 20,
+        "ast_cfg_recall_pct": 80.0,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 24.0,
+        "causal_field_hits": 3,
+        "causal_field_recall_pct": 12.0,
+        "causal_field_or_line_hits": 4,
+        "causal_field_or_line_recall_pct": 16.0,
+        "field_level_cleared_hits": 3,
+        "field_level_cleared_pct": 12.0,
+        "rust_hits": 13,
+        "rust_total": 15,
+        "ts_hits": 7,
+        "ts_total": 10,
+        "py_hits": 0,
+        "py_total": 0,
+        "l1_lexer_ablation_hits": 3,
+        "l1_lexer_ablation_recall_pct": 12.0,
+        "localized_cfg_fix_cleared": 2,
+        "avg_scan_ms": 4.64
+      }
+    },
+    "val1_holdout": {
+      "off": {
+        "wall_ms": 158.9,
+        "total_cases": 14,
+        "repos_covered": 6,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 42.9,
+        "causal_field_hits": 0,
+        "causal_field_recall_pct": 0.0,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 7.1,
+        "field_level_cleared_hits": 0,
+        "field_level_cleared_pct": 0.0,
+        "rust_hits": 1,
+        "rust_total": 4,
+        "ts_hits": 2,
+        "ts_total": 4,
+        "py_hits": 6,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 1,
+        "l1_lexer_ablation_recall_pct": 7.1,
+        "localized_cfg_fix_cleared": 0,
+        "avg_scan_ms": 3.6
+      },
+      "on": {
+        "wall_ms": 150.4,
+        "total_cases": 14,
+        "repos_covered": 6,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 42.9,
+        "causal_field_hits": 0,
+        "causal_field_recall_pct": 0.0,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 7.1,
+        "field_level_cleared_hits": 0,
+        "field_level_cleared_pct": 0.0,
+        "rust_hits": 1,
+        "rust_total": 4,
+        "ts_hits": 2,
+        "ts_total": 4,
+        "py_hits": 6,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 1,
+        "l1_lexer_ablation_recall_pct": 7.1,
+        "localized_cfg_fix_cleared": 0,
+        "avg_scan_ms": 3.37
+      }
+    },
+    "blind_holdout2": {
+      "off": {
+        "wall_ms": 254.5,
+        "total_cases": 15,
+        "repos_covered": 7,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "localized_cfg_total": 5,
+        "localized_cfg_recall_pct": 33.3,
+        "causal_field_hits": 1,
+        "causal_field_recall_pct": 6.7,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 6.7,
+        "field_level_cleared_hits": 1,
+        "field_level_cleared_pct": 6.7,
+        "rust_hits": 0,
+        "rust_total": 4,
+        "ts_hits": 4,
+        "ts_total": 5,
+        "py_hits": 5,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 0,
+        "l1_lexer_ablation_recall_pct": 0.0,
+        "localized_cfg_fix_cleared": 1,
+        "avg_scan_ms": 5.69
+      },
+      "on": {
+        "wall_ms": 225.3,
+        "total_cases": 15,
+        "repos_covered": 7,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "localized_cfg_total": 5,
+        "localized_cfg_recall_pct": 33.3,
+        "causal_field_hits": 1,
+        "causal_field_recall_pct": 6.7,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 6.7,
+        "field_level_cleared_hits": 1,
+        "field_level_cleared_pct": 6.7,
+        "rust_hits": 0,
+        "rust_total": 4,
+        "ts_hits": 4,
+        "ts_total": 5,
+        "py_hits": 5,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 0,
+        "l1_lexer_ablation_recall_pct": 0.0,
+        "localized_cfg_fix_cleared": 1,
+        "avg_scan_ms": 4.03
+      }
+    }
+  },
+  "local_workspaces": {
+    "mabox_crates": {
+      "off": {
+        "files_scanned": 263,
+        "total_findings": 78,
+        "bug_class_alerts": 11,
+        "high_signal_ge_75": 11,
+        "by_kind": {
+          "MISSING_TEARDOWN_CLEANUP": 6,
+          "EARLY_RETURN_STATE_TEAR": 5
+        },
+        "wall_ms": 1304.5
+      },
+      "on": {
+        "files_scanned": 263,
+        "total_findings": 76,
+        "bug_class_alerts": 9,
+        "high_signal_ge_75": 9,
+        "by_kind": {
+          "MISSING_TEARDOWN_CLEANUP": 6,
+          "EARLY_RETURN_STATE_TEAR": 3
+        },
+        "wall_ms": 1017.9
+      },
+      "delta_bug_alerts": -2,
+      "delta_high_75": -2,
+      "latency_pct": -21.97
+    },
+    "t3code_apps": {
+      "off": {
+        "files_scanned": 4524,
+        "total_findings": 487,
+        "bug_class_alerts": 161,
+        "high_signal_ge_75": 26,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 57,
+          "EARLY_RETURN_STATE_TEAR": 33,
+          "ASYNC_AWAIT_CANCEL_UNSAFE": 70,
+          "SYNC_PRIMITIVE_HAZARD": 1
+        },
+        "wall_ms": 2032.0
+      },
+      "on": {
+        "files_scanned": 4524,
+        "total_findings": 484,
+        "bug_class_alerts": 158,
+        "high_signal_ge_75": 23,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 56,
+          "EARLY_RETURN_STATE_TEAR": 32,
+          "ASYNC_AWAIT_CANCEL_UNSAFE": 70
+        },
+        "wall_ms": 440.7
+      },
+      "delta_bug_alerts": -3,
+      "delta_high_75": -3,
+      "latency_pct": -78.31
+    },
+    "t3code_packages": {
+      "off": {
+        "files_scanned": 944,
+        "total_findings": 19,
+        "bug_class_alerts": 3,
+        "high_signal_ge_75": 0,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 3
+        },
+        "wall_ms": 521.1
+      },
+      "on": {
+        "files_scanned": 944,
+        "total_findings": 19,
+        "bug_class_alerts": 3,
+        "high_signal_ge_75": 0,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 3
+        },
+        "wall_ms": 149.5
+      },
+      "delta_bug_alerts": 0,
+      "delta_high_75": 0,
+      "latency_pct": -71.31
+    }
+  }
+}

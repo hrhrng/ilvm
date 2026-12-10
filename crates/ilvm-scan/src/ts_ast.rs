@@ -759,7 +759,14 @@ fn analyze_ts_class(
     let mut nullish_memoized_fields: BTreeSet<String> = BTreeSet::new();
     let mut non_nullish_assigned_fields: BTreeSet<String> = BTreeSet::new();
     let mut closure_fsm_methods: Vec<(usize, String, Vec<String>)> = Vec::new();
-    let mut deferred_early_throws: Vec<(usize, String, &'static str, Vec<String>)> = Vec::new();
+    type DeferredEarlyThrow = (
+        usize,
+        String,
+        &'static str,
+        Vec<String>,
+        BTreeMap<String, BTreeSet<String>>,
+    );
+    let mut deferred_early_throws: Vec<DeferredEarlyThrow> = Vec::new();
 
     // 3. Analyze every method with path-sensitive intra-procedural CFG + guard tracking
     for elem in &class.body.body {
@@ -885,6 +892,7 @@ fn analyze_ts_class(
                 mname.clone(),
                 method_scope,
                 fields,
+                cfg.early_throw_rollback_callees,
             ));
         }
 
@@ -994,8 +1002,10 @@ fn analyze_ts_class(
     }
 
     // Pass C (deferred): Path-sensitive early `throw` state tear outside `try/finally`,
-    // excluding pure monotonic one-way bool latches (set `true`, never reset `false` in class or ancestors).
-    for (tline, mname, method_scope, raw_fields) in deferred_early_throws {
+    // excluding pure monotonic one-way bool latches (set `true`, never reset `false` in class or ancestors)
+    // and fields rolled back via an inter-procedural `this.<helper>()` called inside `catch` before `throw`.
+    let cf_fp_refinement = options.cf_fp_refinement_enabled();
+    for (tline, mname, method_scope, raw_fields, rollback_callees) in deferred_early_throws {
         let fields: Vec<String> = raw_fields
             .into_iter()
             .filter(|f| {
@@ -1006,7 +1016,18 @@ fn analyze_ts_class(
                         && !methods.iter().any(|m| m.clears.contains(f))
                         && !ancestor_clears.values().any(|(_, sub)| sub.clears.contains(f))
                 });
-                !is_monotonic_bool_latch
+                let rolled_back_by_catch_helper = cf_fp_refinement
+                    && rollback_callees.get(f).is_some_and(|callees| {
+                        callees.iter().any(|callee| {
+                            methods
+                                .iter()
+                                .any(|m| m.method_name == *callee && m.clears.contains(f))
+                                || ancestor_clears
+                                    .get(callee)
+                                    .is_some_and(|(_, sub)| sub.clears.contains(f))
+                        })
+                    });
+                !is_monotonic_bool_latch && !rolled_back_by_catch_helper
             })
             .collect();
         if !fields.is_empty() {
@@ -1441,9 +1462,12 @@ struct TsMethodCfg<'a> {
     cleared_timer: bool,
 
     in_guard: bool,
+    in_catch_handler: bool,
+    active_catch_this_calls: BTreeSet<String>,
     currently_mutated: BTreeSet<String>,
     mutated_before_await: BTreeSet<String>,
     early_throw_torn_fields: BTreeSet<String>,
+    early_throw_rollback_callees: BTreeMap<String, BTreeSet<String>>,
     first_throw_line: Option<usize>,
     await_cancel_torn_fields: BTreeSet<String>,
     first_await_hazard_line: Option<usize>,
@@ -1497,9 +1521,12 @@ impl<'a> TsMethodCfg<'a> {
             armed_timer: false,
             cleared_timer: false,
             in_guard: false,
+            in_catch_handler: false,
+            active_catch_this_calls: BTreeSet::new(),
             currently_mutated: BTreeSet::new(),
             mutated_before_await: BTreeSet::new(),
             early_throw_torn_fields: BTreeSet::new(),
+            early_throw_rollback_callees: BTreeMap::new(),
             first_throw_line: None,
             await_cancel_torn_fields: BTreeSet::new(),
             first_await_hazard_line: None,
@@ -1574,6 +1601,15 @@ impl<'a> TsMethodCfg<'a> {
                     let line = self.lines.line_of(th.span.start);
                     for f in &self.currently_mutated {
                         self.early_throw_torn_fields.insert(f.clone());
+                        let callees = if self.in_catch_handler {
+                            self.active_catch_this_calls.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        self.early_throw_rollback_callees
+                            .entry(f.clone())
+                            .and_modify(|existing| existing.retain(|c| callees.contains(c)))
+                            .or_insert(callees);
                     }
                     if self.first_throw_line.is_none() {
                         self.first_throw_line = Some(line);
@@ -1657,7 +1693,12 @@ impl<'a> TsMethodCfg<'a> {
                         self.mutated_before_await.remove(f);
                         self.currently_mutated.remove(f);
                     }
+                    let prev_in_catch = self.in_catch_handler;
+                    let prev_catch_calls = std::mem::take(&mut self.active_catch_this_calls);
+                    self.in_catch_handler = true;
                     self.analyze_stmts(&handler.body.body, in_try_finally || has_finally);
+                    self.in_catch_handler = prev_in_catch;
+                    self.active_catch_this_calls = prev_catch_calls;
                     let catch_after = self.currently_mutated.clone();
                     let catch_div = stmts_definitely_diverge(&handler.body.body);
                     self.currently_mutated = match (try_div, catch_div) {
@@ -1851,6 +1892,9 @@ impl<'a> TsMethodCfg<'a> {
                             return;
                         }
                         self.this_calls.insert(method.clone());
+                        if self.in_catch_handler {
+                            self.active_catch_this_calls.insert(method.clone());
+                        }
                     } else if matches!(obj, Expression::Super(_)) {
                         self.super_calls.insert(method.clone());
                     }
@@ -1911,6 +1955,9 @@ impl<'a> TsMethodCfg<'a> {
                     if let Some((obj, method)) = extract_member_call(&call.callee) {
                         if matches!(obj, Expression::ThisExpression(_)) {
                             self.this_calls.insert(method.clone());
+                            if self.in_catch_handler {
+                                self.active_catch_this_calls.insert(method.clone());
+                            }
                         } else if matches!(obj, Expression::Super(_)) {
                             self.super_calls.insert(method.clone());
                         }

@@ -400,6 +400,7 @@ fn scan_rust_workspace_inner(
                 &all_struct_fields,
                 &type_name,
                 wrapper_targets,
+                options.cf_fp_refinement_enabled(),
             );
             cfg.analyze_block(&method.block);
             cfg.finalize_early_return_tears();
@@ -2009,6 +2010,8 @@ struct MethodCfgAnalysis<'a> {
     mutated_non_std_fields: BTreeSet<String>,
 
     // Path-sensitive intra-procedural CFG tracking
+    cf_fp_refinement: bool,
+    saved_field_snapshots: BTreeMap<String, String>,
     in_guard: bool,
     in_lazy_option_guard: Option<String>,
     in_error_branch: bool,
@@ -2039,6 +2042,7 @@ impl<'a> MethodCfgAnalysis<'a> {
         all_struct_fields: &'a BTreeMap<String, String>,
         type_name: &'a str,
         wrapper_targets: &'a WrapperTargetsMap,
+        cf_fp_refinement: bool,
     ) -> Self {
         Self {
             known_fields,
@@ -2076,6 +2080,8 @@ impl<'a> MethodCfgAnalysis<'a> {
             has_bit_shift: false,
             non_monotonic_atomic_fields: BTreeSet::new(),
             mutated_non_std_fields: BTreeSet::new(),
+            cf_fp_refinement,
+            saved_field_snapshots: BTreeMap::new(),
             in_guard: false,
             in_lazy_option_guard: None,
             in_error_branch: false,
@@ -2127,6 +2133,19 @@ impl<'a> MethodCfgAnalysis<'a> {
             Stmt::Local(local) => {
                 if let Some(init) = &local.init {
                     if let Some(var_name) = extract_pat_ident(&local.pat) {
+                        if let Some(field) = extract_self_field(&init.expr)
+                            && !self.currently_mutated.contains(&field)
+                        {
+                            self.saved_field_snapshots
+                                .insert(var_name.clone(), field.clone());
+                        } else if let Some((wfield, _, ifield)) =
+                            self.extract_wrapper_inner_field(&init.expr)
+                        {
+                            let q = format!("{wfield}.{ifield}");
+                            if !self.currently_mutated.contains(&q) {
+                                self.saved_field_snapshots.insert(var_name.clone(), q);
+                            }
+                        }
                         if let Some(field) = extract_self_field_or_load(&init.expr) {
                             self.local_aliases.insert(var_name.clone(), field);
                         }
@@ -2704,6 +2723,18 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
     fn visit_expr_assign(&mut self, node: &'ast ExprAssign) {
         self.visit_expr(&node.right);
 
+        if let Expr::Path(p) = &*node.left
+            && let Some(lhs_ident) = p.path.get_ident()
+        {
+            self.cfg.saved_field_snapshots.remove(&lhs_ident.to_string());
+        }
+
+        let rhs_snapshot_ident = if let Expr::Path(p) = &*node.right {
+            p.path.get_ident().map(ToString::to_string)
+        } else {
+            None
+        };
+
         if let Some(field) = extract_self_field(&node.left) {
             if !self.cfg.known_fields.contains_key(&field)
                 && let Some(ty) = self.cfg.all_struct_fields.get(&field)
@@ -2726,7 +2757,16 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                     }
                 }
             }
-            if expr_is_clear_value(&node.right) {
+            let is_snapshot_restore = self.cfg.cf_fp_refinement
+                && rhs_snapshot_ident.as_deref().is_some_and(|id| {
+                    self.cfg
+                        .saved_field_snapshots
+                        .get(id)
+                        .is_some_and(|saved| saved == &field)
+                });
+            if is_snapshot_restore {
+                self.cfg.currently_mutated.remove(&field);
+            } else if expr_is_clear_value(&node.right) {
                 self.cfg
                     .record_clear(&field, node.left.span().start().line, true, false);
             } else {
@@ -2735,7 +2775,17 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
         } else if let Some((wfield, tkey, ifield)) =
             self.cfg.extract_wrapper_inner_field(&node.left)
         {
-            if expr_is_clear_value(&node.right) {
+            let qualified = format!("{wfield}.{ifield}");
+            let is_snapshot_restore = self.cfg.cf_fp_refinement
+                && rhs_snapshot_ident.as_deref().is_some_and(|id| {
+                    self.cfg
+                        .saved_field_snapshots
+                        .get(id)
+                        .is_some_and(|saved| saved == &qualified)
+                });
+            if is_snapshot_restore {
+                self.cfg.currently_mutated.remove(&qualified);
+            } else if expr_is_clear_value(&node.right) {
                 self.cfg.record_inner_clear(
                     &wfield,
                     tkey,

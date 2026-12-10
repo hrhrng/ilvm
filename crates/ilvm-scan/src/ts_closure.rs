@@ -2561,9 +2561,81 @@ fn analyze_ts_closure_unit(
             .iter()
             .filter(|name| cleared_in_td.contains(*name))
             .count();
+
+        // Filter 4 (pure control-flow dead-collection liveness, zero wordlists):
+        // If teardown sets/clears a monotonic terminal bool latch `b` (never reset in this unit),
+        // and a pure non-effectful `collection` slot `c` (not a timer/handle and not holding
+        // effectful closeable elements) is ONLY accessed inside non-teardown transitions whose
+        // entry statement immediately guards & returns on `b`, then `c` is provably unreachable
+        // post-teardown and safe for GC without `.clear()`.
+        let terminal_bool_latches: Vec<(String, bool)> = if options.cf_fp_refinement_enabled() {
+            field_tracks
+                .values()
+                .filter_map(|sf| {
+                    if sf.kind != "bool" {
+                        return None;
+                    }
+                    if !sf.populated_in.is_empty()
+                        && sf.cleared_in.is_empty()
+                        && teardown_methods.iter().any(|tm| tm.populates.contains(&sf.name))
+                    {
+                        Some((sf.name.clone(), true))
+                    } else if !sf.cleared_in.is_empty()
+                        && sf.populated_in.is_empty()
+                        && teardown_methods.iter().any(|tm| tm.clears.contains(&sf.name))
+                    {
+                        Some((sf.name.clone(), false))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let uncleaned: Vec<String> = tracked_res
             .into_iter()
-            .filter(|name| !cleared_in_td.contains(name))
+            .filter(|name| {
+                if cleared_in_td.contains(name) {
+                    return false;
+                }
+                if !terminal_bool_latches.is_empty()
+                    && field_tracks
+                        .get(name)
+                        .is_some_and(|sf| sf.kind == "collection")
+                    && !effectful_released_cols.contains(name)
+                {
+                    let dead_under_latch =
+                        terminal_bool_latches.iter().any(|(latch, expect_truthy)| {
+                            let mut saw_guarded_user = false;
+                            for (tr, m) in transitions.iter().zip(methods.iter()) {
+                                if m.is_teardown {
+                                    continue;
+                                }
+                                let uses_col = m.reads.contains(name)
+                                    || m.guards.contains(name)
+                                    || m.populates.contains(name)
+                                    || m.clears.contains(name);
+                                if uses_col {
+                                    if !stmts_entry_guards_terminal_bool(
+                                        tr.body,
+                                        latch,
+                                        *expect_truthy,
+                                    ) {
+                                        return false;
+                                    }
+                                    saw_guarded_user = true;
+                                }
+                            }
+                            saw_guarded_user
+                        });
+                    if dead_under_latch {
+                        return false;
+                    }
+                }
+                true
+            })
             .collect();
         if !uncleaned.is_empty() {
             let td_names: Vec<&str> = teardown_methods
@@ -4318,4 +4390,55 @@ fn classify_slot_type(ty: &str, audit: bool) -> Option<&'static str> {
         return Some("option");
     }
     None
+}
+
+/// Pure AST helper: returns `true` when the entry statement of `stmts` immediately
+/// returns/throws whenever a terminal bool latch `bool_slot` has reached its terminal
+/// state (`expect_truthy == true` => `if (bool_slot) return;` or `if (bool_slot || ...) return;`;
+/// `expect_truthy == false` => `if (!bool_slot) return;` or `if (!bool_slot || ...) return;`).
+fn stmts_entry_guards_terminal_bool(
+    stmts: &[Statement<'_>],
+    bool_slot: &str,
+    expect_truthy: bool,
+) -> bool {
+    let Some(first) = stmts.first() else {
+        return false;
+    };
+    let Statement::IfStatement(ifs) = first else {
+        return false;
+    };
+    if !stmt_definitely_diverges_closure(&ifs.consequent) {
+        return false;
+    }
+    expr_short_circuits_on_bool(&ifs.test, bool_slot, expect_truthy)
+}
+
+fn expr_short_circuits_on_bool(expr: &Expression<'_>, bool_slot: &str, expect_truthy: bool) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(p) => {
+            expr_short_circuits_on_bool(&p.expression, bool_slot, expect_truthy)
+        }
+        Expression::Identifier(id) if expect_truthy => id.name.as_str() == bool_slot,
+        Expression::UnaryExpression(u)
+            if !expect_truthy
+                && matches!(u.operator, oxc_ast::ast::UnaryOperator::LogicalNot) =>
+        {
+            expr_short_circuits_on_bool(&u.argument, bool_slot, true)
+        }
+        Expression::LogicalExpression(le)
+            if matches!(le.operator, oxc_ast::ast::LogicalOperator::Or) =>
+        {
+            expr_short_circuits_on_bool(&le.left, bool_slot, expect_truthy)
+                || expr_short_circuits_on_bool(&le.right, bool_slot, expect_truthy)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_definitely_diverges_closure(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_definitely_diverges_closure),
+        _ => false,
+    }
 }

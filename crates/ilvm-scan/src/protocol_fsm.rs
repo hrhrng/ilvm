@@ -3843,120 +3843,186 @@ fn ts_line_of(src: &str, byte_offset: u32) -> usize {
     src[..off].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
-fn ts_expr_mentions_any(expr: &Expression<'_>, targets: &[&str]) -> bool {
+fn ts_expr_mentions_any(
+    expr: &Expression<'_>,
+    targets: &[&str],
+    cf_fp_refinement: bool,
+) -> bool {
     match expr {
         Expression::Identifier(id) => targets.contains(&id.name.as_str()),
         Expression::CallExpression(c) => {
-            ts_expr_mentions_any(&c.callee, targets)
+            ts_expr_mentions_any(&c.callee, targets, cf_fp_refinement)
                 || c.arguments.iter().any(|a| {
                     a.as_expression()
-                        .is_some_and(|e| ts_expr_mentions_any(e, targets))
+                        .is_some_and(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement))
                 })
         }
         Expression::NewExpression(n) => {
-            ts_expr_mentions_any(&n.callee, targets)
+            ts_expr_mentions_any(&n.callee, targets, cf_fp_refinement)
                 || n.arguments.iter().any(|a| {
                     a.as_expression()
-                        .is_some_and(|e| ts_expr_mentions_any(e, targets))
+                        .is_some_and(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement))
                 })
         }
-        Expression::ArrowFunctionExpression(af) => ts_arrow_body_mentions_any(&af.body, targets),
+        Expression::ArrowFunctionExpression(af) => {
+            ts_arrow_body_mentions_any(&af.body, targets, cf_fp_refinement)
+        }
         Expression::FunctionExpression(f) => f
             .body
             .as_ref()
-            .is_some_and(|b| ts_stmts_mention_any(&b.statements, targets)),
-        Expression::AwaitExpression(a) => ts_expr_mentions_any(&a.argument, targets),
-        Expression::UnaryExpression(u) => ts_expr_mentions_any(&u.argument, targets),
+            .is_some_and(|b| ts_stmts_mention_any(&b.statements, targets, cf_fp_refinement)),
+        Expression::AwaitExpression(a) => {
+            ts_expr_mentions_any(&a.argument, targets, cf_fp_refinement)
+        }
+        Expression::UnaryExpression(u) => {
+            ts_expr_mentions_any(&u.argument, targets, cf_fp_refinement)
+        }
         Expression::BinaryExpression(b) => {
-            ts_expr_mentions_any(&b.left, targets) || ts_expr_mentions_any(&b.right, targets)
+            ts_expr_mentions_any(&b.left, targets, cf_fp_refinement)
+                || ts_expr_mentions_any(&b.right, targets, cf_fp_refinement)
         }
         Expression::LogicalExpression(l) => {
-            ts_expr_mentions_any(&l.left, targets) || ts_expr_mentions_any(&l.right, targets)
+            ts_expr_mentions_any(&l.left, targets, cf_fp_refinement)
+                || ts_expr_mentions_any(&l.right, targets, cf_fp_refinement)
         }
         Expression::ConditionalExpression(c) => {
-            ts_expr_mentions_any(&c.test, targets)
-                || ts_expr_mentions_any(&c.consequent, targets)
-                || ts_expr_mentions_any(&c.alternate, targets)
+            ts_expr_mentions_any(&c.test, targets, cf_fp_refinement)
+                || ts_expr_mentions_any(&c.consequent, targets, cf_fp_refinement)
+                || ts_expr_mentions_any(&c.alternate, targets, cf_fp_refinement)
         }
-        Expression::ParenthesizedExpression(p) => ts_expr_mentions_any(&p.expression, targets),
+        Expression::ParenthesizedExpression(p) => {
+            ts_expr_mentions_any(&p.expression, targets, cf_fp_refinement)
+        }
         Expression::SequenceExpression(s) => s
             .expressions
             .iter()
-            .any(|e| ts_expr_mentions_any(e, targets)),
-        Expression::AssignmentExpression(a) => ts_expr_mentions_any(&a.right, targets),
+            .any(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement)),
+        Expression::AssignmentExpression(a) => {
+            ts_expr_mentions_any(&a.right, targets, cf_fp_refinement)
+        }
         Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
             oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                ts_expr_mentions_any(&op.value, targets)
+                ts_expr_mentions_any(&op.value, targets, cf_fp_refinement)
             }
             oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
-                ts_expr_mentions_any(&sp.argument, targets)
+                ts_expr_mentions_any(&sp.argument, targets, cf_fp_refinement)
             }
             oxc_ast::ast::ObjectPropertyKind::MethodProperty(mp) => mp
                 .value
                 .body
                 .as_ref()
-                .is_some_and(|b| ts_stmts_mention_any(&b.statements, targets)),
+                .is_some_and(|b| ts_stmts_mention_any(&b.statements, targets, cf_fp_refinement)),
         }),
         Expression::ArrayExpression(a) => a.elements.iter().any(|el| {
             el.as_expression()
-                .is_some_and(|e| ts_expr_mentions_any(e, targets))
+                .is_some_and(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement))
         }),
-        Expression::StaticMemberExpression(m) => ts_expr_mentions_any(&m.object, targets),
-        Expression::ComputedMemberExpression(m) => {
-            ts_expr_mentions_any(&m.object, targets) || ts_expr_mentions_any(&m.expression, targets)
+        Expression::StaticMemberExpression(m) => {
+            ts_expr_mentions_any(&m.object, targets, cf_fp_refinement)
         }
-        Expression::TSAsExpression(t) => ts_expr_mentions_any(&t.expression, targets),
-        Expression::TSNonNullExpression(t) => ts_expr_mentions_any(&t.expression, targets),
+        Expression::ComputedMemberExpression(m) => {
+            ts_expr_mentions_any(&m.object, targets, cf_fp_refinement)
+                || ts_expr_mentions_any(&m.expression, targets, cf_fp_refinement)
+        }
+        Expression::TSAsExpression(t) => {
+            ts_expr_mentions_any(&t.expression, targets, cf_fp_refinement)
+        }
+        Expression::TSNonNullExpression(t) => {
+            ts_expr_mentions_any(&t.expression, targets, cf_fp_refinement)
+        }
+        Expression::TSSatisfiesExpression(t) if cf_fp_refinement => {
+            ts_expr_mentions_any(&t.expression, targets, cf_fp_refinement)
+        }
+        Expression::TSTypeAssertion(t) if cf_fp_refinement => {
+            ts_expr_mentions_any(&t.expression, targets, cf_fp_refinement)
+        }
+        Expression::TSInstantiationExpression(t) if cf_fp_refinement => {
+            ts_expr_mentions_any(&t.expression, targets, cf_fp_refinement)
+        }
+        Expression::ChainExpression(ch) if cf_fp_refinement => match &ch.expression {
+            oxc_ast::ast::ChainElement::CallExpression(c) => {
+                ts_expr_mentions_any(&c.callee, targets, cf_fp_refinement)
+                    || c.arguments.iter().any(|a| {
+                        a.as_expression()
+                            .is_some_and(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement))
+                    })
+            }
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
+                ts_expr_mentions_any(&m.object, targets, cf_fp_refinement)
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
+                ts_expr_mentions_any(&m.object, targets, cf_fp_refinement)
+                    || ts_expr_mentions_any(&m.expression, targets, cf_fp_refinement)
+            }
+            oxc_ast::ast::ChainElement::TSNonNullExpression(t) => {
+                ts_expr_mentions_any(&t.expression, targets, cf_fp_refinement)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
 
-fn ts_arrow_body_mentions_any(body: &ArrowFunctionBody<'_>, targets: &[&str]) -> bool {
+fn ts_arrow_body_mentions_any(
+    body: &ArrowFunctionBody<'_>,
+    targets: &[&str],
+    cf_fp_refinement: bool,
+) -> bool {
     match body {
-        ArrowFunctionBody::FunctionBody(fb) => ts_stmts_mention_any(&fb.statements, targets),
+        ArrowFunctionBody::FunctionBody(fb) => {
+            ts_stmts_mention_any(&fb.statements, targets, cf_fp_refinement)
+        }
         _ => body
             .as_expression()
-            .is_some_and(|expr| ts_expr_mentions_any(expr, targets)),
+            .is_some_and(|expr| ts_expr_mentions_any(expr, targets, cf_fp_refinement)),
     }
 }
 
-fn ts_stmts_mention_any(stmts: &[Statement<'_>], targets: &[&str]) -> bool {
+fn ts_stmts_mention_any(
+    stmts: &[Statement<'_>],
+    targets: &[&str],
+    cf_fp_refinement: bool,
+) -> bool {
     stmts.iter().any(|s| match s {
-        Statement::ExpressionStatement(e) => ts_expr_mentions_any(&e.expression, targets),
+        Statement::ExpressionStatement(e) => {
+            ts_expr_mentions_any(&e.expression, targets, cf_fp_refinement)
+        }
         Statement::ReturnStatement(r) => r
             .argument
             .as_ref()
-            .is_some_and(|e| ts_expr_mentions_any(e, targets)),
-        Statement::BlockStatement(b) => ts_stmts_mention_any(&b.body, targets),
+            .is_some_and(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement)),
+        Statement::BlockStatement(b) => ts_stmts_mention_any(&b.body, targets, cf_fp_refinement),
         Statement::IfStatement(i) => {
-            ts_expr_mentions_any(&i.test, targets)
-                || ts_stmts_mention_any(std::slice::from_ref(&i.consequent), targets)
-                || i.alternate
-                    .as_ref()
-                    .is_some_and(|a| ts_stmts_mention_any(std::slice::from_ref(a), targets))
+            ts_expr_mentions_any(&i.test, targets, cf_fp_refinement)
+                || ts_stmts_mention_any(std::slice::from_ref(&i.consequent), targets, cf_fp_refinement)
+                || i.alternate.as_ref().is_some_and(|a| {
+                    ts_stmts_mention_any(std::slice::from_ref(a), targets, cf_fp_refinement)
+                })
         }
         Statement::TryStatement(t) => {
-            ts_stmts_mention_any(&t.block.body, targets)
+            ts_stmts_mention_any(&t.block.body, targets, cf_fp_refinement)
                 || t.handler
                     .as_ref()
-                    .is_some_and(|h| ts_stmts_mention_any(&h.body.body, targets))
+                    .is_some_and(|h| ts_stmts_mention_any(&h.body.body, targets, cf_fp_refinement))
                 || t.finalizer
                     .as_ref()
-                    .is_some_and(|f| ts_stmts_mention_any(&f.body, targets))
+                    .is_some_and(|f| ts_stmts_mention_any(&f.body, targets, cf_fp_refinement))
         }
         Statement::VariableDeclaration(v) => v.declarations.iter().any(|d| {
             d.init
                 .as_ref()
-                .is_some_and(|e| ts_expr_mentions_any(e, targets))
+                .is_some_and(|e| ts_expr_mentions_any(e, targets, cf_fp_refinement))
         }),
-        Statement::ForStatement(f) => ts_stmts_mention_any(std::slice::from_ref(&f.body), targets),
+        Statement::ForStatement(f) => {
+            ts_stmts_mention_any(std::slice::from_ref(&f.body), targets, cf_fp_refinement)
+        }
         Statement::WhileStatement(w) => {
-            ts_stmts_mention_any(std::slice::from_ref(&w.body), targets)
+            ts_stmts_mention_any(std::slice::from_ref(&w.body), targets, cf_fp_refinement)
         }
         Statement::SwitchStatement(sw) => sw
             .cases
             .iter()
-            .any(|c| ts_stmts_mention_any(&c.consequent, targets)),
+            .any(|c| ts_stmts_mention_any(&c.consequent, targets, cf_fp_refinement)),
         _ => false,
     })
 }
@@ -3968,6 +4034,7 @@ fn ts_promise_executor_has_unsettled_early_return(
     stmts: &[Statement<'_>],
     settlers: &[&str],
     settled_so_far: bool,
+    cf_fp_refinement: bool,
 ) -> bool {
     let mut settled = settled_so_far;
     for s in stmts {
@@ -3976,7 +4043,7 @@ fn ts_promise_executor_has_unsettled_early_return(
                 let settles_here = r
                     .argument
                     .as_ref()
-                    .is_some_and(|e| ts_expr_mentions_any(e, settlers));
+                    .is_some_and(|e| ts_expr_mentions_any(e, settlers, cf_fp_refinement));
                 if !settled && !settles_here {
                     return true;
                 }
@@ -3987,10 +4054,15 @@ fn ts_promise_executor_has_unsettled_early_return(
                 return false;
             }
             Statement::BlockStatement(b) => {
-                if ts_promise_executor_has_unsettled_early_return(&b.body, settlers, settled) {
+                if ts_promise_executor_has_unsettled_early_return(
+                    &b.body,
+                    settlers,
+                    settled,
+                    cf_fp_refinement,
+                ) {
                     return true;
                 }
-                if ts_stmts_mention_any(&b.body, settlers) {
+                if ts_stmts_mention_any(&b.body, settlers, cf_fp_refinement) {
                     settled = true;
                 }
             }
@@ -3999,6 +4071,7 @@ fn ts_promise_executor_has_unsettled_early_return(
                     std::slice::from_ref(&i.consequent),
                     settlers,
                     settled,
+                    cf_fp_refinement,
                 ) {
                     return true;
                 }
@@ -4007,14 +4080,19 @@ fn ts_promise_executor_has_unsettled_early_return(
                         std::slice::from_ref(alt),
                         settlers,
                         settled,
+                        cf_fp_refinement,
                     )
                 {
                     return true;
                 }
             }
             Statement::TryStatement(t) => {
-                if ts_promise_executor_has_unsettled_early_return(&t.block.body, settlers, settled)
-                {
+                if ts_promise_executor_has_unsettled_early_return(
+                    &t.block.body,
+                    settlers,
+                    settled,
+                    cf_fp_refinement,
+                ) {
                     return true;
                 }
                 if let Some(h) = &t.handler
@@ -4022,13 +4100,14 @@ fn ts_promise_executor_has_unsettled_early_return(
                         &h.body.body,
                         settlers,
                         settled,
+                        cf_fp_refinement,
                     )
                 {
                     return true;
                 }
             }
             Statement::ExpressionStatement(e) => {
-                if ts_expr_mentions_any(&e.expression, settlers) {
+                if ts_expr_mentions_any(&e.expression, settlers, cf_fp_refinement) {
                     settled = true;
                 }
             }
@@ -4036,7 +4115,7 @@ fn ts_promise_executor_has_unsettled_early_return(
                 if v.declarations.iter().any(|d| {
                     d.init
                         .as_ref()
-                        .is_some_and(|e| ts_expr_mentions_any(e, settlers))
+                        .is_some_and(|e| ts_expr_mentions_any(e, settlers, cf_fp_refinement))
                 }) =>
             {
                 settled = true;
@@ -4059,12 +4138,14 @@ fn ts_extract_promise_settler_names<'a>(
     names
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ts_check_expr_unsettled_promise(
     expr: &Expression<'_>,
     owner: &str,
     method: &str,
     file: &str,
     src: &str,
+    cf_fp_refinement: bool,
     analysis: &mut StructSyncAnalysis,
     seen: &mut BTreeSet<(String, String, String)>,
 ) {
@@ -4098,7 +4179,12 @@ fn ts_check_expr_unsettled_promise(
                         .touching_methods
                         .entry(method.to_string())
                         .or_insert(line);
-                    if ts_promise_executor_has_unsettled_early_return(bstmts, &settlers, false) {
+                    if ts_promise_executor_has_unsettled_early_return(
+                        bstmts,
+                        &settlers,
+                        false,
+                        cf_fp_refinement,
+                    ) {
                         analysis
                             .unsettled_promise_methods
                             .entry(method.to_string())
@@ -4127,20 +4213,56 @@ fn ts_check_expr_unsettled_promise(
             }
             for a in &ne.arguments {
                 if let Some(e) = a.as_expression() {
-                    ts_check_expr_unsettled_promise(e, owner, method, file, src, analysis, seen);
+                    ts_check_expr_unsettled_promise(
+                        e,
+                        owner,
+                        method,
+                        file,
+                        src,
+                        cf_fp_refinement,
+                        analysis,
+                        seen,
+                    );
                 }
             }
         }
         Expression::CallExpression(c) => {
-            ts_check_expr_unsettled_promise(&c.callee, owner, method, file, src, analysis, seen);
+            ts_check_expr_unsettled_promise(
+                &c.callee,
+                owner,
+                method,
+                file,
+                src,
+                cf_fp_refinement,
+                analysis,
+                seen,
+            );
             for a in &c.arguments {
                 if let Some(e) = a.as_expression() {
-                    ts_check_expr_unsettled_promise(e, owner, method, file, src, analysis, seen);
+                    ts_check_expr_unsettled_promise(
+                        e,
+                        owner,
+                        method,
+                        file,
+                        src,
+                        cf_fp_refinement,
+                        analysis,
+                        seen,
+                    );
                 }
             }
         }
         Expression::AwaitExpression(a) => {
-            ts_check_expr_unsettled_promise(&a.argument, owner, method, file, src, analysis, seen);
+            ts_check_expr_unsettled_promise(
+                &a.argument,
+                owner,
+                method,
+                file,
+                src,
+                cf_fp_refinement,
+                analysis,
+                seen,
+            );
         }
         Expression::ParenthesizedExpression(p) => {
             ts_check_expr_unsettled_promise(
@@ -4149,12 +4271,22 @@ fn ts_check_expr_unsettled_promise(
                 method,
                 file,
                 src,
+                cf_fp_refinement,
                 analysis,
                 seen,
             );
         }
         Expression::AssignmentExpression(a) => {
-            ts_check_expr_unsettled_promise(&a.right, owner, method, file, src, analysis, seen);
+            ts_check_expr_unsettled_promise(
+                &a.right,
+                owner,
+                method,
+                file,
+                src,
+                cf_fp_refinement,
+                analysis,
+                seen,
+            );
         }
         Expression::ConditionalExpression(c) => {
             ts_check_expr_unsettled_promise(
@@ -4163,6 +4295,7 @@ fn ts_check_expr_unsettled_promise(
                 method,
                 file,
                 src,
+                cf_fp_refinement,
                 analysis,
                 seen,
             );
@@ -4172,6 +4305,7 @@ fn ts_check_expr_unsettled_promise(
                 method,
                 file,
                 src,
+                cf_fp_refinement,
                 analysis,
                 seen,
             );
@@ -4283,6 +4417,7 @@ fn walk_ts_stmts_protocols(
     method: &str,
     file: &str,
     src: &str,
+    cf_fp_refinement: bool,
     analysis: &mut StructSyncAnalysis,
     seen: &mut BTreeSet<(String, String, String)>,
 ) {
@@ -4292,7 +4427,14 @@ fn walk_ts_stmts_protocols(
                 for d in &v.declarations {
                     if let Some(init) = &d.init {
                         ts_check_expr_unsettled_promise(
-                            init, owner, method, file, src, analysis, seen,
+                            init,
+                            owner,
+                            method,
+                            file,
+                            src,
+                            cf_fp_refinement,
+                            analysis,
+                            seen,
                         );
                         if ts_is_fs_promises_open_call(init)
                             && let BindingPattern::BindingIdentifier(id) = &d.id
@@ -4337,7 +4479,16 @@ fn walk_ts_stmts_protocols(
             }
             Statement::ReturnStatement(r) => {
                 if let Some(arg) = &r.argument {
-                    ts_check_expr_unsettled_promise(arg, owner, method, file, src, analysis, seen);
+                    ts_check_expr_unsettled_promise(
+                        arg,
+                        owner,
+                        method,
+                        file,
+                        src,
+                        cf_fp_refinement,
+                        analysis,
+                        seen,
+                    );
                 }
             }
             Statement::ExpressionStatement(e) => {
@@ -4347,12 +4498,22 @@ fn walk_ts_stmts_protocols(
                     method,
                     file,
                     src,
+                    cf_fp_refinement,
                     analysis,
                     seen,
                 );
             }
             Statement::BlockStatement(b) => {
-                walk_ts_stmts_protocols(&b.body, owner, method, file, src, analysis, seen);
+                walk_ts_stmts_protocols(
+                    &b.body,
+                    owner,
+                    method,
+                    file,
+                    src,
+                    cf_fp_refinement,
+                    analysis,
+                    seen,
+                );
             }
             Statement::IfStatement(i) => {
                 walk_ts_stmts_protocols(
@@ -4361,6 +4522,7 @@ fn walk_ts_stmts_protocols(
                     method,
                     file,
                     src,
+                    cf_fp_refinement,
                     analysis,
                     seen,
                 );
@@ -4371,18 +4533,46 @@ fn walk_ts_stmts_protocols(
                         method,
                         file,
                         src,
+                        cf_fp_refinement,
                         analysis,
                         seen,
                     );
                 }
             }
             Statement::TryStatement(t) => {
-                walk_ts_stmts_protocols(&t.block.body, owner, method, file, src, analysis, seen);
+                walk_ts_stmts_protocols(
+                    &t.block.body,
+                    owner,
+                    method,
+                    file,
+                    src,
+                    cf_fp_refinement,
+                    analysis,
+                    seen,
+                );
                 if let Some(h) = &t.handler {
-                    walk_ts_stmts_protocols(&h.body.body, owner, method, file, src, analysis, seen);
+                    walk_ts_stmts_protocols(
+                        &h.body.body,
+                        owner,
+                        method,
+                        file,
+                        src,
+                        cf_fp_refinement,
+                        analysis,
+                        seen,
+                    );
                 }
                 if let Some(f) = &t.finalizer {
-                    walk_ts_stmts_protocols(&f.body, owner, method, file, src, analysis, seen);
+                    walk_ts_stmts_protocols(
+                        &f.body,
+                        owner,
+                        method,
+                        file,
+                        src,
+                        cf_fp_refinement,
+                        analysis,
+                        seen,
+                    );
                 }
             }
             Statement::ForStatement(f) => {
@@ -4392,6 +4582,7 @@ fn walk_ts_stmts_protocols(
                     method,
                     file,
                     src,
+                    cf_fp_refinement,
                     analysis,
                     seen,
                 );
@@ -4403,6 +4594,7 @@ fn walk_ts_stmts_protocols(
                     method,
                     file,
                     src,
+                    cf_fp_refinement,
                     analysis,
                     seen,
                 );
@@ -4412,10 +4604,11 @@ fn walk_ts_stmts_protocols(
     }
 }
 
-pub(crate) fn analyze_ts_class_protocol(
+pub(crate) fn analyze_ts_class_protocol_with_options(
     cls: &Class<'_>,
     file: &str,
     src: &str,
+    cf_fp_refinement: bool,
 ) -> StructSyncAnalysis {
     let cls_name = cls
         .id
@@ -4444,12 +4637,21 @@ pub(crate) fn analyze_ts_class_protocol(
                 mname,
                 file,
                 src,
+                cf_fp_refinement,
                 &mut analysis,
                 &mut seen,
             );
         }
     }
     analysis
+}
+
+pub(crate) fn analyze_ts_class_protocol(
+    cls: &Class<'_>,
+    file: &str,
+    src: &str,
+) -> StructSyncAnalysis {
+    analyze_ts_class_protocol_with_options(cls, file, src, true)
 }
 
 pub(crate) fn analyze_ts_type_in_source(
@@ -4489,6 +4691,14 @@ pub(crate) fn analyze_ts_type_in_source(
 }
 
 pub fn scan_ts_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanReport) {
+    scan_ts_protocol_fsms_with_options(files, true, report);
+}
+
+pub fn scan_ts_protocol_fsms_with_options(
+    files: &[(&str, &str)],
+    cf_fp_refinement: bool,
+    report: &mut AstScanReport,
+) {
     let existing_matrices: BTreeSet<(String, String)> = report
         .matrices
         .iter()
@@ -4515,6 +4725,7 @@ pub fn scan_ts_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanReport)
                 fname,
                 path,
                 src,
+                cf_fp_refinement,
                 &mut analysis,
                 &mut seen,
             );
@@ -4539,7 +4750,8 @@ pub fn scan_ts_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanReport)
         for stmt in &parsed.program.body {
             match stmt {
                 Statement::ClassDeclaration(c) => {
-                    let analysis = analyze_ts_class_protocol(c, path, src);
+                    let analysis =
+                        analyze_ts_class_protocol_with_options(c, path, src, cf_fp_refinement);
                     emit_sync_analysis_to_report(
                         Language::TypeScript,
                         &analysis,
@@ -4549,7 +4761,8 @@ pub fn scan_ts_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanReport)
                 }
                 Statement::ExportDeclaration(ed) => match &ed.declaration {
                     Declaration::ClassDeclaration(c) => {
-                        let analysis = analyze_ts_class_protocol(c, path, src);
+                        let analysis =
+                            analyze_ts_class_protocol_with_options(c, path, src, cf_fp_refinement);
                         emit_sync_analysis_to_report(
                             Language::TypeScript,
                             &analysis,
@@ -4565,7 +4778,8 @@ pub fn scan_ts_protocol_fsms(files: &[(&str, &str)], report: &mut AstScanReport)
                 },
                 Statement::ExportDefaultDeclaration(ed) => match &ed.declaration {
                     oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                        let analysis = analyze_ts_class_protocol(c, path, src);
+                        let analysis =
+                            analyze_ts_class_protocol_with_options(c, path, src, cf_fp_refinement);
                         emit_sync_analysis_to_report(
                             Language::TypeScript,
                             &analysis,

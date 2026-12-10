@@ -82,6 +82,12 @@ pub struct ScanOptions {
     /// CERT FIO03-J server `deleteOnExit()`, cross-instance `synchronized` AB-BA, and `Semaphore`
     /// permit conservation so controlled single-commit `OFF vs ON` ablation tables stay exact.
     pub disable_lock_set_inference: bool,
+    /// Controlled single-commit ablation switch (`OFF` vs `ON`): when `true`
+    /// (`--no-cf-fp-filter` / `ILVM_CF_FP_FILTER=0`), disables pure control-flow / data-flow
+    /// FP refinements (Rust save-then-restore before `?`, TS `catch` inter-procedural rollback
+    /// helper, TS `Promise` executor `satisfies`/type-assertion/optional-chain settler escape,
+    /// and TS closure terminal disposal-latch dead-collection filtering).
+    pub disable_cf_fp_refinement: bool,
 }
 
 impl ScanOptions {
@@ -103,6 +109,10 @@ impl ScanOptions {
 
     pub fn lock_set_inference_enabled(self) -> bool {
         !self.disable_lock_set_inference
+    }
+
+    pub fn cf_fp_refinement_enabled(self) -> bool {
+        !self.disable_cf_fp_refinement
     }
 }
 

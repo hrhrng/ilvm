@@ -64,7 +64,11 @@ pub fn scan_sources_with_options<'a>(
     if !ts_files.is_empty() {
         ts_ast::scan_ts_workspace(&ts_files, options, &mut report);
         if options.sync_primitive_fsm_enabled() {
-            protocol_fsm::scan_ts_protocol_fsms(&ts_files, &mut report);
+            protocol_fsm::scan_ts_protocol_fsms_with_options(
+                &ts_files,
+                options.cf_fp_refinement_enabled(),
+                &mut report,
+            );
         }
     }
     if !py_files.is_empty() {

@@ -54,6 +54,10 @@ pub(crate) fn env_disable_lock_set_inference() -> bool {
     env::var("ILVM_LOCK_SET").ok().as_deref() == Some("0")
 }
 
+pub(crate) fn env_disable_cf_fp_refinement() -> bool {
+    env::var("ILVM_CF_FP_FILTER").ok().as_deref() == Some("0")
+}
+
 pub(crate) fn env_disable_diff_inferred_contracts() -> bool {
     env::var("ILVM_DIFF_INFERRED_CONTRACTS").ok().as_deref() == Some("0")
 }
