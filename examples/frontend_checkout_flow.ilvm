@@ -27,12 +27,7 @@ state CheckoutFlow {
 
 effects {
   readonly validate_cart(payload: CartPayload, token: secret<string>) -> bool;
-  mutating idempotent(attempt_id) charge_card(
-    attempt_id: u64,
-    payload: CartPayload,
-    token: secret<string>,
-  ) -> ReceiptData
-    rejects ChargeErr;
+  mutating idempotent(attempt_id) charge_card(attempt_id: u64, payload: CartPayload, token: secret<string>) -> ReceiptData rejects ChargeErr;
   readonly poll_charge_status(attempt_id: u64, token: secret<string>) -> option<ReceiptData>;
 }
 
@@ -49,7 +44,7 @@ invariant INV_CHARGING_HAS_CART "Charging phase requires an active in-flight fla
 }
 
 invariant INV_IDLE_NOT_CHARGING "Editing or Cancelled phases must never retain an in-flight charge flag" {
-  (phase == Editing || phase == Cancelled) => !in_flight_charge
+  phase == Editing || phase == Cancelled => !in_flight_charge
 }
 
 invariant INV_CANCELLED_NO_RECEIPT "Cancelled checkout must never expose a receipt" {
@@ -57,8 +52,7 @@ invariant INV_CANCELLED_NO_RECEIPT "Cancelled checkout must never expose a recei
 }
 
 eventually LIVE_NO_ETERNAL_SPINNER "Validating or Charging always settles to a non-loading phase" {
-  (phase == Validating || phase == Charging) ~>
-    (phase == Editing || phase == Succeeded || phase == Cancelled || phase == NeedsReconcile)
+  phase == Validating || phase == Charging ~> phase == Editing || phase == Succeeded || phase == Cancelled || phase == NeedsReconcile
 }
 
 flow submit_checkout(submitted_cart: CartPayload) requires phase == Editing {
@@ -66,7 +60,6 @@ flow submit_checkout(submitted_cart: CartPayload) requires phase == Editing {
   receipt = None;
   attempt_seq = attempt_seq + 1;
   phase = Validating;
-
   @validate_cart
   let valid = perform validate_cart(submitted_cart, auth_token) on {
     Rejected | Ambiguous => {
@@ -74,15 +67,12 @@ flow submit_checkout(submitted_cart: CartPayload) requires phase == Editing {
       return Err("validation_failed");
     }
   };
-
   if !valid {
     phase = Editing;
     return Err("cart_invalid");
   }
-
   in_flight_charge = true;
   phase = Charging;
-
   @charge_card
   let confirmed = perform charge_card(attempt_seq, submitted_cart, auth_token) on {
     Rejected(code) => {
@@ -102,7 +92,6 @@ flow submit_checkout(submitted_cart: CartPayload) requires phase == Editing {
       return Err("charge_ambiguous_reconcile");
     }
   };
-
   in_flight_charge = false;
   receipt = Some(confirmed);
   settled = true;
@@ -117,14 +106,12 @@ flow reconcile_charge() requires phase == NeedsReconcile {
       return Err("reconcile_retry");
     }
   };
-
   if maybe_receipt != None {
     receipt = maybe_receipt;
     settled = true;
     phase = Succeeded;
     return Ok();
   }
-
   phase = Editing;
   return Ok();
 }

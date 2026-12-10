@@ -85,21 +85,27 @@ jobs:
           T1=$(date +%s)
           echo "seconds=$((T1 - T0))" >> "$GITHUB_OUTPUT"
 
-      - name: Compiled ledger takeover, self-hosted zero-drift, purity, and SARIF 2.1.0 gates
+      - name: Compiled ledger takeover, 5/5 self-hosted zero-drift, fmt, purity, and SARIF 2.1.0 gates
         id: ledger_gates
         shell: bash
         run: |
           set -euo pipefail
           T0=$(date +%s)
           BIN="./${{ matrix.bin }}"
+          "$BIN" fmt --check examples/ spec/
           "$BIN" check spec/ledger.ilvm --root . --require-prefix INV-ILVM --verify-markdown spec/invariants.md
           "$BIN" build spec/ledger.ilvm --emit markdown --out spec/invariants.md --check
           "$BIN" ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
           "$BIN" check spec/cegar_verifier.ilvm --mutate --min-score 100
           "$BIN" check spec/diff_gate.ilvm --mutate --min-score 100
+          "$BIN" check spec/assumption_grounding.ilvm --mutate --min-score 100
+          "$BIN" check spec/lsp_lifecycle.ilvm --mutate --min-score 100
+          "$BIN" check spec/attestation_gate.ilvm --mutate --min-score 100
           "$BIN" fsm-scan crates/ilvm-core/src --purity-check
           "$BIN" fsm-scan crates/ilvm-cli/src/cegar_verifier_v1 --purity-check
           "$BIN" fsm-scan crates/ilvm-cli/src/diff_gate_v1 --purity-check
+          "$BIN" fsm-scan crates/ilvm-cli/src/lsp_lifecycle_v1 --purity-check
+          "$BIN" fsm-scan crates/ilvm-cli/src/attestation_gate_v1 --purity-check
           "$BIN" fsm-scan crates/ilvm-core/src --purity-check --format sarif > purity.sarif
           node -e '
             const fs = require("fs");

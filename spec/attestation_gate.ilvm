@@ -1,0 +1,146 @@
+// Strict Control-Plane Self-Hosting Spec for Pillar 9 Multi-Kernel Proof
+// Attestation Gate (`INV-ILVM-46`).
+//
+// `ilvm` verifies this spec with Multi-shot BFS + Tarjan SCC Liveness + 100%
+// Mutation Testing, then compiles it via
+// `ilvm build spec/attestation_gate.ilvm --emit rust --layout fvdd` into
+// `crates/ilvm-cli/src/attestation_gate_v1/` and drives it directly at runtime
+// inside `crates/ilvm-cli/src/pillar9_cli.rs` via `AttestGateStatePort` +
+// `observe(OnViolation::FailFast)`.
+
+module attestation_gate version 1
+
+type AttestPhase = enum { Idle, SandboxChecked, ExportReady, KernelsChecked, Attested, Denied }
+type AttestMode = enum { CompileAndExport, FromExport }
+type ExportAudit = enum { ValidNonEmpty, EmptyOrVacuous, MissingTheorems }
+type KernelVerdict = enum { AllAccepted, InsufficientKernels, VacuousZeroDecl, ForbiddenAxiom, RunnerFailed }
+
+state AttestGateState {
+  phase: AttestPhase = Idle,
+  mode: AttestMode = CompileAndExport,
+  paranoid: bool = false,
+  require_sandbox: bool = false,
+  sandboxed: bool = false,
+  source_prepared: bool = false,
+  export_non_vacuous: bool = false,
+  kernels_accepted_ok: bool = false,
+  axioms_clean: bool = false,
+  output_finalized: bool = false,
+  fault: bool = false,
+  monotonic attest_epoch: u64 = 0,
+}
+
+effects {
+  mutating probe_sandbox() -> bool;
+  mutating prepare_proof_cone() -> () apply { source_prepared = true; };
+  mutating audit_ndjson_export() -> ExportAudit;
+  mutating run_external_kernels() -> KernelVerdict;
+  mutating finalize_verified_output() -> () apply { output_finalized = true; };
+}
+
+invariant INV_ATT_FAIL_CLOSED "any sandbox, compile/load, D27 vacuity, kernel, axiom, or persistence fault must fail closed to Denied" {
+  fault == true => phase == Denied
+}
+
+invariant INV_ATT_SINGLE_RUN "each attestation gate machine executes at most once" {
+  attest_epoch <= 1
+}
+
+invariant INV_ATT_SANDBOX_MANDATORY "when --require-sandbox is enabled, Attested requires verified bubblewrap sandboxing" {
+  phase == Attested && require_sandbox == true => sandboxed == true
+}
+
+invariant INV_ATT_D27_ANTI_VACUITY "Attested requires a prepared proof cone and verified non-empty, theorem-complete NDJSON export (D27)" {
+  phase == Attested => (source_prepared == true && export_non_vacuous == true)
+}
+
+invariant INV_ATT_KERNELS_AND_AXIOMS "Attested requires external kernel quorum acceptance, zero forbidden axioms, and finalized output" {
+  phase == Attested => (kernels_accepted_ok == true && axioms_clean == true && output_finalized == true)
+}
+
+invariant INV_ATT_PERSIST_ONLY_AFTER_VERIFIED "finalizing/persisting verified output is physically impossible unless proof cone preparation, D27 export audit, kernel quorum, and axiom cleanliness all passed first" {
+  output_finalized == true => (source_prepared == true && export_non_vacuous == true && kernels_accepted_ok == true && axioms_clean == true)
+}
+
+eventually LIVE_ATT_SANDBOX_DECIDES "once sandbox policy passes, attestation always reaches Attested or Denied" {
+  phase == SandboxChecked ~> phase == Attested || phase == Denied
+}
+
+eventually LIVE_ATT_EXPORT_DECIDES "once a non-vacuous export cone is ready, attestation always reaches Attested or Denied" {
+  phase == ExportReady ~> phase == Attested || phase == Denied
+}
+
+flow evaluate_attestation(from_export: bool, is_paranoid: bool, need_sandbox: bool) requires phase == Idle {
+  if from_export == true {
+    mode = FromExport;
+  } else {
+    mode = CompileAndExport;
+  }
+  paranoid = is_paranoid;
+  require_sandbox = need_sandbox;
+  attest_epoch = attest_epoch + 1;
+  @check_sandbox
+  let sb = perform probe_sandbox() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      phase = Denied;
+      return Err("sandbox_probe_failed");
+    }
+  };
+  sandboxed = sb;
+  if require_sandbox == true && sandboxed == false {
+    fault = true;
+    phase = Denied;
+    return Err("sandbox_required_unavailable");
+  }
+  phase = SandboxChecked;
+  @prepare_cone
+  perform prepare_proof_cone() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      phase = Denied;
+      return Err("prepare_cone_failed");
+    }
+  };
+  @audit_export
+  let exp_audit = perform audit_ndjson_export() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      phase = Denied;
+      return Err("export_audit_failed");
+    }
+  };
+  if exp_audit != ValidNonEmpty {
+    fault = true;
+    phase = Denied;
+    return Err("vacuous_or_incomplete_export");
+  }
+  export_non_vacuous = true;
+  phase = ExportReady;
+  @run_kernels
+  let k_verdict = perform run_external_kernels() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      phase = Denied;
+      return Err("kernel_runner_ambiguous");
+    }
+  };
+  if k_verdict != AllAccepted {
+    fault = true;
+    phase = Denied;
+    return Err("kernel_or_axiom_rejected");
+  }
+  kernels_accepted_ok = true;
+  axioms_clean = true;
+  phase = KernelsChecked;
+  @finalize_output
+  perform finalize_verified_output() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      phase = Denied;
+      return Err("finalize_output_failed");
+    }
+  };
+  phase = Attested;
+  return Ok();
+}

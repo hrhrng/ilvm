@@ -28,7 +28,6 @@ flow start_election() requires role == Follower && term < 1 {
   term = term + 1;
   voted_in_term = term;
   role = Candidate;
-
   @bcast_vote_req
   perform broadcast_vote_req(term) on {
     Rejected | Ambiguous => {
@@ -42,7 +41,6 @@ flow recv_vote_req(req_term: u64) requires req_term > voted_in_term && req_term 
   term = req_term;
   voted_in_term = req_term;
   role = Follower;
-
   @reply_vote_grant
   perform send_vote_grant(req_term) on {
     Rejected | Ambiguous => {
@@ -67,6 +65,7 @@ cluster 3 {
   at_most_one INV_ONE_LEADER_T1 "At most one Leader may be elected in term 1 across partitions, drops, duplicates, and crashes" {
     role == Leader && term == 1
   }
+
   agreement INV_LEADER_TERM_AGREE "All Leaders in the cluster agree on the active election term" {
     role == Leader => term
   }

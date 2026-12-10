@@ -1521,6 +1521,10 @@ fn emit_go_expr(
                 go_local(name)
             } else if state_fields.contains_key(name) {
                 format!("{state_prefix}{}", go_exported(name))
+            } else if let Some(TypeExpr::Named(en)) = expected_ty
+                && ir.enums.get(en).is_some_and(|vs| vs.iter().any(|v| v == name))
+            {
+                go_enum_const(en, name)
             } else if let Some(en) = find_enum_for_variant(ir, name) {
                 go_enum_const(en, name)
             } else {
@@ -1538,7 +1542,12 @@ fn emit_go_expr(
         Expr::Binary { op, left, right } => {
             let l_ty = infer_expr_type(left, ir, state_fields, locals);
             let r_ty = infer_expr_type(right, ir, state_fields, locals);
-            let l = emit_go_expr(left, None, ir, state_fields, locals, state_prefix);
+            let l_exp = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                Some(&r_ty)
+            } else {
+                None
+            };
+            let l = emit_go_expr(left, l_exp, ir, state_fields, locals, state_prefix);
             let r = emit_go_expr(right, Some(&l_ty), ir, state_fields, locals, state_prefix);
             match op {
                 BinOp::Implies => format!("(!({l}) || ({r}))"),

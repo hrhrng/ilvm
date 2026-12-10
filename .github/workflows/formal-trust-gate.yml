@@ -20,7 +20,7 @@ env:
 
 jobs:
   workspace-gates:
-    name: "1. Workspace Gates (cargo test, compiled spec/ledger.ilvm, purity, INV-ILVM-24/43)"
+    name: "1. Workspace Gates (cargo test, compiled spec/ledger.ilvm, 5/5 self-hosting, purity)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,19 +36,25 @@ jobs:
       - name: Run full workspace test suite (incl. INV-ILVM-24 & INV-ILVM-43 zero drift)
         run: cargo test --workspace
 
-      - name: Run compiled formal ledger takeover & zero-drift Markdown view gate (INV-ILVM-37/43)
+      - name: Run compiled formal ledger takeover, fmt, 5/5 self-hosting & Liskov-Wing gate (INV-ILVM-24/37/43-46)
         run: |
+          ./target/release/ilvm fmt --check examples/ spec/
           ./target/release/ilvm check spec/ledger.ilvm --root . --require-prefix INV-ILVM --verify-markdown spec/invariants.md
           ./target/release/ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md --check
           ./target/release/ilvm ledger-check spec/invariants.md --root . --require-prefix INV-ILVM
           ./target/release/ilvm check spec/cegar_verifier.ilvm --mutate --min-score 100
           ./target/release/ilvm check spec/diff_gate.ilvm --mutate --min-score 100
+          ./target/release/ilvm check spec/assumption_grounding.ilvm --mutate --min-score 100
+          ./target/release/ilvm check spec/lsp_lifecycle.ilvm --mutate --min-score 100
+          ./target/release/ilvm check spec/attestation_gate.ilvm --mutate --min-score 100
 
-      - name: Run pure-core & self-hosted decision-core purity gate
+      - name: Run pure-core & 5/5 self-hosted decision-core purity gate
         run: |
           ./target/release/ilvm fsm-scan crates/ilvm-core/src --purity-check
           ./target/release/ilvm fsm-scan crates/ilvm-cli/src/cegar_verifier_v1 --purity-check
           ./target/release/ilvm fsm-scan crates/ilvm-cli/src/diff_gate_v1 --purity-check
+          ./target/release/ilvm fsm-scan crates/ilvm-cli/src/lsp_lifecycle_v1 --purity-check
+          ./target/release/ilvm fsm-scan crates/ilvm-cli/src/attestation_gate_v1 --purity-check
 
       - name: Record ilvm binary SHA-256
         run: sha256sum target/release/ilvm | tee ilvm_binary.sha256
@@ -138,6 +144,66 @@ jobs:
           go version
           javac -version
           java -version
+
+      - name: Run Strict Multi-Language Typecheck & Live Adapter Gate (tsc --strict, Effect v4.2, React 19, pyright, go vet, javac -Xlint:all -Werror)
+        run: |
+          set -euo pipefail
+          BIN="$PWD/target/release/ilvm"
+          SPECS="examples/sandbox_migrate_v1.ilvm examples/sandbox_migrate_v2.ilvm examples/quorum_ec_write.ilvm examples/codex_agent_harness.ilvm examples/minio_ec_quorum_heal.ilvm examples/ray_plasma_lifecycle.ilvm examples/distributed_leader_lease.ilvm examples/liveness_retry_ok.ilvm examples/frontend_checkout_flow.ilvm spec/cegar_verifier.ilvm spec/diff_gate.ilvm spec/assumption_grounding.ilvm spec/lsp_lifecycle.ilvm spec/attestation_gate.ilvm"
+
+          # 1. Real tsc --strict + live Effect v4.2 & React SSR execution across all 42 TS files
+          TS_DIR="/tmp/ilvm_ci_ts_strict"
+          rm -rf "$TS_DIR" && mkdir -p "$TS_DIR"
+          printf '%s\n' '{"type":"module","dependencies":{"typescript":"^5.8.0","effect":"4.2.0","react":"^19.0.0","react-dom":"^19.0.0","@types/react":"^19.0.0","@types/react-dom":"^19.0.0","@types/node":"^22.0.0","pyright":"^1.1.400"}}' > "$TS_DIR/package.json"
+          (cd "$TS_DIR" && npm install --no-audit --no-fund --silent)
+          for s in $SPECS; do
+            "$BIN" build "$s" --emit ts --adapter react,effect-v4 --out "$TS_DIR" >/dev/null
+          done
+          printf '%s\n' '{"compilerOptions":{"target":"ES2022","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"types":["node"],"allowImportingTsExtensions":true,"skipLibCheck":true},"include":["*.ts"]}' > "$TS_DIR/tsconfig.json"
+          "$TS_DIR/node_modules/.bin/tsc" -p "$TS_DIR/tsconfig.json"
+          printf '%s\n' \
+            'import assert from "node:assert/strict";' \
+            'import { Effect as Fx } from "effect";' \
+            'import React from "react";' \
+            'import { renderToStaticMarkup } from "react-dom/server";' \
+            'import { initialMachine as initAg } from "./assumption_grounding_v1.ts";' \
+            'import { AssumptionGroundingStatePortTag, driveEffect } from "./assumption_grounding_v1_effect_v4.ts";' \
+            'import { useCheckoutFlowMachine } from "./frontend_checkout_flow_v1_react.ts";' \
+            'const agRes = await Fx.runPromise(driveEffect(initAg(), { kind: "StartEvaluateGrounding", declared: "Serializable" }).pipe(Fx.provideService(AssumptionGroundingStatePortTag, { async execute(eff, s) { if (eff.kind === "SealDeclaredCheck") { s.declared_sealed = true; return { kind: "SealDeclaredCheckOk" }; } if (eff.kind === "ReadDeclaredOutcome") return { kind: "ReadDeclaredOutcomeOk", value: "Safe" }; if (eff.kind === "SealTraceAudit") { s.trace_sealed = true; return { kind: "SealTraceAuditOk" }; } if (eff.kind === "ReadTraceOutcome") return { kind: "ReadTraceOutcomeOk", value: "Violated" }; if (eff.kind === "InferDegradedTier") return { kind: "InferDegradedTierOk", value: "Serializable" }; throw new Error("fallthrough!"); } })));' \
+            'assert.equal(agRes.finished?.ok, false);' \
+            'assert.equal(agRes.machine.state.phase, "FailClosedError");' \
+            'const html = renderToStaticMarkup(React.createElement(() => { const { state } = useCheckoutFlowMachine({ async execute() { return { kind: "Rejected" as const }; } }); return React.createElement("span", null, state.phase); }));' \
+            'assert.equal(html, "<span>Editing</span>");' \
+            'console.log("OK live Effect 4.2.0 + React 19 SSR execution");' \
+            > "$TS_DIR/ci_live_e2e.ts"
+          node "$TS_DIR/ci_live_e2e.ts"
+          echo "OK tsc --strict across 42 generated TS files (14 cores + 14 react + 14 effect-v4)"
+
+          # 2. Real pyright across all 14 Python modules (0 errors, 0 warnings, 0 type: ignore)
+          PY_DIR="/tmp/ilvm_ci_py_strict"
+          rm -rf "$PY_DIR" && mkdir -p "$PY_DIR"
+          for s in $SPECS; do
+            "$BIN" build "$s" --emit python --out "$PY_DIR" >/dev/null
+          done
+          if grep -rn "type: ignore" "$PY_DIR"; then
+            echo "FAIL: found # type: ignore in generated Python"
+            exit 1
+          fi
+          "$TS_DIR/node_modules/.bin/pyright" "$PY_DIR"
+          echo "OK pyright 0 errors across 14 generated Python modules"
+
+          # 3. Strict go vet + javac -Xlint:all -Werror across all 14 specs
+          GJ_DIR="/tmp/ilvm_ci_gj_strict"
+          rm -rf "$GJ_DIR" && mkdir -p "$GJ_DIR"
+          for s in $SPECS; do
+            base=$(basename "$s" .ilvm)
+            mkdir -p "$GJ_DIR/go_$base" "$GJ_DIR/java_$base"
+            "$BIN" test-harness "$s" --lang go --out "$GJ_DIR/go_$base" >/dev/null
+            (cd "$GJ_DIR/go_$base" && go vet ./... && go test ./...) >/dev/null
+            "$BIN" test-harness "$s" --lang java --out "$GJ_DIR/java_$base" >/dev/null
+            javac -Xlint:all -Werror "$GJ_DIR/java_$base"/*.java
+          done
+          echo "OK strict go vet + javac -Xlint:all -Werror across all 14 specs"
 
       - name: Fetch and SHA-256 verify Official TLA+ v1.7.4
         run: |

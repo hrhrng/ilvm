@@ -127,12 +127,65 @@ fn format_union(items: &[String]) -> String {
     }
 }
 
+fn py_field_needs_factory(ty: &TypeExpr, ir: &IrModule) -> bool {
+    match ty {
+        TypeExpr::Bool | TypeExpr::U64 | TypeExpr::String | TypeExpr::Unit | TypeExpr::Option(_) => {
+            false
+        }
+        TypeExpr::Named(en) => !ir.enums.contains_key(en),
+        TypeExpr::Set(_) | TypeExpr::Map(_, _) | TypeExpr::Secret(_) => true,
+    }
+}
+
+fn py_dataclass_default(ty: &TypeExpr, ir: &IrModule) -> String {
+    match ty {
+        TypeExpr::Bool => "False".to_string(),
+        TypeExpr::U64 => "0".to_string(),
+        TypeExpr::String => "\"\"".to_string(),
+        TypeExpr::Unit | TypeExpr::Option(_) => "None".to_string(),
+        TypeExpr::Named(en) if ir.enums.contains_key(en) => {
+            let v0 = ir.enums[en]
+                .first()
+                .map(|s| py_ident(s))
+                .unwrap_or_default();
+            format!("{en}.{v0}")
+        }
+        _ => format!("field(default_factory=lambda: {})", default_py_val(ty, ir)),
+    }
+}
+
+fn infer_py_simple_type<'a>(
+    expr: &Expr,
+    ir: &'a IrModule,
+    state_fields: &'a BTreeMap<String, TypeExpr>,
+    locals: &'a BTreeMap<String, TypeExpr>,
+) -> Option<&'a TypeExpr> {
+    match expr {
+        Expr::Ident(n) => locals.get(n).or_else(|| state_fields.get(n)),
+        Expr::FieldAccess { receiver, field } => {
+            if let Some(TypeExpr::Named(sn)) =
+                infer_py_simple_type(receiver, ir, state_fields, locals)
+                && let Some(sfields) = ir.structs.get(sn)
+            {
+                return sfields.iter().find(|f| f.name == *field).map(|f| &f.ty);
+            }
+            None
+        }
+        Expr::FnCall { name, .. } => ir.functions.get(name).map(|fd| &fd.ret),
+        _ => None,
+    }
+}
+
 pub fn emit_python(ir: &IrModule) -> String {
     let mut out = String::new();
     let port_name = format!("{}Port", ir.state_name);
     let has_q = ir.all_checkpoints().iter().any(|(_, cp)| cp.quorum.is_some());
     let interrupts = py_interrupt_names(ir);
     let uses_secret = py_uses_secret(ir);
+    let uses_dataclass_field = ir
+        .all_checkpoints()
+        .iter()
+        .any(|(_, cp)| cp.live_locals.iter().any(|(_, t)| py_field_needs_factory(t, ir)));
 
     let _ = writeln!(
         out,
@@ -149,7 +202,11 @@ pub fn emit_python(ir: &IrModule) -> String {
     );
     let _ = writeln!(out, "from __future__ import annotations");
     let _ = writeln!(out);
-    let _ = writeln!(out, "from dataclasses import dataclass");
+    if uses_dataclass_field {
+        let _ = writeln!(out, "from dataclasses import dataclass, field");
+    } else {
+        let _ = writeln!(out, "from dataclasses import dataclass");
+    }
     let _ = writeln!(out, "from enum import Enum");
     let _ = writeln!(
         out,
@@ -232,7 +289,7 @@ pub fn emit_python(ir: &IrModule) -> String {
         for p in &fd.params {
             fn_locals.insert(p.name.clone(), p.ty.clone());
         }
-        let body = emit_py_expr(&fd.body, ir, &empty_state_fields, &fn_locals, "");
+        let body = emit_py_expr_typed(&fd.body, Some(&fd.ret), ir, &empty_state_fields, &fn_locals, "");
         let _ = writeln!(
             out,
             "def {}({}) -> {}:",
@@ -285,7 +342,7 @@ pub fn emit_python(ir: &IrModule) -> String {
         {
             "{}".to_string()
         } else {
-            emit_py_expr(&f.init, ir, &state_fields, &empty_locals, "")
+            emit_py_expr_typed(&f.init, Some(&f.ty), ir, &state_fields, &empty_locals, "")
         };
         let _ = writeln!(out, "        {fname}={init},");
     }
@@ -402,7 +459,13 @@ pub fn emit_python(ir: &IrModule) -> String {
             let _ = writeln!(out, "    quorum_amb_mask: int = 0");
         }
         for (n, t) in &cp.live_locals {
-            let _ = writeln!(out, "    {}: {} = None  # type: ignore[assignment]", py_ident(n), py_type(t));
+            let _ = writeln!(
+                out,
+                "    {}: {} = {}",
+                py_ident(n),
+                py_type(t),
+                py_dataclass_default(t, ir)
+            );
         }
         let _ = writeln!(
             out,
@@ -1099,14 +1162,18 @@ fn emit_py_apply_stmts(
                 {
                     "{}".to_string()
                 } else {
-                    emit_py_expr(expr, ir, state_fields, locals, "state.")
+                    emit_py_expr_typed(expr, state_fields.get(field), ir, state_fields, locals, "state.")
                 };
                 let _ = writeln!(out, "{pad}state.{pf} = {code}");
             }
             Stmt::SetInsert { field, expr, .. } => {
                 emitted_any = true;
                 let pf = py_ident(field);
-                let code = emit_py_expr(expr, ir, state_fields, locals, "state.");
+                let elem_ty = match state_fields.get(field) {
+                    Some(TypeExpr::Set(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                let code = emit_py_expr_typed(expr, elem_ty, ir, state_fields, locals, "state.");
                 let _ = writeln!(out, "{pad}state.{pf}.add({code})");
             }
             Stmt::MapInsert {
@@ -1114,14 +1181,23 @@ fn emit_py_apply_stmts(
             } => {
                 emitted_any = true;
                 let pf = py_ident(field);
-                let kcode = emit_py_expr(key, ir, state_fields, locals, "state.");
-                let vcode = emit_py_expr(value, ir, state_fields, locals, "state.");
+                let (k_ty, v_ty) = match state_fields.get(field) {
+                    Some(TypeExpr::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                    _ => (None, None),
+                };
+                let kcode = emit_py_expr_typed(key, k_ty, ir, state_fields, locals, "state.");
+                let vcode = emit_py_expr_typed(value, v_ty, ir, state_fields, locals, "state.");
                 let _ = writeln!(out, "{pad}state.{pf}[{kcode}] = {vcode}");
             }
             Stmt::SetRemove { field, expr, .. } => {
                 emitted_any = true;
                 let pf = py_ident(field);
-                let code = emit_py_expr(expr, ir, state_fields, locals, "state.");
+                let elem_ty = match state_fields.get(field) {
+                    Some(TypeExpr::Set(inner)) => Some(inner.as_ref()),
+                    Some(TypeExpr::Map(k, _)) => Some(k.as_ref()),
+                    _ => None,
+                };
+                let code = emit_py_expr_typed(expr, elem_ty, ir, state_fields, locals, "state.");
                 if matches!(state_fields.get(field), Some(TypeExpr::Map(_, _))) {
                     let _ = writeln!(out, "{pad}state.{pf}.pop({code}, None)");
                 } else {
@@ -1207,24 +1283,37 @@ fn emit_py_actions(
                 {
                     "{}".to_string()
                 } else {
-                    emit_py_expr(expr, ir, state_fields, locals, "_ilvm_state.")
+                    emit_py_expr_typed(expr, state_fields.get(field), ir, state_fields, locals, "_ilvm_state.")
                 };
                 let _ = writeln!(out, "{pad}_ilvm_state.{pf} = {code}");
             }
             IrAction::SetInsert { field, expr } => {
                 let pf = py_ident(field);
-                let code = emit_py_expr(expr, ir, state_fields, locals, "_ilvm_state.");
+                let elem_ty = match state_fields.get(field) {
+                    Some(TypeExpr::Set(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                let code = emit_py_expr_typed(expr, elem_ty, ir, state_fields, locals, "_ilvm_state.");
                 let _ = writeln!(out, "{pad}_ilvm_state.{pf}.add({code})");
             }
             IrAction::MapInsert { field, key, value } => {
                 let pf = py_ident(field);
-                let kcode = emit_py_expr(key, ir, state_fields, locals, "_ilvm_state.");
-                let vcode = emit_py_expr(value, ir, state_fields, locals, "_ilvm_state.");
+                let (k_ty, v_ty) = match state_fields.get(field) {
+                    Some(TypeExpr::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                    _ => (None, None),
+                };
+                let kcode = emit_py_expr_typed(key, k_ty, ir, state_fields, locals, "_ilvm_state.");
+                let vcode = emit_py_expr_typed(value, v_ty, ir, state_fields, locals, "_ilvm_state.");
                 let _ = writeln!(out, "{pad}_ilvm_state.{pf}[{kcode}] = {vcode}");
             }
             IrAction::SetRemove { field, expr } => {
                 let pf = py_ident(field);
-                let code = emit_py_expr(expr, ir, state_fields, locals, "_ilvm_state.");
+                let elem_ty = match state_fields.get(field) {
+                    Some(TypeExpr::Set(inner)) => Some(inner.as_ref()),
+                    Some(TypeExpr::Map(k, _)) => Some(k.as_ref()),
+                    _ => None,
+                };
+                let code = emit_py_expr_typed(expr, elem_ty, ir, state_fields, locals, "_ilvm_state.");
                 if matches!(state_fields.get(field), Some(TypeExpr::Map(_, _))) {
                     let _ = writeln!(out, "{pad}_ilvm_state.{pf}.pop({code}, None)");
                 } else {
@@ -1266,7 +1355,7 @@ fn emit_py_actions(
                             format!(
                                 "{}={}",
                                 py_ident(&p.name),
-                                emit_py_expr(a, ir, state_fields, locals, "_ilvm_state.")
+                                emit_py_expr_typed(a, Some(&p.ty), ir, state_fields, locals, "_ilvm_state.")
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1312,7 +1401,7 @@ fn emit_py_actions(
                                 format!(
                                     "{}={}",
                                     py_ident(&p.name),
-                                    emit_py_expr(a, ir, state_fields, locals, "_ilvm_state.")
+                                    emit_py_expr_typed(a, Some(&p.ty), ir, state_fields, locals, "_ilvm_state.")
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -1371,17 +1460,40 @@ fn emit_py_expr(
     locals: &BTreeMap<String, TypeExpr>,
     state_prefix: &str,
 ) -> String {
+    emit_py_expr_typed(expr, None, ir, state_fields, locals, state_prefix)
+}
+
+fn emit_py_expr_typed(
+    expr: &Expr,
+    expected_ty: Option<&TypeExpr>,
+    ir: &IrModule,
+    state_fields: &BTreeMap<String, TypeExpr>,
+    locals: &BTreeMap<String, TypeExpr>,
+    state_prefix: &str,
+) -> String {
     match expr {
         Expr::Bool(true) => "True".to_string(),
         Expr::Bool(false) => "False".to_string(),
         Expr::U64(n) => n.to_string(),
         Expr::Str(s) => py_str_lit(s),
         Expr::Unit | Expr::None => "None".to_string(),
-        Expr::Some(inner) => emit_py_expr(inner, ir, state_fields, locals, state_prefix),
-        Expr::Secret(inner) => format!(
-            "secret({})",
-            emit_py_expr(inner, ir, state_fields, locals, state_prefix)
-        ),
+        Expr::Some(inner) => {
+            let inner_ty = match expected_ty {
+                Some(TypeExpr::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            emit_py_expr_typed(inner, inner_ty, ir, state_fields, locals, state_prefix)
+        }
+        Expr::Secret(inner) => {
+            let inner_ty = match expected_ty {
+                Some(TypeExpr::Secret(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            format!(
+                "secret({})",
+                emit_py_expr_typed(inner, inner_ty, ir, state_fields, locals, state_prefix)
+            )
+        }
         Expr::Opaque(opt_name) => match opt_name {
             Some(n) if ir.opaques.contains(n) => format!("{n}()"),
             _ => "None".to_string(),
@@ -1390,21 +1502,29 @@ fn emit_py_expr(
             if elems.is_empty() {
                 "set()".to_string()
             } else {
+                let elem_ty = match expected_ty {
+                    Some(TypeExpr::Set(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
                 let items: Vec<String> = elems
                     .iter()
-                    .map(|e| emit_py_expr(e, ir, state_fields, locals, state_prefix))
+                    .map(|e| emit_py_expr_typed(e, elem_ty, ir, state_fields, locals, state_prefix))
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
         }
         Expr::MapLit(entries) => {
+            let (k_ty, v_ty) = match expected_ty {
+                Some(TypeExpr::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                _ => (None, None),
+            };
             let items: Vec<String> = entries
                 .iter()
                 .map(|(k, v)| {
                     format!(
                         "{}: {}",
-                        emit_py_expr(k, ir, state_fields, locals, state_prefix),
-                        emit_py_expr(v, ir, state_fields, locals, state_prefix)
+                        emit_py_expr_typed(k, k_ty, ir, state_fields, locals, state_prefix),
+                        emit_py_expr_typed(v, v_ty, ir, state_fields, locals, state_prefix)
                     )
                 })
                 .collect();
@@ -1414,13 +1534,15 @@ fn emit_py_expr(
             struct_name,
             fields,
         } => {
+            let sfields = ir.structs.get(struct_name);
             let items: Vec<String> = fields
                 .iter()
                 .map(|(k, v)| {
+                    let f_ty = sfields.and_then(|fs| fs.iter().find(|f| f.name == *k).map(|f| &f.ty));
                     format!(
                         "{}={}",
                         py_ident(k),
-                        emit_py_expr(v, ir, state_fields, locals, state_prefix)
+                        emit_py_expr_typed(v, f_ty, ir, state_fields, locals, state_prefix)
                     )
                 })
                 .collect();
@@ -1434,9 +1556,14 @@ fn emit_py_expr(
             )
         }
         Expr::FnCall { name, args } => {
+            let fn_params = ir.functions.get(name).map(|fd| &fd.params);
             let items: Vec<String> = args
                 .iter()
-                .map(|a| emit_py_expr(a, ir, state_fields, locals, state_prefix))
+                .enumerate()
+                .map(|(idx, a)| {
+                    let p_ty = fn_params.and_then(|ps| ps.get(idx)).map(|p| &p.ty);
+                    emit_py_expr_typed(a, p_ty, ir, state_fields, locals, state_prefix)
+                })
                 .collect();
             format!("{}({})", py_ident(name), items.join(", "))
         }
@@ -1446,8 +1573,8 @@ fn emit_py_expr(
             else_expr,
         } => {
             let c = emit_py_expr(cond, ir, state_fields, locals, state_prefix);
-            let t = emit_py_expr(then_expr, ir, state_fields, locals, state_prefix);
-            let e = emit_py_expr(else_expr, ir, state_fields, locals, state_prefix);
+            let t = emit_py_expr_typed(then_expr, expected_ty, ir, state_fields, locals, state_prefix);
+            let e = emit_py_expr_typed(else_expr, expected_ty, ir, state_fields, locals, state_prefix);
             format!("(({t}) if ({c}) else ({e}))")
         }
         Expr::Quantifier {
@@ -1470,7 +1597,12 @@ fn emit_py_expr(
                 }
                 QuantifierDomain::Expr(dom_expr) => {
                     let dom_code = emit_py_expr(dom_expr, ir, state_fields, locals, state_prefix);
-                    q_locals.insert(var.clone(), TypeExpr::String);
+                    let elem_ty = match infer_py_simple_type(dom_expr, ir, state_fields, locals) {
+                        Some(TypeExpr::Set(inner)) => (**inner).clone(),
+                        Some(TypeExpr::Map(k, _)) => (**k).clone(),
+                        _ => TypeExpr::String,
+                    };
+                    q_locals.insert(var.clone(), elem_ty);
                     let b = emit_py_expr(body, ir, state_fields, &q_locals, state_prefix);
                     format!("{qfn}(({b}) for {pv} in ({dom_code}))")
                 }
@@ -1482,6 +1614,11 @@ fn emit_py_expr(
             } else if state_fields.contains_key(name) {
                 format!("{state_prefix}{}", py_ident(name))
             } else {
+                if let Some(TypeExpr::Named(en)) = expected_ty
+                    && ir.enums.get(en).is_some_and(|vs| vs.iter().any(|v| v == name))
+                {
+                    return format!("{en}.{}", py_ident(name));
+                }
                 let owners: Vec<&String> = ir
                     .enums
                     .iter()
@@ -1491,7 +1628,7 @@ fn emit_py_expr(
                 if owners.len() == 1 {
                     format!("{}.{}", owners[0], py_ident(name))
                 } else if !owners.is_empty() {
-                    // `(str, Enum)` variants compare equal to their string value across any enum
+                    // Fallback when enum context is unavailable
                     py_str_lit(name)
                 } else {
                     py_ident(name)
@@ -1509,8 +1646,15 @@ fn emit_py_expr(
             emit_py_expr(expr, ir, state_fields, locals, state_prefix)
         ),
         Expr::Binary { op, left, right } => {
-            let l = emit_py_expr(left, ir, state_fields, locals, state_prefix);
-            let r = emit_py_expr(right, ir, state_fields, locals, state_prefix);
+            let (l_exp, r_exp) = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let lt = infer_py_simple_type(left, ir, state_fields, locals);
+                let rt = infer_py_simple_type(right, ir, state_fields, locals);
+                (rt, lt)
+            } else {
+                (None, None)
+            };
+            let l = emit_py_expr_typed(left, l_exp, ir, state_fields, locals, state_prefix);
+            let r = emit_py_expr_typed(right, r_exp, ir, state_fields, locals, state_prefix);
             match op {
                 BinOp::Implies => format!("((not ({l})) or ({r}))"),
                 BinOp::And => format!("(({l}) and ({r}))"),
@@ -1531,14 +1675,19 @@ fn emit_py_expr(
             args,
         } => {
             let r = emit_py_expr(receiver, ir, state_fields, locals, state_prefix);
+            let elem_ty = match infer_py_simple_type(receiver, ir, state_fields, locals) {
+                Some(TypeExpr::Set(inner)) => Some(inner.as_ref()),
+                Some(TypeExpr::Map(k, _)) => Some(k.as_ref()),
+                _ => None,
+            };
             match method.as_str() {
                 "len" => format!("len({r})"),
                 "contains" | "contains_key" => {
-                    let a = emit_py_expr(&args[0], ir, state_fields, locals, state_prefix);
+                    let a = emit_py_expr_typed(&args[0], elem_ty, ir, state_fields, locals, state_prefix);
                     format!("(({a}) in ({r}))")
                 }
                 "get" => {
-                    let a = emit_py_expr(&args[0], ir, state_fields, locals, state_prefix);
+                    let a = emit_py_expr_typed(&args[0], elem_ty, ir, state_fields, locals, state_prefix);
                     format!("({r}).get({a})")
                 }
                 "is_some" => format!("(({r}) is not None)"),

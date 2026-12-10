@@ -198,8 +198,8 @@ pub(crate) fn cmd_unified_diff(args: &[String]) -> ExitCode {
             "usage:\n\
                ilvm diff <v1.ilvm> <v2.ilvm> [--bidirectional]                      # Rolling upgrade / rollback lens\n\
                ilvm diff <left> <right> --mode bisim|refine [--left-type A] [--right-type B] [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]\n\
-               ilvm diff <path> --base <git-ref|path> [--type T] [--ledger <ledger.ilvm>] [--format text|json|seam|sarif]\n\
-               ilvm diff <path> --sync <contract.ilvm> [--type T] [--update-sync]\n\
+               ilvm diff [<path>] --base <git-ref|path> [--type T] [--ledger <ledger.ilvm>] [--format text|json|seam|sarif]\n\
+               ilvm diff [<path>] --sync <contract.ilvm> [--type T] [--update-sync]\n\
                ilvm diff --parity-manifest <manifest.txt> [--base <git-ref>]"
         );
         return ExitCode::FAILURE;
@@ -214,16 +214,17 @@ pub(crate) fn cmd_unified_diff(args: &[String]) -> ExitCode {
         .iter()
         .any(|a| matches!(a.as_str(), "--base" | "--diff-base" | "--sync"))
     {
-        let forwarded: Vec<String> = args
-            .iter()
-            .map(|a| {
-                if a == "--base" {
-                    "--diff-base".to_string()
-                } else {
-                    a.clone()
-                }
-            })
-            .collect();
+        let mut forwarded: Vec<String> = Vec::with_capacity(args.len() + 1);
+        if args.first().is_some_and(|a| a.starts_with('-')) {
+            forwarded.push(".".to_string());
+        }
+        forwarded.extend(args.iter().map(|a| {
+            if a == "--base" {
+                "--diff-base".to_string()
+            } else {
+                a.clone()
+            }
+        }));
         return cmd_fsm_check(&forwarded);
     }
 

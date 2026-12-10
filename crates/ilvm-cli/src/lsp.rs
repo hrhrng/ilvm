@@ -38,6 +38,7 @@ use ilvm_core::ledger_ilvm::{
     parse_and_validate_ledger,
 };
 use ilvm_core::lower::lower_module;
+use crate::lsp_lifecycle_v1;
 use ilvm_core::parser::parse_module_with_options;
 use ilvm_core::validate::validate_module;
 use crate::cmd::FsSourceResolver;
@@ -209,6 +210,7 @@ struct LspShared {
     total_published_diagnostics: usize,
     debounced_coalesced_count: usize,
     closed: bool,
+    lifecycle: lsp_lifecycle_v1::Machine,
 }
 
 impl LspShared {
@@ -231,6 +233,62 @@ impl LspShared {
             total_published_diagnostics: 0,
             debounced_coalesced_count: 0,
             closed: false,
+            lifecycle: lsp_lifecycle_v1::Machine::new(),
+        }
+    }
+
+    /// Drive the self-hosted `lsp_lifecycle_v1` pure core (`spec/lsp_lifecycle.ilvm`, `INV-ILVM-45`)
+    /// with online RV `OnViolation::FailFast` monitoring after every transition.
+    fn drive_lifecycle<F>(&mut self, start: lsp_lifecycle_v1::Input, mut handle_effect: F)
+    where
+        F: FnMut(
+            lsp_lifecycle_v1::Effect,
+            &mut lsp_lifecycle_v1::LspLifecycleState,
+        ) -> lsp_lifecycle_v1::EffectOutcome,
+    {
+        let mut pending: Option<lsp_lifecycle_v1::Effect> = None;
+        let mut violation: Option<lsp_lifecycle_v1::ViolationEvent> = None;
+        if let Err(rv_err) = self.lifecycle.observe(
+            start,
+            lsp_lifecycle_v1::OnViolation::FailFast,
+            |e| pending = Some(e),
+            |v| violation = Some(v),
+        ) {
+            eprintln!("error: self-hosted lsp_lifecycle_v1 fail-fast RV violation: {rv_err}");
+            return;
+        }
+        if let Some(v) = violation {
+            eprintln!(
+                "error: self-hosted lsp_lifecycle_v1 fail-fast RV violation {}: {}",
+                v.invariant_id, v.description
+            );
+            return;
+        }
+        let mut steps = 0usize;
+        while let Some(eff) = pending.take() {
+            if steps >= 8 {
+                break;
+            }
+            steps += 1;
+            let outcome = handle_effect(eff, &mut self.lifecycle.state);
+            if let Err(rv_err) = self.lifecycle.observe(
+                lsp_lifecycle_v1::Input::Resume(outcome),
+                lsp_lifecycle_v1::OnViolation::FailFast,
+                |e| pending = Some(e),
+                |v| violation = Some(v),
+            ) {
+                eprintln!(
+                    "error: self-hosted lsp_lifecycle_v1 fail-fast RV violation: {rv_err}"
+                );
+                break;
+            }
+            if let Some(v) = violation {
+                eprintln!(
+                    "error: self-hosted lsp_lifecycle_v1 fail-fast RV violation {}: {}",
+                    v.invariant_id, v.description
+                );
+                break;
+            }
         }
     }
 
@@ -1220,7 +1278,10 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
             let due_uris: Vec<String> = {
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if st.closed {
+                    if st.closed
+                        || st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::ShuttingDown
+                        || st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Exited
+                    {
                         return;
                     }
                     let now = Instant::now();
@@ -1253,10 +1314,26 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
             for uri in due_uris {
                 let notifs = {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.closed {
+                    if st.closed
+                        || st.lifecycle.state.phase != lsp_lifecycle_v1::SessionPhase::Ready
+                    {
                         return;
                     }
-                    st.analyze_uri(&uri, true)
+                    let notifs = st.analyze_uri(&uri, true);
+                    if st.lifecycle.state.has_pending_debounce {
+                        let still_has_pending = !st.pending_debounced.is_empty();
+                        st.drive_lifecycle(
+                            lsp_lifecycle_v1::Input::StartFlushDebounce { still_has_pending },
+                            |eff, state| match eff {
+                                lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                    state.diagnostics_published = true;
+                                    lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                }
+                                _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                            },
+                        );
+                    }
+                    notifs
                 };
                 if !notifs.is_empty() {
                     let mut w = worker_writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1308,7 +1385,22 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                     if let Some(ws_en) = init_ws_opt {
                         st.config.workspace_enabled = ws_en;
                     }
+                    let ws_enabled = st.config.workspace_enabled;
                     st.init_workspace(root_opt);
+                    if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Uninitialized {
+                        st.drive_lifecycle(
+                            lsp_lifecycle_v1::Input::StartInitializeSession {
+                                enable_workspace: ws_enabled,
+                            },
+                            |eff, state| match eff {
+                                lsp_lifecycle_v1::Effect::IndexWorkspace => {
+                                    state.workspace_indexed = true;
+                                    lsp_lifecycle_v1::EffectOutcome::IndexWorkspaceOk
+                                }
+                                _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                            },
+                        );
+                    }
                 }
                 if let Some(id) = id_raw {
                     let resp = format!(
@@ -1323,6 +1415,22 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
             "initialized" => Ok(()),
             "shutdown" => {
                 shutdown_requested = true;
+                {
+                    let (lock, cvar) = &*shared;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.pending_debounced.clear();
+                    if matches!(
+                        st.lifecycle.state.phase,
+                        lsp_lifecycle_v1::SessionPhase::Uninitialized
+                            | lsp_lifecycle_v1::SessionPhase::Ready
+                    ) {
+                        st.drive_lifecycle(
+                            lsp_lifecycle_v1::Input::StartShutdownSession,
+                            |_, _| lsp_lifecycle_v1::EffectOutcome::Rejected,
+                        );
+                    }
+                    cvar.notify_all();
+                }
                 if let Some(id) = id_raw {
                     let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}");
                     write_shared(&writer_arc, &resp)
@@ -1341,7 +1449,21 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         st.upsert_open_buffer(&uri, text);
                         st.pending_debounced.remove(&uri);
-                        st.analyze_uri(&uri, false)
+                        let notifs = st.analyze_uri(&uri, false);
+                        if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready {
+                            let remaining_pending = !st.pending_debounced.is_empty();
+                            st.drive_lifecycle(
+                                lsp_lifecycle_v1::Input::StartOpenDocument { remaining_pending },
+                                |eff, state| match eff {
+                                    lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                        state.diagnostics_published = true;
+                                        lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                    }
+                                    _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                },
+                            );
+                        }
+                        notifs
                     };
                     write_many_shared(&writer_arc, &notifs)
                 } else {
@@ -1356,7 +1478,24 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                         st.upsert_open_buffer(&uri, text);
                         if st.config.debounce_ms == 0 {
                             st.pending_debounced.remove(&uri);
-                            st.analyze_uri(&uri, true)
+                            let notifs = st.analyze_uri(&uri, true);
+                            if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready {
+                                let remaining_pending = !st.pending_debounced.is_empty();
+                                st.drive_lifecycle(
+                                    lsp_lifecycle_v1::Input::StartEditDocument {
+                                        use_debounce: false,
+                                        remaining_pending,
+                                    },
+                                    |eff, state| match eff {
+                                        lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                            state.diagnostics_published = true;
+                                            lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                        }
+                                        _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                    },
+                                );
+                            }
+                            notifs
                         } else {
                             if st.pending_debounced.contains_key(&uri) {
                                 st.debounced_coalesced_count += 1;
@@ -1366,6 +1505,15 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                             let deadline =
                                 Instant::now() + Duration::from_millis(st.config.debounce_ms);
                             st.pending_debounced.insert(uri, (deadline, gen_id));
+                            if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready {
+                                st.drive_lifecycle(
+                                    lsp_lifecycle_v1::Input::StartEditDocument {
+                                        use_debounce: true,
+                                        remaining_pending: true,
+                                    },
+                                    |_, _| lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                );
+                            }
                             cvar.notify_one();
                             Vec::new()
                         }
@@ -1389,7 +1537,25 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                                 st.disk_sources.insert(rel, t);
                             }
                             st.pending_debounced.remove(&uri);
-                            st.analyze_uri(&uri, true)
+                            let notifs = st.analyze_uri(&uri, true);
+                            if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready
+                                && st.lifecycle.state.has_open_docs
+                            {
+                                let still_has_pending = !st.pending_debounced.is_empty();
+                                st.drive_lifecycle(
+                                    lsp_lifecycle_v1::Input::StartSaveDocument {
+                                        still_has_pending,
+                                    },
+                                    |eff, state| match eff {
+                                        lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                            state.diagnostics_published = true;
+                                            lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                        }
+                                        _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                    },
+                                );
+                            }
+                            notifs
                         } else {
                             Vec::new()
                         }
@@ -1416,6 +1582,17 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                                 }
                             }
                         }
+                        if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready {
+                            let remaining_open = !st.open_docs.is_empty();
+                            let remaining_pending = !st.pending_debounced.is_empty();
+                            st.drive_lifecycle(
+                                lsp_lifecycle_v1::Input::StartCloseDocument {
+                                    remaining_open,
+                                    remaining_pending,
+                                },
+                                |_, _| lsp_lifecycle_v1::EffectOutcome::Rejected,
+                            );
+                        }
                     }
                     let clear = format!(
                         "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}",
@@ -1435,6 +1612,23 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                         if let Some(uri) = extract_text_doc_uri(&msg) {
                             if st.pending_debounced.remove(&uri).is_some() {
                                 notifs = st.analyze_uri(&uri, true);
+                                if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready
+                                    && st.lifecycle.state.has_pending_debounce
+                                {
+                                    let still_has_pending = !st.pending_debounced.is_empty();
+                                    st.drive_lifecycle(
+                                        lsp_lifecycle_v1::Input::StartFlushDebounce {
+                                            still_has_pending,
+                                        },
+                                        |eff, state| match eff {
+                                            lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                                state.diagnostics_published = true;
+                                                lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                            }
+                                            _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                        },
+                                    );
+                                }
                             }
                             let resp = if let Some(doc) = st.open_docs.get(&uri) {
                                 format!(
@@ -1468,6 +1662,23 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                         if let Some(uri) = extract_text_doc_uri(&msg) {
                             if st.pending_debounced.remove(&uri).is_some() {
                                 notifs = st.analyze_uri(&uri, true);
+                                if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready
+                                    && st.lifecycle.state.has_pending_debounce
+                                {
+                                    let still_has_pending = !st.pending_debounced.is_empty();
+                                    st.drive_lifecycle(
+                                        lsp_lifecycle_v1::Input::StartFlushDebounce {
+                                            still_has_pending,
+                                        },
+                                        |eff, state| match eff {
+                                            lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                                state.diagnostics_published = true;
+                                                lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                            }
+                                            _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                        },
+                                    );
+                                }
                             }
                             if let Some(doc) = st.open_docs.get(&uri) {
                                 build_code_actions(doc, &mut actions);
@@ -1533,6 +1744,23 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
                             && st.pending_debounced.remove(&arg_uri).is_some()
                         {
                             notifs = st.analyze_uri(&arg_uri, true);
+                            if st.lifecycle.state.phase == lsp_lifecycle_v1::SessionPhase::Ready
+                                && st.lifecycle.state.has_pending_debounce
+                            {
+                                let still_has_pending = !st.pending_debounced.is_empty();
+                                st.drive_lifecycle(
+                                    lsp_lifecycle_v1::Input::StartFlushDebounce {
+                                        still_has_pending,
+                                    },
+                                    |eff, state| match eff {
+                                        lsp_lifecycle_v1::Effect::PublishDiagnostics => {
+                                            state.diagnostics_published = true;
+                                            lsp_lifecycle_v1::EffectOutcome::PublishDiagnosticsOk
+                                        }
+                                        _ => lsp_lifecycle_v1::EffectOutcome::Rejected,
+                                    },
+                                );
+                            }
                         }
                         let result_json = handle_execute_command(&msg, &st);
                         let resp =
@@ -1566,6 +1794,13 @@ pub(crate) fn run_lsp_session_with_config<R: BufRead, W: Write + Send + 'static>
         let (lock, cvar) = &*shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
+        st.pending_debounced.clear();
+        st.open_docs.clear();
+        if st.lifecycle.state.phase != lsp_lifecycle_v1::SessionPhase::Exited {
+            st.drive_lifecycle(lsp_lifecycle_v1::Input::StartExitSession, |_, _| {
+                lsp_lifecycle_v1::EffectOutcome::Rejected
+            });
+        }
         cvar.notify_all();
     }
     let _ = worker.join();

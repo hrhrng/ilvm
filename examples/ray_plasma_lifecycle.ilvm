@@ -22,14 +22,10 @@ state PlasmaObjectSlot {
 }
 
 effects {
-  mutating alloc_mmap() -> ()
-    apply { in_memory = true; };
-  mutating spill_to_disk() -> ()
-    apply { spill_persisted = true; };
-  mutating free_mmap() -> ()
-    apply { in_memory = false; };
-  mutating reclaim_orphan_pins() -> ()
-    apply { pin_count = 0; };
+  mutating alloc_mmap() -> () apply { in_memory = true; };
+  mutating spill_to_disk() -> () apply { spill_persisted = true; };
+  mutating free_mmap() -> () apply { in_memory = false; };
+  mutating reclaim_orphan_pins() -> () apply { pin_count = 0; };
 }
 
 invariant INV_NO_SIGBUS_EVICT_PINNED "Any object with active zero-copy reader pins must remain resident in mmap memory" {
@@ -41,7 +37,7 @@ invariant INV_NO_SILENT_DATA_LOSS "SpilledOnDisk requires payload persisted on d
 }
 
 invariant INV_SEALED_RESIDENT "SealedInMem and Spilling objects must remain resident in memory" {
-  (phase == SealedInMem || phase == Spilling) => in_memory == true
+  phase == SealedInMem || phase == Spilling => in_memory == true
 }
 
 invariant INV_EMPTY_CLEAN "Empty slot must have zero pins, no leaked mmap allocation, and no stale spill flag" {
@@ -49,15 +45,15 @@ invariant INV_EMPTY_CLEAN "Empty slot must have zero pins, no leaked mmap alloca
 }
 
 invariant INV_DEAD_CLIENT_TRACKED "Dead client flag is cleared as soon as orphan pins are reclaimed" {
-  (phase == SpilledOnDisk || phase == Empty) => client_alive == true
+  phase == SpilledOnDisk || phase == Empty => client_alive == true
 }
 
 eventually LIVE_SPILL_COMPLETES "Spilling always completes to SpilledOnDisk or safely reverts to SealedInMem" {
-  phase == Spilling ~> (phase == SpilledOnDisk || phase == SealedInMem)
+  phase == Spilling ~> phase == SpilledOnDisk || phase == SealedInMem
 }
 
 eventually LIVE_ORPHAN_PIN_RECLAIMED "Orphan pins from a dead client are eventually reclaimed" {
-  (client_alive == false && pin_count > 0) ~> pin_count == 0
+  client_alive == false && pin_count > 0 ~> pin_count == 0
 }
 
 eventually LIVE_RECLAIM_COMPLETES "Ambiguous allocation cleanup eventually returns the slot cleanly to Empty" {
@@ -68,7 +64,6 @@ flow create_and_seal() requires phase == Empty && obj_gen < 2 {
   obj_gen = obj_gen + 1;
   phase = Creating;
   client_alive = true;
-
   @alloc_mem
   perform alloc_mmap() on {
     Rejected => {
@@ -89,7 +84,6 @@ flow create_and_seal() requires phase == Empty && obj_gen < 2 {
       return Err("ambiguous_alloc");
     }
   };
-
   phase = SealedInMem;
   return Ok();
 }
@@ -139,7 +133,6 @@ flow reap_dead_client() requires client_alive == false && pin_count > 0 {
 
 flow spill_and_evict() requires phase == SealedInMem && pin_count == 0 {
   phase = Spilling;
-
   @spill_disk
   perform spill_to_disk() on {
     Rejected | Ambiguous => {
@@ -148,9 +141,7 @@ flow spill_and_evict() requires phase == SealedInMem && pin_count == 0 {
       return Err("spill_failed");
     }
   };
-
   phase = Evicting;
-
   @evict_mem
   perform free_mmap() on {
     Rejected | Ambiguous => {
@@ -163,7 +154,6 @@ flow spill_and_evict() requires phase == SealedInMem && pin_count == 0 {
       }
     }
   };
-
   phase = SpilledOnDisk;
   return Ok();
 }

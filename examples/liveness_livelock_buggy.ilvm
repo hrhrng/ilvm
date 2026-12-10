@@ -3,6 +3,7 @@
 // Run: `ilvm check examples/liveness_livelock_buggy.ilvm` -> FAIL LIVENESS [LIVENESS_LIVELOCK]!
 // Entering `ErrA` traps the machine in an inescapable 2-state cycle (`ErrA <-> ErrB`) with
 // zero path to `Done`. ILVM outputs the shortest stem + `[C0]..[C1]` lasso counterexample.
+
 module liveness_livelock_buggy version 1
 
 type Phase = enum { Init, ErrA, ErrB, Done }

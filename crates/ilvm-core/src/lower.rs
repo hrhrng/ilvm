@@ -331,14 +331,14 @@ fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {
     })
 }
 
-fn contains_perform(stmts: &[Stmt]) -> bool {
+fn contains_perform_or_return(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Perform { .. } | Stmt::Quorum { .. } => true,
+        Stmt::Perform { .. } | Stmt::Quorum { .. } | Stmt::Return { .. } => true,
         Stmt::If {
             then_body,
             else_body,
             ..
-        } => contains_perform(then_body) || contains_perform(else_body),
+        } => contains_perform_or_return(then_body) || contains_perform_or_return(else_body),
         _ => false,
     })
 }
@@ -426,8 +426,9 @@ fn lower_seq(
                 else_body,
                 ..
             } => {
-                let has_perf = contains_perform(then_body) || contains_perform(else_body);
-                if has_perf {
+                let has_early_exit = contains_perform_or_return(then_body)
+                    || contains_perform_or_return(else_body);
+                if has_early_exit {
                     let mut then_locals = locals.clone();
                     let then_actions = lower_seq(
                         then_body,

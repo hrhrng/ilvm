@@ -1,0 +1,24 @@
+// Behavioral Subtyping Contract for `LspShared` (`crates/ilvm-cli/src/lsp.rs`),
+// enforced directly by `spec/ledger.ilvm` via Liskov-Wing subtyping (`bind: type LspShared`).
+
+module lsp_shared_contract version 1
+
+state LspSharedContract {
+  has_root_raw: bool = false,
+  has_root_canon: bool = false,
+  disk_sources_nonempty: bool = false,
+  compiled_ledgers_nonempty: bool = false,
+  ilvm_files_nonempty: bool = false,
+}
+
+invariant INV_LSP_ROOT_PAIR_LOCKSTEP "raw and canonical workspace root paths are always initialized together" {
+  has_root_raw == has_root_canon
+}
+
+invariant INV_LSP_LEDGER_HAS_SOURCE "cached compiled ledgers always correspond to a cached .ilvm file" {
+  compiled_ledgers_nonempty => ilvm_files_nonempty
+}
+
+invariant INV_LSP_DISK_INDEX_REQUIRES_ROOT "disk workspace sources are never indexed before both raw and canonical roots are established" {
+  disk_sources_nonempty => (has_root_raw && has_root_canon)
+}

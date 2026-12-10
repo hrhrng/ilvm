@@ -355,6 +355,20 @@ fn test_ts_adapters_react_and_effect_codegen_and_determinism() {
     assert_eq!(effect1, effect2, "Effect adapter emission must be deterministic");
     assert!(effect1.contains("from \"effect\""));
     assert!(effect1.contains("Context.Tag"));
+    assert!(effect1.contains("Fx.catchAll"));
     assert!(effect1.contains("Fx.tryPromise") || effect1.contains("Fx.suspend"));
     assert!(effect1.contains("observe("));
+
+    let effect_v4_1 = emit_ts_adapter(&ir, TsAdapter::EffectV4);
+    let effect_v4_2 = emit_ts_adapter(&ir, TsAdapter::EffectV4);
+    assert_eq!(
+        effect_v4_1, effect_v4_2,
+        "Effect v4 adapter emission must be deterministic"
+    );
+    assert!(effect_v4_1.contains("from \"effect\""));
+    assert!(effect_v4_1.contains("Context.Service"));
+    assert!(effect_v4_1.contains("Fx.catch("));
+    assert!(!effect_v4_1.contains("Context.Tag"));
+    assert!(!effect_v4_1.contains("Fx.catchAll"));
+    assert!(effect_v4_1.contains("observe("));
 }

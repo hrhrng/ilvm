@@ -14,6 +14,7 @@ use ilvm_core::emit::lean_tv::emit_lean_translation_validation;
 use ilvm_core::tv::{TvLanguage, TvTypeSchema};
 use ilvm_scan::tv_extract::{detect_tv_language, extract_target_tv};
 
+use crate::attestation_gate_v1;
 use crate::read_src;
 
 const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
@@ -585,6 +586,358 @@ fn run_lake_check_on_export(
     })
 }
 
+/// Drive the self-hosted `attestation_gate_v1` pure core (`spec/attestation_gate.ilvm`,
+/// `INV-ILVM-46`) with online RV `OnViolation::FailFast` monitoring after every transition.
+pub(crate) fn drive_attestation_gate_verified<P: attestation_gate_v1::AttestGateStatePort>(
+    machine: &mut attestation_gate_v1::Machine,
+    start: attestation_gate_v1::Input,
+    port: &mut P,
+    max_steps: usize,
+) -> Result<Option<Result<(), &'static str>>, String> {
+    let mut pending: Option<attestation_gate_v1::Effect> = None;
+    let mut violation: Option<attestation_gate_v1::ViolationEvent> = None;
+    let mut fin = machine
+        .observe(
+            start,
+            attestation_gate_v1::OnViolation::FailFast,
+            |e| pending = Some(e),
+            |v| violation = Some(v),
+        )
+        .map_err(|e| format!("attestation_gate_v1 RV violation: {e}"))?;
+    if let Some(v) = violation {
+        return Err(format!(
+            "attestation_gate_v1 RV violation {}: {}",
+            v.invariant_id, v.description
+        ));
+    }
+    let mut steps = 0usize;
+    while let Some(eff) = pending.take() {
+        if steps >= max_steps {
+            return Err("attestation_gate_v1 max_steps exceeded".to_string());
+        }
+        steps += 1;
+        let outcome = port.execute(eff, &mut machine.state);
+        fin = machine
+            .observe(
+                attestation_gate_v1::Input::Resume(outcome),
+                attestation_gate_v1::OnViolation::FailFast,
+                |e| pending = Some(e),
+                |v| violation = Some(v),
+            )
+            .map_err(|e| format!("attestation_gate_v1 RV violation: {e}"))?;
+        if let Some(v) = violation {
+            return Err(format!(
+                "attestation_gate_v1 RV violation {}: {}",
+                v.invariant_id, v.description
+            ));
+        }
+    }
+    Ok(fin)
+}
+
+enum AttestPortMode<'a> {
+    FromExport {
+        export_path: &'a Path,
+    },
+    CompileAndExport {
+        tmp_dir: &'a Path,
+        proof_src: &'a str,
+        theorems: &'a [String],
+        lean_bin: &'a Path,
+        leanexport_bin: &'a Path,
+        export_out: Option<&'a Path>,
+    },
+}
+
+struct CliAttestGatePort<'a> {
+    mode: AttestPortMode<'a>,
+    lake_bin: &'a Path,
+    paranoid: bool,
+    require_sandbox: bool,
+    // Accumulated artifacts populated only in the verified order enforced by `attestation_gate_v1`
+    sandboxed: bool,
+    export_path_on_disk: Option<PathBuf>,
+    export_bytes_vec: Vec<u8>,
+    export_digest: Option<String>,
+    ndjson_decl_count: usize,
+    persisted_export_str: Option<String>,
+    compile_ms: u128,
+    export_ms: u128,
+    check_ms: u128,
+    kernels_accepted: Vec<String>,
+    axioms: Vec<String>,
+    forbidden_axioms: Vec<String>,
+    declarations_checked: usize,
+    error: Option<String>,
+    fatal_cli_error: Option<String>,
+}
+
+impl<'a> CliAttestGatePort<'a> {
+    fn new(
+        mode: AttestPortMode<'a>,
+        lake_bin: &'a Path,
+        paranoid: bool,
+        require_sandbox: bool,
+    ) -> Self {
+        Self {
+            mode,
+            lake_bin,
+            paranoid,
+            require_sandbox,
+            sandboxed: false,
+            export_path_on_disk: None,
+            export_bytes_vec: Vec::new(),
+            export_digest: None,
+            ndjson_decl_count: 0,
+            persisted_export_str: None,
+            compile_ms: 0,
+            export_ms: 0,
+            check_ms: 0,
+            kernels_accepted: Vec::new(),
+            axioms: Vec::new(),
+            forbidden_axioms: Vec::new(),
+            declarations_checked: 0,
+            error: None,
+            fatal_cli_error: None,
+        }
+    }
+}
+
+impl attestation_gate_v1::AttestGateStatePort for CliAttestGatePort<'_> {
+    fn execute(
+        &mut self,
+        effect: attestation_gate_v1::Effect,
+        state: &mut attestation_gate_v1::AttestGateState,
+    ) -> attestation_gate_v1::EffectOutcome {
+        use attestation_gate_v1::{Effect, EffectOutcome, ExportAudit, KernelVerdict};
+        match effect {
+            Effect::ProbeSandbox => {
+                let sb = bwrap_usable();
+                self.sandboxed = sb;
+                if self.require_sandbox && !sb {
+                    self.error = Some(
+                        "--require-sandbox requested, but bubblewrap (`bwrap --ro-bind / / true`) is unavailable or blocked by user-namespace policy"
+                            .to_string(),
+                    );
+                }
+                EffectOutcome::ProbeSandboxOk(sb)
+            }
+            Effect::PrepareProofCone => match &self.mode {
+                AttestPortMode::FromExport { export_path } => match fs::read(export_path) {
+                    Ok(bytes) => {
+                        if bytes.is_empty() {
+                            self.error = Some("export file is empty".to_string());
+                            return EffectOutcome::Rejected;
+                        }
+                        self.export_digest = Some(sha256_hex(&bytes));
+                        self.export_bytes_vec = bytes;
+                        self.export_path_on_disk = Some(export_path.to_path_buf());
+                        state.source_prepared = true;
+                        EffectOutcome::PrepareProofConeOk
+                    }
+                    Err(e) => {
+                        self.error = Some(format!(
+                            "failed to read export file '{}': {e}",
+                            export_path.display()
+                        ));
+                        EffectOutcome::Rejected
+                    }
+                },
+                AttestPortMode::CompileAndExport {
+                    tmp_dir,
+                    proof_src,
+                    theorems,
+                    lean_bin,
+                    leanexport_bin,
+                    ..
+                } => {
+                    let mod_name = "IlvmAttestMod";
+                    let mod_lean = tmp_dir.join(format!("{mod_name}.lean"));
+                    let mod_olean = tmp_dir.join(format!("{mod_name}.olean"));
+                    let export_path = tmp_dir.join("proof_export.ndjson");
+                    if let Err(e) = fs::write(&mod_lean, proof_src) {
+                        self.fatal_cli_error = Some(format!("failed to write temp module: {e}"));
+                        return EffectOutcome::Rejected;
+                    }
+                    let t0 = Instant::now();
+                    let compile_out = match Command::new(lean_bin)
+                        .arg("-R")
+                        .arg(tmp_dir)
+                        .arg("-o")
+                        .arg(&mod_olean)
+                        .arg(&mod_lean)
+                        .output()
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            self.fatal_cli_error = Some(format!("failed to execute lean: {e}"));
+                            return EffectOutcome::Rejected;
+                        }
+                    };
+                    self.compile_ms = t0.elapsed().as_millis();
+                    if !compile_out.status.success() {
+                        let diag = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&compile_out.stdout),
+                            String::from_utf8_lossy(&compile_out.stderr)
+                        );
+                        self.error = Some(format!("lean compilation failed: {}", diag.trim()));
+                        return EffectOutcome::Rejected;
+                    }
+                    let t1 = Instant::now();
+                    let mut exp_cmd = Command::new(leanexport_bin);
+                    exp_cmd.arg(mod_name).arg("--");
+                    for thm in *theorems {
+                        exp_cmd.arg(thm);
+                    }
+                    exp_cmd.env("LEAN_PATH", tmp_dir);
+                    let exp_out = match exp_cmd.output() {
+                        Ok(o) => o,
+                        Err(e) => {
+                            self.fatal_cli_error =
+                                Some(format!("failed to execute leanexport: {e}"));
+                            return EffectOutcome::Rejected;
+                        }
+                    };
+                    self.export_ms = t1.elapsed().as_millis();
+                    let exp_stderr = String::from_utf8_lossy(&exp_out.stderr).trim().to_string();
+                    let leanexport_panicked = exp_stderr.contains("PANIC")
+                        || exp_stderr.contains("not found in environment");
+                    if !exp_out.status.success()
+                        || exp_out.stdout.is_empty()
+                        || leanexport_panicked
+                    {
+                        self.export_bytes_vec = exp_out.stdout;
+                        self.error = Some(format!("leanexport failed: {exp_stderr}"));
+                        return EffectOutcome::Rejected;
+                    }
+                    if let Err(e) = fs::write(&export_path, &exp_out.stdout) {
+                        self.fatal_cli_error = Some(format!("failed to write NDJSON export: {e}"));
+                        return EffectOutcome::Rejected;
+                    }
+                    self.export_digest = Some(sha256_hex(&exp_out.stdout));
+                    self.export_bytes_vec = exp_out.stdout;
+                    self.export_path_on_disk = Some(export_path);
+                    state.source_prepared = true;
+                    EffectOutcome::PrepareProofConeOk
+                }
+            },
+            Effect::AuditNdjsonExport => {
+                let ndjson_info = inspect_ndjson_export(&self.export_bytes_vec);
+                self.ndjson_decl_count = ndjson_info.decl_count;
+                match &self.mode {
+                    AttestPortMode::FromExport { .. } => {
+                        if ndjson_info.decl_count == 0 || ndjson_info.theorem_names.is_empty() {
+                            self.error = Some(
+                                "vacuous export rejected: .ndjson contains 0 theorem declarations"
+                                    .to_string(),
+                            );
+                            return EffectOutcome::AuditNdjsonExportOk(ExportAudit::EmptyOrVacuous);
+                        }
+                        EffectOutcome::AuditNdjsonExportOk(ExportAudit::ValidNonEmpty)
+                    }
+                    AttestPortMode::CompileAndExport { theorems, .. } => {
+                        let missing_theorems: Vec<&str> = theorems
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|t| !ndjson_info.theorem_names.iter().any(|e| e == t))
+                            .collect();
+                        if ndjson_info.decl_count == 0 || !missing_theorems.is_empty() {
+                            self.error = Some(format!(
+                                "vacuous export rejected: missing requested theorem(s) in .ndjson export: [{}] (exported {} declarations)",
+                                missing_theorems.join(", "),
+                                ndjson_info.decl_count
+                            ));
+                            let audit = if ndjson_info.decl_count == 0 {
+                                ExportAudit::EmptyOrVacuous
+                            } else {
+                                ExportAudit::MissingTheorems
+                            };
+                            return EffectOutcome::AuditNdjsonExportOk(audit);
+                        }
+                        EffectOutcome::AuditNdjsonExportOk(ExportAudit::ValidNonEmpty)
+                    }
+                }
+            }
+            Effect::RunExternalKernels => {
+                let Some(ref export_path) = self.export_path_on_disk else {
+                    self.error = Some("internal error: missing prepared export path".to_string());
+                    return EffectOutcome::RunExternalKernelsOk(KernelVerdict::RunnerFailed);
+                };
+                match run_lake_check_on_export(
+                    self.lake_bin,
+                    export_path,
+                    self.paranoid,
+                    self.require_sandbox,
+                ) {
+                    Ok(outcome) => {
+                        self.sandboxed = outcome.sandboxed;
+                        self.kernels_accepted = outcome.kernels_accepted;
+                        self.axioms = outcome.axioms;
+                        self.forbidden_axioms = outcome.forbidden_axioms;
+                        self.declarations_checked =
+                            outcome.declarations_checked.max(self.ndjson_decl_count);
+                        self.check_ms = outcome.check_ms;
+                        self.error = outcome.error.clone();
+                        let verdict = if outcome.passed {
+                            KernelVerdict::AllAccepted
+                        } else if !self.forbidden_axioms.is_empty() {
+                            KernelVerdict::ForbiddenAxiom
+                        } else if outcome
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("vacuous"))
+                        {
+                            KernelVerdict::VacuousZeroDecl
+                        } else if outcome
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("accepting kernel"))
+                        {
+                            KernelVerdict::InsufficientKernels
+                        } else {
+                            KernelVerdict::RunnerFailed
+                        };
+                        EffectOutcome::RunExternalKernelsOk(verdict)
+                    }
+                    Err(e) => {
+                        self.fatal_cli_error = Some(e);
+                        EffectOutcome::RunExternalKernelsOk(KernelVerdict::RunnerFailed)
+                    }
+                }
+            }
+            Effect::FinalizeVerifiedOutput => {
+                if let AttestPortMode::CompileAndExport {
+                    export_out: Some(dest),
+                    ..
+                } = &self.mode
+                {
+                    if let Some(parent) = dest.parent()
+                        && !parent.as_os_str().is_empty()
+                        && let Err(e) = fs::create_dir_all(parent)
+                    {
+                        self.error = Some(format!(
+                            "failed to create export parent directory '{}': {e}",
+                            parent.display()
+                        ));
+                        return EffectOutcome::Rejected;
+                    }
+                    if let Err(e) = fs::write(dest, &self.export_bytes_vec) {
+                        self.error = Some(format!(
+                            "failed to write standalone proof export '{}': {e}",
+                            dest.display()
+                        ));
+                        return EffectOutcome::Rejected;
+                    }
+                    self.persisted_export_str = Some(dest.to_string_lossy().to_string());
+                }
+                state.output_finalized = true;
+                EffectOutcome::FinalizeVerifiedOutputOk
+            }
+        }
+    }
+}
+
 pub(crate) fn cmd_attest_lean(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
@@ -719,126 +1072,60 @@ pub(crate) fn cmd_attest_lean(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| tc_bin.join("lake"));
 
     // Decoupled standalone verification mode: verify an archived `.ndjson` proof cone directly
-    // WITHOUT invoking Lean's elaborator or `leanexport`!
+    // WITHOUT invoking Lean's elaborator or `leanexport` — driven by self-hosted `attestation_gate_v1`!
     if let Some(export_path) = from_export_opt {
         let export_path_str = export_path.to_string_lossy().to_string();
-        let bytes = match fs::read(&export_path) {
-            Ok(b) => b,
-            Err(e) => {
-                emit_attest_result(
-                    json_output,
-                    &AttestReport {
-                        mode: "from_export",
-                        passed: false,
-                        proof_path: &export_path_str,
-                        export_file: Some(&export_path_str),
-                        export_sha256: None,
-                        paranoid,
-                        require_sandbox,
-                        sandboxed: false,
-                        theorems: &theorems,
-                        export_bytes: 0,
-                        declarations_checked: 0,
-                        kernels_accepted: &[],
-                        axioms: &[],
-                        forbidden_axioms: &[],
-                        compile_ms: 0,
-                        export_ms: 0,
-                        check_ms: 0,
-                        error: Some(&format!("failed to read export file '{}': {e}", export_path.display())),
-                    },
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        if bytes.is_empty() {
-            emit_attest_result(
-                json_output,
-                &AttestReport {
-                    mode: "from_export",
-                    passed: false,
-                    proof_path: &export_path_str,
-                    export_file: Some(&export_path_str),
-                    export_sha256: None,
-                    paranoid,
-                    require_sandbox,
-                    sandboxed: false,
-                    theorems: &theorems,
-                    export_bytes: 0,
-                    declarations_checked: 0,
-                    kernels_accepted: &[],
-                    axioms: &[],
-                    forbidden_axioms: &[],
-                    compile_ms: 0,
-                    export_ms: 0,
-                    check_ms: 0,
-                    error: Some("export file is empty"),
-                },
-            );
+        let mut gate = attestation_gate_v1::Machine::new();
+        let mut port = CliAttestGatePort::new(
+            AttestPortMode::FromExport {
+                export_path: &export_path,
+            },
+            &lake_bin,
+            paranoid,
+            require_sandbox,
+        );
+        if let Err(rv_err) = drive_attestation_gate_verified(
+            &mut gate,
+            attestation_gate_v1::Input::StartEvaluateAttestation {
+                from_export: true,
+                is_paranoid: paranoid,
+                need_sandbox: require_sandbox,
+            },
+            &mut port,
+            16,
+        ) {
+            eprintln!("error: self-hosted attestation_gate_v1 fail-fast RV violation: {rv_err}");
             return ExitCode::FAILURE;
         }
-        let digest = sha256_hex(&bytes);
-        let ndjson_info = inspect_ndjson_export(&bytes);
-        if ndjson_info.decl_count == 0 || ndjson_info.theorem_names.is_empty() {
-            emit_attest_result(
-                json_output,
-                &AttestReport {
-                    mode: "from_export",
-                    passed: false,
-                    proof_path: &export_path_str,
-                    export_file: Some(&export_path_str),
-                    export_sha256: Some(&digest),
-                    paranoid,
-                    require_sandbox,
-                    sandboxed: false,
-                    theorems: &theorems,
-                    export_bytes: bytes.len(),
-                    declarations_checked: 0,
-                    kernels_accepted: &[],
-                    axioms: &[],
-                    forbidden_axioms: &[],
-                    compile_ms: 0,
-                    export_ms: 0,
-                    check_ms: 0,
-                    error: Some(
-                        "vacuous export rejected: .ndjson contains 0 theorem declarations",
-                    ),
-                },
-            );
+        if let Some(fatal) = port.fatal_cli_error {
+            eprintln!("error: {fatal}");
             return ExitCode::FAILURE;
         }
-        let outcome = match run_lake_check_on_export(&lake_bin, &export_path, paranoid, require_sandbox) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let decls_checked = outcome.declarations_checked.max(ndjson_info.decl_count);
+        let passed = gate.state.phase == attestation_gate_v1::AttestPhase::Attested;
         emit_attest_result(
             json_output,
             &AttestReport {
                 mode: "from_export",
-                passed: outcome.passed,
+                passed,
                 proof_path: &export_path_str,
                 export_file: Some(&export_path_str),
-                export_sha256: Some(&digest),
+                export_sha256: port.export_digest.as_deref(),
                 paranoid,
                 require_sandbox,
-                sandboxed: outcome.sandboxed,
+                sandboxed: port.sandboxed,
                 theorems: &theorems,
-                export_bytes: bytes.len(),
-                declarations_checked: decls_checked,
-                kernels_accepted: &outcome.kernels_accepted,
-                axioms: &outcome.axioms,
-                forbidden_axioms: &outcome.forbidden_axioms,
+                export_bytes: port.export_bytes_vec.len(),
+                declarations_checked: port.declarations_checked,
+                kernels_accepted: &port.kernels_accepted,
+                axioms: &port.axioms,
+                forbidden_axioms: &port.forbidden_axioms,
                 compile_ms: 0,
                 export_ms: 0,
-                check_ms: outcome.check_ms,
-                error: outcome.error.as_deref(),
+                check_ms: port.check_ms,
+                error: port.error.as_deref(),
             },
         );
-        return if outcome.passed {
+        return if passed {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -912,238 +1199,59 @@ fn run_attest_pipeline(
     lake_bin: &Path,
     json_output: bool,
 ) -> ExitCode {
-    let mod_name = "IlvmAttestMod";
-    let mod_lean = tmp_dir.join(format!("{mod_name}.lean"));
-    let mod_olean = tmp_dir.join(format!("{mod_name}.olean"));
-    let export_path = tmp_dir.join("proof_export.ndjson");
-
-    if let Err(e) = fs::write(&mod_lean, proof_src) {
-        eprintln!("error: failed to write temp module: {e}");
+    let mut gate = attestation_gate_v1::Machine::new();
+    let mut port = CliAttestGatePort::new(
+        AttestPortMode::CompileAndExport {
+            tmp_dir,
+            proof_src,
+            theorems,
+            lean_bin,
+            leanexport_bin,
+            export_out,
+        },
+        lake_bin,
+        paranoid,
+        require_sandbox,
+    );
+    if let Err(rv_err) = drive_attestation_gate_verified(
+        &mut gate,
+        attestation_gate_v1::Input::StartEvaluateAttestation {
+            from_export: false,
+            is_paranoid: paranoid,
+            need_sandbox: require_sandbox,
+        },
+        &mut port,
+        16,
+    ) {
+        eprintln!("error: self-hosted attestation_gate_v1 fail-fast RV violation: {rv_err}");
         return ExitCode::FAILURE;
     }
-
-    // Fail-closed early check if `--require-sandbox` is requested and bwrap is unavailable
-    if require_sandbox && !bwrap_usable() {
-        emit_attest_result(
-            json_output,
-            &AttestReport {
-                mode: "compile_and_export",
-                passed: false,
-                proof_path: proof_path_str,
-                export_file: None,
-                export_sha256: None,
-                paranoid,
-                require_sandbox,
-                sandboxed: false,
-                theorems,
-                export_bytes: 0,
-                declarations_checked: 0,
-                kernels_accepted: &[],
-                axioms: &[],
-                forbidden_axioms: &[],
-                compile_ms: 0,
-                export_ms: 0,
-                check_ms: 0,
-                error: Some(
-                    "--require-sandbox requested, but bubblewrap (`bwrap --ro-bind / / true`) is unavailable or blocked by user-namespace policy",
-                ),
-            },
-        );
+    if let Some(fatal) = port.fatal_cli_error {
+        eprintln!("error: {fatal}");
         return ExitCode::FAILURE;
     }
-
-    // Step 1: Compile proof `.lean` -> `.olean` via official `lean`
-    let t0 = Instant::now();
-    let compile_out = match Command::new(lean_bin)
-        .arg("-R")
-        .arg(tmp_dir)
-        .arg("-o")
-        .arg(&mod_olean)
-        .arg(&mod_lean)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: failed to execute lean: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let compile_ms = t0.elapsed().as_millis();
-    if !compile_out.status.success() {
-        let diag = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&compile_out.stdout),
-            String::from_utf8_lossy(&compile_out.stderr)
-        );
-        emit_attest_result(
-            json_output,
-            &AttestReport {
-                mode: "compile_and_export",
-                passed: false,
-                proof_path: proof_path_str,
-                export_file: None,
-                export_sha256: None,
-                paranoid,
-                require_sandbox,
-                sandboxed: false,
-                theorems,
-                export_bytes: 0,
-                declarations_checked: 0,
-                kernels_accepted: &[],
-                axioms: &[],
-                forbidden_axioms: &[],
-                compile_ms,
-                export_ms: 0,
-                check_ms: 0,
-                error: Some(&format!("lean compilation failed: {}", diag.trim())),
-            },
-        );
-        return ExitCode::FAILURE;
-    }
-
-    // Step 2: Export minimal transitive theorem cone via `leanexport <mod> -- <theorems...>`
-    let t1 = Instant::now();
-    let mut exp_cmd = Command::new(leanexport_bin);
-    exp_cmd.arg(mod_name).arg("--");
-    for thm in theorems {
-        exp_cmd.arg(thm);
-    }
-    exp_cmd.env("LEAN_PATH", tmp_dir);
-    let exp_out = match exp_cmd.output() {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: failed to execute leanexport: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let export_ms = t1.elapsed().as_millis();
-    let exp_stderr = String::from_utf8_lossy(&exp_out.stderr).trim().to_string();
-    let leanexport_panicked =
-        exp_stderr.contains("PANIC") || exp_stderr.contains("not found in environment");
-    if !exp_out.status.success() || exp_out.stdout.is_empty() || leanexport_panicked {
-        emit_attest_result(
-            json_output,
-            &AttestReport {
-                mode: "compile_and_export",
-                passed: false,
-                proof_path: proof_path_str,
-                export_file: None,
-                export_sha256: None,
-                paranoid,
-                require_sandbox,
-                sandboxed: false,
-                theorems,
-                export_bytes: exp_out.stdout.len(),
-                declarations_checked: 0,
-                kernels_accepted: &[],
-                axioms: &[],
-                forbidden_axioms: &[],
-                compile_ms,
-                export_ms,
-                check_ms: 0,
-                error: Some(&format!("leanexport failed: {exp_stderr}")),
-            },
-        );
-        return ExitCode::FAILURE;
-    }
-    let ndjson_info = inspect_ndjson_export(&exp_out.stdout);
-    let missing_theorems: Vec<&str> = theorems
-        .iter()
-        .map(String::as_str)
-        .filter(|t| !ndjson_info.theorem_names.iter().any(|e| e == t))
-        .collect();
-    if ndjson_info.decl_count == 0 || !missing_theorems.is_empty() {
-        emit_attest_result(
-            json_output,
-            &AttestReport {
-                mode: "compile_and_export",
-                passed: false,
-                proof_path: proof_path_str,
-                export_file: None,
-                export_sha256: None,
-                paranoid,
-                require_sandbox,
-                sandboxed: false,
-                theorems,
-                export_bytes: exp_out.stdout.len(),
-                declarations_checked: 0,
-                kernels_accepted: &[],
-                axioms: &[],
-                forbidden_axioms: &[],
-                compile_ms,
-                export_ms,
-                check_ms: 0,
-                error: Some(&format!(
-                    "vacuous export rejected: missing requested theorem(s) in .ndjson export: [{}] (exported {} declarations)",
-                    missing_theorems.join(", "),
-                    ndjson_info.decl_count
-                )),
-            },
-        );
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = fs::write(&export_path, &exp_out.stdout) {
-        eprintln!("error: failed to write NDJSON export: {e}");
-        return ExitCode::FAILURE;
-    }
-    let export_bytes = exp_out.stdout.len();
-    let export_digest = sha256_hex(&exp_out.stdout);
-
-    // Step 3: Run independent multi-kernel checker (`lake check --from-export=... [--paranoid]`)
-    let outcome = match run_lake_check_on_export(lake_bin, &export_path, paranoid, require_sandbox) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Fail-closed persistence: only materialize `--export-out` if attestation PASSED.
-    let mut persisted_export_str: Option<String> = None;
-    let mut final_passed = outcome.passed;
-    let mut final_error = outcome.error.clone();
-    if final_passed && let Some(dest) = export_out {
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            final_passed = false;
-            final_error = Some(format!(
-                "failed to create export parent directory '{}': {e}",
-                parent.display()
-            ));
-        } else if let Err(e) = fs::write(dest, &exp_out.stdout) {
-            final_passed = false;
-            final_error = Some(format!(
-                "failed to write standalone proof export '{}': {e}",
-                dest.display()
-            ));
-        } else {
-            persisted_export_str = Some(dest.to_string_lossy().to_string());
-        }
-    }
-
+    let final_passed = gate.state.phase == attestation_gate_v1::AttestPhase::Attested;
     emit_attest_result(
         json_output,
         &AttestReport {
             mode: "compile_and_export",
             passed: final_passed,
             proof_path: proof_path_str,
-            export_file: persisted_export_str.as_deref(),
-            export_sha256: Some(&export_digest),
+            export_file: port.persisted_export_str.as_deref(),
+            export_sha256: port.export_digest.as_deref(),
             paranoid,
             require_sandbox,
-            sandboxed: outcome.sandboxed,
+            sandboxed: port.sandboxed,
             theorems,
-            export_bytes,
-            declarations_checked: outcome.declarations_checked.max(ndjson_info.decl_count),
-            kernels_accepted: &outcome.kernels_accepted,
-            axioms: &outcome.axioms,
-            forbidden_axioms: &outcome.forbidden_axioms,
-            compile_ms,
-            export_ms,
-            check_ms: outcome.check_ms,
-            error: final_error.as_deref(),
+            export_bytes: port.export_bytes_vec.len(),
+            declarations_checked: port.declarations_checked,
+            kernels_accepted: &port.kernels_accepted,
+            axioms: &port.axioms,
+            forbidden_axioms: &port.forbidden_axioms,
+            compile_ms: port.compile_ms,
+            export_ms: port.export_ms,
+            check_ms: port.check_ms,
+            error: port.error.as_deref(),
         },
     );
 

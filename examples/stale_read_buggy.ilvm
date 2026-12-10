@@ -28,21 +28,26 @@ invariant INV_NO_WRITE_AFTER_DELETE "patches must never land on an already-delet
 flow delete_obj() requires authoritative == Active {
   @del
   perform delete_resource() on {
-    Rejected | Ambiguous => { return Err("del_failed"); }
+    Rejected | Ambiguous => {
+      return Err("del_failed");
+    }
   };
 }
 
 flow patch_via_stale_cache() {
   @read_cache
   let cached = perform read_informer_phase(authoritative) on {
-    Rejected | Ambiguous => { return Err("cache_err"); }
+    Rejected | Ambiguous => {
+      return Err("cache_err");
+    }
   };
-
   // BUG: trusts stale Informer cache without CAS / resourceVersion fencing!
   if cached == Active {
     @write_patch
     perform apply_patch() on {
-      Rejected | Ambiguous => { return Err("patch_err"); }
+      Rejected | Ambiguous => {
+        return Err("patch_err");
+      }
     };
   }
 }

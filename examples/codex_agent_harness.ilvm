@@ -51,14 +51,13 @@ invariant INV_CANCELLED_CLEAN "user-cancelled turns must leave zero active tool 
 }
 
 eventually LIVE_TURN_CONVERGES "once RunningTools starts, the turn always reaches Completed, Cancelled, or NeedsReconcile" {
-  phase == RunningTools ~> (phase == Completed || phase == Cancelled || phase == NeedsReconcile)
+  phase == RunningTools ~> phase == Completed || phase == Cancelled || phase == NeedsReconcile
 }
 
 flow run_turn(req_mode: ApprovalMode) requires_cap(AgentAuth, ExecTool) requires phase == Idle {
   mode = req_mode;
   turn_epoch = turn_epoch + 1;
   phase = Authorizing;
-
   @auth_llm
   perform auth_session(turn_epoch, api_key) on {
     Rejected(code) => {
@@ -75,7 +74,6 @@ flow run_turn(req_mode: ApprovalMode) requires_cap(AgentAuth, ExecTool) requires
       return Err("auth_ambiguous");
     }
   };
-
   if is_tool_allowed(mode, RunTests) {
     phase = RunningTools;
     @run_tools

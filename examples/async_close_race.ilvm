@@ -4,6 +4,7 @@
 // - Concurrent check (`ilvm check examples/async_close_race.ilvm --concurrency 2`): FAILS!
 //   `connect()` suspends at `@await_dial`, `close()` races concurrently and sets `closed = true`,
 //   then `connect()` resumes and installs `has_conn = true` on an already-closed connection.
+
 module async_close_race version 1
 
 state Conn {
@@ -25,8 +26,12 @@ flow connect() {
   }
   @await_dial
   perform dial() on {
-    Rejected  => { return Err("dial_failed"); }
-    Ambiguous => { return Err("dial_cancelled"); }
+    Rejected => {
+      return Err("dial_failed");
+    }
+    Ambiguous => {
+      return Err("dial_cancelled");
+    }
   };
   // Bug: missing `if !closed` re-check after resuming from `@await_dial`!
   has_conn = true;

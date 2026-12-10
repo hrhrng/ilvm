@@ -130,10 +130,11 @@ impl Machine {
                                     self.state.gate_fault = true;
                                     self.state.phase = GatePhase::FailClosedError;
                                     finished = Some(Err("unverified_contract_exemption"));
+                                } else {
+                                    self.state.phase = GatePhase::ContractsChecked;
+                                    emit(Effect::SealViolationAnalysis);
+                                    self.active_frame = Some(CheckpointFrame::V1_SealViolations { c_out, use_ledger });
                                 }
-                                self.state.phase = GatePhase::ContractsChecked;
-                                emit(Effect::SealViolationAnalysis);
-                                self.active_frame = Some(CheckpointFrame::V1_SealViolations { c_out, use_ledger });
                             }
                             EffectOutcome::Rejected => {
                                 self.state.gate_fault = true;
@@ -175,17 +176,18 @@ impl Machine {
                                     self.state.gate_fault = true;
                                     self.state.phase = GatePhase::FailClosedError;
                                     finished = Some(Err("unverified_violation_exemption"));
-                                }
-                                if ((((self.state.contract_outcome == ContractAudit::ContractWeakened) || (self.state.contract_outcome == ContractAudit::CoverageRegressed)) || (self.state.violation_outcome == ViolationAudit::NewBlocking)) || (self.state.violation_outcome == ViolationAudit::BidirCegarFailed)) {
-                                    self.state.phase = GatePhase::Blocked;
-                                    finished = Some(Ok(()));
                                 } else {
-                                    if (self.state.violation_outcome == ViolationAudit::VerifiedFix) {
-                                        self.state.phase = GatePhase::Fixed;
+                                    if ((((self.state.contract_outcome == ContractAudit::ContractWeakened) || (self.state.contract_outcome == ContractAudit::CoverageRegressed)) || (self.state.violation_outcome == ViolationAudit::NewBlocking)) || (self.state.violation_outcome == ViolationAudit::BidirCegarFailed)) {
+                                        self.state.phase = GatePhase::Blocked;
                                         finished = Some(Ok(()));
                                     } else {
-                                        self.state.phase = GatePhase::Pass;
-                                        finished = Some(Ok(()));
+                                        if (self.state.violation_outcome == ViolationAudit::VerifiedFix) {
+                                            self.state.phase = GatePhase::Fixed;
+                                            finished = Some(Ok(()));
+                                        } else {
+                                            self.state.phase = GatePhase::Pass;
+                                            finished = Some(Ok(()));
+                                        }
                                     }
                                 }
                             }

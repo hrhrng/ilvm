@@ -2023,12 +2023,215 @@ pub struct AssumptionGroundingReport {
     pub counterexample_steps: Vec<String>,
 }
 
-/// Closed-loop Assume-Guarantee Runtime Grounding:
+fn storage_env_to_grounding_tier(s: StorageEnv) -> crate::assumption_grounding_v1::StorageTier {
+    use crate::assumption_grounding_v1::StorageTier;
+    match s {
+        StorageEnv::Serializable => StorageTier::Serializable,
+        StorageEnv::SnapshotIsolation => StorageTier::SnapshotIsolation,
+        StorageEnv::Linearizable => StorageTier::Linearizable,
+        StorageEnv::ReadCommitted => StorageTier::ReadCommitted,
+        StorageEnv::Eventual => StorageTier::Eventual,
+    }
+}
+
+fn grounding_tier_to_storage_env(t: crate::assumption_grounding_v1::StorageTier) -> StorageEnv {
+    use crate::assumption_grounding_v1::StorageTier;
+    match t {
+        StorageTier::Serializable => StorageEnv::Serializable,
+        StorageTier::SnapshotIsolation => StorageEnv::SnapshotIsolation,
+        StorageTier::Linearizable => StorageEnv::Linearizable,
+        StorageTier::ReadCommitted => StorageEnv::ReadCommitted,
+        StorageTier::Eventual => StorageEnv::Eventual,
+    }
+}
+
+/// Drive the self-hosted `assumption_grounding_v1` pure core (`spec/assumption_grounding.ilvm`,
+/// `INV-ILVM-44`) with online RV `OnViolation::FailFast` monitoring after every transition.
+fn drive_assumption_grounding_verified<
+    P: crate::assumption_grounding_v1::AssumptionGroundingStatePort,
+>(
+    machine: &mut crate::assumption_grounding_v1::Machine,
+    start: crate::assumption_grounding_v1::Input,
+    port: &mut P,
+    max_steps: usize,
+) -> Result<Option<Result<(), &'static str>>, String> {
+    use crate::assumption_grounding_v1::{Effect, Input, OnViolation, ViolationEvent};
+    let mut pending: Option<Effect> = None;
+    let mut violation: Option<ViolationEvent> = None;
+    let mut fin = machine
+        .observe(
+            start,
+            OnViolation::FailFast,
+            |e| pending = Some(e),
+            |v| violation = Some(v),
+        )
+        .map_err(|e| format!("assumption_grounding_v1 RV violation: {e}"))?;
+    if let Some(v) = violation {
+        return Err(format!("assumption_grounding_v1 RV violation {}: {}", v.invariant_id, v.description));
+    }
+    let mut steps = 0usize;
+    while let Some(eff) = pending.take() {
+        if steps >= max_steps {
+            return Err("assumption_grounding_v1 max_steps exceeded".to_string());
+        }
+        steps += 1;
+        let outcome = port.execute(eff, &mut machine.state);
+        fin = machine
+            .observe(
+                Input::Resume(outcome),
+                OnViolation::FailFast,
+                |e| pending = Some(e),
+                |v| violation = Some(v),
+            )
+            .map_err(|e| format!("assumption_grounding_v1 RV violation: {e}"))?;
+        if let Some(v) = violation {
+            return Err(format!("assumption_grounding_v1 RV violation {}: {}", v.invariant_id, v.description));
+        }
+    }
+    Ok(fin)
+}
+
+struct CoreGroundingPort<'a> {
+    module: &'a IrModule,
+    eff_declared: &'a MiddlewareEnvSpec,
+    declared_storage: StorageEnv,
+    history: &'a ConsistencyHistory,
+    checked_model: ConsistencyModel,
+    base_cfg: &'a CheckConfig,
+    rep_decl: Option<crate::checker::CheckReport>,
+    trace_report: Option<ConsistencyReport>,
+    degraded_storage: Option<StorageEnv>,
+    observed_label: String,
+    rep_deg: Option<crate::checker::CheckReport>,
+    fatal_diag: Option<Diagnostic>,
+}
+
+impl crate::assumption_grounding_v1::AssumptionGroundingStatePort for CoreGroundingPort<'_> {
+    fn execute(
+        &mut self,
+        effect: crate::assumption_grounding_v1::Effect,
+        state: &mut crate::assumption_grounding_v1::AssumptionGroundingState,
+    ) -> crate::assumption_grounding_v1::EffectOutcome {
+        use crate::assumption_grounding_v1::{
+            CheckOutcome, Effect, EffectOutcome, TraceOutcome,
+        };
+        match effect {
+            Effect::SealDeclaredCheck => {
+                let composed_decl = compose_module_with_env(self.module, self.eff_declared);
+                let mut cfg_decl = self.base_cfg.clone();
+                cfg_decl.max_concurrent_frames = cfg_decl
+                    .max_concurrent_frames
+                    .max(composed_decl.recommended_concurrency);
+                match check_module(&composed_decl.ir, &cfg_decl) {
+                    Ok(rep) => {
+                        self.rep_decl = Some(rep);
+                        state.declared_sealed = true;
+                        EffectOutcome::SealDeclaredCheckOk
+                    }
+                    Err(diag) => {
+                        self.fatal_diag = Some(diag);
+                        EffectOutcome::Rejected
+                    }
+                }
+            }
+            Effect::ReadDeclaredOutcome => match &self.rep_decl {
+                Some(rep) if rep.is_ok() => {
+                    EffectOutcome::ReadDeclaredOutcomeOk(CheckOutcome::Safe)
+                }
+                Some(_) => EffectOutcome::ReadDeclaredOutcomeOk(CheckOutcome::Buggy),
+                None => EffectOutcome::Rejected,
+            },
+            Effect::SealTraceAudit => {
+                let rep = check_consistency(self.history, self.checked_model);
+                self.trace_report = Some(rep);
+                state.trace_sealed = true;
+                EffectOutcome::SealTraceAuditOk
+            }
+            Effect::ReadTraceOutcome => match &self.trace_report {
+                Some(rep) if rep.ok => {
+                    self.observed_label = self.declared_storage.as_str().to_string();
+                    EffectOutcome::ReadTraceOutcomeOk(TraceOutcome::Conforms)
+                }
+                Some(_) => EffectOutcome::ReadTraceOutcomeOk(TraceOutcome::Violated),
+                None => EffectOutcome::Rejected,
+            },
+            Effect::InferDegradedTier => {
+                let (deg, label) = match self.declared_storage {
+                    StorageEnv::Serializable => {
+                        if check_consistency(self.history, ConsistencyModel::SnapshotIsolation).ok {
+                            (StorageEnv::SnapshotIsolation, "storage:si".to_string())
+                        } else if check_consistency(self.history, ConsistencyModel::ReadCommitted).ok
+                        {
+                            (StorageEnv::ReadCommitted, "storage:rc".to_string())
+                        } else {
+                            (
+                                StorageEnv::ReadCommitted,
+                                "storage:below-rc (re-checked as storage:rc)".to_string(),
+                            )
+                        }
+                    }
+                    StorageEnv::SnapshotIsolation => {
+                        if check_consistency(self.history, ConsistencyModel::ReadCommitted).ok {
+                            (StorageEnv::ReadCommitted, "storage:rc".to_string())
+                        } else {
+                            (
+                                StorageEnv::ReadCommitted,
+                                "storage:below-rc (re-checked as storage:rc)".to_string(),
+                            )
+                        }
+                    }
+                    StorageEnv::Linearizable
+                    | StorageEnv::ReadCommitted
+                    | StorageEnv::Eventual => {
+                        (StorageEnv::Eventual, "storage:eventual".to_string())
+                    }
+                };
+                self.degraded_storage = Some(deg);
+                self.observed_label = label;
+                EffectOutcome::InferDegradedTierOk(storage_env_to_grounding_tier(deg))
+            }
+            Effect::SealDegradedCheck => {
+                let deg = self
+                    .degraded_storage
+                    .unwrap_or_else(|| grounding_tier_to_storage_env(state.observed_level));
+                let mut degraded_env = self.eff_declared.clone();
+                degraded_env.storage = Some(deg);
+                let composed_deg = compose_module_with_env(self.module, &degraded_env);
+                let mut cfg_deg = self.base_cfg.clone();
+                cfg_deg.max_concurrent_frames = cfg_deg
+                    .max_concurrent_frames
+                    .max(composed_deg.recommended_concurrency);
+                match check_module(&composed_deg.ir, &cfg_deg) {
+                    Ok(rep) => {
+                        self.rep_deg = Some(rep);
+                        state.degraded_sealed = true;
+                        EffectOutcome::SealDegradedCheckOk
+                    }
+                    Err(diag) => {
+                        self.fatal_diag = Some(diag);
+                        EffectOutcome::Rejected
+                    }
+                }
+            }
+            Effect::ReadDegradedOutcome => match &self.rep_deg {
+                Some(rep) if rep.is_ok() => {
+                    EffectOutcome::ReadDegradedOutcomeOk(CheckOutcome::Safe)
+                }
+                Some(_) => EffectOutcome::ReadDegradedOutcomeOk(CheckOutcome::Buggy),
+                None => EffectOutcome::Rejected,
+            },
+        }
+    }
+}
+
+/// Closed-loop Assume-Guarantee Runtime Grounding (`INV-ILVM-44`):
+/// Driven end-to-end by the self-hosted `assumption_grounding_v1` pure decision core
+/// (`spec/assumption_grounding.ilvm`) with online RV `OnViolation::FailFast` monitoring:
 /// 1. Verifies `module` in `ilvm-core`'s BFS kernel under `declared_env` (`Assume(env) |- App |= Inv`).
 /// 2. Audits real runtime `history` via `consistency::check_consistency` against the declared storage SLA.
 /// 3. If the real middleware broke its SLA, infers the strongest empirically observed storage level
-///    and automatically re-verifies `module` under that degraded `--env`, classifying whether the
-///    real middleware anomaly actually breaks a business invariant (`IMPACTED`) or the app is
+///    on the strict degradation lattice and automatically re-verifies `module` under that degraded `--env`,
+///    classifying whether the anomaly actually breaks a business invariant (`IMPACTED`) or the app is
 ///    formally immune (`IMMUNE`).
 pub fn ground_middleware_assumption(
     module: &IrModule,
@@ -2037,134 +2240,153 @@ pub fn ground_middleware_assumption(
     model_override: Option<ConsistencyModel>,
     base_cfg: &CheckConfig,
 ) -> Result<AssumptionGroundingReport, Diagnostic> {
+    use crate::assumption_grounding_v1::{GroundingVerdictKind, Input, Machine};
+
     let declared_storage = declared_env.storage.unwrap_or(StorageEnv::Serializable);
     let mut eff_declared = declared_env.clone();
     eff_declared.storage = Some(declared_storage);
-
-    // Stage 1: Design-time verification under declared `--env`
-    let composed_decl = compose_module_with_env(module, &eff_declared);
-    let mut cfg_decl = base_cfg.clone();
-    cfg_decl.max_concurrent_frames = cfg_decl
-        .max_concurrent_frames
-        .max(composed_decl.recommended_concurrency);
-    let rep_decl = check_module(&composed_decl.ir, &cfg_decl)?;
-    let declared_check_ok = rep_decl.is_ok();
-
-    // Stage 2: Runtime trace audit against declared storage SLA
     let checked_model = model_override.unwrap_or_else(|| declared_storage.to_consistency_model());
-    let trace_report = check_consistency(history, checked_model);
 
-    if trace_report.ok {
-        let (verdict, inv_id, inv_desc, steps) = if declared_check_ok {
-            (GroundingVerdict::AssumptionHeldAppSafe, None, None, Vec::new())
-        } else if let Some(ref cex) = rep_decl.violation {
+    let mut machine = Machine::new();
+    let mut port = CoreGroundingPort {
+        module,
+        eff_declared: &eff_declared,
+        declared_storage,
+        history,
+        checked_model,
+        base_cfg,
+        rep_decl: None,
+        trace_report: None,
+        degraded_storage: None,
+        observed_label: declared_storage.as_str().to_string(),
+        rep_deg: None,
+        fatal_diag: None,
+    };
+
+    if let Err(rv_err) = drive_assumption_grounding_verified(
+        &mut machine,
+        Input::StartEvaluateGrounding {
+            declared: storage_env_to_grounding_tier(declared_storage),
+        },
+        &mut port,
+        16,
+    ) {
+        return Err(Diagnostic::new(None, "E_ASSUMPTION_GROUNDING_RV", rv_err));
+    }
+
+    if let Some(diag) = port.fatal_diag.take() {
+        return Err(diag);
+    }
+
+    let rep_decl = port.rep_decl.ok_or_else(|| {
+        Diagnostic::new(
+            None,
+            "E_ASSUMPTION_GROUNDING_FAIL_CLOSED",
+            "self-hosted assumption_grounding_v1 terminated without nominal BFS report",
+        )
+    })?;
+    let trace_report = port.trace_report.ok_or_else(|| {
+        Diagnostic::new(
+            None,
+            "E_ASSUMPTION_GROUNDING_FAIL_CLOSED",
+            "self-hosted assumption_grounding_v1 terminated without trace consistency report",
+        )
+    })?;
+
+    let declared_check_ok = rep_decl.is_ok();
+    let extract_failure = |rep: &crate::checker::CheckReport| {
+        if let Some(ref cex) = rep.violation {
             (
-                GroundingVerdict::AssumptionHeldAppAlreadyBuggy,
                 Some(cex.invariant_id.clone()),
                 Some(cex.business_description.clone()),
                 cex.trace.iter().map(|s| s.event.clone()).collect(),
             )
         } else {
             (
-                GroundingVerdict::AssumptionHeldAppAlreadyBuggy,
                 Some("LIVENESS".to_string()),
-                rep_decl
-                    .liveness_violation
+                rep.liveness_violation
                     .as_ref()
                     .map(|l| l.business_description.clone()),
                 Vec::new(),
             )
+        }
+    };
+
+    let (verdict, observed_check_ok, observed_states_explored, inv_id, inv_desc, steps) =
+        match machine.state.verdict {
+            GroundingVerdictKind::Safe => (
+                GroundingVerdict::AssumptionHeldAppSafe,
+                declared_check_ok,
+                rep_decl.states_explored,
+                None,
+                None,
+                Vec::new(),
+            ),
+            GroundingVerdictKind::AlreadyBuggy => {
+                let (id, desc, st) = extract_failure(&rep_decl);
+                (
+                    GroundingVerdict::AssumptionHeldAppAlreadyBuggy,
+                    declared_check_ok,
+                    rep_decl.states_explored,
+                    id,
+                    desc,
+                    st,
+                )
+            }
+            GroundingVerdictKind::BrokenImmune => {
+                let deg_states = port
+                    .rep_deg
+                    .as_ref()
+                    .map(|r| r.states_explored)
+                    .unwrap_or(0);
+                (
+                    GroundingVerdict::AssumptionBrokenAppImmune,
+                    true,
+                    deg_states,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            }
+            GroundingVerdictKind::BrokenImpacted => {
+                let rep_deg = port.rep_deg.as_ref().ok_or_else(|| {
+                    Diagnostic::new(
+                        None,
+                        "E_ASSUMPTION_GROUNDING_FAIL_CLOSED",
+                        "self-hosted assumption_grounding_v1 reached BrokenImpacted without degraded BFS report",
+                    )
+                })?;
+                let (id, desc, st) = extract_failure(rep_deg);
+                (
+                    GroundingVerdict::AssumptionBrokenAppImpacted,
+                    false,
+                    rep_deg.states_explored,
+                    id,
+                    desc,
+                    st,
+                )
+            }
+            GroundingVerdictKind::Pending | GroundingVerdictKind::FailClosedError => {
+                return Err(Diagnostic::new(
+                    None,
+                    "E_ASSUMPTION_GROUNDING_FAIL_CLOSED",
+                    format!(
+                        "self-hosted assumption_grounding_v1 failed closed (phase={:?}, verdict={:?})",
+                        machine.state.phase, machine.state.verdict
+                    ),
+                ));
+            }
         };
-        return Ok(AssumptionGroundingReport {
-            module_name: module.name.clone(),
-            verdict,
-            declared_storage: declared_storage.as_str().to_string(),
-            observed_storage: declared_storage.as_str().to_string(),
-            declared_check_ok,
-            declared_states_explored: rep_decl.states_explored,
-            observed_check_ok: declared_check_ok,
-            observed_states_explored: rep_decl.states_explored,
-            trace_report,
-            broken_invariant_id: inv_id,
-            broken_invariant_desc: inv_desc,
-            counterexample_steps: steps,
-        });
-    }
-
-    // Stage 3: Infer empirically degraded storage level from the real trace and re-check `module`!
-    let (degraded_storage, observed_label) = match declared_storage {
-        StorageEnv::Serializable => {
-            if check_consistency(history, ConsistencyModel::SnapshotIsolation).ok {
-                (StorageEnv::SnapshotIsolation, "storage:si".to_string())
-            } else if check_consistency(history, ConsistencyModel::ReadCommitted).ok {
-                (StorageEnv::ReadCommitted, "storage:rc".to_string())
-            } else {
-                (
-                    StorageEnv::ReadCommitted,
-                    "storage:below-rc (re-checked as storage:rc)".to_string(),
-                )
-            }
-        }
-        StorageEnv::SnapshotIsolation => {
-            if check_consistency(history, ConsistencyModel::ReadCommitted).ok {
-                (StorageEnv::ReadCommitted, "storage:rc".to_string())
-            } else {
-                (
-                    StorageEnv::ReadCommitted,
-                    "storage:below-rc (re-checked as storage:rc)".to_string(),
-                )
-            }
-        }
-        StorageEnv::Linearizable | StorageEnv::ReadCommitted | StorageEnv::Eventual => {
-            (StorageEnv::Eventual, "storage:eventual".to_string())
-        }
-    };
-
-    let mut degraded_env = eff_declared.clone();
-    degraded_env.storage = Some(degraded_storage);
-    let composed_deg = compose_module_with_env(module, &degraded_env);
-    let mut cfg_deg = base_cfg.clone();
-    cfg_deg.max_concurrent_frames = cfg_deg
-        .max_concurrent_frames
-        .max(composed_deg.recommended_concurrency);
-    let rep_deg = check_module(&composed_deg.ir, &cfg_deg)?;
-    let observed_check_ok = rep_deg.is_ok();
-
-    let (verdict, inv_id, inv_desc, steps) = if observed_check_ok {
-        (
-            GroundingVerdict::AssumptionBrokenAppImmune,
-            None,
-            None,
-            Vec::new(),
-        )
-    } else if let Some(ref cex) = rep_deg.violation {
-        (
-            GroundingVerdict::AssumptionBrokenAppImpacted,
-            Some(cex.invariant_id.clone()),
-            Some(cex.business_description.clone()),
-            cex.trace.iter().map(|s| s.event.clone()).collect(),
-        )
-    } else {
-        (
-            GroundingVerdict::AssumptionBrokenAppImpacted,
-            Some("LIVENESS".to_string()),
-            rep_deg
-                .liveness_violation
-                .as_ref()
-                .map(|l| l.business_description.clone()),
-            Vec::new(),
-        )
-    };
 
     Ok(AssumptionGroundingReport {
         module_name: module.name.clone(),
         verdict,
         declared_storage: declared_storage.as_str().to_string(),
-        observed_storage: observed_label,
+        observed_storage: port.observed_label,
         declared_check_ok,
         declared_states_explored: rep_decl.states_explored,
         observed_check_ok,
-        observed_states_explored: rep_deg.states_explored,
+        observed_states_explored,
         trace_report,
         broken_invariant_id: inv_id,
         broken_invariant_desc: inv_desc,

@@ -1,7 +1,9 @@
+mod attestation_gate_v1;
 mod cegar_verifier_v1;
 mod cmd;
 mod diff_gate_v1;
 mod lsp;
+mod lsp_lifecycle_v1;
 mod pillar9_cli;
 mod repro_runner;
 mod v05_cli;

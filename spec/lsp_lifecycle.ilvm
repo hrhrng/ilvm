@@ -1,0 +1,174 @@
+// Strict Control-Plane Self-Hosting Spec for the Zero-Dep Stdio LSP Server
+// Lifecycle & Debounce Coordinator (`INV-ILVM-45`).
+//
+// `ilvm` verifies this spec with Multi-shot BFS + Tarjan SCC Liveness + 100%
+// Mutation Testing, then compiles it via
+// `ilvm build spec/lsp_lifecycle.ilvm --emit rust --layout fvdd` into
+// `crates/ilvm-cli/src/lsp_lifecycle_v1/` and drives it directly at runtime inside
+// `LspShared` (`crates/ilvm-cli/src/lsp.rs`) via `observe(OnViolation::FailFast)`.
+
+module lsp_lifecycle version 1
+
+type SessionPhase = enum { Uninitialized, Ready, ShuttingDown, Exited }
+
+state LspLifecycleState {
+  phase: SessionPhase = Uninitialized,
+  workspace_indexed: bool = false,
+  workspace_ready: bool = false,
+  has_open_docs: bool = false,
+  has_pending_debounce: bool = false,
+  diagnostics_published: bool = false,
+  diagnostics_synced: bool = false,
+  shutdown_entered: bool = false,
+  exited_permanently: bool = false,
+  monotonic init_count: u64 = 0,
+  monotonic shutdown_count: u64 = 0,
+  monotonic exit_count: u64 = 0,
+  monotonic doc_generation: u64 = 0,
+}
+
+effects {
+  mutating index_workspace() -> () apply { workspace_indexed = true; };
+  mutating publish_diagnostics() -> () apply { diagnostics_published = true; };
+}
+
+invariant INV_LSP_EXITED_CLEAN "once the LSP server has exited, it can never resurrect and no open documents or pending debounced jobs remain" {
+  exited_permanently == true => (phase == Exited && has_open_docs == false && has_pending_debounce == false)
+}
+
+invariant INV_LSP_SHUTDOWN_MONOTONIC "once shutdown begins, the server stays in ShuttingDown or Exited with zero pending debounced jobs" {
+  shutdown_entered == true => ((phase == ShuttingDown || phase == Exited) && has_pending_debounce == false)
+}
+
+invariant INV_LSP_UNINIT_QUIET "before initialization completes, no open buffers, debounced jobs, indexed workspace, or published diagnostics exist" {
+  phase == Uninitialized => (workspace_indexed == false && workspace_ready == false && has_open_docs == false && has_pending_debounce == false && diagnostics_published == false && diagnostics_synced == false)
+}
+
+invariant INV_LSP_PENDING_REQUIRES_READY_OPEN "pending debounced analysis can only exist while Ready with at least one open document" {
+  has_pending_debounce == true => (phase == Ready && has_open_docs == true)
+}
+
+invariant INV_LSP_WORKSPACE_READY_REQUIRES_INDEX "workspace_ready can only be true after index_workspace actually applied" {
+  workspace_ready == true => (phase != Uninitialized && workspace_indexed == true)
+}
+
+invariant INV_LSP_SYNC_REQUIRES_PUBLISH "diagnostics_synced can only be true after publish_diagnostics actually applied in an initialized session" {
+  diagnostics_synced == true => (phase != Uninitialized && diagnostics_published == true)
+}
+
+invariant INV_LSP_LIFECYCLE_ONCE "initialize, shutdown, and exit transitions each execute at most once per LSP session" {
+  init_count <= 1 && shutdown_count <= 1 && exit_count <= 1
+}
+
+eventually LIVE_LSP_SHUTDOWN_EXITS "once shutdown is requested, the server eventually reaches Exited" {
+  phase == ShuttingDown ~> phase == Exited
+}
+
+flow initialize_session(enable_workspace: bool) requires phase == Uninitialized {
+  init_count = init_count + 1;
+  phase = Ready;
+  if enable_workspace == true {
+    @index_ws
+    perform index_workspace() on {
+      Rejected | Ambiguous => {
+        workspace_ready = false;
+        return Err("workspace_index_degraded");
+      }
+    };
+    workspace_ready = true;
+  }
+  return Ok();
+}
+
+flow open_document(remaining_pending: bool) requires phase == Ready {
+  doc_generation = doc_generation + 1;
+  has_open_docs = true;
+  has_pending_debounce = remaining_pending;
+  diagnostics_synced = false;
+  @publish_open
+  perform publish_diagnostics() on {
+    Rejected | Ambiguous => {
+      diagnostics_synced = false;
+      return Err("publish_open_failed");
+    }
+  };
+  diagnostics_synced = true;
+  return Ok();
+}
+
+flow edit_document(use_debounce: bool, remaining_pending: bool) requires phase == Ready {
+  doc_generation = doc_generation + 1;
+  has_open_docs = true;
+  diagnostics_synced = false;
+  if use_debounce == true {
+    has_pending_debounce = true;
+    return Ok();
+  } else {
+    has_pending_debounce = remaining_pending;
+    @publish_edit
+    perform publish_diagnostics() on {
+      Rejected | Ambiguous => {
+        diagnostics_synced = false;
+        return Err("publish_edit_failed");
+      }
+    };
+    diagnostics_synced = true;
+    return Ok();
+  }
+}
+
+flow flush_debounce(still_has_pending: bool) requires phase == Ready && has_pending_debounce == true {
+  has_pending_debounce = still_has_pending;
+  diagnostics_synced = false;
+  @publish_flush
+  perform publish_diagnostics() on {
+    Rejected | Ambiguous => {
+      diagnostics_synced = false;
+      return Err("publish_flush_failed");
+    }
+  };
+  diagnostics_synced = true;
+  return Ok();
+}
+
+flow save_document(still_has_pending: bool) requires phase == Ready && has_open_docs == true {
+  doc_generation = doc_generation + 1;
+  has_pending_debounce = still_has_pending;
+  diagnostics_synced = false;
+  @publish_save
+  perform publish_diagnostics() on {
+    Rejected | Ambiguous => {
+      diagnostics_synced = false;
+      return Err("publish_save_failed");
+    }
+  };
+  diagnostics_synced = true;
+  return Ok();
+}
+
+flow close_document(remaining_open: bool, remaining_pending: bool) requires phase == Ready {
+  has_open_docs = remaining_open;
+  if remaining_open == true {
+    has_pending_debounce = remaining_pending;
+  } else {
+    has_pending_debounce = false;
+  }
+  return Ok();
+}
+
+flow shutdown_session() requires phase == Uninitialized || phase == Ready {
+  shutdown_count = shutdown_count + 1;
+  shutdown_entered = true;
+  has_pending_debounce = false;
+  phase = ShuttingDown;
+  return Ok();
+}
+
+flow exit_session() requires phase == Uninitialized || phase == Ready || phase == ShuttingDown {
+  exit_count = exit_count + 1;
+  exited_permanently = true;
+  has_open_docs = false;
+  has_pending_debounce = false;
+  phase = Exited;
+  return Ok();
+}

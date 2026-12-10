@@ -205,7 +205,7 @@ pub(crate) fn cmd_test_harness(args: &[String]) -> ExitCode {
             HarnessLang::Go => {
                 let go_bin = env::var("ILVM_CEGAR_GO").unwrap_or_else(|_| "go".to_string());
                 let run = Command::new(&go_bin)
-                    .args(["test", "-vet=off", "-v", "./..."])
+                    .args(["test", "-v", "./..."])
                     .current_dir(&out_dir)
                     .output();
                 match run {
@@ -383,7 +383,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 match TsAdapter::parse(item) {
                     Some(a) => ts_adapters.push(a),
                     None => {
-                        eprintln!("error: unknown --adapter '{item}' (expected react, effect)");
+                        eprintln!("error: unknown --adapter '{item}' (expected react, effect, effect-v4)");
                         return ExitCode::FAILURE;
                     }
                 }

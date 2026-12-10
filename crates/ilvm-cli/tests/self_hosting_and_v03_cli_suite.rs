@@ -1688,11 +1688,17 @@ obligation INV-X-1 {
         ])
         .output()
         .expect("run legacy ledger-check");
+    let legacy_stdout = String::from_utf8_lossy(&legacy_out.stdout);
+    let inv_count: usize = legacy_stdout
+        .split("INV-ILVM=")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
     assert!(
-        legacy_out.status.success()
-            && String::from_utf8_lossy(&legacy_out.stdout).contains("INV-ILVM=43"),
-        "legacy ledger-check must stay 100% compatible with generated spec/invariants.md!\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&legacy_out.stdout),
+        legacy_out.status.success() && inv_count >= 46,
+        "legacy ledger-check must stay 100% compatible with generated spec/invariants.md (>= 46 invariants)!\nstdout:\n{}\nstderr:\n{}",
+        legacy_stdout,
         String::from_utf8_lossy(&legacy_out.stderr)
     );
 

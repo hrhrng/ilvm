@@ -113,12 +113,30 @@ pub fn emit_rust_fvdd_layout(ir: &IrModule, opts: RustEmitOptions) -> Vec<(Strin
     emit_input_section(&mut input_rs, ir, opts);
 
     // 4. transition.rs
-    let mut transition_rs = format!("{header}\nuse super::input::*;\nuse super::state::*;\n\n");
+    let mut transition_rs = format!("{header}\nuse super::input::*;\nuse super::state::*;\n");
+    if !opts.no_std && (needs_btreeset(ir) || needs_btreemap(ir)) {
+        if needs_btreeset(ir) {
+            transition_rs.push_str("use std::collections::BTreeSet;\n");
+        }
+        if needs_btreemap(ir) {
+            transition_rs.push_str("use std::collections::BTreeMap;\n");
+        }
+    }
+    transition_rs.push('\n');
     emit_transition_section(&mut transition_rs, ir, opts);
 
     // 5. effect.rs
     let mut effect_rs =
-        format!("{header}\nuse super::input::*;\nuse super::state::*;\nuse super::transition::*;\n\n");
+        format!("{header}\nuse super::input::*;\nuse super::state::*;\nuse super::transition::*;\n");
+    if !opts.no_std && (needs_btreeset(ir) || needs_btreemap(ir)) {
+        if needs_btreeset(ir) {
+            effect_rs.push_str("use std::collections::BTreeSet;\n");
+        }
+        if needs_btreemap(ir) {
+            effect_rs.push_str("use std::collections::BTreeMap;\n");
+        }
+    }
+    effect_rs.push('\n');
     emit_effect_port_section(&mut effect_rs, ir, opts);
 
     // 6. mod.rs

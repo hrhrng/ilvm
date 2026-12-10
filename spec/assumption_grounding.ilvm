@@ -1,0 +1,198 @@
+// Strict Control-Plane Self-Hosting Spec for Closed-Loop Assume-Guarantee
+// Runtime Grounding (`INV-ILVM-44`).
+//
+// `ilvm` verifies this spec with Multi-shot BFS + Tarjan SCC Liveness + 100%
+// Mutation Testing, then compiles it via
+// `ilvm build spec/assumption_grounding.ilvm --emit rust --layout fvdd` into
+// `crates/ilvm-core/src/assumption_grounding_v1/` (pure, zero-I/O, inside `ilvm-core`)
+// and drives it directly at runtime inside `middleware::ground_middleware_assumption`
+// via `AssumptionGroundingStatePort` + `observe(OnViolation::FailFast)`.
+
+module assumption_grounding version 1
+
+type GroundingPhase = enum { Idle, DeclaredChecked, DegradedInferred, Decided, FailClosedError }
+type StorageTier = enum { Serializable, SnapshotIsolation, Linearizable, ReadCommitted, Eventual }
+type CheckOutcome = enum { Safe, Buggy }
+type TraceOutcome = enum { Conforms, Violated }
+type GroundingVerdictKind = enum { Pending, Safe, AlreadyBuggy, BrokenImmune, BrokenImpacted, FailClosedError }
+
+state AssumptionGroundingState {
+  phase: GroundingPhase = Idle,
+  declared_level: StorageTier = Serializable,
+  observed_level: StorageTier = Serializable,
+  declared_sealed: bool = false,
+  declared_ok: bool = false,
+  trace_sealed: bool = false,
+  assumption_held: bool = false,
+  degraded_inferred: bool = false,
+  degraded_sealed: bool = false,
+  observed_ok: bool = false,
+  verdict: GroundingVerdictKind = Pending,
+  fault: bool = false,
+  monotonic grounding_epoch: u64 = 0,
+}
+
+effects {
+  mutating seal_declared_check() -> () apply { declared_sealed = true; };
+  mutating read_declared_outcome() -> CheckOutcome;
+  mutating seal_trace_audit() -> () apply { trace_sealed = true; };
+  mutating read_trace_outcome() -> TraceOutcome;
+  mutating infer_degraded_tier() -> StorageTier;
+  mutating seal_degraded_check() -> () apply { degraded_sealed = true; };
+  mutating read_degraded_outcome() -> CheckOutcome;
+}
+
+invariant INV_AG_FAIL_CLOSED_ON_FAULT "any nominal-check, trace-audit, lattice-inversion, or degraded-recheck fault must fail closed to FailClosedError" {
+  fault == true => (phase == FailClosedError && verdict == FailClosedError)
+}
+
+invariant INV_AG_SINGLE_EVALUATION "each grounding machine executes at most once cleanly without corrupting a finalized verdict" {
+  grounding_epoch <= 1
+}
+
+invariant INV_AG_SAFE_REQUIRES_HELD_AND_OK "a Safe verdict requires sealed nominal verification and sealed trace audit with the assumption holding" {
+  verdict == Safe => (phase == Decided && declared_sealed == true && trace_sealed == true && assumption_held == true && declared_ok == true && observed_level == declared_level)
+}
+
+invariant INV_AG_ALREADY_BUGGY_REQUIRES_HELD_AND_FAIL "an AlreadyBuggy verdict requires sealed trace audit holding while nominal verification failed" {
+  verdict == AlreadyBuggy => (phase == Decided && declared_sealed == true && trace_sealed == true && assumption_held == true && declared_ok == false && observed_level == declared_level)
+}
+
+invariant INV_AG_BROKEN_REQUIRES_DEGRADED_RECHECK "BrokenImmune and BrokenImpacted verdicts require an observed SLA break followed by degraded-tier inference and sealed degraded re-verification" {
+  verdict == BrokenImmune || verdict == BrokenImpacted => (phase == Decided && declared_sealed == true && trace_sealed == true && assumption_held == false && degraded_inferred == true && degraded_sealed == true)
+}
+
+invariant INV_AG_IMMUNE_VS_IMPACTED_EXACT "BrokenImmune requires degraded re-check Safe and BrokenImpacted requires degraded re-check Buggy" {
+  (verdict == BrokenImmune => observed_ok == true) && (verdict == BrokenImpacted => observed_ok == false)
+}
+
+invariant INV_AG_STRICT_DEGRADATION_LATTICE "an inferred degraded storage tier must lie strictly below Serializable/SnapshotIsolation or collapse to Eventual" {
+  degraded_inferred == true => ((declared_level == Serializable => (observed_level == SnapshotIsolation || observed_level == ReadCommitted || observed_level == Eventual)) && (declared_level == SnapshotIsolation => (observed_level == ReadCommitted || observed_level == Eventual)) && (declared_level == Linearizable || declared_level == ReadCommitted || declared_level == Eventual => observed_level == Eventual))
+}
+
+eventually LIVE_AG_DECLARED_DECIDES "once nominal checking completes, assumption grounding always reaches Decided or FailClosedError" {
+  phase == DeclaredChecked ~> phase == Decided || phase == FailClosedError
+}
+
+eventually LIVE_AG_DEGRADED_DECIDES "once degraded tier inference completes, assumption grounding always reaches Decided or FailClosedError" {
+  phase == DegradedInferred ~> phase == Decided || phase == FailClosedError
+}
+
+flow evaluate_grounding(declared: StorageTier) requires phase == Idle {
+  declared_level = declared;
+  observed_level = declared;
+  grounding_epoch = grounding_epoch + 1;
+  @seal_declared
+  perform seal_declared_check() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("declared_check_failed");
+    }
+  };
+  @read_declared
+  let nominal = perform read_declared_outcome() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("declared_outcome_ambiguous");
+    }
+  };
+  if nominal == Safe {
+    declared_ok = true;
+  } else {
+    declared_ok = false;
+  }
+  phase = DeclaredChecked;
+  @seal_trace
+  perform seal_trace_audit() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("trace_audit_failed");
+    }
+  };
+  @read_trace
+  let audit = perform read_trace_outcome() on {
+    Rejected | Ambiguous => {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("trace_outcome_ambiguous");
+    }
+  };
+  if audit == Conforms {
+    assumption_held = true;
+    observed_level = declared_level;
+    observed_ok = declared_ok;
+    if declared_ok == true {
+      verdict = Safe;
+    } else {
+      verdict = AlreadyBuggy;
+    }
+    phase = Decided;
+    return Ok();
+  } else {
+    assumption_held = false;
+    @infer_degraded
+    let deg = perform infer_degraded_tier() on {
+      Rejected | Ambiguous => {
+        fault = true;
+        verdict = FailClosedError;
+        phase = FailClosedError;
+        return Err("degraded_tier_inference_failed");
+      }
+    };
+    if declared_level == Serializable && (deg == Serializable || deg == Linearizable) {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("invalid_serializable_degradation");
+    }
+    if declared_level == SnapshotIsolation && (deg == Serializable || deg == SnapshotIsolation || deg == Linearizable) {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("invalid_si_degradation");
+    }
+    if (declared_level == Linearizable || declared_level == ReadCommitted || declared_level == Eventual) && deg != Eventual {
+      fault = true;
+      verdict = FailClosedError;
+      phase = FailClosedError;
+      return Err("invalid_weak_degradation");
+    }
+    observed_level = deg;
+    degraded_inferred = true;
+    phase = DegradedInferred;
+    @seal_degraded
+    perform seal_degraded_check() on {
+      Rejected | Ambiguous => {
+        fault = true;
+        verdict = FailClosedError;
+        phase = FailClosedError;
+        return Err("degraded_recheck_failed");
+      }
+    };
+    @read_degraded
+    let recheck = perform read_degraded_outcome() on {
+      Rejected | Ambiguous => {
+        fault = true;
+        verdict = FailClosedError;
+        phase = FailClosedError;
+        return Err("degraded_outcome_ambiguous");
+      }
+    };
+    if recheck == Safe {
+      observed_ok = true;
+      verdict = BrokenImmune;
+    } else {
+      observed_ok = false;
+      verdict = BrokenImpacted;
+    }
+    phase = Decided;
+    return Ok();
+  }
+}

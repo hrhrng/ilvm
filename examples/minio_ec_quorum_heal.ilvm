@@ -24,12 +24,9 @@ state MinioEcObject {
 }
 
 effects {
-  mutating stage_shard(d: Disk) -> ()
-    apply { staged_disks.insert(d); };
-  mutating commit_shard(d: Disk) -> ()
-    apply { written_disks.insert(d); };
-  mutating heal_cleanup() -> ()
-    apply { staged_disks = {}; written_disks = {}; };
+  mutating stage_shard(d: Disk) -> () apply { staged_disks.insert(d); };
+  mutating commit_shard(d: Disk) -> () apply { written_disks.insert(d); };
+  mutating heal_cleanup() -> () apply { staged_disks = {}; written_disks = {}; };
 }
 
 invariant INV_EC_QUORUM_DURABLE "Committed objects must be staged and durably persisted on at least 2 of 3 EC disks" {
@@ -53,13 +50,12 @@ eventually LIVE_EC_HEAL_CONVERGES "Any object entering NeedsHeal eventually conv
 }
 
 eventually LIVE_EC_WRITE_RESOLVES "Any active EC write eventually resolves to Committed or NeedsHeal" {
-  phase == Writing ~> (phase == Committed || phase == NeedsHeal)
+  phase == Writing ~> phase == Committed || phase == NeedsHeal
 }
 
 flow put_object() requires phase == Idle && write_epoch < 2 {
   phase = Writing;
   write_epoch = write_epoch + 1;
-
   @ec_stage
   quorum(2 of 3) {
     perform stage_shard(DiskA);

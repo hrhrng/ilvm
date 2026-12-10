@@ -7,30 +7,9 @@
 
 module diff_gate version 1
 
-type GatePhase = enum {
-  Idle,
-  ContextReady,
-  ContractsChecked,
-  Pass,
-  Fixed,
-  Blocked,
-  FailClosedError,
-}
-
-type ContractAudit = enum {
-  Preserved,
-  Exempted,
-  ContractWeakened,
-  CoverageRegressed,
-}
-
-type ViolationAudit = enum {
-  Clean,
-  VerifiedFix,
-  ExemptedOnly,
-  NewBlocking,
-  BidirCegarFailed,
-}
+type GatePhase = enum { Idle, ContextReady, ContractsChecked, Pass, Fixed, Blocked, FailClosedError }
+type ContractAudit = enum { Preserved, Exempted, ContractWeakened, CoverageRegressed }
+type ViolationAudit = enum { Clean, VerifiedFix, ExemptedOnly, NewBlocking, BidirCegarFailed }
 
 state DiffGateState {
   phase: GatePhase = Idle,
@@ -67,7 +46,7 @@ invariant INV_DIFF_COVERAGE_REGRESSED_BLOCKS "unexempted mutation kill-set, effe
 }
 
 invariant INV_DIFF_NEW_VIOLATION_OR_CEGAR_BLOCKS "any unexempted new blocking violation or bidirectional CEGAR vacuity failure must never Pass or report Fixed" {
-  (violation_outcome == NewBlocking || violation_outcome == BidirCegarFailed) => (phase != Pass && phase != Fixed)
+  violation_outcome == NewBlocking || violation_outcome == BidirCegarFailed => (phase != Pass && phase != Fixed)
 }
 
 invariant INV_DIFF_FIXED_REQUIRES_VERIFIED_FIX "a Fixed verdict requires a genuinely verified fix with preserved/exempted contracts and zero blocking violations" {
@@ -75,25 +54,24 @@ invariant INV_DIFF_FIXED_REQUIRES_VERIFIED_FIX "a Fixed verdict requires a genui
 }
 
 invariant INV_DIFF_EXEMPTION_REQUIRES_VERIFIED_LEDGER "audited exemptions may only allow Pass or Fixed when an exemption ledger was supplied and verified cleanly" {
-  ((phase == Pass || phase == Fixed) && (contract_outcome == Exempted || violation_outcome == ExemptedOnly)) => (ledger_requested == true && ledger_verified == true)
+  (phase == Pass || phase == Fixed) && (contract_outcome == Exempted || violation_outcome == ExemptedOnly) => (ledger_requested == true && ledger_verified == true)
 }
 
 invariant INV_DIFF_ALL_STAGES_BEFORE_ALLOW "Pass or Fixed verdicts require context preparation, ledger policy audit, contract monotonicity analysis, and violation classification to have completed cleanly" {
-  (phase == Pass || phase == Fixed) => (context_verified == true && ledger_verified == true && contracts_verified == true && violations_verified == true)
+  phase == Pass || phase == Fixed => (context_verified == true && ledger_verified == true && contracts_verified == true && violations_verified == true)
 }
 
 eventually LIVE_DIFF_CONTEXT_DECIDES "once diff context preparation succeeds, the diff gate always reaches a terminal verdict" {
-  phase == ContextReady ~> (phase == Pass || phase == Fixed || phase == Blocked || phase == FailClosedError)
+  phase == ContextReady ~> phase == Pass || phase == Fixed || phase == Blocked || phase == FailClosedError
 }
 
 eventually LIVE_DIFF_CONTRACTS_DECIDES "once contract monotonicity analysis succeeds, the diff gate always reaches a terminal verdict" {
-  phase == ContractsChecked ~> (phase == Pass || phase == Fixed || phase == Blocked || phase == FailClosedError)
+  phase == ContractsChecked ~> phase == Pass || phase == Fixed || phase == Blocked || phase == FailClosedError
 }
 
 flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
   ledger_requested = use_ledger;
   gate_epoch = gate_epoch + 1;
-
   @prepare_context
   perform prepare_diff_context() on {
     Rejected | Ambiguous => {
@@ -102,9 +80,7 @@ flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
       return Err("diff_context_failed");
     }
   };
-
   phase = ContextReady;
-
   @audit_ledger
   perform validate_exemption_ledger() on {
     Rejected | Ambiguous => {
@@ -113,7 +89,6 @@ flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
       return Err("ledger_validation_failed");
     }
   };
-
   @seal_contracts
   perform seal_contract_analysis() on {
     Rejected | Ambiguous => {
@@ -122,7 +97,6 @@ flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
       return Err("contract_analysis_failed");
     }
   };
-
   @read_contracts
   let c_out = perform read_contract_outcome() on {
     Rejected | Ambiguous => {
@@ -131,16 +105,13 @@ flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
       return Err("contract_outcome_ambiguous");
     }
   };
-
   contract_outcome = c_out;
   if contract_outcome == Exempted && ledger_requested == false {
     gate_fault = true;
     phase = FailClosedError;
     return Err("unverified_contract_exemption");
   }
-
   phase = ContractsChecked;
-
   @seal_violations
   perform seal_violation_analysis() on {
     Rejected | Ambiguous => {
@@ -149,7 +120,6 @@ flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
       return Err("violation_analysis_failed");
     }
   };
-
   @read_violations
   let v_out = perform read_violation_outcome() on {
     Rejected | Ambiguous => {
@@ -158,19 +128,13 @@ flow evaluate_diff_gate(use_ledger: bool) requires phase == Idle {
       return Err("violation_outcome_ambiguous");
     }
   };
-
   violation_outcome = v_out;
   if violation_outcome == ExemptedOnly && ledger_requested == false {
     gate_fault = true;
     phase = FailClosedError;
     return Err("unverified_violation_exemption");
   }
-
-  if contract_outcome == ContractWeakened
-    || contract_outcome == CoverageRegressed
-    || violation_outcome == NewBlocking
-    || violation_outcome == BidirCegarFailed
-  {
+  if contract_outcome == ContractWeakened || contract_outcome == CoverageRegressed || violation_outcome == NewBlocking || violation_outcome == BidirCegarFailed {
     phase = Blocked;
     return Ok();
   } else {

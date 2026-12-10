@@ -3,6 +3,7 @@
 // Run: `ilvm check examples/liveness_retry_ok.ilvm` -> OK!
 // Under Strong Fairness, transient `Rejected` / `Ambiguous` retry loops remain escapable via `Ok`,
 // so `LIVE_FINISH` passes with zero false positives.
+
 module liveness_retry_ok version 1
 
 type Phase = enum { Idle, Working, Done }
@@ -23,8 +24,12 @@ flow run() requires phase == Idle || phase == Working {
   phase = Working;
   @do_io
   perform step_io() on {
-    Rejected  => { return Err("retryable"); }
-    Ambiguous => { return Err("ambiguous_retry"); }
+    Rejected => {
+      return Err("retryable");
+    }
+    Ambiguous => {
+      return Err("ambiguous_retry");
+    }
   };
   phase = Done;
 }

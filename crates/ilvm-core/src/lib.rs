@@ -4,6 +4,7 @@
 //!   source `.ilvm` -> `parse_module` -> `validate_module` -> `lower_module` (FlowIR)
 //!   -> `check_module` (Multi-shot BFS) / `verify_upgrade` (v1->v2 lens) / `emit_target`
 
+pub mod assumption_grounding_v1;
 pub mod ast;
 pub mod checker;
 pub mod compose;

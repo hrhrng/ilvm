@@ -1,23 +1,23 @@
 // Anti-vacuity buggy migration example:
 // Deliberately omits `@fence_old` before `@start_target`!
 // `ilvm check` immediately finds the shortest INV_S1 dual-active counterexample.
+
 module sandbox_migrate_buggy version 1
 
 type NodeId = enum { NodeA, NodeB }
-type Phase  = enum { Running, Migrating, NeedsReconcile }
+type Phase = enum { Running, Migrating, NeedsReconcile }
 
 state Sandbox {
   phase: Phase = Running,
   owner: NodeId = NodeA,
   monotonic fence: u64 = 1,
-  live_nodes: set<NodeId> = {NodeA},
+  live_nodes: set<NodeId> = { NodeA },
 }
 
 effects {
   mutating bump_fence(next: u64) -> u64;
   mutating checkpoint(node: NodeId, fence: u64) -> string;
-  mutating start_on(node: NodeId, snap: string, fence: u64) -> ()
-    apply { live_nodes.insert(node); };
+  mutating start_on(node: NodeId, snap: string, fence: u64) -> () apply { live_nodes.insert(node); };
 }
 
 invariant INV_S1 "同一时刻绝不能有两个节点同时运行同一个沙箱" {
@@ -27,26 +27,37 @@ invariant INV_S1 "同一时刻绝不能有两个节点同时运行同一个沙�
 flow migrate(target: NodeId) requires phase == Running && target != owner {
   let old = owner;
   phase = Migrating;
-
   @bump
   let next_fence = perform bump_fence(fence + 1) on {
-    Rejected  => { phase = Running; return Err("bump_rejected"); }
-    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_fence"); }
+    Rejected => {
+      phase = Running;
+      return Err("bump_rejected");
+    }
+    Ambiguous => {
+      phase = NeedsReconcile;
+      return Err("reconcile_fence");
+    }
   };
   fence = next_fence;
-
   @snapshot
   let snap = perform checkpoint(old, fence) on {
-    Rejected  => { phase = Running; return Err("snap_failed"); }
-    Ambiguous => { phase = NeedsReconcile; return Err("reconcile_snap"); }
+    Rejected => {
+      phase = Running;
+      return Err("snap_failed");
+    }
+    Ambiguous => {
+      phase = NeedsReconcile;
+      return Err("reconcile_snap");
+    }
   };
-
   // BUG: started target without fencing `old` first!
   @start_target
   perform start_on(target, snap, fence) on {
-    Rejected | Ambiguous => { phase = NeedsReconcile; return Err("start_failed"); }
+    Rejected | Ambiguous => {
+      phase = NeedsReconcile;
+      return Err("start_failed");
+    }
   };
-
   owner = target;
   phase = Running;
 }

@@ -265,7 +265,7 @@ pub fn emit_java(ir: &IrModule) -> String {
     let _ = writeln!(out, "    @SafeVarargs");
     let _ = writeln!(out, "    private static <T> LinkedHashSet<T> ilvmSetOf(T... items) {{");
     let _ = writeln!(out, "        LinkedHashSet<T> s = new LinkedHashSet<>();");
-    let _ = writeln!(out, "        Collections.addAll(s, items);");
+    let _ = writeln!(out, "        for (T item : items) {{ s.add(item); }}");
     let _ = writeln!(out, "        return s;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
@@ -1668,6 +1668,10 @@ fn emit_java_expr(
                 java_ident(name)
             } else if state_fields.contains_key(name) {
                 format!("{state_prefix}{}", java_field_name(name))
+            } else if let Some(TypeExpr::Named(en)) = expected_ty
+                && ir.enums.get(en).is_some_and(|vs| vs.iter().any(|v| v == name))
+            {
+                format!("{en}.{name}")
             } else if let Some(en) = find_enum_for_variant(ir, name) {
                 format!("{en}.{name}")
             } else {
@@ -1684,7 +1688,13 @@ fn emit_java_expr(
         ),
         Expr::Binary { op, left, right } => {
             let l_ty = infer_java_expr_type(left, ir, state_fields, locals);
-            let l = emit_java_expr(left, None, ir, state_fields, locals, state_prefix);
+            let r_ty = infer_java_expr_type(right, ir, state_fields, locals);
+            let l_exp = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                Some(&r_ty)
+            } else {
+                None
+            };
+            let l = emit_java_expr(left, l_exp, ir, state_fields, locals, state_prefix);
             let r = emit_java_expr(right, Some(&l_ty), ir, state_fields, locals, state_prefix);
             match op {
                 BinOp::Implies => format!("(!({l}) || ({r}))"),

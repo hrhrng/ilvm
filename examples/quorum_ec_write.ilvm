@@ -15,10 +15,8 @@ state EcObject {
 }
 
 effects {
-  mutating write_shard(d: Disk) -> ()
-    apply { written_disks.insert(d); };
-  mutating heal_shards() -> ()
-    apply { written_disks = {}; };
+  mutating write_shard(d: Disk) -> () apply { written_disks.insert(d); };
+  mutating heal_shards() -> () apply { written_disks = {}; };
 }
 
 invariant INV_QUORUM_COMMIT "Committed objects must be durably persisted on at least 2 of 3 disks" {
@@ -40,7 +38,6 @@ eventually LIVE_HEAL_COMPLETES "any object in NeedsHeal eventually returns to cl
 flow put_object() requires phase == Idle {
   phase = Writing;
   write_epoch = write_epoch + 1;
-
   @ec_put
   quorum(2 of 3) {
     perform write_shard(DiskA);
