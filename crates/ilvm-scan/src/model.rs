@@ -86,7 +86,9 @@ pub struct ScanOptions {
     /// (`--no-cf-fp-filter` / `ILVM_CF_FP_FILTER=0`), disables pure control-flow / data-flow
     /// FP refinements (Rust save-then-restore before `?`, TS `catch` inter-procedural rollback
     /// helper, TS `Promise` executor `satisfies`/type-assertion/optional-chain settler escape,
-    /// and TS closure terminal disposal-latch dead-collection filtering).
+    /// TS closure terminal disposal-latch dead-collection filtering, and Python standard
+    /// `.release()` / workspace-level alpha-invariant class release-effect inference /
+    /// parallel tuple-unpacking clear / multi-hop teardown clear closure).
     pub disable_cf_fp_refinement: bool,
 }
 

@@ -329,3 +329,273 @@ export function makeWorkerLeaky() {
         "ON must STILL flag collection that remains reachable via unguarded reader after teardown"
     );
 }
+
+#[test]
+fn filter5_py_stdlib_release_suppresses_fp_but_keeps_missing_release() {
+    let safe_src = r#"
+import asyncio
+
+class ZzRunner:
+    def __init__(self):
+        self._zz_lock: object | None = None
+        self._zz_task: asyncio.Task | None = None
+
+    async def start(self):
+        self._zz_lock = make_external_lock()
+        self._zz_lock.acquire()
+        self._zz_task = asyncio.create_task(self._bg())
+
+    async def _bg(self):
+        await asyncio.sleep(1)
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._zz_lock is not None:
+            self._zz_lock.release()
+        if self._zz_task is not None:
+            self._zz_task.cancel()
+            self._zz_task = None
+"#;
+
+    let buggy_src = r#"
+import asyncio
+
+class ZzRunnerLeaky:
+    def __init__(self):
+        self._zz_lock: object | None = None
+        self._zz_task: asyncio.Task | None = None
+
+    async def start(self):
+        if self._zz_lock is None:
+            self._zz_lock = make_external_lock()
+        self._zz_lock.acquire()
+        self._zz_task = asyncio.create_task(self._bg())
+
+    async def _bg(self):
+        await asyncio.sleep(1)
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._zz_task is not None:
+            self._zz_task.cancel()
+            self._zz_task = None
+"#;
+
+    let r_off = scan_sources_with_options([("runner.py", safe_src)], opts_off());
+    assert!(
+        r_off.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_zz_lock".to_string())
+        }),
+        "OFF should flag _zz_lock when .release() is not recognized"
+    );
+
+    let r_on = scan_sources_with_options([("runner.py", safe_src)], opts_on());
+    assert!(
+        !r_on.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_zz_lock".to_string())
+        }),
+        "ON should recognize standard .release() on _zz_lock: {:?}",
+        r_on.findings
+    );
+
+    let r_bug = scan_sources_with_options([("runner_leaky.py", buggy_src)], opts_on());
+    assert!(
+        r_bug.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_zz_lock".to_string())
+        }),
+        "ON must STILL flag _zz_lock when teardown omits .release()"
+    );
+}
+
+#[test]
+fn filter6_py_workspace_release_effect_inference_is_alpha_invariant() {
+    // 100% alpha-renamed custom lock class in another file: method name `blarg_op_99`
+    // is arbitrary, but its body performs stdlib `fcntl.flock(..., LOCK_UN)` + `os.close` + `= None`.
+    let custom_lock_src = r#"
+import fcntl
+import os
+
+class AlphaGuard0:
+    def __init__(self, path: str):
+        self._p0 = path
+        self._fd0: int | None = None
+
+    def grab_op_11(self) -> bool:
+        self._fd0 = os.open(self._p0, os.O_CREAT | os.O_RDWR)
+        fcntl.flock(self._fd0, fcntl.LOCK_EX)
+        return True
+
+    def blarg_op_99(self) -> None:
+        if self._fd0 is not None:
+            fcntl.flock(self._fd0, fcntl.LOCK_UN)
+            os.close(self._fd0)
+            self._fd0 = None
+"#;
+
+    let safe_caller_src = r#"
+import asyncio
+from custom_lock import AlphaGuard0
+
+class AlphaSvc0:
+    def __init__(self):
+        self._g0: AlphaGuard0 | None = None
+        self._t0: asyncio.Task | None = None
+
+    async def boot(self):
+        self._g0 = AlphaGuard0("/tmp/x")
+        self._g0.grab_op_11()
+        self._t0 = asyncio.create_task(self._run())
+
+    async def _run(self):
+        await asyncio.sleep(1)
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._g0 is not None:
+            self._g0.blarg_op_99()
+        if self._t0 is not None:
+            self._t0.cancel()
+            self._t0 = None
+"#;
+
+    // Calling `grab_op_11` (an acquire method!) in teardown must NOT count as release!
+    let buggy_caller_src = r#"
+import asyncio
+from custom_lock import AlphaGuard0
+
+class AlphaSvcBad:
+    def __init__(self):
+        self._g0: AlphaGuard0 | None = None
+        self._t0: asyncio.Task | None = None
+
+    async def boot(self):
+        self._g0 = AlphaGuard0("/tmp/x")
+        self._g0.grab_op_11()
+        self._t0 = asyncio.create_task(self._run())
+
+    async def _run(self):
+        await asyncio.sleep(1)
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._g0 is not None:
+            self._g0.grab_op_11()
+        if self._t0 is not None:
+            self._t0.cancel()
+            self._t0 = None
+"#;
+
+    let r_off = scan_sources_with_options(
+        [("custom_lock.py", custom_lock_src), ("svc.py", safe_caller_src)],
+        opts_off(),
+    );
+    assert!(
+        r_off.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_g0".to_string())
+        }),
+        "OFF should flag _g0 when workspace release inference is disabled"
+    );
+
+    let r_on = scan_sources_with_options(
+        [("custom_lock.py", custom_lock_src), ("svc.py", safe_caller_src)],
+        opts_on(),
+    );
+    assert!(
+        !r_on.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_g0".to_string())
+        }),
+        "ON should infer AlphaGuard0.blarg_op_99() as release purely from its AST effects: {:?}",
+        r_on.findings
+    );
+
+    let r_bad = scan_sources_with_options(
+        [("custom_lock.py", custom_lock_src), ("svc_bad.py", buggy_caller_src)],
+        opts_on(),
+    );
+    assert!(
+        r_bad.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_g0".to_string())
+        }),
+        "ON must NOT mistake acquire method grab_op_11() for a release method"
+    );
+}
+
+#[test]
+fn filter7_py_tuple_unpacking_and_multihop_teardown_closure() {
+    // 2-hop teardown chain: `__aexit__` -> `teardown_mid` -> `_detach_and_close`
+    // using Python parallel tuple unpacking `local_s, self._zz_sess = self._zz_sess, None`.
+    let safe_src = r#"
+import asyncio
+
+class ZzClient:
+    def __init__(self):
+        self._zz_sess: aiohttp.ClientSession | None = None
+        self._zz_task: asyncio.Task | None = None
+
+    async def connect(self):
+        self._zz_sess = aiohttp.ClientSession()
+        self._zz_task = asyncio.create_task(self._loop())
+
+    async def _loop(self):
+        await asyncio.sleep(1)
+
+    async def _detach_and_close(self):
+        local_s, self._zz_sess = self._zz_sess, None
+        if local_s is not None:
+            await local_s.close()
+
+    async def teardown_mid(self):
+        if self._zz_task is not None:
+            self._zz_task.cancel()
+            self._zz_task = None
+        await self._detach_and_close()
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.teardown_mid()
+"#;
+
+    let buggy_src = r#"
+import asyncio
+
+class ZzClientLeaky:
+    def __init__(self):
+        self._zz_sess: aiohttp.ClientSession | None = None
+        self._zz_task: asyncio.Task | None = None
+
+    async def connect(self):
+        self._zz_sess = aiohttp.ClientSession()
+        self._zz_task = asyncio.create_task(self._loop())
+
+    async def _loop(self):
+        await asyncio.sleep(1)
+
+    async def teardown_mid(self):
+        if self._zz_task is not None:
+            self._zz_task.cancel()
+            self._zz_task = None
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.teardown_mid()
+"#;
+
+    let r_off = scan_sources_with_options([("client.py", safe_src)], opts_off());
+    assert!(
+        r_off.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_zz_sess".to_string())
+        }),
+        "OFF should flag _zz_sess without tuple-unpacking + multi-hop closure"
+    );
+
+    let r_on = scan_sources_with_options([("client.py", safe_src)], opts_on());
+    assert!(
+        !r_on.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_zz_sess".to_string())
+        }),
+        "ON should track tuple-unpacking clear through 2-hop teardown chain: {:?}",
+        r_on.findings
+    );
+
+    let r_bug = scan_sources_with_options([("client_leaky.py", buggy_src)], opts_on());
+    assert!(
+        r_bug.findings.iter().any(|f| {
+            f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"_zz_sess".to_string())
+        }),
+        "ON must STILL flag _zz_sess when teardown_mid omits _detach_and_close()"
+    );
+}

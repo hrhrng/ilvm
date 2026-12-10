@@ -145,6 +145,18 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
         );
     }
 
+    let cf_fp_filter = options.cf_fp_refinement_enabled();
+
+    // Pass 1a (cf_fp_filter): Zero-wordlist intra-workspace class release-effect inference.
+    // Infers which non-constructor methods on any workspace class perform pure standard resource
+    // release / reset (e.g. `os.close`, `fcntl.flock(..., LOCK_UN)`, `self.<f> = None`, `.clear()`
+    // without acquiring/populating) — 100% alpha-invariant on class & method names!
+    let workspace_release_methods: BTreeMap<String, BTreeSet<String>> = if cf_fp_filter {
+        collect_py_workspace_release_methods(&file_classes, &bases_key_map)
+    } else {
+        BTreeMap::new()
+    };
+
     // Pass 1b: For parent classes referenced by subclasses, collect per-method clear summaries
     let mut class_method_clears: BTreeMap<PyClassKey, BTreeMap<String, MethodClearSummary>> =
         BTreeMap::new();
@@ -162,9 +174,21 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 .iter()
                 .map(|(k, (_, kind))| (k.clone(), *kind))
                 .collect();
+            let field_class_types = if cf_fp_filter {
+                collect_py_field_class_types(cls, &defs.field_defs)
+            } else {
+                BTreeMap::new()
+            };
             class_method_clears.insert(
                 ckey,
-                collect_py_class_method_clears(cls, &known, &line_indices[file_idx]),
+                collect_py_class_method_clears(
+                    cls,
+                    &known,
+                    &field_class_types,
+                    &workspace_release_methods,
+                    &line_indices[file_idx],
+                    cf_fp_filter,
+                ),
             );
         }
     }
@@ -191,6 +215,7 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 cls,
                 resolved,
                 &ancestor_clears,
+                &workspace_release_methods,
                 file_has_cancel_safe_rollback,
                 options,
                 report,
@@ -202,7 +227,10 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
 fn collect_py_class_method_clears(
     cls: &ast::StmtClassDef,
     known_fields: &BTreeMap<String, &'static str>,
+    field_class_types: &BTreeMap<String, BTreeSet<String>>,
+    workspace_release_methods: &BTreeMap<String, BTreeSet<String>>,
     lines: &LineIndex,
+    cf_fp_filter: bool,
 ) -> BTreeMap<String, MethodClearSummary> {
     let empty_helpers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
@@ -216,7 +244,15 @@ fn collect_py_class_method_clears(
         if matches!(mname.as_str(), "__init__" | "__post_init__") {
             continue;
         }
-        let mut cfg = PyMethodCfg::new(known_fields, &empty_helpers, lines, is_async);
+        let mut cfg = PyMethodCfg::new(
+            known_fields,
+            &empty_helpers,
+            field_class_types,
+            workspace_release_methods,
+            lines,
+            is_async,
+            cf_fp_filter,
+        );
         cfg.analyze_stmts(body, false, false);
         raw.insert(
             mname.clone(),
@@ -228,19 +264,437 @@ fn collect_py_class_method_clears(
         );
         calls.insert(mname, cfg.self_calls);
     }
-    let snapshot = raw.clone();
-    for (mname, mcalls) in calls {
-        if let Some(entry) = raw.get_mut(&mname) {
-            for callee in mcalls {
-                if let Some(sub) = snapshot.get(&callee) {
-                    entry.clears.extend(sub.clears.iter().cloned());
-                    entry.whole_clears.extend(sub.whole_clears.iter().cloned());
-                    entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+    let max_iters = if cf_fp_filter { calls.len().max(1) } else { 1 };
+    for _ in 0..max_iters {
+        let snapshot = raw.clone();
+        let mut changed = false;
+        for (mname, mcalls) in &calls {
+            if let Some(entry) = raw.get_mut(mname) {
+                let before = (
+                    entry.clears.len(),
+                    entry.whole_clears.len(),
+                    entry.bulk_clears.len(),
+                );
+                for callee in mcalls {
+                    if let Some(sub) = snapshot.get(callee) {
+                        entry.clears.extend(sub.clears.iter().cloned());
+                        entry.whole_clears.extend(sub.whole_clears.iter().cloned());
+                        entry.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                    }
+                }
+                if (
+                    entry.clears.len(),
+                    entry.whole_clears.len(),
+                    entry.bulk_clears.len(),
+                ) != before
+                {
+                    changed = true;
                 }
             }
         }
+        if !changed {
+            break;
+        }
     }
     raw
+}
+
+fn extract_py_class_names_from_type(ty: &str, out: &mut BTreeSet<String>) {
+    let mut token = String::new();
+    for ch in ty.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            token.push(ch);
+        } else if !token.is_empty() {
+            if let Some(last) = token.rsplit('.').next()
+                && !matches!(
+                    last,
+                    "None"
+                        | "Optional"
+                        | "Union"
+                        | "Any"
+                        | "bool"
+                        | "int"
+                        | "float"
+                        | "str"
+                        | "bytes"
+                        | "dict"
+                        | "set"
+                        | "list"
+                        | "tuple"
+                        | "Dict"
+                        | "Set"
+                        | "List"
+                        | "Tuple"
+                        | "unknown"
+                )
+            {
+                out.insert(last.to_string());
+            }
+            token.clear();
+        }
+    }
+    if !token.is_empty()
+        && let Some(last) = token.rsplit('.').next()
+        && !matches!(
+            last,
+            "None"
+                | "Optional"
+                | "Union"
+                | "Any"
+                | "bool"
+                | "int"
+                | "float"
+                | "str"
+                | "bytes"
+                | "dict"
+                | "set"
+                | "list"
+                | "tuple"
+                | "Dict"
+                | "Set"
+                | "List"
+                | "Tuple"
+                | "unknown"
+        )
+    {
+        out.insert(last.to_string());
+    }
+}
+
+fn collect_py_field_class_types_from_stmts(
+    stmts: &[Stmt],
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign(a) => {
+                if let Expr::Call(call) = &*a.value {
+                    let callee = expr_type_summary(&call.func);
+                    if let Some(last) = callee.rsplit('.').next()
+                        && last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        for tgt in &a.targets {
+                            if let Some(field) = extract_self_attr(tgt) {
+                                out.entry(field).or_default().insert(last.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::AnnAssign(aa) => {
+                if let Some(field) = extract_self_attr(&aa.target) {
+                    let ty = expr_type_summary(&aa.annotation);
+                    extract_py_class_names_from_type(&ty, out.entry(field.clone()).or_default());
+                    if let Some(val) = &aa.value
+                        && let Expr::Call(call) = &**val
+                    {
+                        let callee = expr_type_summary(&call.func);
+                        if let Some(last) = callee.rsplit('.').next()
+                            && last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        {
+                            out.entry(field).or_default().insert(last.to_string());
+                        }
+                    }
+                }
+            }
+            Stmt::If(ifs) => {
+                collect_py_field_class_types_from_stmts(&ifs.body, out);
+                collect_py_field_class_types_from_stmts(&ifs.orelse, out);
+            }
+            Stmt::For(f) => {
+                collect_py_field_class_types_from_stmts(&f.body, out);
+                collect_py_field_class_types_from_stmts(&f.orelse, out);
+            }
+            Stmt::AsyncFor(f) => {
+                collect_py_field_class_types_from_stmts(&f.body, out);
+                collect_py_field_class_types_from_stmts(&f.orelse, out);
+            }
+            Stmt::While(w) => {
+                collect_py_field_class_types_from_stmts(&w.body, out);
+                collect_py_field_class_types_from_stmts(&w.orelse, out);
+            }
+            Stmt::With(w) => collect_py_field_class_types_from_stmts(&w.body, out),
+            Stmt::AsyncWith(w) => collect_py_field_class_types_from_stmts(&w.body, out),
+            Stmt::Try(t) => {
+                collect_py_field_class_types_from_stmts(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    collect_py_field_class_types_from_stmts(&eh.body, out);
+                }
+                collect_py_field_class_types_from_stmts(&t.orelse, out);
+                collect_py_field_class_types_from_stmts(&t.finalbody, out);
+            }
+            Stmt::TryStar(t) => {
+                collect_py_field_class_types_from_stmts(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    collect_py_field_class_types_from_stmts(&eh.body, out);
+                }
+                collect_py_field_class_types_from_stmts(&t.orelse, out);
+                collect_py_field_class_types_from_stmts(&t.finalbody, out);
+            }
+            Stmt::FunctionDef(f) => collect_py_field_class_types_from_stmts(&f.body, out),
+            Stmt::AsyncFunctionDef(f) => collect_py_field_class_types_from_stmts(&f.body, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_py_field_class_types(
+    cls: &ast::StmtClassDef,
+    field_defs: &BTreeMap<String, (String, &'static str)>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (field, (ty, _)) in field_defs {
+        let mut names = BTreeSet::new();
+        extract_py_class_names_from_type(ty, &mut names);
+        if !names.is_empty() {
+            out.insert(field.clone(), names);
+        }
+    }
+    collect_py_field_class_types_from_stmts(&cls.body, &mut out);
+    out
+}
+
+#[derive(Default)]
+struct PyReleaseEffectSummary {
+    does_release: bool,
+    does_acquire: bool,
+    self_calls: BTreeSet<String>,
+}
+
+fn py_expr_is_unlock_flag(expr: &Expr) -> bool {
+    let s = expr_type_summary(expr);
+    s == "LOCK_UN" || s.ends_with(".LOCK_UN")
+}
+
+fn py_expr_is_lock_acquire_flag(expr: &Expr) -> bool {
+    let s = expr_type_summary(expr);
+    s == "LOCK_EX" || s.ends_with(".LOCK_EX") || s == "LOCK_SH" || s.ends_with(".LOCK_SH")
+}
+
+fn py_inspect_release_assign(tgt: &Expr, val: &Expr, out: &mut PyReleaseEffectSummary) {
+    let lhs_elts = match tgt {
+        Expr::Tuple(t) => Some(t.elts.as_slice()),
+        Expr::List(l) => Some(l.elts.as_slice()),
+        _ => None,
+    };
+    let rhs_elts = match val {
+        Expr::Tuple(t) => Some(t.elts.as_slice()),
+        Expr::List(l) => Some(l.elts.as_slice()),
+        _ => None,
+    };
+    if let (Some(lhs), Some(rhs)) = (lhs_elts, rhs_elts)
+        && lhs.len() == rhs.len()
+    {
+        for (l, r) in lhs.iter().zip(rhs.iter()) {
+            py_inspect_release_assign(l, r, out);
+        }
+        return;
+    }
+    if extract_self_attr(tgt).is_some() {
+        if expr_is_py_clear(val) {
+            out.does_release = true;
+        } else if !matches!(val, Expr::Constant(_)) {
+            out.does_acquire = true;
+        }
+    }
+}
+
+fn py_inspect_release_expr(expr: &Expr, out: &mut PyReleaseEffectSummary) {
+    match expr {
+        Expr::Await(aw) => py_inspect_release_expr(&aw.value, out),
+        Expr::Call(call) => {
+            let callee = expr_type_summary(&call.func);
+            if callee == "os.close" {
+                out.does_release = true;
+            } else if callee == "os.open" {
+                out.does_acquire = true;
+            } else if callee == "fcntl.flock" || callee == "fcntl.lockf" {
+                if call.args.iter().any(py_expr_is_unlock_flag) {
+                    out.does_release = true;
+                }
+                if call.args.iter().any(py_expr_is_lock_acquire_flag) {
+                    out.does_acquire = true;
+                }
+            }
+            if let Expr::Attribute(attr) = &*call.func {
+                let mname = attr.attr.as_str();
+                if matches!(&*attr.value, Expr::Name(n) if n.id.as_str() == "self") {
+                    out.self_calls.insert(mname.to_string());
+                } else if extract_self_attr(&attr.value).is_some() {
+                    if matches!(
+                        mname,
+                        "clear"
+                            | "cancel"
+                            | "close"
+                            | "aclose"
+                            | "terminate"
+                            | "kill"
+                            | "shutdown"
+                            | "dispose"
+                            | "release"
+                    ) {
+                        out.does_release = true;
+                    } else if matches!(
+                        mname,
+                        "add" | "append" | "extend" | "put" | "put_nowait" | "acquire"
+                    ) {
+                        out.does_acquire = true;
+                    }
+                }
+            }
+            for arg in &call.args {
+                py_inspect_release_expr(arg, out);
+            }
+            for kw in &call.keywords {
+                py_inspect_release_expr(&kw.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn py_stmts_release_effect_summary(stmts: &[Stmt], out: &mut PyReleaseEffectSummary) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign(a) => {
+                py_inspect_release_expr(&a.value, out);
+                for tgt in &a.targets {
+                    py_inspect_release_assign(tgt, &a.value, out);
+                }
+            }
+            Stmt::AnnAssign(aa) => {
+                if let Some(val) = &aa.value {
+                    py_inspect_release_expr(val, out);
+                    py_inspect_release_assign(&aa.target, val, out);
+                }
+            }
+            Stmt::Expr(es) => py_inspect_release_expr(&es.value, out),
+            Stmt::Return(r) => {
+                if let Some(v) = &r.value {
+                    py_inspect_release_expr(v, out);
+                }
+            }
+            Stmt::If(ifs) => {
+                py_stmts_release_effect_summary(&ifs.body, out);
+                py_stmts_release_effect_summary(&ifs.orelse, out);
+            }
+            Stmt::For(f) => {
+                py_stmts_release_effect_summary(&f.body, out);
+                py_stmts_release_effect_summary(&f.orelse, out);
+            }
+            Stmt::AsyncFor(f) => {
+                py_stmts_release_effect_summary(&f.body, out);
+                py_stmts_release_effect_summary(&f.orelse, out);
+            }
+            Stmt::While(w) => {
+                py_stmts_release_effect_summary(&w.body, out);
+                py_stmts_release_effect_summary(&w.orelse, out);
+            }
+            Stmt::With(w) => py_stmts_release_effect_summary(&w.body, out),
+            Stmt::AsyncWith(w) => py_stmts_release_effect_summary(&w.body, out),
+            Stmt::Try(t) => {
+                py_stmts_release_effect_summary(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    py_stmts_release_effect_summary(&eh.body, out);
+                }
+                py_stmts_release_effect_summary(&t.orelse, out);
+                py_stmts_release_effect_summary(&t.finalbody, out);
+            }
+            Stmt::TryStar(t) => {
+                py_stmts_release_effect_summary(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    py_stmts_release_effect_summary(&eh.body, out);
+                }
+                py_stmts_release_effect_summary(&t.orelse, out);
+                py_stmts_release_effect_summary(&t.finalbody, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_py_workspace_release_methods(
+    file_classes: &[Vec<&ast::StmtClassDef>],
+    bases_key_map: &BTreeMap<PyClassKey, Vec<PyClassKey>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut per_key: BTreeMap<PyClassKey, BTreeSet<String>> = BTreeMap::new();
+    for (file_idx, classes) in file_classes.iter().enumerate() {
+        for cls in classes {
+            let ckey = (file_idx, cls.name.as_str().to_string());
+            let mut summaries: BTreeMap<String, PyReleaseEffectSummary> = BTreeMap::new();
+            for stmt in &cls.body {
+                let (mname, body) = match stmt {
+                    Stmt::FunctionDef(f) => (f.name.as_str().to_string(), &f.body),
+                    Stmt::AsyncFunctionDef(f) => (f.name.as_str().to_string(), &f.body),
+                    _ => continue,
+                };
+                if matches!(mname.as_str(), "__init__" | "__post_init__") {
+                    continue;
+                }
+                let mut sum = PyReleaseEffectSummary::default();
+                py_stmts_release_effect_summary(body, &mut sum);
+                summaries.insert(mname, sum);
+            }
+            let mut released: BTreeSet<String> = summaries
+                .iter()
+                .filter(|(_, s)| s.does_release && !s.does_acquire)
+                .map(|(m, _)| m.clone())
+                .collect();
+            for _ in 0..summaries.len().max(1) {
+                let before = released.len();
+                for (m, s) in &summaries {
+                    if !s.does_acquire && s.self_calls.iter().any(|c| released.contains(c)) {
+                        released.insert(m.clone());
+                    }
+                }
+                if released.len() == before {
+                    break;
+                }
+            }
+            if !released.is_empty() {
+                per_key.insert(ckey, released);
+            }
+        }
+    }
+
+    // Inherit release methods along class inheritance DAG
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    fn dfs_rel(
+        cur: &PyClassKey,
+        bases_map: &BTreeMap<PyClassKey, Vec<PyClassKey>>,
+        per_key: &BTreeMap<PyClassKey, BTreeSet<String>>,
+        visited: &mut BTreeSet<PyClassKey>,
+        acc: &mut BTreeSet<String>,
+    ) {
+        if !visited.insert(cur.clone()) {
+            return;
+        }
+        if let Some(bases) = bases_map.get(cur) {
+            for b in bases {
+                dfs_rel(b, bases_map, per_key, visited, acc);
+            }
+        }
+        if let Some(ms) = per_key.get(cur) {
+            acc.extend(ms.iter().cloned());
+        }
+    }
+    for (file_idx, classes) in file_classes.iter().enumerate() {
+        for cls in classes {
+            let cname = cls.name.as_str().to_string();
+            let ckey = (file_idx, cname.clone());
+            let mut acc = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            dfs_rel(&ckey, bases_key_map, &per_key, &mut visited, &mut acc);
+            if !acc.is_empty() {
+                out.entry(cname).or_default().extend(acc);
+            }
+        }
+    }
+    out
 }
 
 fn collect_py_ancestor_method_clears(
@@ -429,10 +883,12 @@ fn analyze_py_class(
     cls: &ast::StmtClassDef,
     resolved: PyClassDefs,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
+    workspace_release_methods: &BTreeMap<String, BTreeSet<String>>,
     file_has_cancel_safe_rollback: bool,
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
+    let cf_fp_filter = options.cf_fp_refinement_enabled();
     let class_name = cls.name.as_str().to_string();
     let class_line = lines.line_of(cls.range().start().to_usize());
 
@@ -445,6 +901,11 @@ fn analyze_py_class(
         .iter()
         .map(|(k, (_, kind))| (k.clone(), *kind))
         .collect();
+    let field_class_types: BTreeMap<String, BTreeSet<String>> = if cf_fp_filter {
+        collect_py_field_class_types(cls, &field_defs)
+    } else {
+        BTreeMap::new()
+    };
 
     let mut field_tracks: BTreeMap<String, AstStateField> = field_defs
         .iter()
@@ -475,7 +936,15 @@ fn analyze_py_class(
             Stmt::AsyncFunctionDef(f) => (f.name.as_str().to_string(), true, &f.body),
             _ => continue,
         };
-        let mut pre = PyMethodCfg::new(&known_fields, &empty_helpers, lines, is_async);
+        let mut pre = PyMethodCfg::new(
+            &known_fields,
+            &empty_helpers,
+            &field_class_types,
+            workspace_release_methods,
+            lines,
+            is_async,
+            cf_fp_filter,
+        );
         pre.analyze_stmts(body, false, false);
         raw_method_clears.insert(mname.clone(), pre.clears);
         raw_method_calls.insert(mname, pre.self_calls);
@@ -487,14 +956,30 @@ fn analyze_py_class(
     for (mname, clears) in &raw_method_clears {
         helper_clears_1hop.insert(mname.clone(), clears.clone());
     }
-    for (mname, calls) in &raw_method_calls {
-        let entry = helper_clears_1hop.entry(mname.clone()).or_default();
-        for callee in calls {
-            if let Some(c) = raw_method_clears.get(callee) {
-                entry.extend(c.iter().cloned());
-            } else if let Some((_, sub)) = ancestor_clears.get(callee) {
-                entry.extend(sub.clears.iter().cloned());
+    let closure_iters = if cf_fp_filter {
+        raw_method_calls.len().max(1)
+    } else {
+        1
+    };
+    for _ in 0..closure_iters {
+        let snapshot = helper_clears_1hop.clone();
+        let mut changed = false;
+        for (mname, calls) in &raw_method_calls {
+            let entry = helper_clears_1hop.entry(mname.clone()).or_default();
+            let before = entry.len();
+            for callee in calls {
+                if let Some(c) = snapshot.get(callee) {
+                    entry.extend(c.iter().cloned());
+                } else if let Some((_, sub)) = ancestor_clears.get(callee) {
+                    entry.extend(sub.clears.iter().cloned());
+                }
             }
+            if entry.len() != before {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -534,7 +1019,15 @@ fn analyze_py_class(
         let is_fluent = !is_ctor && py_stmts_end_with_return_self(body);
         let is_sink_return = !is_ctor && !py_stmts_return_non_none_value(body);
 
-        let mut cfg = PyMethodCfg::new(&known_fields, &helper_clears_1hop, lines, is_async);
+        let mut cfg = PyMethodCfg::new(
+            &known_fields,
+            &helper_clears_1hop,
+            &field_class_types,
+            workspace_release_methods,
+            lines,
+            is_async,
+            cf_fp_filter,
+        );
         cfg.analyze_stmts(body, false, false);
         if cfg.has_cancel_safe_except_rollback {
             class_has_cancel_safe_rollback = true;
@@ -718,42 +1211,61 @@ fn analyze_py_class(
         return;
     }
 
-    // 3. 1-hop intra-class call-graph propagation + pure Sink-Teardown discovery
-    let helper_clears: HelperClearsMap = methods
-        .iter()
-        .map(|m| {
-            (
-                m.method_name.clone(),
-                (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
-            )
-        })
-        .collect();
-    for (m, super_calls) in methods.iter_mut().zip(method_super_calls.iter()) {
-        let calls: Vec<String> = m.self_calls.iter().cloned().collect();
-        for callee in calls {
-            if let Some((c, wc, bc)) = helper_clears.get(&callee) {
-                m.clears.extend(c.iter().cloned());
-                m.whole_clears.extend(wc.iter().cloned());
-                m.bulk_clears.extend(bc.iter().cloned());
-            } else if let Some((anc_file_idx, sub)) = ancestor_clears.get(&callee) {
-                m.clears.extend(sub.clears.iter().cloned());
-                m.whole_clears.extend(sub.whole_clears.iter().cloned());
-                m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
-                if *anc_file_idx != file_idx {
-                    report.workspace_links.cross_file_super_calls += 1;
+    // 3. Intra-class call-graph propagation (multi-hop closure when cf_fp_filter enabled) + pure Sink-Teardown discovery
+    let mut counted_super_links: BTreeSet<(usize, String)> = BTreeSet::new();
+    let prop_iters = if cf_fp_filter { methods.len().max(1) } else { 1 };
+    for _ in 0..prop_iters {
+        let helper_clears: HelperClearsMap = methods
+            .iter()
+            .map(|m| {
+                (
+                    m.method_name.clone(),
+                    (m.clears.clone(), m.whole_clears.clone(), m.bulk_clears.clone()),
+                )
+            })
+            .collect();
+        let mut changed = false;
+        for (idx, (m, super_calls)) in methods.iter_mut().zip(method_super_calls.iter()).enumerate()
+        {
+            let before = (m.clears.len(), m.whole_clears.len(), m.bulk_clears.len());
+            let calls: Vec<String> = m.self_calls.iter().cloned().collect();
+            for callee in calls {
+                if let Some((c, wc, bc)) = helper_clears.get(&callee) {
+                    m.clears.extend(c.iter().cloned());
+                    m.whole_clears.extend(wc.iter().cloned());
+                    m.bulk_clears.extend(bc.iter().cloned());
+                } else if let Some((anc_file_idx, sub)) = ancestor_clears.get(&callee) {
+                    m.clears.extend(sub.clears.iter().cloned());
+                    m.whole_clears.extend(sub.whole_clears.iter().cloned());
+                    m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                    if *anc_file_idx != file_idx
+                        && counted_super_links.insert((idx, format!("self:{callee}")))
+                    {
+                        report.workspace_links.cross_file_super_calls += 1;
+                    }
                 }
             }
-        }
-        for sup_callee in super_calls {
-            if let Some((anc_file_idx, sub)) = ancestor_clears.get(sup_callee) {
-                m.clears.extend(sub.clears.iter().cloned());
-                m.whole_clears.extend(sub.whole_clears.iter().cloned());
-                m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
-                if *anc_file_idx != file_idx {
-                    report.workspace_links.cross_file_super_calls += 1;
+            for sup_callee in super_calls {
+                if let Some((anc_file_idx, sub)) = ancestor_clears.get(sup_callee) {
+                    m.clears.extend(sub.clears.iter().cloned());
+                    m.whole_clears.extend(sub.whole_clears.iter().cloned());
+                    m.bulk_clears.extend(sub.bulk_clears.iter().cloned());
+                    if *anc_file_idx != file_idx
+                        && counted_super_links.insert((idx, format!("super:{sup_callee}")))
+                    {
+                        report.workspace_links.cross_file_super_calls += 1;
+                    }
                 }
             }
+            if (m.clears.len(), m.whole_clears.len(), m.bulk_clears.len()) != before {
+                changed = true;
+            }
         }
+        if !changed {
+            break;
+        }
+    }
+    for m in &mut methods {
         if !m.is_teardown && !m.is_constructor && m.is_sink_return {
             let whole_clears_res = m.whole_clears.iter().any(|f| {
                 field_tracks.get(f).is_some_and(|sf| {
@@ -1448,8 +1960,11 @@ fn handler_catches_cancelled_error(eh: &ast::ExceptHandlerExceptHandler) -> bool
 struct PyMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     helper_clears: &'a BTreeMap<String, BTreeSet<String>>,
+    field_class_types: &'a BTreeMap<String, BTreeSet<String>>,
+    workspace_release_methods: &'a BTreeMap<String, BTreeSet<String>>,
     lines: &'a LineIndex,
     is_async: bool,
+    cf_fp_filter: bool,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
     populates: BTreeSet<String>,
@@ -1485,14 +2000,20 @@ impl<'a> PyMethodCfg<'a> {
     fn new(
         known_fields: &'a BTreeMap<String, &'static str>,
         helper_clears: &'a BTreeMap<String, BTreeSet<String>>,
+        field_class_types: &'a BTreeMap<String, BTreeSet<String>>,
+        workspace_release_methods: &'a BTreeMap<String, BTreeSet<String>>,
         lines: &'a LineIndex,
         is_async: bool,
+        cf_fp_filter: bool,
     ) -> Self {
         Self {
             known_fields,
             helper_clears,
+            field_class_types,
+            workspace_release_methods,
             lines,
             is_async,
+            cf_fp_filter,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -1532,6 +2053,88 @@ impl<'a> PyMethodCfg<'a> {
         }
     }
 
+    fn record_assign_target(
+        &mut self,
+        tgt: &Expr,
+        val: &Expr,
+        line: usize,
+        in_cancel_safe_try: bool,
+    ) {
+        if self.cf_fp_filter {
+            let lhs_elts = match tgt {
+                Expr::Tuple(t) => Some(t.elts.as_slice()),
+                Expr::List(l) => Some(l.elts.as_slice()),
+                _ => None,
+            };
+            let rhs_elts = match val {
+                Expr::Tuple(t) => Some(t.elts.as_slice()),
+                Expr::List(l) => Some(l.elts.as_slice()),
+                _ => None,
+            };
+            if let (Some(lhs), Some(rhs)) = (lhs_elts, rhs_elts)
+                && lhs.len() == rhs.len()
+            {
+                for (l, r) in lhs.iter().zip(rhs.iter()) {
+                    self.record_assign_target(l, r, line, in_cancel_safe_try);
+                }
+                return;
+            }
+        }
+        let is_task_spawn = expr_spawns_py_task(val);
+        if let Expr::Name(n) = tgt {
+            if let Some(field) = extract_self_attr(val) {
+                self.local_aliases.insert(n.id.as_str().to_string(), field);
+            }
+            if let Some(col) = extract_py_col_pop(val)
+                && self.known_fields.get(&col) == Some(&"collection")
+            {
+                self.removed_col_vars.insert(n.id.as_str().to_string(), col);
+            }
+        }
+        if let Some(field) = extract_self_attr(tgt) {
+            if is_task_spawn {
+                self.assigned_task_fields.insert(field.clone());
+            }
+            if expr_is_py_clear(val) {
+                let is_bulk = matches!(
+                    val,
+                    Expr::Dict(_) | Expr::Set(_) | Expr::List(_) | Expr::Call(_)
+                );
+                self.record_clear(&field, line, in_cancel_safe_try, true, is_bulk);
+            } else {
+                self.record_populate(&field);
+            }
+        } else if let Expr::Subscript(sub) = tgt
+            && let Some(field) = extract_self_attr(&sub.value)
+        {
+            // `self._map[k] = v`
+            self.analyze_expr(&sub.slice, in_cancel_safe_try);
+            self.record_populate(&field);
+        }
+    }
+
+    fn is_field_release_method(&self, field: &str, mname: &str) -> bool {
+        if matches!(
+            mname,
+            "clear" | "cancel" | "close" | "aclose" | "terminate" | "kill" | "shutdown" | "dispose"
+        ) {
+            return true;
+        }
+        if !self.cf_fp_filter {
+            return false;
+        }
+        if mname == "release" {
+            return true;
+        }
+        self.field_class_types.get(field).is_some_and(|classes| {
+            classes.iter().any(|cls| {
+                self.workspace_release_methods
+                    .get(cls)
+                    .is_some_and(|methods| methods.contains(mname))
+            })
+        })
+    }
+
     fn analyze_stmt(
         &mut self,
         stmt: &Stmt,
@@ -1541,39 +2144,9 @@ impl<'a> PyMethodCfg<'a> {
         match stmt {
             Stmt::Assign(a) => {
                 self.analyze_expr(&a.value, in_cancel_safe_try);
-                let is_task_spawn = expr_spawns_py_task(&a.value);
+                let line = self.lines.line_of(a.range().start().to_usize());
                 for tgt in &a.targets {
-                    if let Expr::Name(n) = tgt {
-                        if let Some(field) = extract_self_attr(&a.value) {
-                            self.local_aliases.insert(n.id.as_str().to_string(), field);
-                        }
-                        if let Some(col) = extract_py_col_pop(&a.value)
-                            && self.known_fields.get(&col) == Some(&"collection")
-                        {
-                            self.removed_col_vars.insert(n.id.as_str().to_string(), col);
-                        }
-                    }
-                    if let Some(field) = extract_self_attr(tgt) {
-                        if is_task_spawn {
-                            self.assigned_task_fields.insert(field.clone());
-                        }
-                        let line = self.lines.line_of(a.range().start().to_usize());
-                        if expr_is_py_clear(&a.value) {
-                            let is_bulk = matches!(
-                                &*a.value,
-                                Expr::Dict(_) | Expr::Set(_) | Expr::List(_) | Expr::Call(_)
-                            );
-                            self.record_clear(&field, line, in_cancel_safe_try, true, is_bulk);
-                        } else {
-                            self.record_populate(&field);
-                        }
-                    } else if let Expr::Subscript(sub) = tgt
-                        && let Some(field) = extract_self_attr(&sub.value)
-                    {
-                        // `self._map[k] = v`
-                        self.analyze_expr(&sub.slice, in_cancel_safe_try);
-                        self.record_populate(&field);
-                    }
+                    self.record_assign_target(tgt, &a.value, line, in_cancel_safe_try);
                 }
             }
             Stmt::AnnAssign(aa) => {
@@ -1756,8 +2329,11 @@ impl<'a> PyMethodCfg<'a> {
             let mut sub = PyMethodCfg::new(
                 self.known_fields,
                 self.helper_clears,
+                self.field_class_types,
+                self.workspace_release_methods,
                 self.lines,
                 self.is_async,
+                self.cf_fp_filter,
             );
             sub.analyze_stmts(&eh.body, true, true);
             // Include 1-hop helper clears (`self._release_acquired()` / `self._close_binding_queues()`)
@@ -1856,8 +2432,11 @@ impl<'a> PyMethodCfg<'a> {
             let mut sub = PyMethodCfg::new(
                 self.known_fields,
                 self.helper_clears,
+                self.field_class_types,
+                self.workspace_release_methods,
                 self.lines,
                 self.is_async,
+                self.cf_fp_filter,
             );
             sub.analyze_stmts(&eh.body, true, true);
             let mut eh_clears = sub.clears.clone();
@@ -1926,38 +2505,56 @@ impl<'a> PyMethodCfg<'a> {
                                 self.currently_mutated.remove(f);
                             }
                         }
-                    } else if let Expr::Name(n) = &*attr.value
-                        && let Some(col) = self.removed_col_vars.get(n.id.as_str()).cloned()
-                        && matches!(
-                            mname,
-                            "close" | "aclose" | "cancel" | "terminate" | "kill" | "shutdown" | "dispose"
-                        )
-                    {
-                        self.effectful_removed_fields.insert(col);
+                    } else if let Expr::Name(n) = &*attr.value {
+                        if let Some(col) = self.removed_col_vars.get(n.id.as_str()).cloned()
+                            && (matches!(
+                                mname,
+                                "close"
+                                    | "aclose"
+                                    | "cancel"
+                                    | "terminate"
+                                    | "kill"
+                                    | "shutdown"
+                                    | "dispose"
+                            ) || (self.cf_fp_filter && mname == "release"))
+                        {
+                            self.effectful_removed_fields.insert(col);
+                        }
+                        if self.cf_fp_filter
+                            && let Some(alias_field) = self.local_aliases.get(n.id.as_str()).cloned()
+                            && self.is_field_release_method(&alias_field, mname)
+                        {
+                            self.record_clear(&alias_field, line, in_cancel_safe_try, true, true);
+                        }
                     }
                     if let Some(field) = extract_self_attr(&attr.value) {
                         for arg in &call.args {
                             self.analyze_expr(arg, in_cancel_safe_try);
                         }
-                        match mname {
-                            "add" | "append" | "appendleft" | "extend" | "insert" | "put"
-                            | "put_nowait" | "setdefault" | "update" => {
-                                self.record_populate(&field);
-                                return;
-                            }
-                            "clear" | "cancel" | "close" | "aclose" | "terminate" | "kill"
-                            | "shutdown" | "dispose" => {
-                                self.record_clear(&field, line, in_cancel_safe_try, true, true);
-                                return;
-                            }
-                            "pop" | "popleft" | "popitem" | "remove" | "discard" => {
-                                self.record_clear(&field, line, in_cancel_safe_try, false, false);
-                                return;
-                            }
-                            _ => {
-                                self.record_read(&field);
-                            }
+                        if matches!(
+                            mname,
+                            "add"
+                                | "append"
+                                | "appendleft"
+                                | "extend"
+                                | "insert"
+                                | "put"
+                                | "put_nowait"
+                                | "setdefault"
+                                | "update"
+                        ) {
+                            self.record_populate(&field);
+                            return;
                         }
+                        if self.is_field_release_method(&field, mname) {
+                            self.record_clear(&field, line, in_cancel_safe_try, true, true);
+                            return;
+                        }
+                        if matches!(mname, "pop" | "popleft" | "popitem" | "remove" | "discard") {
+                            self.record_clear(&field, line, in_cancel_safe_try, false, false);
+                            return;
+                        }
+                        self.record_read(&field);
                     }
                 }
                 self.analyze_expr(&call.func, in_cancel_safe_try);

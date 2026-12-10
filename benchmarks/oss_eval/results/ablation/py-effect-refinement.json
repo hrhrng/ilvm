@@ -1,0 +1,230 @@
+{
+  "ablation": "py_effect_refinement",
+  "flag": "ILVM_CF_FP_FILTER / --no-cf-fp-filter",
+  "oss_splits": {
+    "dev": {
+      "off": {
+        "wall_ms": 355.1,
+        "total_cases": 25,
+        "repos_covered": 13,
+        "ast_cfg_hits": 20,
+        "ast_cfg_recall_pct": 80.0,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 24.0,
+        "causal_field_hits": 3,
+        "causal_field_recall_pct": 12.0,
+        "causal_field_or_line_hits": 4,
+        "causal_field_or_line_recall_pct": 16.0,
+        "field_level_cleared_hits": 3,
+        "field_level_cleared_pct": 12.0,
+        "rust_hits": 13,
+        "rust_total": 15,
+        "ts_hits": 7,
+        "ts_total": 10,
+        "py_hits": 0,
+        "py_total": 0,
+        "l1_lexer_ablation_hits": 3,
+        "l1_lexer_ablation_recall_pct": 12.0,
+        "localized_cfg_fix_cleared": 2,
+        "avg_scan_ms": 4.83
+      },
+      "on": {
+        "wall_ms": 323.7,
+        "total_cases": 25,
+        "repos_covered": 13,
+        "ast_cfg_hits": 20,
+        "ast_cfg_recall_pct": 80.0,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 24.0,
+        "causal_field_hits": 3,
+        "causal_field_recall_pct": 12.0,
+        "causal_field_or_line_hits": 4,
+        "causal_field_or_line_recall_pct": 16.0,
+        "field_level_cleared_hits": 3,
+        "field_level_cleared_pct": 12.0,
+        "rust_hits": 13,
+        "rust_total": 15,
+        "ts_hits": 7,
+        "ts_total": 10,
+        "py_hits": 0,
+        "py_total": 0,
+        "l1_lexer_ablation_hits": 3,
+        "l1_lexer_ablation_recall_pct": 12.0,
+        "localized_cfg_fix_cleared": 2,
+        "avg_scan_ms": 4.49
+      }
+    },
+    "val1_holdout": {
+      "off": {
+        "wall_ms": 155.7,
+        "total_cases": 14,
+        "repos_covered": 6,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 42.9,
+        "causal_field_hits": 0,
+        "causal_field_recall_pct": 0.0,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 7.1,
+        "field_level_cleared_hits": 0,
+        "field_level_cleared_pct": 0.0,
+        "rust_hits": 1,
+        "rust_total": 4,
+        "ts_hits": 2,
+        "ts_total": 4,
+        "py_hits": 6,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 1,
+        "l1_lexer_ablation_recall_pct": 7.1,
+        "localized_cfg_fix_cleared": 0,
+        "avg_scan_ms": 3.61
+      },
+      "on": {
+        "wall_ms": 146.0,
+        "total_cases": 14,
+        "repos_covered": 6,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 42.9,
+        "causal_field_hits": 0,
+        "causal_field_recall_pct": 0.0,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 7.1,
+        "field_level_cleared_hits": 0,
+        "field_level_cleared_pct": 0.0,
+        "rust_hits": 1,
+        "rust_total": 4,
+        "ts_hits": 2,
+        "ts_total": 4,
+        "py_hits": 6,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 1,
+        "l1_lexer_ablation_recall_pct": 7.1,
+        "localized_cfg_fix_cleared": 0,
+        "avg_scan_ms": 3.37
+      }
+    },
+    "blind_holdout2": {
+      "off": {
+        "wall_ms": 189.4,
+        "total_cases": 15,
+        "repos_covered": 7,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "localized_cfg_total": 5,
+        "localized_cfg_recall_pct": 33.3,
+        "causal_field_hits": 1,
+        "causal_field_recall_pct": 6.7,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 6.7,
+        "field_level_cleared_hits": 1,
+        "field_level_cleared_pct": 6.7,
+        "rust_hits": 0,
+        "rust_total": 4,
+        "ts_hits": 4,
+        "ts_total": 5,
+        "py_hits": 5,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 0,
+        "l1_lexer_ablation_recall_pct": 0.0,
+        "localized_cfg_fix_cleared": 1,
+        "avg_scan_ms": 4.25
+      },
+      "on": {
+        "wall_ms": 180.6,
+        "total_cases": 15,
+        "repos_covered": 7,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "localized_cfg_total": 5,
+        "localized_cfg_recall_pct": 33.3,
+        "causal_field_hits": 1,
+        "causal_field_recall_pct": 6.7,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 6.7,
+        "field_level_cleared_hits": 1,
+        "field_level_cleared_pct": 6.7,
+        "rust_hits": 0,
+        "rust_total": 4,
+        "ts_hits": 4,
+        "ts_total": 5,
+        "py_hits": 5,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 0,
+        "l1_lexer_ablation_recall_pct": 0.0,
+        "localized_cfg_fix_cleared": 1,
+        "avg_scan_ms": 4.07
+      }
+    }
+  },
+  "local_workspaces": {
+    "datatrove_src": {
+      "off": {
+        "files_scanned": 128,
+        "total_findings": 19,
+        "bug_class_alerts": 9,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 2,
+          "ASYNC_AWAIT_CANCEL_UNSAFE": 3,
+          "EARLY_RETURN_STATE_TEAR": 2,
+          "SYNC_PRIMITIVE_HAZARD": 2
+        },
+        "wall_ms": 84.8
+      },
+      "on": {
+        "files_scanned": 128,
+        "total_findings": 18,
+        "bug_class_alerts": 8,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 1,
+          "ASYNC_AWAIT_CANCEL_UNSAFE": 3,
+          "EARLY_RETURN_STATE_TEAR": 2,
+          "SYNC_PRIMITIVE_HAZARD": 2
+        },
+        "wall_ms": 72.4
+      },
+      "delta_bug_alerts": -1,
+      "latency_pct": -14.62,
+      "removed": [
+        "datatrove/pipeline/inference/servers/base.py:453:ASYNC_AWAIT_CANCEL_UNSAFE:InferenceServer:async `InferenceServer.bg_start_server()` cleans up [_server_monitoring_task, _server_process] inside `except Exception:` across `await` without `finally:` or `",
+        "datatrove/pipeline/inference/servers/base.py:77:ASYMMETRIC_CLEANUP:InferenceServer:class `InferenceServer` teardown [__aexit__, cancel] does not clear/cancel tracked resource(s) [_http_session, _server_logger, _server_ready]",
+        "datatrove/pipeline/inference/servers/vllm_server.py:29:ASYMMETRIC_CLEANUP:VLLMServer:class `VLLMServer` teardown [server_cleanup] does not clear/cancel tracked resource(s) [_compile_lock]"
+      ],
+      "added": [
+        "datatrove/pipeline/inference/servers/base.py:453:ASYNC_AWAIT_CANCEL_UNSAFE:InferenceServer:async `InferenceServer.bg_start_server()` cleans up [_http_session, _server_monitoring_task, _server_process] inside `except Exception:` across `await` without ",
+        "datatrove/pipeline/inference/servers/base.py:77:ASYMMETRIC_CLEANUP:InferenceServer:class `InferenceServer` teardown [_close_http_session, __aexit__, cancel] does not clear/cancel tracked resource(s) [_server_logger, _server_ready]"
+      ]
+    },
+    "mabox_crates": {
+      "off": {
+        "files_scanned": 263,
+        "total_findings": 78,
+        "bug_class_alerts": 11,
+        "by_kind": {
+          "EARLY_RETURN_STATE_TEAR": 5,
+          "MISSING_TEARDOWN_CLEANUP": 6
+        },
+        "wall_ms": 1287.0
+      },
+      "on": {
+        "files_scanned": 263,
+        "total_findings": 76,
+        "bug_class_alerts": 9,
+        "by_kind": {
+          "EARLY_RETURN_STATE_TEAR": 3,
+          "MISSING_TEARDOWN_CLEANUP": 6
+        },
+        "wall_ms": 1030.4
+      },
+      "delta_bug_alerts": -2,
+      "latency_pct": -19.94,
+      "removed": [
+        "mabox-node/src/crun.rs:2362:EARLY_RETURN_STATE_TEAR:CrunRuntime:`CrunRuntime::build_template_with_parent` mutates [config.allow_tmp_exec, config.read_only_rootfs] before an unguarded `?` early return without rollback/cleanup",
+        "mabox-node/src/gvisor.rs:3273:EARLY_RETURN_STATE_TEAR:GVisorRuntime:`GVisorRuntime::build_template_with_parent` mutates [config.read_only_rootfs, config.run_oci_entrypoint] before an unguarded `?` early return without rollback/c"
+      ],
+      "added": []
+    }
+  }
+}
