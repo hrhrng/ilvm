@@ -4,7 +4,7 @@
   "oss_splits": {
     "dev": {
       "off": {
-        "wall_ms": 355.1,
+        "wall_ms": 358.0,
         "total_cases": 25,
         "repos_covered": 13,
         "ast_cfg_hits": 20,
@@ -26,10 +26,10 @@
         "l1_lexer_ablation_hits": 3,
         "l1_lexer_ablation_recall_pct": 12.0,
         "localized_cfg_fix_cleared": 2,
-        "avg_scan_ms": 4.83
+        "avg_scan_ms": 4.98
       },
       "on": {
-        "wall_ms": 323.7,
+        "wall_ms": 348.4,
         "total_cases": 25,
         "repos_covered": 13,
         "ast_cfg_hits": 20,
@@ -51,12 +51,12 @@
         "l1_lexer_ablation_hits": 3,
         "l1_lexer_ablation_recall_pct": 12.0,
         "localized_cfg_fix_cleared": 2,
-        "avg_scan_ms": 4.49
+        "avg_scan_ms": 4.86
       }
     },
     "val1_holdout": {
       "off": {
-        "wall_ms": 155.7,
+        "wall_ms": 160.4,
         "total_cases": 14,
         "repos_covered": 6,
         "ast_cfg_hits": 9,
@@ -78,10 +78,10 @@
         "l1_lexer_ablation_hits": 1,
         "l1_lexer_ablation_recall_pct": 7.1,
         "localized_cfg_fix_cleared": 0,
-        "avg_scan_ms": 3.61
+        "avg_scan_ms": 3.73
       },
       "on": {
-        "wall_ms": 146.0,
+        "wall_ms": 152.6,
         "total_cases": 14,
         "repos_covered": 6,
         "ast_cfg_hits": 9,
@@ -103,12 +103,12 @@
         "l1_lexer_ablation_hits": 1,
         "l1_lexer_ablation_recall_pct": 7.1,
         "localized_cfg_fix_cleared": 0,
-        "avg_scan_ms": 3.37
+        "avg_scan_ms": 3.55
       }
     },
     "blind_holdout2": {
       "off": {
-        "wall_ms": 189.4,
+        "wall_ms": 193.7,
         "total_cases": 15,
         "repos_covered": 7,
         "ast_cfg_hits": 9,
@@ -130,10 +130,10 @@
         "l1_lexer_ablation_hits": 0,
         "l1_lexer_ablation_recall_pct": 0.0,
         "localized_cfg_fix_cleared": 1,
-        "avg_scan_ms": 4.25
+        "avg_scan_ms": 4.41
       },
       "on": {
-        "wall_ms": 180.6,
+        "wall_ms": 185.8,
         "total_cases": 15,
         "repos_covered": 7,
         "ast_cfg_hits": 9,
@@ -155,7 +155,7 @@
         "l1_lexer_ablation_hits": 0,
         "l1_lexer_ablation_recall_pct": 0.0,
         "localized_cfg_fix_cleared": 1,
-        "avg_scan_ms": 4.07
+        "avg_scan_ms": 4.13
       }
     }
   },
@@ -171,23 +171,24 @@
           "EARLY_RETURN_STATE_TEAR": 2,
           "SYNC_PRIMITIVE_HAZARD": 2
         },
-        "wall_ms": 84.8
+        "wall_ms": 86.8
       },
       "on": {
         "files_scanned": 128,
-        "total_findings": 18,
-        "bug_class_alerts": 8,
+        "total_findings": 17,
+        "bug_class_alerts": 7,
         "by_kind": {
           "ASYMMETRIC_CLEANUP": 1,
           "ASYNC_AWAIT_CANCEL_UNSAFE": 3,
-          "EARLY_RETURN_STATE_TEAR": 2,
+          "EARLY_RETURN_STATE_TEAR": 1,
           "SYNC_PRIMITIVE_HAZARD": 2
         },
-        "wall_ms": 72.4
+        "wall_ms": 72.9
       },
-      "delta_bug_alerts": -1,
-      "latency_pct": -14.62,
+      "delta_bug_alerts": -2,
+      "latency_pct": -16.01,
       "removed": [
+        "datatrove/pipeline/extractors/base.py:174:EARLY_RETURN_STATE_TEAR:ExtractorSandbox:`ExtractorSandbox._ensure_process()` mutates [all_processes] before an unguarded `raise` without `try/finally` rollback",
         "datatrove/pipeline/inference/servers/base.py:453:ASYNC_AWAIT_CANCEL_UNSAFE:InferenceServer:async `InferenceServer.bg_start_server()` cleans up [_server_monitoring_task, _server_process] inside `except Exception:` across `await` without `finally:` or `",
         "datatrove/pipeline/inference/servers/base.py:77:ASYMMETRIC_CLEANUP:InferenceServer:class `InferenceServer` teardown [__aexit__, cancel] does not clear/cancel tracked resource(s) [_http_session, _server_logger, _server_ready]",
         "datatrove/pipeline/inference/servers/vllm_server.py:29:ASYMMETRIC_CLEANUP:VLLMServer:class `VLLMServer` teardown [server_cleanup] does not clear/cancel tracked resource(s) [_compile_lock]"
@@ -206,7 +207,7 @@
           "EARLY_RETURN_STATE_TEAR": 5,
           "MISSING_TEARDOWN_CLEANUP": 6
         },
-        "wall_ms": 1287.0
+        "wall_ms": 1318.0
       },
       "on": {
         "files_scanned": 263,
@@ -216,10 +217,10 @@
           "EARLY_RETURN_STATE_TEAR": 3,
           "MISSING_TEARDOWN_CLEANUP": 6
         },
-        "wall_ms": 1030.4
+        "wall_ms": 1044.9
       },
       "delta_bug_alerts": -2,
-      "latency_pct": -19.94,
+      "latency_pct": -20.72,
       "removed": [
         "mabox-node/src/crun.rs:2362:EARLY_RETURN_STATE_TEAR:CrunRuntime:`CrunRuntime::build_template_with_parent` mutates [config.allow_tmp_exec, config.read_only_rootfs] before an unguarded `?` early return without rollback/cleanup",
         "mabox-node/src/gvisor.rs:3273:EARLY_RETURN_STATE_TEAR:GVisorRuntime:`GVisorRuntime::build_template_with_parent` mutates [config.read_only_rootfs, config.run_oci_entrypoint] before an unguarded `?` early return without rollback/c"

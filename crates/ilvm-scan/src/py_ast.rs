@@ -983,6 +983,36 @@ fn analyze_py_class(
         }
     }
 
+    // Teardown-owned append-only registries (zero-wordlist, alpha-invariant): a collection
+    // field that no non-constructor, non-dunder-teardown method (own or inherited) ever
+    // removes from or resets, and that a dunder teardown drains. Such a field only grows
+    // during the object's life, so appending to it before a `raise` leaves exactly the
+    // state the success path leaves for that field: it is not a state tear.
+    let teardown_registry_fields: BTreeSet<String> = if cf_fp_filter {
+        let is_ctor_name = |m: &str| matches!(m, "__init__" | "__post_init__");
+        let is_dunder_td = |m: &str| matches!(m, "__del__" | "__exit__" | "__aexit__");
+        known_fields
+            .iter()
+            .filter(|(_, kind)| **kind == "collection")
+            .map(|(f, _)| f)
+            .filter(|f| {
+                let removed_outside_teardown = raw_method_clears
+                    .iter()
+                    .any(|(m, c)| !is_ctor_name(m) && !is_dunder_td(m) && c.contains(*f))
+                    || ancestor_clears.iter().any(|(m, (_, s))| {
+                        !is_ctor_name(m) && !is_dunder_td(m) && s.clears.contains(*f)
+                    });
+                let drained_by_teardown = helper_clears_1hop
+                    .iter()
+                    .any(|(m, c)| is_dunder_td(m) && c.contains(*f));
+                !removed_outside_teardown && drained_by_teardown
+            })
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
     let mut methods: Vec<MethodFieldSummary> = Vec::new();
     let mut method_super_calls: Vec<BTreeSet<String>> = Vec::new();
     let mut task_fields: BTreeSet<String> = BTreeSet::new();
@@ -1083,8 +1113,14 @@ fn analyze_py_class(
         });
 
         // Pass C: Path-sensitive early `raise` state tear outside `try/finally`
-        if !cfg.early_raise_torn_fields.is_empty() && !is_ctor {
-            let fields: Vec<String> = cfg.early_raise_torn_fields.iter().cloned().collect();
+        let early_raise_torn: Vec<String> = cfg
+            .early_raise_torn_fields
+            .iter()
+            .filter(|f| !teardown_registry_fields.contains(*f))
+            .cloned()
+            .collect();
+        if !early_raise_torn.is_empty() && !is_ctor {
+            let fields: Vec<String> = early_raise_torn;
             report.findings.push(AstFinding {
                 severity: Severity::High,
                 kind: FindingKind::EarlyReturnStateTear,

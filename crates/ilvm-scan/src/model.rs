@@ -88,7 +88,8 @@ pub struct ScanOptions {
     /// helper, TS `Promise` executor `satisfies`/type-assertion/optional-chain settler escape,
     /// TS closure terminal disposal-latch dead-collection filtering, and Python standard
     /// `.release()` / workspace-level alpha-invariant class release-effect inference /
-    /// parallel tuple-unpacking clear / multi-hop teardown clear closure).
+    /// parallel tuple-unpacking clear / multi-hop teardown clear closure /
+    /// teardown-drained append-only registry exemption for early-`raise` tears).
     pub disable_cf_fp_refinement: bool,
 }
 
