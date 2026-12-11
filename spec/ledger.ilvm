@@ -454,8 +454,43 @@ obligation INV-ILVM-47 {
 obligation INV-ILVM-48 {
   category: "Declarative Library Plugins",
   description: "可插拔第三方库语义模型（Models-as-Data）必零代码执行、严格禁止任何 suppress/ignore/exempt 放水指令、按真实 import 门控并跨 5 语言保持 100% α 不变性",
-  formal: "`crates/ilvm-scan/src/lib_model.rs` parses pure-data `.toml` library models (built-in `models/reactor.toml`, `rxjs.toml`, `effect.toml`, `py-locks.toml`, CLI `--lib-model`, and `.ilvm/models/*.toml` auto-discovery), fails closed on unknown or forbidden suppression directives, gates activation by file imports, invalidates incremental scan caches via `fingerprint()`, and enriches Java/TS/Python/Go/Rust CFG resource tracking with zero user-identifier wordlists",
-  modules: ["crates/ilvm-scan/src/lib_model.rs", "models/reactor.toml", "models/rxjs.toml", "models/effect.toml", "models/py-locks.toml", "crates/ilvm-cli/src/cmd/fsm_scan.rs"],
-  gate: "Multi-language plugin suite + CLI auto-discovery/cache/forbidden-directive E2E + OFF vs ON ablation",
+  formal: "`crates/ilvm-scan/src/lib_model.rs` parses pure-data `.toml` library models (10 built-in packs across all 5 languages under `models/`, CLI `--lib-model`, and `.ilvm/models/*.toml` auto-discovery), fails closed on unknown or forbidden suppression directives, gates activation by file imports, invalidates incremental scan caches via `fingerprint()`, and enriches Java/TS/Python/Go/Rust CFG resource tracking with zero user-identifier wordlists",
+  modules: ["crates/ilvm-scan/src/lib_model.rs", "models/reactor.toml", "models/rxjava.toml", "models/netty.toml", "models/rxjs.toml", "models/effect.toml", "models/node-clients.toml", "models/py-locks.toml", "models/py-async-clients.toml", "models/rust-tokio-eco.toml", "models/go-cloud-eco.toml", "crates/ilvm-cli/src/cmd/fsm_scan.rs"],
+  gate: "Multi-language 10-pack plugin suite + CLI auto-discovery/cache/forbidden-directive E2E + OFF vs ON ablation",
   anti_vacuity: "cli_lib_model_builtin_autodiscovery_ablation_cache_and_forbid_suppress",
+}
+
+obligation INV-ILVM-49 {
+  category: "Formal Architecture Layers",
+  description: "编译型账本 `layer` 分层约束必静态校验依赖 DAG 无环、纯核零 I/O 预算、跨层越权导入、类型构造权边界与空范围 Fail-Closed，并在 ILVM 自身 4 层架构上自举通过",
+  formal: "`ledger_ilvm::{FormalLayer, verify_architecture_layers}` compiles `layer <name> { paths, depends_on, purity, forbids_imports, forbids_types, forbids_implicit_fsm }` blocks in `ledger.ilvm`, rejects dependency cycles (`E_LAYER_CYCLE`), empty scopes (`E_LAYER_EMPTY_SCOPE`), purity leaks (`E_LAYER_PURITY_VIOLATION`), undeclared cross-layer imports (`E_LAYER_DEP_VIOLATION`), forbidden imports (`E_LAYER_FORBIDDEN_IMPORT`), and unauthorized type references (`E_LAYER_FORBIDDEN_TYPE`), and self-dogfoods ILVM's `kernel`/`scan_plugins`/`scan`/`shell` layers",
+  modules: ["crates/ilvm-core/src/ledger_ilvm.rs", "crates/ilvm-core/src/fmt.rs", "crates/ilvm-cli/src/v05_cli.rs", "spec/ledger.ilvm"],
+  gate: "Self-dogfood 4-layer `ilvm check spec/ledger.ilvm` + 6 negative layer-violation anti-vacuity E2E tests + `ilvm fmt --check` idempotency",
+  anti_vacuity: "test_compiled_ledger_architecture_layers_dogfood_and_6_negatives",
+}
+
+layer kernel {
+  paths: ["crates/ilvm-core/src"],
+  depends_on: [],
+  purity: strict,
+  forbids_imports: ["ilvm_scan", "ilvm_cli", "syn", "oxc_parser", "rustpython_parser", "tree_sitter"],
+  forbids_types: ["AstFinding", "LibraryModelRegistry"],
+}
+
+layer scan_plugins {
+  paths: ["crates/ilvm-scan/src/lib_model.rs"],
+  depends_on: ["kernel"],
+  forbids_imports: ["ilvm_cli", "syn", "oxc_parser", "rustpython_parser", "tree_sitter"],
+  forbids_types: ["AstFinding"],
+}
+
+layer scan {
+  paths: ["crates/ilvm-scan/src"],
+  depends_on: ["kernel", "scan_plugins"],
+  forbids_imports: ["ilvm_cli"],
+}
+
+layer shell {
+  paths: ["crates/ilvm-cli/src"],
+  depends_on: ["kernel", "scan_plugins", "scan"],
 }

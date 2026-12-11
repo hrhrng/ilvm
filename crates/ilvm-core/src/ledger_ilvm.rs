@@ -145,12 +145,60 @@ pub struct FormalExemption {
     pub tracking: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayerPurity {
+    #[default]
+    Unrestricted,
+    Strict,
+}
+
+impl LayerPurity {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "strict" | "pure" => Some(Self::Strict),
+            "unrestricted" | "impure" | "none" => Some(Self::Unrestricted),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+}
+
+/// Formal architectural layer constraint compiled directly from `ledger.ilvm`.
+///
+/// Enforces:
+/// 1. Acyclic layer dependency DAG (`depends_on`),
+/// 2. Effect / purity budget (`purity: strict`),
+/// 3. Forbidden imports & type construction authority (`forbids_imports`, `forbids_types`),
+/// 4. Implicit state-machine placement (`forbids_implicit_fsm`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormalLayer {
+    pub name: String,
+    pub line: usize,
+    pub span: Span,
+    pub paths: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub depends_on_declared: bool,
+    pub purity: LayerPurity,
+    pub purity_declared: bool,
+    pub forbids_imports: Vec<String>,
+    pub forbids_types: Vec<String>,
+    pub forbids_implicit_fsm: bool,
+    pub forbids_implicit_fsm_declared: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledLedger {
     pub name: String,
     pub version: u64,
     pub obligations: Vec<FormalObligation>,
     pub exemptions: Vec<FormalExemption>,
+    pub layers: Vec<FormalLayer>,
 }
 
 impl CompiledLedger {
@@ -497,7 +545,383 @@ where
             }
         }
     }
+    for layer in &ledger.layers {
+        for path in &layer.paths {
+            if !exists(path) {
+                errors.push(Diagnostic::new(
+                    Some(layer.span),
+                    "E_LEDGER_BROKEN_PATH",
+                    format!(
+                        "line {}: layer '{}' references missing path '{}'",
+                        layer.line, layer.name, path
+                    ),
+                ));
+            }
+        }
+    }
     errors
+}
+
+/// Pure, zero-I/O formal architectural layer verifier (`INV-ILVM-49`).
+///
+/// Assigns each workspace source file to its most specific matching `layer` (longest path prefix)
+/// and checks:
+/// - Non-vacuity (`E_LAYER_EMPTY_SCOPE`): every declared layer matches >= 1 file;
+/// - `purity: strict` (`E_LAYER_PURITY_VIOLATION`): Rust files pass `fsm_scan::scan_rust_files`;
+/// - `depends_on` (`E_LAYER_DEP_VIOLATION`): no undeclared cross-layer crate/package imports;
+/// - `forbids_imports` (`E_LAYER_FORBIDDEN_IMPORT`): no forbidden crate/module imports in prod code;
+/// - `forbids_types` (`E_LAYER_FORBIDDEN_TYPE`): no references/constructions of forbidden types in prod code.
+pub fn verify_architecture_layers(
+    ledger: &CompiledLedger,
+    files: &[(&str, &str)],
+) -> Vec<Diagnostic> {
+    if ledger.layers.is_empty() {
+        return Vec::new();
+    }
+    let mut errors = Vec::new();
+    let mut layer_files: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for l in &ledger.layers {
+        layer_files.insert(l.name.as_str(), Vec::new());
+    }
+
+    // Map each file to the layer with the longest matching path prefix
+    for &(raw_path, src) in files {
+        let norm = normalize_layer_rel_path(raw_path);
+        let mut best: Option<(&FormalLayer, usize)> = None;
+        for layer in &ledger.layers {
+            for p in &layer.paths {
+                let np = normalize_layer_rel_path(p);
+                let matched = norm == np
+                    || (norm.len() > np.len()
+                        && norm.starts_with(np.as_str())
+                        && norm.as_bytes()[np.len()] == b'/');
+                if matched && best.is_none_or(|(_, blen)| np.len() > blen) {
+                    best = Some((layer, np.len()));
+                }
+            }
+        }
+        if let Some((layer, _)) = best {
+            layer_files
+                .entry(layer.name.as_str())
+                .or_default()
+                .push((raw_path, src));
+        }
+    }
+
+    // Derive canonical crate/package identifiers owned by each layer (e.g. `crates/ilvm-core/src` -> `ilvm_core`)
+    let mut crate_owner: BTreeMap<String, &str> = BTreeMap::new();
+    for layer in &ledger.layers {
+        for p in &layer.paths {
+            if let Some(cname) = infer_crate_name_from_path(p) {
+                crate_owner.entry(cname).or_insert(layer.name.as_str());
+            }
+        }
+    }
+
+    for layer in &ledger.layers {
+        let assigned = layer_files
+            .get(layer.name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if assigned.is_empty() {
+            errors.push(Diagnostic::new(
+                Some(layer.span),
+                "E_LAYER_EMPTY_SCOPE",
+                format!(
+                    "line {}: layer '{}' matched 0 source files across {:?}",
+                    layer.line, layer.name, layer.paths
+                ),
+            ));
+            continue;
+        }
+
+        // 1. Strict purity gate (Rust pure-core scanner inside `ilvm-core`)
+        if layer.purity == LayerPurity::Strict {
+            let rust_assigned: Vec<(&str, &str, bool)> = assigned
+                .iter()
+                .copied()
+                .filter(|(p, _)| p.ends_with(".rs"))
+                .map(|(p, s)| (p, s, true))
+                .collect();
+            if !rust_assigned.is_empty() {
+                let rep = crate::fsm_scan::scan_rust_files(rust_assigned, true);
+                for pv in &rep.purity_violations {
+                    errors.push(Diagnostic::new(
+                        Some(layer.span),
+                        "E_LAYER_PURITY_VIOLATION",
+                        format!(
+                            "layer '{}' (purity: strict) violated at {}:{}: [{}] `{}`",
+                            layer.name, pv.file, pv.line, pv.rule, pv.token
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let allowed_deps: BTreeSet<&str> =
+            layer.depends_on.iter().map(String::as_str).collect();
+
+        // 2. Per-file dependency DAG, forbidden imports, and forbidden type authority checks
+        for &(rel_path, src) in assigned {
+            let prod_src = strip_layer_comments_and_tests(rel_path, src);
+            let imports = extract_prod_imports(rel_path, &prod_src);
+
+            // 2a. Explicit `forbids_imports`
+            for forb in &layer.forbids_imports {
+                if let Some(imp_line) = imports
+                    .iter()
+                    .find(|l| import_line_mentions_module(l, forb))
+                {
+                    errors.push(Diagnostic::new(
+                        Some(layer.span),
+                        "E_LAYER_FORBIDDEN_IMPORT",
+                        format!(
+                            "layer '{}' forbids import `{forb}`, found in `{rel_path}`: {}",
+                            layer.name,
+                            imp_line.trim()
+                        ),
+                    ));
+                }
+            }
+
+            // 2b. Cross-layer crate DAG enforcement via `depends_on`
+            for (cname, owner_layer) in &crate_owner {
+                if *owner_layer == layer.name.as_str() || allowed_deps.contains(*owner_layer) {
+                    continue;
+                }
+                if let Some(imp_line) = imports
+                    .iter()
+                    .find(|l| import_line_mentions_module(l, cname))
+                {
+                    errors.push(Diagnostic::new(
+                        Some(layer.span),
+                        "E_LAYER_DEP_VIOLATION",
+                        format!(
+                            "layer '{}' does not declare `depends_on: [\"{}\"]`, but `{rel_path}` imports `{cname}`: {}",
+                            layer.name,
+                            owner_layer,
+                            imp_line.trim()
+                        ),
+                    ));
+                }
+            }
+
+            // 2c. Type construction / reference authority (`forbids_types`)
+            if !layer.forbids_types.is_empty() {
+                let code_only = strip_string_literals(&prod_src);
+                for ty in &layer.forbids_types {
+                    if contains_whole_identifier(&code_only, ty) {
+                        errors.push(Diagnostic::new(
+                            Some(layer.span),
+                            "E_LAYER_FORBIDDEN_TYPE",
+                            format!(
+                                "layer '{}' forbids type `{ty}` (no type authority), but `{rel_path}` references `{ty}`",
+                                layer.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+fn normalize_layer_rel_path(p: &str) -> String {
+    let mut s = p.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while s.ends_with('/') && s.len() > 1 {
+        s.pop();
+    }
+    s
+}
+
+fn infer_crate_name_from_path(p: &str) -> Option<String> {
+    let norm = normalize_layer_rel_path(p);
+    let parts: Vec<&str> = norm.split('/').collect();
+    // Only treat directory-level crate roots (e.g., `crates/ilvm-core/src`, not individual subfiles)
+    if parts.len() == 3 && parts[0] == "crates" && parts[2] == "src" {
+        return Some(parts[1].replace('-', "_"));
+    }
+    if parts.len() == 2 && parts[0] == "crates" {
+        return Some(parts[1].replace('-', "_"));
+    }
+    None
+}
+
+fn strip_layer_comments_and_tests(path: &str, src: &str) -> String {
+    let is_rust = path.ends_with(".rs");
+    let is_py = path.ends_with(".py");
+    let mut out = String::with_capacity(src.len());
+    let mut in_block_comment = false;
+    let mut skipping_cfg_test = false;
+    let mut pending_cfg_test = false;
+    let mut brace_depth: i32 = 0;
+
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if is_rust && trimmed.starts_with("#[cfg(test)]") {
+            pending_cfg_test = true;
+            continue;
+        }
+        if pending_cfg_test {
+            let opens = raw_line.matches('{').count() as i32;
+            let closes = raw_line.matches('}').count() as i32;
+            if opens > 0 {
+                pending_cfg_test = false;
+                skipping_cfg_test = true;
+                brace_depth = opens - closes;
+                if brace_depth <= 0 {
+                    skipping_cfg_test = false;
+                }
+            } else if trimmed.ends_with(';') {
+                pending_cfg_test = false;
+            }
+            continue;
+        }
+        if skipping_cfg_test {
+            let opens = raw_line.matches('{').count() as i32;
+            let closes = raw_line.matches('}').count() as i32;
+            brace_depth += opens - closes;
+            if brace_depth <= 0 {
+                skipping_cfg_test = false;
+            }
+            continue;
+        }
+
+        let mut clean_line = String::new();
+        let chars: Vec<char> = raw_line.chars().collect();
+        let mut i = 0;
+        let mut in_str = false;
+        let mut quote = '"';
+        let mut esc = false;
+        while i < chars.len() {
+            let ch = chars[i];
+            if in_block_comment {
+                if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                clean_line.push(ch);
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == quote {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if is_py && ch == '#' {
+                break;
+            }
+            if !is_py && ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if !is_py && ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if ch == '"' || (ch == '\'' && !is_rust) {
+                in_str = true;
+                quote = ch;
+            }
+            clean_line.push(ch);
+            i += 1;
+        }
+        out.push_str(&clean_line);
+        out.push('\n');
+    }
+    out
+}
+
+fn extract_prod_imports(path: &str, prod_src: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    for line in prod_src.lines() {
+        let t = line.trim();
+        let is_imp = if path.ends_with(".rs") {
+            t.starts_with("use ")
+                || t.starts_with("pub use ")
+                || t.starts_with("pub(crate) use ")
+                || t.starts_with("extern crate ")
+        } else if path.ends_with(".py") {
+            t.starts_with("import ") || t.starts_with("from ")
+        } else if path.ends_with(".java") {
+            t.starts_with("import ")
+        } else if path.ends_with(".go") {
+            t.starts_with("import ") || (t.starts_with('"') && t.ends_with('"'))
+        } else {
+            t.starts_with("import ")
+                || t.starts_with("import{")
+                || t.contains("require(")
+        };
+        if is_imp {
+            imports.push(t.to_string());
+        }
+    }
+    imports
+}
+
+fn import_line_mentions_module(line: &str, module: &str) -> bool {
+    contains_whole_identifier(line, module)
+}
+
+fn strip_string_literals(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in src.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+                out.push(' ');
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn contains_whole_identifier(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_pos = pos + nlen;
+        let after_ok = after_pos >= bytes.len() || !is_ident_byte(bytes[after_pos]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Pure helper to verify an on-disk read-only Markdown view (e.g., `spec/invariants.md`)
@@ -931,6 +1355,111 @@ fn validate_ledger(ledger: &CompiledLedger, required_prefixes: &[String]) -> Vec
         }
     }
 
+    // Validate formal architecture `layer` declarations & acyclic DAG invariant
+    let mut seen_layers: BTreeMap<&str, Span> = BTreeMap::new();
+    for layer in &ledger.layers {
+        if let Some(prev) = seen_layers.insert(layer.name.as_str(), layer.span) {
+            errors.push(
+                Diagnostic::new(
+                    Some(layer.span),
+                    "E_LAYER_DUPLICATE",
+                    format!(
+                        "line {}: duplicate layer '{}' (first on line {})",
+                        layer.line, layer.name, prev.line
+                    ),
+                )
+                .with_secondary(
+                    None,
+                    prev,
+                    format!("first declaration of layer `{}` here", layer.name),
+                ),
+            );
+        }
+        if layer.paths.is_empty() {
+            errors.push(Diagnostic::new(
+                Some(layer.span),
+                "E_LAYER_EMPTY_PATHS",
+                format!(
+                    "line {}: layer '{}' must declare at least one path in `paths: [...]`",
+                    layer.line, layer.name
+                ),
+            ));
+        }
+    }
+    let layer_deps: BTreeMap<&str, Vec<&str>> = ledger
+        .layers
+        .iter()
+        .map(|l| {
+            (
+                l.name.as_str(),
+                l.depends_on.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    for layer in &ledger.layers {
+        for dep in &layer.depends_on {
+            if !seen_layers.contains_key(dep.as_str()) {
+                errors.push(Diagnostic::new(
+                    Some(layer.span),
+                    "E_LAYER_UNKNOWN_DEP",
+                    format!(
+                        "line {}: layer '{}' depends_on unknown layer '{dep}'",
+                        layer.line, layer.name
+                    ),
+                ));
+            }
+        }
+    }
+    // 3-color DFS cycle check on layer dependency DAG
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    fn detect_layer_cycle<'a>(
+        node: &'a str,
+        deps: &BTreeMap<&'a str, Vec<&'a str>>,
+        color: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<Vec<String>> {
+        color.insert(node, 1);
+        stack.push(node);
+        if let Some(children) = deps.get(node) {
+            for &ch in children {
+                match color.get(ch).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&s| s == ch).unwrap_or(0);
+                        let mut cyc: Vec<String> =
+                            stack[start..].iter().map(|s| (*s).to_string()).collect();
+                        cyc.push(ch.to_string());
+                        return Some(cyc);
+                    }
+                    0 if deps.contains_key(ch) => {
+                        if let Some(cyc) = detect_layer_cycle(ch, deps, color, stack) {
+                            return Some(cyc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(node, 2);
+        None
+    }
+    for layer in &ledger.layers {
+        if color.get(layer.name.as_str()).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            if let Some(cyc) = detect_layer_cycle(layer.name.as_str(), &layer_deps, &mut color, &mut stack) {
+                errors.push(Diagnostic::new(
+                    Some(layer.span),
+                    "E_LAYER_CYCLE",
+                    format!(
+                        "line {}: cyclic architecture layer dependency detected: {}",
+                        layer.line,
+                        cyc.join(" -> ")
+                    ),
+                ));
+            }
+        }
+    }
+
     errors
 }
 
@@ -1319,6 +1848,7 @@ impl LedgerParser {
 
         let mut obligations = Vec::new();
         let mut exemptions = Vec::new();
+        let mut layers = Vec::new();
 
         while let Some(tok) = self.peek() {
             match &tok.kind {
@@ -1328,12 +1858,15 @@ impl LedgerParser {
                 LTokKind::Ident(s) if s == "exempt" => {
                     exemptions.push(self.parse_exemption()?);
                 }
+                LTokKind::Ident(s) if s == "layer" => {
+                    layers.push(self.parse_layer()?);
+                }
                 other => {
                     return Err(vec![Diagnostic::new(
                         Some(tok.span()),
                         "E_LEDGER_PARSE",
                         format!(
-                            "line {}: expected `obligation` or `exempt`, found {:?}",
+                            "line {}: expected `obligation`, `exempt`, or `layer`, found {:?}",
                             tok.line, other
                         ),
                     )]);
@@ -1346,6 +1879,7 @@ impl LedgerParser {
             version,
             obligations,
             exemptions,
+            layers,
         })
     }
 
@@ -1637,6 +2171,115 @@ impl LedgerParser {
             owner,
             reason,
             tracking,
+        })
+    }
+
+    fn parse_layer(&mut self) -> Result<FormalLayer, Vec<Diagnostic>> {
+        let span = self.expect_kw("layer")?;
+        let line = span.line;
+        let (name, _) = self.expect_ident("layer name")?;
+        self.expect_punct(LTokKind::LBrace, "{")?;
+
+        let mut paths = Vec::new();
+        let mut depends_on = Vec::new();
+        let mut depends_on_declared = false;
+        let mut purity = LayerPurity::Unrestricted;
+        let mut purity_declared = false;
+        let mut forbids_imports = Vec::new();
+        let mut forbids_types = Vec::new();
+        let mut forbids_implicit_fsm = false;
+        let mut forbids_implicit_fsm_declared = false;
+
+        const LAYER_ATTRS: &[&str] = &[
+            "paths",
+            "depends_on",
+            "purity",
+            "forbids_imports",
+            "forbids_types",
+            "forbids_implicit_fsm",
+        ];
+
+        while let Some(tok) = self.peek() {
+            if tok.kind == LTokKind::RBrace {
+                self.pos += 1;
+                break;
+            }
+            let (attr, attr_span) = self.expect_ident("layer attribute")?;
+            self.expect_punct(LTokKind::Colon, ":")?;
+            match attr.as_str() {
+                "paths" => {
+                    paths = self.parse_string_list("layer path")?;
+                }
+                "depends_on" => {
+                    depends_on_declared = true;
+                    depends_on = self.parse_string_list("layer dependency")?;
+                }
+                "purity" => {
+                    let (v, vspan) = self.expect_ident_or_str("layer purity")?;
+                    purity = LayerPurity::parse(&v).ok_or_else(|| {
+                        vec![Diagnostic::new(
+                            Some(vspan),
+                            "E_LAYER_INVALID_PURITY",
+                            format!(
+                                "line {}: invalid layer purity '{v}' (expected strict|unrestricted)",
+                                vspan.line
+                            ),
+                        )]
+                    })?;
+                    purity_declared = true;
+                }
+                "forbids_imports" => {
+                    forbids_imports = self.parse_string_list("forbidden import")?;
+                }
+                "forbids_types" => {
+                    forbids_types = self.parse_string_list("forbidden type")?;
+                }
+                "forbids_implicit_fsm" => {
+                    let (v, vspan) = self.expect_ident("bool literal")?;
+                    forbids_implicit_fsm = match v.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(vec![Diagnostic::new(
+                                Some(vspan),
+                                "E_LEDGER_PARSE",
+                                format!(
+                                    "line {}: expected `true` or `false` for forbids_implicit_fsm, found '{other}'",
+                                    vspan.line
+                                ),
+                            )]);
+                        }
+                    };
+                    forbids_implicit_fsm_declared = true;
+                }
+                other => {
+                    let mut d = Diagnostic::new(
+                        Some(attr_span),
+                        "E_LEDGER_UNKNOWN_ATTR",
+                        format!("line {}: unknown layer attribute '{other}'", attr_span.line),
+                    );
+                    if let Some(cand) = suggest_similar(other, LAYER_ATTRS.iter().copied()) {
+                        d = d.with_hint(format!("did you mean `{cand}:`?"));
+                    }
+                    return Err(vec![d]);
+                }
+            }
+            self.consume_optional_comma();
+        }
+
+        Ok(FormalLayer {
+            name,
+            line,
+            span,
+            paths,
+            depends_on,
+            depends_on_declared,
+            purity,
+            purity_declared,
+            forbids_imports,
+            forbids_types,
+            forbids_implicit_fsm,
+            forbids_implicit_fsm_declared,
         })
     }
 }

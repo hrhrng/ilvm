@@ -22,8 +22,8 @@ use crate::ast::{
     TypeDecl, UnaryOp,
 };
 use crate::ledger_ilvm::{
-    CompiledLedger, FormalExemption, FormalObligation, SubtypeCheckMode, is_ledger_ilvm_source,
-    parse_ledger_ast,
+    CompiledLedger, FormalExemption, FormalLayer, FormalObligation, SubtypeCheckMode,
+    is_ledger_ilvm_source, parse_ledger_ast,
 };
 use crate::parser::parse_module_with_options;
 
@@ -1092,6 +1092,12 @@ fn format_ledger(ledger: &CompiledLedger, src: &str) -> String {
         format_exemption(&mut out, ex);
     }
 
+    for layer in &ledger.layers {
+        out.push('\n');
+        comments.emit_leading_attached(&mut out, layer.line, header_line + 1, 0);
+        format_layer(&mut out, layer);
+    }
+
     out
 }
 
@@ -1160,6 +1166,47 @@ fn format_exemption(out: &mut String, ex: &FormalExemption) {
     let _ = writeln!(out, "  reason: \"{}\",", escape_str(&ex.reason));
     if let Some(ref t) = ex.tracking {
         let _ = writeln!(out, "  tracking: \"{}\",", escape_str(t));
+    }
+    out.push_str("}\n");
+}
+
+fn format_layer(out: &mut String, layer: &FormalLayer) {
+    let _ = writeln!(out, "layer {} {{", layer.name);
+    let paths: Vec<String> = layer
+        .paths
+        .iter()
+        .map(|p| format!("\"{}\"", escape_str(p)))
+        .collect();
+    let _ = writeln!(out, "  paths: [{}],", paths.join(", "));
+    if layer.depends_on_declared || !layer.depends_on.is_empty() {
+        let deps: Vec<String> = layer
+            .depends_on
+            .iter()
+            .map(|d| format!("\"{}\"", escape_str(d)))
+            .collect();
+        let _ = writeln!(out, "  depends_on: [{}],", deps.join(", "));
+    }
+    if layer.purity_declared {
+        let _ = writeln!(out, "  purity: {},", layer.purity.as_str());
+    }
+    if !layer.forbids_imports.is_empty() {
+        let imps: Vec<String> = layer
+            .forbids_imports
+            .iter()
+            .map(|i| format!("\"{}\"", escape_str(i)))
+            .collect();
+        let _ = writeln!(out, "  forbids_imports: [{}],", imps.join(", "));
+    }
+    if !layer.forbids_types.is_empty() {
+        let tys: Vec<String> = layer
+            .forbids_types
+            .iter()
+            .map(|t| format!("\"{}\"", escape_str(t)))
+            .collect();
+        let _ = writeln!(out, "  forbids_types: [{}],", tys.join(", "));
+    }
+    if layer.forbids_implicit_fsm_declared {
+        let _ = writeln!(out, "  forbids_implicit_fsm: {},", layer.forbids_implicit_fsm);
     }
     out.push_str("}\n");
 }

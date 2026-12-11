@@ -23,7 +23,7 @@ use ilvm_core::hyper::{
 use ilvm_core::ledger_ilvm::{
     ContractBindTarget, check_behavioral_subtyping, check_ledger_markdown_drift, format_ledger_json,
     is_ledger_ilvm_source, parse_and_validate_ledger, render_ledger_markdown,
-    verify_compiled_ledger_paths,
+    verify_architecture_layers, verify_compiled_ledger_paths,
 };
 use ilvm_core::middleware::{
     MiddlewareAdapter, MiddlewareEnvSpec, MiddlewarePortLang, MiddlewarePreset,
@@ -1308,8 +1308,9 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
         failures.push(format!("{diag}"));
     }
 
-    // Lazily load workspace source files only if any obligation declares a `bind:` contract
-    let needs_workspace = ledger.obligations.iter().any(|o| o.bind.is_some());
+    // Lazily load workspace source files if any obligation declares `bind:` or any `layer` is declared
+    let needs_workspace =
+        ledger.obligations.iter().any(|o| o.bind.is_some()) || !ledger.layers.is_empty();
     let ws_loaded: Vec<(String, String)> = if needs_workspace {
         load_workspace_sources(&root_dir.to_string_lossy()).unwrap_or_default()
     } else {
@@ -1319,6 +1320,49 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
+
+    // 0b. Formal architecture `layer` boundary enforcement (DAG, purity, forbidden imports/types, implicit FSM)
+    let mut layers_verified = 0usize;
+    if !ledger.layers.is_empty() {
+        let layer_diags = verify_architecture_layers(&ledger, &ws_refs);
+        let had_layer_err = !layer_diags.is_empty();
+        for diag in layer_diags {
+            failures.push(format!("{diag}"));
+        }
+        // Check `forbids_implicit_fsm: true` layers using the real AST/CFG scanner
+        for layer in &ledger.layers {
+            if !layer.forbids_implicit_fsm {
+                continue;
+            }
+            let assigned: Vec<(&str, &str)> = ws_refs
+                .iter()
+                .copied()
+                .filter(|(p, _)| {
+                    let norm = p.trim_start_matches("./").replace('\\', "/");
+                    layer.paths.iter().any(|lp| {
+                        let np = lp.trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+                        norm == np || norm.starts_with(&format!("{np}/"))
+                    })
+                })
+                .collect();
+            if !assigned.is_empty() {
+                let rep = ilvm_scan::scan_sources_with_options(assigned, ScanOptions::default());
+                for f in &rep.findings {
+                    if f.kind == ilvm_scan::model::FindingKind::ImplicitFsm
+                        && f.severity == ilvm_scan::model::Severity::High
+                    {
+                        failures.push(format!(
+                            "E_LAYER_IMPLICIT_FSM: layer '{}' forbids implicit state machines, found `{}` at {}:{}",
+                            layer.name, f.type_name, f.file, f.line
+                        ));
+                    }
+                }
+            }
+        }
+        if !had_layer_err {
+            layers_verified = ledger.layers.len();
+        }
+    }
 
     for ob in &ledger.obligations {
         // 1. Verify standalone `.ilvm` specs (`spec:` + `specs: [...]`) + anti-vacuity mutation floors
@@ -1508,8 +1552,13 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                 Some(vp) => format!(", view '{}' zero-drift verified", vp.display()),
                 None => String::new(),
             };
+            let layers_suffix = if layers_verified > 0 {
+                format!(", {layers_verified} architecture layer(s) verified")
+            } else {
+                String::new()
+            };
             println!(
-                "OK ledger `{}` v{}: {} obligation(s) compiled ({} path ref(s) verified, {} spec(s) verified, {} Liskov-Wing subtype check(s) passed, {} audited exemption(s){view_suffix}).",
+                "OK ledger `{}` v{}: {} obligation(s) compiled ({} path ref(s) verified, {} spec(s) verified, {} Liskov-Wing subtype check(s) passed, {} audited exemption(s){layers_suffix}{view_suffix}).",
                 ledger.name,
                 ledger.version,
                 ledger.obligations.len(),
