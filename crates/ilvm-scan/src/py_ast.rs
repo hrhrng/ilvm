@@ -2591,12 +2591,17 @@ impl<'a> PyMethodCfg<'a> {
                                 | "put_nowait"
                                 | "setdefault"
                                 | "update"
+                                | "enter_context"
+                                | "enter_async_context"
+                                | "push"
+                                | "push_async_callback"
+                                | "callback"
                         ) || self.file_models.is_populate_method(mname)
                         {
                             self.record_populate(&field);
                             return;
                         }
-                        if self.is_field_release_method(&field, mname) {
+                        if mname == "pop_all" || self.is_field_release_method(&field, mname) {
                             self.record_clear(&field, line, in_cancel_safe_try, true, true);
                             return;
                         }

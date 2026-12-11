@@ -557,6 +557,15 @@ fn analyze_go_struct(
     let type_name = &st.name;
     let struct_line = st.line;
 
+    // Promote plain numeric/pointer fields targeted by `atomic.{Load,Store,Swap,Add,CompareAndSwap}*(&s.field, ...)`
+    let atomic_ptr_targets = collect_go_atomic_ptr_targets(meths);
+    let mut field_defs = field_defs;
+    for target in atomic_ptr_targets {
+        field_defs
+            .entry(target)
+            .or_insert_with(|| ("atomic_ptr".to_string(), "atomic_updater_int"));
+    }
+
     if field_defs.is_empty() && atomic_int_fields.is_empty() {
         return;
     }
@@ -868,19 +877,21 @@ fn analyze_go_struct(
         }
     }
 
-    // Pass C (deferred): early error return state tear (excluding monotonic one-way bool latches)
+    // Pass C (deferred): early error return state tear (excluding monotonic one-way latches)
     for (mfile, eline, mname, mscope, raw_fields) in deferred_early_returns {
         let fields: Vec<String> = raw_fields
             .into_iter()
             .filter(|f| {
-                let is_monotonic_bool_latch = field_tracks.get(f).is_some_and(|sf| {
-                    matches!(sf.kind.as_str(), "bool" | "atomic_bool")
-                        && !sf.populated_in.is_empty()
+                let is_monotonic_latch = field_tracks.get(f).is_some_and(|sf| {
+                    matches!(
+                        sf.kind.as_str(),
+                        "bool" | "atomic_bool" | "atomic_updater_int"
+                    ) && !sf.populated_in.is_empty()
                         && sf.cleared_in.is_empty()
                         && !methods.iter().any(|m| m.clears.contains(f))
                         && !ancestor_clears.values().any(|(_, sub)| sub.clears.contains(f))
                 });
-                !is_monotonic_bool_latch
+                !is_monotonic_latch
             })
             .collect();
         if !fields.is_empty() {
@@ -918,7 +929,7 @@ fn analyze_go_struct(
     // Pass A: Implicit FSM (`multi_flag`, `atomic_encoded`, `coupled_collections`)
     let active_fields: Vec<AstStateField> = field_tracks
         .values()
-        .filter(|sf| sf.is_active_state_var())
+        .filter(|sf| sf.kind != "atomic_updater_int" && sf.is_active_state_var())
         .cloned()
         .collect();
     // Include mutated resource fields (populated-but-never-cleared timers/handles/collections are
@@ -926,12 +937,13 @@ fn analyze_go_struct(
     let matrix_fields: Vec<AstStateField> = field_tracks
         .values()
         .filter(|sf| {
-            sf.is_active_state_var()
-                || (sf.is_mutated()
-                    && matches!(
-                        sf.kind.as_str(),
-                        "collection" | "timer" | "handle" | "option" | "once_lock" | "enum"
-                    ))
+            sf.kind != "atomic_updater_int"
+                && (sf.is_active_state_var()
+                    || (sf.is_mutated()
+                        && matches!(
+                            sf.kind.as_str(),
+                            "collection" | "timer" | "handle" | "option" | "once_lock" | "enum"
+                        )))
         })
         .cloned()
         .collect();
@@ -952,10 +964,16 @@ fn analyze_go_struct(
     if active_collections >= 2 {
         patterns.push("coupled_collections".to_string());
     }
-    let active_atomic_ints: Vec<String> = atomic_int_mutated
+    let mut active_atomic_int_set: BTreeSet<String> = atomic_int_mutated
         .intersection(&atomic_int_guarded)
         .cloned()
         .collect();
+    for sf in field_tracks.values() {
+        if sf.kind == "atomic_updater_int" && sf.is_active_state_var() {
+            active_atomic_int_set.insert(sf.name.clone());
+        }
+    }
+    let active_atomic_ints: Vec<String> = active_atomic_int_set.into_iter().collect();
     if !active_atomic_ints.is_empty() {
         patterns.push("atomic_encoded".to_string());
     }
@@ -1334,9 +1352,17 @@ impl<'a> GoMethodCfg<'a> {
                 if let Some(ist) = init {
                     self.analyze_stmt(ist);
                 }
+                let before_cond = self.mutated_so_far.clone();
                 self.scan_expr(cond, true);
                 let saved_mutated = self.mutated_so_far.clone();
                 let mut then_mut = saved_mutated.clone();
+                // Negated boolean CAS guard (`if !s.f.CompareAndSwap(...)` / `if !atomic.CompareAndSwap*(&s.f, ...)`):
+                // entering `then_body` means CAS returned `false` (did NOT mutate the field).
+                if let Some(failed_f) = self.negated_cas_guard_field(cond)
+                    && !before_cond.contains(&failed_f)
+                {
+                    then_mut.remove(&failed_f);
+                }
                 std::mem::swap(&mut self.mutated_so_far, &mut then_mut);
                 for s in then_body {
                     self.analyze_stmt(s);
@@ -1645,7 +1671,54 @@ impl<'a> GoMethodCfg<'a> {
                     }
                 }
                 // Method calls on `s.<field>.<method>(...)` or `s.<helper>(...)` or `s.cancel()`
+                // or stdlib `atomic.{Load,Store,Swap,Add,CompareAndSwap}*(&s.<field>, ...)`
                 if let GoExpr::Selector { base, field, .. } = callee.as_ref() {
+                    if let Some((op_kind, target_field)) =
+                        self.go_atomic_pkg_call(base, field, args)
+                    {
+                        match op_kind {
+                            GoAtomicOp::Load => {
+                                self.reads.insert(target_field.clone());
+                                if in_guard {
+                                    self.guards.insert(target_field);
+                                }
+                            }
+                            GoAtomicOp::Store | GoAtomicOp::Swap => {
+                                if in_guard {
+                                    self.guards.insert(target_field.clone());
+                                }
+                                if args.get(1).is_some_and(is_go_zero_or_nil_expr) {
+                                    self.mark_clear(&target_field, true, false);
+                                } else {
+                                    self.mark_populate(&target_field);
+                                }
+                            }
+                            GoAtomicOp::Add => {
+                                if in_guard {
+                                    self.guards.insert(target_field.clone());
+                                }
+                                if args.get(1).is_some_and(is_go_negative_expr) {
+                                    self.mark_clear(&target_field, false, false);
+                                } else {
+                                    self.mark_populate(&target_field);
+                                }
+                            }
+                            GoAtomicOp::Cas => {
+                                if in_guard {
+                                    self.guards.insert(target_field.clone());
+                                }
+                                if args.get(2).is_some_and(is_go_zero_or_nil_expr) {
+                                    self.mark_clear(&target_field, true, false);
+                                } else {
+                                    self.mark_populate(&target_field);
+                                }
+                            }
+                        }
+                        for a in args.iter().skip(1) {
+                            self.scan_expr(a, false);
+                        }
+                        return;
+                    }
                     // Effectful release on a local fetched from a tracked collection (`item.Close()`)
                     if let GoExpr::Ident { name: loc, .. } = base.as_ref()
                         && is_go_release_method(field)
@@ -1785,6 +1858,262 @@ impl<'a> GoMethodCfg<'a> {
             _ => {}
         }
     }
+    fn go_atomic_pkg_call(
+        &self,
+        base: &GoExpr,
+        func_name: &str,
+        args: &[GoExpr],
+    ) -> Option<(GoAtomicOp, String)> {
+        if !matches!(base, GoExpr::Ident { name, .. } if name == "atomic") {
+            return None;
+        }
+        let op = classify_go_atomic_pkg_fn(func_name)?;
+        let arg0 = args.first()?;
+        let inner = match arg0 {
+            GoExpr::Unary { op, expr, .. } if op == "&" => expr.as_ref(),
+            _ => return None,
+        };
+        let rf = self.recv_field(inner)?;
+        Some((op, rf))
+    }
+
+    fn negated_cas_guard_field(&self, cond: &GoExpr) -> Option<String> {
+        let GoExpr::Unary { op, expr, .. } = cond else {
+            return None;
+        };
+        if op != "!" {
+            return None;
+        }
+        let GoExpr::Call { callee, args, .. } = expr.as_ref() else {
+            return None;
+        };
+        let GoExpr::Selector { base, field, .. } = callee.as_ref() else {
+            return None;
+        };
+        if field == "CompareAndSwap"
+            && let Some(rf) = self.recv_field(base)
+        {
+            return Some(rf);
+        }
+        if let Some((GoAtomicOp::Cas, rf)) = self.go_atomic_pkg_call(base, field, args) {
+            return Some(rf);
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GoAtomicOp {
+    Load,
+    Store,
+    Swap,
+    Add,
+    Cas,
+}
+
+fn classify_go_atomic_pkg_fn(name: &str) -> Option<GoAtomicOp> {
+    if matches!(
+        name,
+        "LoadInt32" | "LoadInt64" | "LoadUint32" | "LoadUint64" | "LoadUintptr" | "LoadPointer"
+    ) {
+        Some(GoAtomicOp::Load)
+    } else if matches!(
+        name,
+        "StoreInt32" | "StoreInt64" | "StoreUint32" | "StoreUint64" | "StoreUintptr"
+            | "StorePointer"
+    ) {
+        Some(GoAtomicOp::Store)
+    } else if matches!(
+        name,
+        "SwapInt32" | "SwapInt64" | "SwapUint32" | "SwapUint64" | "SwapUintptr" | "SwapPointer"
+    ) {
+        Some(GoAtomicOp::Swap)
+    } else if matches!(
+        name,
+        "AddInt32" | "AddInt64" | "AddUint32" | "AddUint64" | "AddUintptr"
+    ) {
+        Some(GoAtomicOp::Add)
+    } else if matches!(
+        name,
+        "CompareAndSwapInt32"
+            | "CompareAndSwapInt64"
+            | "CompareAndSwapUint32"
+            | "CompareAndSwapUint64"
+            | "CompareAndSwapUintptr"
+            | "CompareAndSwapPointer"
+    ) {
+        Some(GoAtomicOp::Cas)
+    } else {
+        None
+    }
+}
+
+fn is_go_zero_or_nil_expr(expr: &GoExpr) -> bool {
+    match expr {
+        GoExpr::Nil { .. } | GoExpr::Bool { value: false, .. } => true,
+        GoExpr::Int { raw, .. } => raw == "0" || raw == "0x0" || raw == "0X0" || raw == "0b0",
+        _ => false,
+    }
+}
+
+fn is_go_negative_expr(expr: &GoExpr) -> bool {
+    match expr {
+        GoExpr::Unary { op, .. } => op == "-",
+        GoExpr::Int { raw, .. } => raw.starts_with('-'),
+        _ => false,
+    }
+}
+
+fn collect_go_atomic_ptr_targets(meths: &[(usize, &GoFuncDecl)]) -> BTreeSet<String> {
+    fn visit_expr(recv: &str, expr: &GoExpr, out: &mut BTreeSet<String>) {
+        match expr {
+            GoExpr::Call { callee, args, .. } => {
+                if let GoExpr::Selector { base, field, .. } = callee.as_ref()
+                    && matches!(base.as_ref(), GoExpr::Ident { name, .. } if name == "atomic")
+                    && classify_go_atomic_pkg_fn(field).is_some()
+                    && let Some(GoExpr::Unary { op, expr: inner, .. }) = args.first()
+                    && op == "&"
+                    && let GoExpr::Selector {
+                        base: sbase,
+                        field: sfield,
+                        ..
+                    } = inner.as_ref()
+                    && matches!(sbase.as_ref(), GoExpr::Ident { name, .. } if name == recv)
+                {
+                    out.insert(sfield.clone());
+                }
+                visit_expr(recv, callee, out);
+                for a in args {
+                    visit_expr(recv, a, out);
+                }
+            }
+            GoExpr::Unary { expr, .. } | GoExpr::TypeAssert { base: expr, .. } => {
+                visit_expr(recv, expr, out);
+            }
+            GoExpr::Binary { left, right, .. } => {
+                visit_expr(recv, left, out);
+                visit_expr(recv, right, out);
+            }
+            GoExpr::Selector { base, .. } => visit_expr(recv, base, out),
+            GoExpr::Index { base, index, .. } => {
+                visit_expr(recv, base, out);
+                visit_expr(recv, index, out);
+            }
+            GoExpr::Slice {
+                base, low, high, ..
+            } => {
+                visit_expr(recv, base, out);
+                if let Some(l) = low {
+                    visit_expr(recv, l, out);
+                }
+                if let Some(h) = high {
+                    visit_expr(recv, h, out);
+                }
+            }
+            GoExpr::CompositeLit { fields, .. } => {
+                for (_, v) in fields {
+                    visit_expr(recv, v, out);
+                }
+            }
+            GoExpr::FuncLit { body, .. } => visit_stmts(recv, body, out),
+            _ => {}
+        }
+    }
+    fn visit_stmts(recv: &str, stmts: &[GoStmt], out: &mut BTreeSet<String>) {
+        for s in stmts {
+            match s {
+                GoStmt::Block { stmts, .. } => visit_stmts(recv, stmts, out),
+                GoStmt::Defer { call, .. } | GoStmt::GoSpawn { call, .. } => {
+                    visit_expr(recv, call, out);
+                }
+                GoStmt::Expr { expr, .. } => {
+                    visit_expr(recv, expr, out);
+                }
+                GoStmt::Assign { lhs, rhs, .. } => {
+                    for e in lhs.iter().chain(rhs.iter()) {
+                        visit_expr(recv, e, out);
+                    }
+                }
+                GoStmt::IncDec { expr, .. } => visit_expr(recv, expr, out),
+                GoStmt::VarDecl { values, .. } | GoStmt::Return { values, .. } => {
+                    for v in values {
+                        visit_expr(recv, v, out);
+                    }
+                }
+                GoStmt::If {
+                    init,
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if let Some(i) = init {
+                        visit_stmts(recv, std::slice::from_ref(i.as_ref()), out);
+                    }
+                    visit_expr(recv, cond, out);
+                    visit_stmts(recv, then_body, out);
+                    visit_stmts(recv, else_body, out);
+                }
+                GoStmt::For {
+                    init,
+                    cond,
+                    post,
+                    range_expr,
+                    body,
+                    ..
+                } => {
+                    if let Some(i) = init {
+                        visit_stmts(recv, std::slice::from_ref(i.as_ref()), out);
+                    }
+                    if let Some(c) = cond {
+                        visit_expr(recv, c, out);
+                    }
+                    if let Some(p) = post {
+                        visit_stmts(recv, std::slice::from_ref(p.as_ref()), out);
+                    }
+                    if let Some(r) = range_expr {
+                        visit_expr(recv, r, out);
+                    }
+                    visit_stmts(recv, body, out);
+                }
+                GoStmt::Switch {
+                    init, tag, cases, ..
+                } => {
+                    if let Some(i) = init {
+                        visit_stmts(recv, std::slice::from_ref(i.as_ref()), out);
+                    }
+                    if let Some(t) = tag {
+                        visit_expr(recv, t, out);
+                    }
+                    for c in cases {
+                        for e in &c.exprs {
+                            visit_expr(recv, e, out);
+                        }
+                        visit_stmts(recv, &c.body, out);
+                    }
+                }
+                GoStmt::Select { cases, .. } => {
+                    for c in cases {
+                        if let Some(comm) = &c.comm {
+                            visit_stmts(recv, std::slice::from_ref(comm.as_ref()), out);
+                        }
+                        visit_stmts(recv, &c.body, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for &(_, func) in meths {
+        let Some(recv) = func.receiver.as_ref().and_then(|r| r.var_name.as_deref()) else {
+            continue;
+        };
+        if !recv.is_empty() {
+            visit_stmts(recv, &func.body, &mut out);
+        }
+    }
+    out
 }
 
 fn is_go_release_method(name: &str) -> bool {

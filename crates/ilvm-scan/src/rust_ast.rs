@@ -2531,6 +2531,7 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast ExprIf) {
+        let before_cond = self.cfg.currently_mutated.clone();
         // Analyze condition in guard context
         let prev_guard = self.cfg.in_guard;
         self.cfg.in_guard = true;
@@ -2570,6 +2571,13 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
 
         // Path-sensitive CFG join across then / else branches
         let before = self.cfg.currently_mutated.clone();
+        // Negated boolean-return mutation guard (`if !self.set.insert(x)`):
+        // entering `then_branch` means `insert` returned `false` (did NOT insert).
+        if let Some(failed_f) = extract_negated_bool_insert_self_field(&node.cond)
+            && !before_cond.contains(&failed_f)
+        {
+            self.cfg.currently_mutated.remove(&failed_f);
+        }
         let prev_lazy = self.cfg.in_lazy_option_guard.clone();
         let prev_err = self.cfg.in_error_branch;
         if let Some(f) = is_none_field {
@@ -2700,11 +2708,48 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         let mut callee_name = String::new();
+        let mut is_mem_path = false;
         if let Expr::Path(p) = &*node.func
             && let Some(seg) = p.path.segments.last()
         {
             callee_name = seg.ident.to_string();
             self.cfg.called_free_fns.insert(callee_name.clone());
+            is_mem_path = p.path.segments.len() >= 2
+                && p.path.segments[p.path.segments.len() - 2].ident == "mem";
+        }
+        // Standard Rust `std::mem::take(&mut self.f)` / `std::mem::replace(&mut self.f, val)`
+        if is_mem_path && matches!(callee_name.as_str(), "take" | "replace") {
+            let line = node.paren_token.span.open().start().line;
+            if let Some(arg0) = node.args.first()
+                && let Some(target_expr) = unwrap_mut_ref(arg0)
+            {
+                let is_clear = callee_name == "take"
+                    || node.args.get(1).is_some_and(expr_is_clear_value);
+                if let Some(field) = extract_self_field(target_expr) {
+                    if is_clear {
+                        self.cfg.record_clear(&field, line, true, true);
+                    } else {
+                        self.cfg.record_populate(&field);
+                    }
+                    for a in node.args.iter().skip(1) {
+                        self.visit_expr(a);
+                    }
+                    return;
+                } else if let Some((wfield, tkey, ifield)) =
+                    self.cfg.extract_wrapper_inner_field(target_expr)
+                {
+                    if is_clear {
+                        self.cfg
+                            .record_inner_clear(&wfield, tkey, &ifield, line, true, true);
+                    } else {
+                        self.cfg.record_inner_populate(&wfield, tkey, &ifield);
+                    }
+                    for a in node.args.iter().skip(1) {
+                        self.visit_expr(a);
+                    }
+                    return;
+                }
+            }
         }
         // Detect effectful calls consuming a removed collection element (e.g. `close_backing(v)` / `libc::close(fd)`).
         // Ignore tuple-struct / enum variant constructors (uppercase initial) and pure value conversions.
@@ -3129,6 +3174,26 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
     fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {
         // Do not attribute inner closure awaits/returns to the outer method CFG
     }
+}
+
+fn unwrap_mut_ref(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Reference(r) => Some(&r.expr),
+        Expr::Paren(p) => unwrap_mut_ref(&p.expr),
+        _ => None,
+    }
+}
+
+fn extract_negated_bool_insert_self_field(cond: &Expr) -> Option<String> {
+    if let Expr::Unary(u) = cond
+        && matches!(u.op, syn::UnOp::Not(_))
+        && let Expr::MethodCall(mc) = &*u.expr
+        && mc.method == "insert"
+        && let Some(f) = extract_self_field(&mc.receiver)
+    {
+        return Some(f);
+    }
+    None
 }
 
 fn is_primitive_or_std_non_enum(ty: &str) -> bool {

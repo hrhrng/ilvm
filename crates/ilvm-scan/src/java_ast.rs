@@ -1426,29 +1426,34 @@ impl<'a> JavaMethodCfg<'a> {
                         {
                             self.mark_clear(&rf, true, true, in_finally);
                         }
-                        // JDK `Atomic{Integer,Long,Reference}FieldUpdater` call targeting `this`
+                        // JDK `Atomic{Integer,Long,Reference}FieldUpdater` / `VarHandle` call targeting `this`
                         if let Some((target_field, _)) = self.updater_target_for_call(recv, args) {
                             match method.as_str() {
-                                "get" => {
+                                "get" | "getVolatile" | "getAcquire" | "getOpaque" => {
                                     self.reads.insert(target_field.clone());
                                     if in_guard {
                                         self.guards.insert(target_field);
                                     }
                                 }
                                 "getAndIncrement" | "incrementAndGet" | "getAndUpdate"
-                                | "updateAndGet" | "getAndAccumulate" | "accumulateAndGet" => {
+                                | "updateAndGet" | "getAndAccumulate" | "accumulateAndGet"
+                                | "getAndBitwiseOr" | "getAndBitwiseOrAcquire"
+                                | "getAndBitwiseOrRelease" | "getAndBitwiseXor"
+                                | "getAndBitwiseXorAcquire" | "getAndBitwiseXorRelease" => {
                                     if in_guard {
                                         self.guards.insert(target_field.clone());
                                     }
                                     self.mark_populate(&target_field);
                                 }
-                                "getAndDecrement" | "decrementAndGet" => {
+                                "getAndDecrement" | "decrementAndGet" | "getAndBitwiseAnd"
+                                | "getAndBitwiseAndAcquire" | "getAndBitwiseAndRelease" => {
                                     if in_guard {
                                         self.guards.insert(target_field.clone());
                                     }
                                     self.mark_clear(&target_field, false, false, in_finally);
                                 }
-                                "addAndGet" | "getAndAdd" => {
+                                "addAndGet" | "getAndAdd" | "getAndAddAcquire"
+                                | "getAndAddRelease" => {
                                     if in_guard {
                                         self.guards.insert(target_field.clone());
                                     }
@@ -1458,7 +1463,8 @@ impl<'a> JavaMethodCfg<'a> {
                                         self.mark_populate(&target_field);
                                     }
                                 }
-                                "set" | "lazySet" | "getAndSet" => {
+                                "set" | "lazySet" | "setVolatile" | "setRelease" | "setOpaque"
+                                | "getAndSet" | "getAndSetAcquire" | "getAndSetRelease" => {
                                     if in_guard {
                                         self.guards.insert(target_field.clone());
                                     }
@@ -1468,7 +1474,10 @@ impl<'a> JavaMethodCfg<'a> {
                                         self.mark_populate(&target_field);
                                     }
                                 }
-                                "compareAndSet" | "weakCompareAndSet" => {
+                                "compareAndSet" | "weakCompareAndSet"
+                                | "weakCompareAndSetPlain" | "weakCompareAndSetAcquire"
+                                | "weakCompareAndSetRelease" | "compareAndExchange"
+                                | "compareAndExchangeAcquire" | "compareAndExchangeRelease" => {
                                     if in_guard {
                                         self.guards.insert(target_field.clone());
                                     }
@@ -1646,8 +1655,14 @@ impl<'a> JavaMethodCfg<'a> {
             ) && let Some(rf) = self.field_name(recv)
             {
                 out.insert(rf);
-            } else if matches!(method.as_str(), "compareAndSet" | "weakCompareAndSet")
-                && let Some((target_field, _)) = self.updater_target_for_call(recv, args)
+            } else if matches!(
+                method.as_str(),
+                "compareAndSet"
+                    | "weakCompareAndSet"
+                    | "weakCompareAndSetPlain"
+                    | "weakCompareAndSetAcquire"
+                    | "weakCompareAndSetRelease"
+            ) && let Some((target_field, _)) = self.updater_target_for_call(recv, args)
             {
                 out.insert(target_field);
             }
@@ -1705,22 +1720,52 @@ impl<'a> JavaMethodCfg<'a> {
 
 fn extract_java_field_updaters(cls: &JavaClassDecl) -> BTreeMap<String, (String, &'static str)> {
     let mut out = BTreeMap::new();
+    let instance_field_types: BTreeMap<&str, String> = cls
+        .fields
+        .iter()
+        .filter(|f| !f.is_static)
+        .map(|f| (f.name.as_str(), java_simple_type_name(&f.ty)))
+        .collect();
     for f in &cls.fields {
         if !f.is_static {
             continue;
         }
         let base = java_simple_type_name(&f.ty);
-        let updater_kind = match base.as_str() {
-            "AtomicIntegerFieldUpdater" | "AtomicLongFieldUpdater" => "atomic_updater_int",
-            "AtomicReferenceFieldUpdater" => "option",
-            _ => continue,
-        };
-        if let Some(JavaExpr::Call { method, args, .. }) = &f.init
-            && method == "newUpdater"
-            && let Some(JavaExpr::Str { value, .. }) = args.last()
-            && !value.is_empty()
-        {
-            out.insert(f.name.clone(), (value.clone(), updater_kind));
+        match base.as_str() {
+            "AtomicIntegerFieldUpdater" | "AtomicLongFieldUpdater" => {
+                if let Some(JavaExpr::Call { method, args, .. }) = &f.init
+                    && method == "newUpdater"
+                    && let Some(JavaExpr::Str { value, .. }) = args.last()
+                    && !value.is_empty()
+                {
+                    out.insert(f.name.clone(), (value.clone(), "atomic_updater_int"));
+                }
+            }
+            "AtomicReferenceFieldUpdater" => {
+                if let Some(JavaExpr::Call { method, args, .. }) = &f.init
+                    && method == "newUpdater"
+                    && let Some(JavaExpr::Str { value, .. }) = args.last()
+                    && !value.is_empty()
+                {
+                    out.insert(f.name.clone(), (value.clone(), "option"));
+                }
+            }
+            "VarHandle" => {
+                // `MethodHandles.lookup().findVarHandle(Cls.class, "field", int.class)`
+                if let Some(JavaExpr::Call { method, args, .. }) = &f.init
+                    && method == "findVarHandle"
+                    && let Some(JavaExpr::Str { value, .. }) = args.get(1)
+                    && !value.is_empty()
+                {
+                    let kind = match instance_field_types.get(value.as_str()).map(String::as_str) {
+                        Some("boolean" | "Boolean") => "atomic_bool",
+                        Some("int" | "long" | "short" | "byte") => "atomic_updater_int",
+                        _ => "option",
+                    };
+                    out.insert(f.name.clone(), (value.clone(), kind));
+                }
+            }
+            _ => {}
         }
     }
     out
