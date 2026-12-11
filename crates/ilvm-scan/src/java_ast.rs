@@ -113,6 +113,7 @@ pub fn scan_java_workspace_with_models(
 
             let mut fdefs: JavaFieldMap = BTreeMap::new();
             let mut atom_ints: BTreeSet<String> = BTreeSet::new();
+            let updaters = extract_java_field_updaters(cls);
             for f in &cls.fields {
                 if f.is_static {
                     continue;
@@ -126,9 +127,15 @@ pub fn scan_java_workspace_with_models(
                     &all_enums,
                     options.v06_go_java_precision_enabled(),
                 );
-                let final_kind = match (modeled_kind, classified) {
-                    (Some("handle"), None | Some("option")) => Some("handle"),
-                    (_, k) => k,
+                let updater_kind = updaters
+                    .values()
+                    .find(|(target, _)| target == &f.name)
+                    .map(|(_, k)| *k);
+                let final_kind = match (modeled_kind, classified, updater_kind) {
+                    (Some("handle"), None | Some("option"), _) => Some("handle"),
+                    (_, Some(k), _) => Some(k),
+                    (_, None, Some(uk)) => Some(uk),
+                    _ => None,
                 };
                 if let Some(kind) = final_kind {
                     fdefs.insert(f.name.clone(), (f.ty.clone(), kind));
@@ -426,13 +433,20 @@ fn collect_java_class_method_clears(
     v06_precision: bool,
     file_models: &ActiveFileModels,
 ) -> BTreeMap<String, MethodClearSummary> {
+    let field_updaters = extract_java_field_updaters(cls);
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for m in &cls.methods {
         if m.is_constructor || m.is_static {
             continue;
         }
-        let mut cfg = JavaMethodCfg::new(known_fields, &m.params, v06_precision, file_models);
+        let mut cfg = JavaMethodCfg::new(
+            known_fields,
+            &field_updaters,
+            &m.params,
+            v06_precision,
+            file_models,
+        );
         cfg.analyze_stmts(&m.body, false, false);
         raw.insert(
             m.name.clone(),
@@ -511,12 +525,19 @@ fn analyze_java_class(
     let mut atomic_int_mutated: BTreeSet<String> = BTreeSet::new();
     let mut atomic_int_guarded: BTreeSet<String> = BTreeSet::new();
 
+    let field_updaters = extract_java_field_updaters(cls);
     let v06_precision = options.v06_go_java_precision_enabled();
     for m in &cls.methods {
         if m.is_static {
             continue;
         }
-        let mut cfg = JavaMethodCfg::new(&known_fields, &m.params, v06_precision, file_models);
+        let mut cfg = JavaMethodCfg::new(
+            &known_fields,
+            &field_updaters,
+            &m.params,
+            v06_precision,
+            file_models,
+        );
         cfg.field_types = field_tracks
             .iter()
             .map(|(k, sf)| (k.clone(), java_simple_type_name(&sf.ty)))
@@ -746,14 +767,16 @@ fn analyze_java_class(
         let fields: Vec<String> = raw_fields
             .into_iter()
             .filter(|f| {
-                let is_monotonic_bool_latch = field_tracks.get(f).is_some_and(|sf| {
-                    matches!(sf.kind.as_str(), "bool" | "atomic_bool")
-                        && !sf.populated_in.is_empty()
+                let is_monotonic_latch = field_tracks.get(f).is_some_and(|sf| {
+                    matches!(
+                        sf.kind.as_str(),
+                        "bool" | "atomic_bool" | "atomic_updater_int"
+                    ) && !sf.populated_in.is_empty()
                         && sf.cleared_in.is_empty()
                         && !methods.iter().any(|m| m.clears.contains(f))
                         && !ancestor_clears.values().any(|(_, sub)| sub.clears.contains(f))
                 });
-                !is_monotonic_bool_latch
+                !is_monotonic_latch
             })
             .collect();
         if !fields.is_empty() {
@@ -791,18 +814,19 @@ fn analyze_java_class(
     // Pass A: Implicit FSM (`multi_flag`, `atomic_encoded`, `coupled_collections`)
     let active_fields: Vec<AstStateField> = field_tracks
         .values()
-        .filter(|sf| sf.is_active_state_var())
+        .filter(|sf| sf.kind != "atomic_updater_int" && sf.is_active_state_var())
         .cloned()
         .collect();
     let matrix_fields: Vec<AstStateField> = field_tracks
         .values()
         .filter(|sf| {
-            sf.is_active_state_var()
-                || (sf.is_mutated()
-                    && matches!(
-                        sf.kind.as_str(),
-                        "collection" | "timer" | "handle" | "option" | "once_lock" | "enum"
-                    ))
+            sf.kind != "atomic_updater_int"
+                && (sf.is_active_state_var()
+                    || (sf.is_mutated()
+                        && matches!(
+                            sf.kind.as_str(),
+                            "collection" | "timer" | "handle" | "option" | "once_lock" | "enum"
+                        )))
         })
         .cloned()
         .collect();
@@ -823,10 +847,16 @@ fn analyze_java_class(
     if active_collections >= 2 {
         patterns.push("coupled_collections".to_string());
     }
-    let active_atomic_ints: Vec<String> = atomic_int_mutated
+    let mut active_atomic_int_set: BTreeSet<String> = atomic_int_mutated
         .intersection(&atomic_int_guarded)
         .cloned()
         .collect();
+    for sf in field_tracks.values() {
+        if sf.kind == "atomic_updater_int" && sf.is_active_state_var() {
+            active_atomic_int_set.insert(sf.name.clone());
+        }
+    }
+    let active_atomic_ints: Vec<String> = active_atomic_int_set.into_iter().collect();
     if !active_atomic_ints.is_empty() {
         patterns.push("atomic_encoded".to_string());
     }
@@ -1008,6 +1038,7 @@ fn method_returns_this(m: &JavaMethodDecl) -> bool {
 
 struct JavaMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
+    field_updaters: &'a BTreeMap<String, (String, &'static str)>,
     v06_precision: bool,
     file_models: &'a ActiveFileModels,
     field_types: BTreeMap<String, String>,
@@ -1039,6 +1070,7 @@ struct JavaMethodCfg<'a> {
 impl<'a> JavaMethodCfg<'a> {
     fn new(
         known_fields: &'a BTreeMap<String, &'static str>,
+        field_updaters: &'a BTreeMap<String, (String, &'static str)>,
         params: &[crate::java_parser::JavaParam],
         v06_precision: bool,
         file_models: &'a ActiveFileModels,
@@ -1050,6 +1082,7 @@ impl<'a> JavaMethodCfg<'a> {
             .collect();
         Self {
             known_fields,
+            field_updaters,
             v06_precision,
             file_models,
             field_types: BTreeMap::new(),
@@ -1160,8 +1193,19 @@ impl<'a> JavaMethodCfg<'a> {
                 else_body,
                 ..
             } => {
+                let before_cond = self.mutated_so_far.clone();
                 self.scan_expr(cond, true, protected_by_finally, in_finally);
                 let saved = self.mutated_so_far.clone();
+                // Negated boolean-returning mutation guard (`if (!col.add(x))` / `if (!cas(...))`):
+                // entering `then_body` means the mutation returned `false` (did NOT mutate the field).
+                let negated_failed = self.negated_boolean_guard_fields(cond);
+                if !negated_failed.is_empty() {
+                    for f in &negated_failed {
+                        if !before_cond.contains(f) {
+                            self.mutated_so_far.remove(f);
+                        }
+                    }
+                }
                 self.analyze_stmts(then_body, protected_by_finally, in_finally);
                 let after_then = std::mem::replace(&mut self.mutated_so_far, saved.clone());
                 self.analyze_stmts(else_body, protected_by_finally, in_finally);
@@ -1382,6 +1426,65 @@ impl<'a> JavaMethodCfg<'a> {
                         {
                             self.mark_clear(&rf, true, true, in_finally);
                         }
+                        // JDK `Atomic{Integer,Long,Reference}FieldUpdater` call targeting `this`
+                        if let Some((target_field, _)) = self.updater_target_for_call(recv, args) {
+                            match method.as_str() {
+                                "get" => {
+                                    self.reads.insert(target_field.clone());
+                                    if in_guard {
+                                        self.guards.insert(target_field);
+                                    }
+                                }
+                                "getAndIncrement" | "incrementAndGet" | "getAndUpdate"
+                                | "updateAndGet" | "getAndAccumulate" | "accumulateAndGet" => {
+                                    if in_guard {
+                                        self.guards.insert(target_field.clone());
+                                    }
+                                    self.mark_populate(&target_field);
+                                }
+                                "getAndDecrement" | "decrementAndGet" => {
+                                    if in_guard {
+                                        self.guards.insert(target_field.clone());
+                                    }
+                                    self.mark_clear(&target_field, false, false, in_finally);
+                                }
+                                "addAndGet" | "getAndAdd" => {
+                                    if in_guard {
+                                        self.guards.insert(target_field.clone());
+                                    }
+                                    if args.get(1).is_some_and(is_java_negative_expr) {
+                                        self.mark_clear(&target_field, false, false, in_finally);
+                                    } else {
+                                        self.mark_populate(&target_field);
+                                    }
+                                }
+                                "set" | "lazySet" | "getAndSet" => {
+                                    if in_guard {
+                                        self.guards.insert(target_field.clone());
+                                    }
+                                    if args.get(1).is_some_and(is_java_zero_or_null_expr) {
+                                        self.mark_clear(&target_field, true, false, in_finally);
+                                    } else {
+                                        self.mark_populate(&target_field);
+                                    }
+                                }
+                                "compareAndSet" | "weakCompareAndSet" => {
+                                    if in_guard {
+                                        self.guards.insert(target_field.clone());
+                                    }
+                                    if args.get(2).is_some_and(is_java_zero_or_null_expr) {
+                                        self.mark_clear(&target_field, true, false, in_finally);
+                                    } else {
+                                        self.mark_populate(&target_field);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            for a in args.iter().skip(1) {
+                                self.scan_expr(a, false, protected_by_finally, in_finally);
+                            }
+                            return;
+                        }
                         if let Some(rf) = self.field_name(recv) {
                             match method.as_str() {
                                 "get" | "isEmpty" | "size" | "containsKey" | "contains"
@@ -1506,6 +1609,52 @@ impl<'a> JavaMethodCfg<'a> {
             _ => {}
         }
     }
+    fn updater_target_for_call(
+        &self,
+        recv: &JavaExpr,
+        args: &[JavaExpr],
+    ) -> Option<(String, &'static str)> {
+        if !matches!(args.first(), Some(JavaExpr::This { .. })) {
+            return None;
+        }
+        let uname = match recv {
+            JavaExpr::Ident { name, .. } if !self.shadowed.contains(name) => name.as_str(),
+            JavaExpr::FieldAccess { field, .. } => field.as_str(),
+            _ => return None,
+        };
+        self.field_updaters.get(uname).cloned()
+    }
+
+    fn negated_boolean_guard_fields(&self, cond: &JavaExpr) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let JavaExpr::Unary { op, expr, .. } = cond else {
+            return out;
+        };
+        if op != "!" {
+            return out;
+        }
+        if let JavaExpr::Call {
+            receiver: Some(recv),
+            method,
+            args,
+            ..
+        } = expr.as_ref()
+        {
+            if matches!(
+                method.as_str(),
+                "add" | "offer" | "compareAndSet" | "weakCompareAndSet"
+            ) && let Some(rf) = self.field_name(recv)
+            {
+                out.insert(rf);
+            } else if matches!(method.as_str(), "compareAndSet" | "weakCompareAndSet")
+                && let Some((target_field, _)) = self.updater_target_for_call(recv, args)
+            {
+                out.insert(target_field);
+            }
+        }
+        out
+    }
+
     fn is_blocking_call(
         &self,
         receiver: Option<&JavaExpr>,
@@ -1551,6 +1700,48 @@ impl<'a> JavaMethodCfg<'a> {
             }
             _ => false,
         }
+    }
+}
+
+fn extract_java_field_updaters(cls: &JavaClassDecl) -> BTreeMap<String, (String, &'static str)> {
+    let mut out = BTreeMap::new();
+    for f in &cls.fields {
+        if !f.is_static {
+            continue;
+        }
+        let base = java_simple_type_name(&f.ty);
+        let updater_kind = match base.as_str() {
+            "AtomicIntegerFieldUpdater" | "AtomicLongFieldUpdater" => "atomic_updater_int",
+            "AtomicReferenceFieldUpdater" => "option",
+            _ => continue,
+        };
+        if let Some(JavaExpr::Call { method, args, .. }) = &f.init
+            && method == "newUpdater"
+            && let Some(JavaExpr::Str { value, .. }) = args.last()
+            && !value.is_empty()
+        {
+            out.insert(f.name.clone(), (value.clone(), updater_kind));
+        }
+    }
+    out
+}
+
+fn is_java_zero_or_null_expr(expr: &JavaExpr) -> bool {
+    match expr {
+        JavaExpr::Null { .. } | JavaExpr::Bool { value: false, .. } => true,
+        JavaExpr::Int { raw, .. } => {
+            let trimmed = raw.trim_end_matches(['l', 'L']);
+            trimmed == "0" || trimmed == "0x0" || trimmed == "0X0" || trimmed == "0b0"
+        }
+        _ => false,
+    }
+}
+
+fn is_java_negative_expr(expr: &JavaExpr) -> bool {
+    match expr {
+        JavaExpr::Unary { op, .. } => op == "-",
+        JavaExpr::Int { raw, .. } => raw.starts_with('-'),
+        _ => false,
     }
 }
 
