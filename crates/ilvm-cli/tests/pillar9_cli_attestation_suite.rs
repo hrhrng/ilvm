@@ -48,7 +48,14 @@ fn pillar9_cli_tv_check_and_lowering_and_6kernel_attestation() {
     // 1. Emit real Rust code via `ilvm build`
     let gen_dir = tmp.join("gen");
     let st = Command::new(&ilvm)
-        .args(["build", spec.to_str().unwrap(), "--emit", "rust", "--out", gen_dir.to_str().unwrap()])
+        .args([
+            "build",
+            spec.to_str().unwrap(),
+            "--emit",
+            "rust",
+            "--out",
+            gen_dir.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "ilvm build --emit rust failed");
@@ -135,7 +142,10 @@ fn pillar9_cli_tv_check_and_lowering_and_6kernel_attestation() {
         assert!(att_tv_s.contains("\"con-leche\""));
         assert!(att_tv_s.contains("\"con-ron\""));
         assert!(att_tv_s.contains("\"forbidden_axioms\": []"));
-        assert!(tv_export.is_file(), "expected --export-out .ndjson file to be persisted");
+        assert!(
+            tv_export.is_file(),
+            "expected --export-out .ndjson file to be persisted"
+        );
 
         // 4a-offline. Decoupled verification from archived `.ndjson` ONLY (no `.lean` file!)
         let att_offline = Command::new(&ilvm)
@@ -519,7 +529,6 @@ flow deposit() requires mu == false && balance < 2 {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-
 #[test]
 fn test_kernel_extension_soundness_6kernel_attestation_and_anti_vacuity() {
     let ilvm = ilvm_bin();
@@ -542,11 +551,46 @@ fn test_kernel_extension_soundness_6kernel_attestation_and_anti_vacuity() {
     .join(",");
 
     let Some(lean_bin) = find_lean() else {
-        // Without Lean installed, still verify source file contains zero `sorry` / `axiom` declarations.
+        // Without Lean installed, strip Lean comments before verifying zero `sorry` / `axiom` declarations.
         let src = std::fs::read_to_string(&proof).unwrap();
-        assert!(!src.contains("sorry"), "kernel_extension_soundness.lean must not contain sorry");
+        let mut stripped = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        let mut block_depth = 0usize;
+        while i < bytes.len() {
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        stripped.push('\n');
+                    }
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                block_depth = 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                stripped.push(bytes[i] as char);
+                i += 1;
+            }
+        }
         assert!(
-            !src.lines().any(|l| l.trim_start().starts_with("axiom ")),
+            !stripped.contains("sorry"),
+            "kernel_extension_soundness.lean must not contain sorry outside comments"
+        );
+        assert!(
+            !stripped
+                .lines()
+                .any(|l| l.trim_start().starts_with("axiom ")),
             "kernel_extension_soundness.lean must not declare custom axioms"
         );
         return;
@@ -573,10 +617,26 @@ fn test_kernel_extension_soundness_6kernel_attestation_and_anti_vacuity() {
         att.status.success(),
         "6-kernel attestation of kernel_extension_soundness.lean failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("\"passed\": true"), "expected passed=true:\n{stdout}");
-    assert!(stdout.contains("\"kernels_count\": 6"), "expected 6 independent kernels:\n{stdout}");
-    assert!(stdout.contains("\"forbidden_axioms\": []"), "expected zero forbidden axioms:\n{stdout}");
-    for kernel in ["Lean paranoid", "lean4lean", "nanoda", "con-leche", "con-ron", "Lean default"] {
+    assert!(
+        stdout.contains("\"passed\": true"),
+        "expected passed=true:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\"kernels_count\": 6"),
+        "expected 6 independent kernels:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\"forbidden_axioms\": []"),
+        "expected zero forbidden axioms:\n{stdout}"
+    );
+    for kernel in [
+        "Lean paranoid",
+        "lean4lean",
+        "nanoda",
+        "con-leche",
+        "con-ron",
+        "Lean default",
+    ] {
         assert!(
             stdout.contains(kernel),
             "expected independent kernel `{kernel}` in attestation report:\n{stdout}"

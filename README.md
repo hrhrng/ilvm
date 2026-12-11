@@ -36,7 +36,8 @@ Full reproducible methodology, discrepancy ledger (`D1–D14`), honest minimal-T
 | **[`docs/code-first-and-cegar.md`](docs/code-first-and-cegar.md)** | Tiers 1 → 2 → 2.8 deep dive: AST+CFG radar, impure `.ilvm` extraction, implicit-state discovery, `--verify-repro` CEGAR, Zero-`Clone` Stateless Replay/DST, and honest comparison vs. TLA+/Stateright/CodeQL/Turmoil/Loom |
 | **[`docs/language-guide.md`](docs/language-guide.md)** | `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `opaque` Wolper types, `--concurrency K` symmetry reduction, Emerson-Lei `WF`/`SF` Liveness (`eventually`), `--seed` DST & rolling-upgrade lenses |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Phased architecture, 6 irreducible core primitives, self-verification ladder & v0.1–v1.0 milestones |
-| **[`spec/ledger.ilvm`](spec/ledger.ilvm)** & **[`spec/invariants.md`](spec/invariants.md)** | Compiled `.ilvm` Single Source of Truth (`INV-ILVM-1..43`) + zero-drift read-only Markdown view & self-hosted [`spec/cegar_verifier.ilvm`](spec/cegar_verifier.ilvm) / [`spec/diff_gate.ilvm`](spec/diff_gate.ilvm) |
+| **[`spec/ledger.ilvm`](spec/ledger.ilvm)** & **[`spec/invariants.md`](spec/invariants.md)** | Compiled `.ilvm` Single Source of Truth (`INV-ILVM-1..50`, 4-layer architecture DAG) + zero-drift read-only Markdown view & 5/5 self-hosted P0 cores |
+| **[`docs/v1.0-compatibility.md`](docs/v1.0-compatibility.md)** | **`v1.0.0` Stable Contract Freeze**: frozen 6-primitive `.ilvm` syntax, 6-verb CLI surface, `fp:` diagnostic fingerprints, unified JSONL trace schema & migration notes |
 | **[`benchmarks/oss_eval/README.md`](benchmarks/oss_eval/README.md)** | 3-split 54-PR OSS benchmark, blind Hold-Out-2, 4 live zero-mock 0-days & [CodeQL 2.27.6 head-to-head + `fsm-check` benchmark](benchmarks/oss_eval/CODEQL_AND_FSM_CHECK_BENCHMARK.md) |
 | **[`integrations/codeql/README.md`](integrations/codeql/README.md)** | Companion `ilvm-ql` CodeQL state-lifecycle query packs (26 queries across Rust / TS / Python / Go / Java) |
 
@@ -84,7 +85,7 @@ Every workflow is unified under **6 canonical CLI verbs** (`check`, `diff`, `tra
 
 ---
 
-## Install & 1-Step GitHub PR Action (`v0.7.0`)
+## Install & 1-Step GitHub PR Action (`v1.0.0`)
 
 Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Homebrew formula (`ilvm.rb`) are published automatically on every tagged release for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**:
 
@@ -93,14 +94,18 @@ Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Ho
 - **1-Step GitHub PR Diff Gate + SARIF 2.1.0 Code Scanning** ([`action.yml`](action.yml)):
 
 ```yaml
-- uses: hrhrng/ilvm@v0.7.0
+- uses: hrhrng/ilvm@v1.0.0
   with:
     path: src
     format: seam
     sarif-file: ilvm.sarif
 ```
 
-- **What's New in `v0.7.0`**:
+- **What's New in `v1.0.0`** (Frozen Contracts: [`docs/v1.0-compatibility.md`](docs/v1.0-compatibility.md), Single-Commit Rollup: [`benchmarks/oss_eval/results/ablation/v1.0.0-rollup.json`](benchmarks/oss_eval/results/ablation/v1.0.0-rollup.json)):
+  - **Hardened Minimal-TCB & Kernel Soundness (`#2`, `INV-ILVM-47..50`)**: Linux `bwrap`-sandboxed `.ndjson` proof bundles + Csmith-style 4-lang compiler TV/lowering fuzzer (`185/185` zero-`sorryAx`, `D15–D27`), Lean 4 kernel-extension soundness proofs attested across all **6 independent proof kernels**, 10-pack declarative `--lib-model` plugins across all 5 languages, compiled 4-layer architecture DAG enforcement in `spec/ledger.ilvm`, and frozen `transition_kernel` verified against a 1,000-FSM BFS oracle.
+  - **5-Language Codegen, Ergonomics & Composable Middleware (`#10`, `#16`, `#19`)**: Zero-dependency Python 3 codegen (`--emit python`, `60/60` 5-lang TCK closure), multi-file `.ilvm` imports + canonical `ilvm fmt` + `100%` rich spans/hints (`205/205`), and composable `--env` User-App × Middleware verification + Jepsen/Elle DSG audit.
+  - **Production Downstream Dogfooding (`#11`)**: Verified end-to-end on `mabox` (9 Rust specs + 15 contiguous commits) & `mabox-lab` (TS): `10/10` FVDD specs passing (`1.19 ns/step` zero-alloc `quorum_wal`), `9.21×` faster scoped PR seam gate (`781 ms` median, `0 FP`), and `150×` shadow `trace diff` compression at `435k–501k ev/s` with `0` PII leaks.
+- **Included from `v0.7.0`**:
   - **Compiled Ledger Takeover & Self-Hosted Diff Gate (`#15`, `INV-ILVM-43`)**: 100% of `INV-ILVM-1..43` compiled from `spec/ledger.ilvm` with zero-drift read-only `spec/invariants.md`, plus self-hosted `diff_gate_v1` (`9/9` mutants killed, live `OnViolation::FailFast` RV).
   - **Real SMT-LIB 2.6 (`z3`/`cvc5`), `CompactStateTable` BFS, `--cache` Monorepo Scan & `0-alloc` Gate (`#18`)**: `ilvm smt` / `ilvm check --smt` (`k-induction` `PROVED_UNBOUNDED`), `2.39×` faster BFS, `10k`-file incremental cache (`0.177s`, `16.3 MB` RSS), and `0` heap allocs / `1.92 ns/step` perf gate.
   - **Zero-PII Production Trace Ingest & Live `--shadow-probe` (`#17`)**: `ilvm trace ingest` for OTel OTLP JSON (`221k ev/s`) & structured logs (`604k ev/s`) with `100%` `secret<T>` redaction.

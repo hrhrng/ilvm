@@ -1,0 +1,370 @@
+{
+  "rollup_version": "v1.0.0",
+  "issue": "#12",
+  "generated_at_utc": "2026-12-11T21:22:04Z",
+  "git_commit": "7f79b40946e148806e4af03ba7fbb9a5eef2ba68",
+  "git_dirty_at_run": true,
+  "ilvm_version": "ilvm 1.0.0",
+  "ilvm_bin_sha256": "a5c9edcada8bc741bd665c5e89eb19de46bd55a8b00daec07a734c961f5f09a4",
+  "all_gates_passed": true,
+  "live_gates": {
+    "compiled_ledger_and_layers": {
+      "exit_code": 0,
+      "elapsed_ms": 1181.51,
+      "summary": "OK ledger `ilvm_invariants` v1: 50 obligation(s) compiled (130 path ref(s) verified, 11 spec(s) verified, 1 Liskov-Wing subtype check(s) passed, 0 audited exemption(s), 4 architecture layer(s) verified, view 'spec/invariants.md' zero-drift verified)."
+    },
+    "core_purity_check": {
+      "exit_code": 0,
+      "elapsed_ms": 65.39,
+      "summary": "OK purity-check: 0 forbidden impure constructs across 58 pure-core file(s)."
+    },
+    "fmt_check_all_specs": {
+      "total_specs": 20,
+      "failures": [],
+      "elapsed_ms": 42.15
+    },
+    "frozen_oss_splits": {
+      "oss_dev": {
+        "exit_code": 0,
+        "elapsed_ms": 350.15,
+        "total_cases": 25,
+        "ast_cfg_hits": 20,
+        "ast_cfg_recall_pct": 80.0,
+        "causal_field_hits": 3
+      },
+      "oss_val1": {
+        "exit_code": 0,
+        "elapsed_ms": 164.11,
+        "total_cases": 14,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "causal_field_hits": 0
+      },
+      "oss_holdout2_blind": {
+        "exit_code": 0,
+        "elapsed_ms": 197.52,
+        "total_cases": 15,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "causal_field_hits": 1,
+        "anti_contamination": "black-box aggregate counts only"
+      }
+    },
+    "agent_loop_eval": {
+      "exit_code": 0,
+      "elapsed_ms": 99653.25,
+      "suite1_dev_k2": {
+        "tp": 1,
+        "fp": 0,
+        "total_pos": 22,
+        "recall_pct": 4.5,
+        "specificity_pct": 100.0,
+        "precision_pct": 100.0
+      },
+      "suite1_val1_k2": {
+        "tp": 4,
+        "fp": 1,
+        "total_pos": 13,
+        "recall_pct": 30.8,
+        "specificity_pct": 92.3,
+        "precision_pct": 80.0
+      },
+      "suite2_tier_b1_k1": {
+        "tp": null,
+        "fp": null,
+        "total_pos": null,
+        "recall_pct": null,
+        "specificity_pct": null,
+        "precision_pct": null
+      },
+      "suite2_tier_b2_k2": {
+        "tp": null,
+        "fp": null,
+        "total_pos": null,
+        "recall_pct": null,
+        "specificity_pct": null,
+        "precision_pct": null
+      },
+      "suite2_tier_c_agent_loop": {
+        "tp": null,
+        "fp": null,
+        "total_pos": null,
+        "recall_pct": null,
+        "specificity_pct": null,
+        "precision_pct": null
+      },
+      "highlights": [
+        "Tier B1 Zero-Spec k=1 (+FAULT_BROKEN)   : TP=15/20 ( 75.0% Rec) | FP= 0/20 (100.0% Spec) | Prec=100.0% | BalAcc= 87.5% | avg= 74.1ms",
+        "Tier B2 Zero-Spec k=2 (+FAULT_BROKEN)   : TP=18/20 ( 90.0% Rec) | FP= 0/20 (100.0% Spec) | Prec=100.0% | BalAcc= 95.0% | avg=434.9ms"
+      ]
+    }
+  },
+  "ablation_snapshots_count": 30,
+  "ablation_snapshots": [
+    {
+      "file": "cf-fp-refinement.json",
+      "sha256": "f158fff89dd01aac0a02bdf37147cbf12049942e58b23afebee52094872fbce0",
+      "bytes": 6943,
+      "issue": "cf_fp_refinement",
+      "title": ""
+    },
+    {
+      "file": "issue-10-third-party.json",
+      "sha256": "649509900c8ced7164f0b750c3a99bc8028737049f56ad993646e789b05aa3a3",
+      "bytes": 2810,
+      "issue": 10,
+      "title": "Third-Party Public Consistency Benchmark Evaluation (Elle VLDB 2020 + Hermitage DDIA + Porcupine/Jepsen etcd 102 Logs)"
+    },
+    {
+      "file": "issue-10.json",
+      "sha256": "4add01fcfc80d6d8157d50a1c885a921471da12cdd004a01610358f87a7962e7",
+      "bytes": 7148,
+      "issue": 10,
+      "title": "Composable User-App x Middleware Consistency Checking, 4-Lang Port TCKs & Jepsen/Elle Audit"
+    },
+    {
+      "file": "issue-11.json",
+      "sha256": "0adc98d26fe86c23b79882009f03e4ef552117559012d5588b3645caa18ea2be",
+      "bytes": 14548,
+      "issue": "[Dogfood] Production Downstream Repo Integration (FVDD Codegen, Seam PR Gate & Shadow Trace Diff)",
+      "title": "production_downstream_dogfood"
+    },
+    {
+      "file": "issue-13.json",
+      "sha256": "bc2ae6fc77a9503fc470a3f285d4f6faf4a6dfbb01526544031b90e4040f5b25",
+      "bytes": 2907,
+      "issue": 13,
+      "title": ""
+    },
+    {
+      "file": "issue-14.json",
+      "sha256": "908d1bf54472e012d130a440a1c75b24ee9523ab8c6b0a9f282912f955193534",
+      "bytes": 11399,
+      "issue": 14,
+      "title": ""
+    },
+    {
+      "file": "issue-15.json",
+      "sha256": "04fc7721a1d9d76edaca8a79c772b94a8417b8d93bb9c1247d65c74004a3c3a4",
+      "bytes": 5752,
+      "issue": 15,
+      "title": "[Self-Hosting] Full Compiled spec/ledger.ilvm Takeover & Expanded Core Self-Hosting"
+    },
+    {
+      "file": "issue-16.json",
+      "sha256": "8df28fc5913ef44387a1f135f525499ef62e8615ad87adcd282f810bc4786b48",
+      "bytes": 6676,
+      "issue": 16,
+      "title": "Multi-File .ilvm Imports, Canonical ilvm fmt (+ LSP) & Rich Source-Span Diagnostics"
+    },
+    {
+      "file": "issue-17.json",
+      "sha256": "25e48ebac8f2d3b1c0e5717a7db3baadf007901e6f1a592c3b7c3aa34b4850c6",
+      "bytes": 1473,
+      "issue": 17,
+      "title": "Production Trace Bridge: OpenTelemetry (OTLP JSON) & Structured Log Adapters + Live observe() Probes"
+    },
+    {
+      "file": "issue-18.json",
+      "sha256": "d577a6cfda55fa24daf671fa467ee4c5e363c0690552119fbc9fa9bab948f76e",
+      "bytes": 6834,
+      "issue": 18,
+      "title": "Monorepo Incremental Indexing, Compact Deterministic BFS, Real Z3/cvc5 SMT-LIB 2.6 Backend & Zero-Alloc Perf Gate"
+    },
+    {
+      "file": "issue-19.json",
+      "sha256": "19727abc25b28bcc6a4a935ae3a2eae7dfdea5024576d26f69a4f72abb394e53",
+      "bytes": 7417,
+      "issue": 19,
+      "title": "Tier-3 Python Codegen (--emit python), Differential TCK & 5-Language Live Execution Closure"
+    },
+    {
+      "file": "issue-2.json",
+      "sha256": "48a4601405ddc61f846e45dec6c752ae6aa9fbbeea1fef8350fd126bb48cf343",
+      "bytes": 5799,
+      "issue": 2,
+      "title": "[Formal][TCB] Sandboxed Standalone Proof-Export Bundle & Randomized Compiler TV/Lowering Fuzzer"
+    },
+    {
+      "file": "issue-21.json",
+      "sha256": "13f58af272eb18d8c226c389daf376a9937b3621b4d68cea788da99a21c2293d",
+      "bytes": 13785,
+      "issue": 21,
+      "title": "First-Class Sync Primitive FSM Projection (Mutex/RwLock/Channel -> FlowIR) & ASPLOS/PLDI Blind Ablation"
+    },
+    {
+      "file": "issue-22.json",
+      "sha256": "912acdee48efa125ef3553254fdd7b8f2c4d297205eed24e8559e7d3e34caf88",
+      "bytes": 14825,
+      "issue": 22,
+      "title": "Zero-Wordlist Go Unbuffered Channel Cancel-Safety FSM, Formal Product Orthogonality & Non-Blocking Select Lowering"
+    },
+    {
+      "file": "issue-23.json",
+      "sha256": "001cef21dd2a199c0660312f569f4b9356eaa99f3c5f368f71fd53067071b2b8",
+      "bytes": 50645,
+      "issue": 23,
+      "title": "5-Language Universal Protocol FSM Parity (Lock, Local Resource/TempFile/Tx, Async Settlement & Cancellation across Java, Python, TypeScript, Go & Rust)"
+    },
+    {
+      "file": "issue-24.json",
+      "sha256": "e015039de483ed7d8de6ee03f3a6b4262fcb2b37558164ad200ee834e0f6f18e",
+      "bytes": 88972,
+      "issue": 24,
+      "title": "Differential Base-Contract Regression Oracle & Unified 5-Language Linear-Resource / Lock-Held-Blocking / WaitGroup / 2-Hop Call-Graph Semantics"
+    },
+    {
+      "file": "issue-25.json",
+      "sha256": "eafda39d76d346ef0b19dccd68abd03274d129567861f4ba25b7fd33c6b7b97a",
+      "bytes": 58389,
+      "issue": 25,
+      "title": ""
+    },
+    {
+      "file": "issue-4.json",
+      "sha256": "2ce0aaf5ef3d37af87369411dafe9734c39637ce5aee88ac8ded0c5927f6beed",
+      "bytes": 27039,
+      "issue": 4,
+      "title": ""
+    },
+    {
+      "file": "issue-5.json",
+      "sha256": "ea514048a753e40798a59711b460034d91a88b7c42b4cbf8fa1a0480608b9b10",
+      "bytes": 58114,
+      "issue": 5,
+      "title": ""
+    },
+    {
+      "file": "issue-6.json",
+      "sha256": "32e673840e671a870c0169fb1596939959d168f716703a5e2c1c00656c287765",
+      "bytes": 20166,
+      "issue": 6,
+      "title": ""
+    },
+    {
+      "file": "issue-7.json",
+      "sha256": "45da0d4cfe4a187798e92da05c4e19760882919f6649bce3c33b10c4c755bf0d",
+      "bytes": 27459,
+      "issue": 7,
+      "title": "Control-Plane Guided Data-Plane Replay Bridge (OFF vs ON Ablation)"
+    },
+    {
+      "file": "issue-8.json",
+      "sha256": "8cb1bcab444a012500e975fc2046e84db1f1ed3e53e6ab627da3b7e84a31c4e7",
+      "bytes": 42467,
+      "issue": 8,
+      "title": ""
+    },
+    {
+      "file": "issue-9.json",
+      "sha256": "f375454305e42b2bec3b09c4bd80601e9c3377930cb877a9a356f33f42f44f5f",
+      "bytes": 4500,
+      "issue": 9,
+      "title": ""
+    },
+    {
+      "file": "java-updater-and-negated-guard.json",
+      "sha256": "90e2e11595b7ec1d00c83764d37fae0ae4cb403aa32235f7c4d83e842fbf9821",
+      "bytes": 7845,
+      "issue": "java-updater-and-negated-guard",
+      "title": ""
+    },
+    {
+      "file": "lib-model-plugins.json",
+      "sha256": "1a5b056c6c4d156afdbb80b16b3843cf2aa8c685a48b07e75c524d5b9997f2a1",
+      "bytes": 7615,
+      "issue": "lib_model_plugins_10packs",
+      "title": ""
+    },
+    {
+      "file": "py-effect-refinement.json",
+      "sha256": "008f8f57e073e0551e2e824a77a579a8ded8ba83c9cb2c3164d06ee1e533c449",
+      "bytes": 7973,
+      "issue": "py_effect_refinement",
+      "title": ""
+    },
+    {
+      "file": "stdlib-indirection-closure.json",
+      "sha256": "346fb87826d4c49d99136658fb494109f6b5db00cdf876c19730c1dd6b7d7edb",
+      "bytes": 12782,
+      "issue": "stdlib-indirection-closure",
+      "title": ""
+    },
+    {
+      "file": "transition-kernel-refactor.json",
+      "sha256": "e084632a2446865eeae44ed3b6a46d67cd1b0aec2320c3ec4fe0082c861451e2",
+      "bytes": 4518,
+      "issue": "transition-kernel-refactor",
+      "title": "pure_refactor_zero_drift"
+    },
+    {
+      "file": "v0.5.0-baseline.json",
+      "sha256": "13ef63faeb1fefdcab8fda7def8655139da1725418800e8c123d5678eb8138b2",
+      "bytes": 29783,
+      "issue": 3,
+      "title": ""
+    },
+    {
+      "file": "v0.5.0-contract-diff-fp-fix.json",
+      "sha256": "e3646d2f72b1de910ca26f71d55ed9921680faa3cb16c0d2e48a3fd45d0ba08c",
+      "bytes": 26524,
+      "issue": "0.5.0-post-contract-diff-fix",
+      "title": ""
+    }
+  ],
+  "v0_5_to_v1_0_progression": [
+    {
+      "milestone": "v0.5.0",
+      "issues": [
+        "#1",
+        "#3"
+      ],
+      "snapshot": "v0.5.0-baseline.json",
+      "headline": "9-Pillar Minimal-TCB Formal Trust Gate (1,262/1,262 TLC 2.19, 149/149 Lean 4.36.0 zero-sorryAx, 6 proof kernels) + 6-verb CLI"
+    },
+    {
+      "milestone": "v0.6.0",
+      "issues": [
+        "#4",
+        "#5",
+        "#6",
+        "#7",
+        "#8",
+        "#9",
+        "#13",
+        "#14"
+      ],
+      "snapshot": "issue-{4,5,6,7,8,9,13,14}.json",
+      "headline": "Modular scan/CLI zero-drift (-11.8% lat), Suite 2 Tier C 90%->100%, CEGAR 0->11 CONFIRMED, 5-lang replay 0%->100% (14/14), 12 Go/Java OSS repos -12.1% blind alert density, multi-file LSP (62.3ms p50), live Playwright 16.7%->100%, 5-target releases + SARIF 2.1.0"
+    },
+    {
+      "milestone": "v0.7.0",
+      "issues": [
+        "#15",
+        "#17",
+        "#18",
+        "#21",
+        "#22",
+        "#23",
+        "#24",
+        "#25"
+      ],
+      "snapshot": "issue-{15,17,18,21,22,23,24,25}.json",
+      "headline": "Compiled ledger.ilvm takeover + self-hosted diff_gate, Z3 k-induction PROVED_UNBOUNDED, 2.39x CompactStateTable BFS, 10k-file --cache 0.177s / 16.3MB RSS, OTel/log 221k-604k ev/s 100% secret<T> redaction, kernel guarded_by(mu), blind 30/70 Juliet Java 65.8%->94.7% (100% Spec) & ASPLOS Go 12->18 TP"
+    },
+    {
+      "milestone": "v1.0.0",
+      "issues": [
+        "#2",
+        "#10",
+        "#11",
+        "#12",
+        "#16",
+        "#19",
+        "INV-ILVM-47..50"
+      ],
+      "snapshot": "issue-{2,10,11,16,19}.json + transition-kernel-refactor.json + lib-model-plugins.json + cf-fp-refinement.json",
+      "headline": "bwrap-sandboxed .ndjson proof bundles + Csmith fuzzer (185/185 zero-sorryAx, D15-D27), composable --env middleware + Jepsen/Elle audit, multi-file imports + ilvm fmt + 100% rich spans, Python 3 codegen (60/60 5-lang TCK), 6-kernel Lean extension soundness, 10-pack declarative --lib-model, 4-layer architecture ledger, frozen transition_kernel (1000-FSM BFS oracle), production mabox dogfooding (10/10 FVDD specs, 9.21x faster PR seam gate 0 FP, 150x shadow quotient compression at 435k ev/s)"
+    }
+  ]
+}

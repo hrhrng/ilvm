@@ -39,7 +39,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag to download when `ilvm-bin` is unset (e.g. v0.7.0 or latest)"
+    description: "Release tag to download when `ilvm-bin` is unset (e.g. v1.0.0 or latest)"
     required: false
     default: "latest"
   fail-on-regression:

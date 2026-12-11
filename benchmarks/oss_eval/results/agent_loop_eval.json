@@ -1,5 +1,5 @@
 {
-  "wall_seconds": 110.97,
+  "wall_seconds": 99.63,
   "suite1_historical_prs": {
     "splits": {
       "dev": {
@@ -63,13 +63,13 @@
         "extractable": 13,
         "zero_spec_k1": {
           "tp": 3,
-          "fp": 0,
+          "fp": 1,
           "total_pos": 13,
           "total_neg": 13,
           "recall_pct": 23.1,
-          "specificity_pct": 100.0,
-          "precision_pct": 100.0,
-          "balanced_accuracy_pct": 61.5,
+          "specificity_pct": 92.3,
+          "precision_pct": 75.0,
+          "balanced_accuracy_pct": 57.7,
           "fault_broken_tp": 1,
           "fault_broken_fp": 0,
           "details": [
@@ -97,6 +97,18 @@
                   "FAULT_BROKEN_INVARIANT",
                   "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
                   "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "FP",
+              "id": "mcp-py-3395",
+              "type": "StreamableHTTPServerTransport",
+              "violations": [
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(terminated => !request_streams_nonempty)",
+                  "SYMBOLIC"
                 ]
               ]
             },
@@ -133,13 +145,13 @@
         },
         "zero_spec_k2": {
           "tp": 4,
-          "fp": 0,
+          "fp": 1,
           "total_pos": 13,
           "total_neg": 13,
           "recall_pct": 30.8,
-          "specificity_pct": 100.0,
-          "precision_pct": 100.0,
-          "balanced_accuracy_pct": 65.4,
+          "specificity_pct": 92.3,
+          "precision_pct": 80.0,
+          "balanced_accuracy_pct": 61.5,
           "fault_broken_tp": 1,
           "fault_broken_fp": 0,
           "details": [
@@ -167,6 +179,23 @@
                   "FAULT_BROKEN_INVARIANT",
                   "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
                   "EXACT"
+                ]
+              ]
+            },
+            {
+              "dir": "FP",
+              "id": "mcp-py-3395",
+              "type": "StreamableHTTPServerTransport",
+              "violations": [
+                [
+                  "INVARIANT_VIOLATION",
+                  "CONCURRENT_INV_TEARDOWN_CLEAN",
+                  "SYMBOLIC"
+                ],
+                [
+                  "CONTRACT_DRIFT",
+                  "DIFF_BASE_INVARIANT(terminated => !request_streams_nonempty)",
+                  "SYMBOLIC"
                 ]
               ]
             },
@@ -249,15 +278,15 @@
       "extractable_dev_val1": 35,
       "annotated_classes": 16,
       "avg_lines_per_annotated_class": 2.25,
-      "wall_seconds": 32.72,
+      "wall_seconds": 27.13,
       "tp": 5,
-      "fp": 0,
+      "fp": 1,
       "total_pos": 35,
       "total_neg": 35,
       "recall_pct": 14.3,
-      "specificity_pct": 100.0,
-      "precision_pct": 100.0,
-      "balanced_accuracy_pct": 57.1,
+      "specificity_pct": 97.1,
+      "precision_pct": 83.3,
+      "balanced_accuracy_pct": 55.7,
       "details": [
         {
           "dir": "TP",
@@ -302,6 +331,28 @@
               "FAULT_BROKEN_INVARIANT",
               "FAULT_BROKEN(has_write_stream => has_write_stream_reader)",
               "EXACT"
+            ]
+          ]
+        },
+        {
+          "dir": "FP",
+          "split": "val1",
+          "id": "mcp-py-3395",
+          "type": "StreamableHTTPServerTransport",
+          "locks": [
+            "# @ilvm-invariant: has_read_stream => has_write_stream",
+            "# @ilvm-invariant: has_read_stream => has_write_stream_reader"
+          ],
+          "violations": [
+            [
+              "INVARIANT_VIOLATION",
+              "CONCURRENT_INV_TEARDOWN_CLEAN",
+              "SYMBOLIC"
+            ],
+            [
+              "CONTRACT_DRIFT",
+              "DIFF_BASE_INVARIANT(terminated => !request_streams_nonempty)",
+              "SYMBOLIC"
             ]
           ]
         },
@@ -389,7 +440,7 @@
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
       "balanced_accuracy_pct": 87.5,
-      "avg_ms": 71.4
+      "avg_ms": 74.1
     },
     "tier_b1_zero_spec_k1_with_fb": {
       "tp": 15,
@@ -400,7 +451,7 @@
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
       "balanced_accuracy_pct": 87.5,
-      "avg_ms": 71.4
+      "avg_ms": 74.1
     },
     "tier_b2_zero_spec_k2_with_fb": {
       "tp": 18,
@@ -411,7 +462,7 @@
       "specificity_pct": 100.0,
       "precision_pct": 100.0,
       "balanced_accuracy_pct": 95.0,
-      "avg_ms": 411.0
+      "avg_ms": 434.9
     },
     "tier_c_agent_closed_loop": {
       "tp": 20,
@@ -425,7 +476,7 @@
       "auto_mined_count": 17,
       "agent_guided_count": 3,
       "avg_annotation_lines": 1.0,
-      "avg_ms": 419.7
+      "avg_ms": 439.7
     },
     "cases": [
       {
@@ -446,7 +497,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 33.9
+        "ms": 23.3
       },
       {
         "id": "S2-02-quinn-handshake-err",
@@ -466,7 +517,7 @@
             "EXACT"
           ]
         ],
-        "ms": 29.7
+        "ms": 24.7
       },
       {
         "id": "S2-03-rustls-close-notify",
@@ -486,7 +537,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 156.8
+        "ms": 136.3
       },
       {
         "id": "S2-04-rustls-key-update-drain",
@@ -511,7 +562,7 @@
             "EXACT"
           ]
         ],
-        "ms": 112.8
+        "ms": 119.9
       },
       {
         "id": "S2-05-libp2p-fanout-ts",
@@ -531,7 +582,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 83.3
+        "ms": 81.8
       },
       {
         "id": "S2-06-codex-jwt-adoption",
@@ -566,7 +617,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 4.2
+        "ms": 4.0
       },
       {
         "id": "S2-07-rust-post-await-race",
@@ -609,14 +660,9 @@
             "TERMINAL_RESURRECTION",
             "TERMINAL_RESURRECTION",
             "EXACT"
-          ],
-          [
-            "CONTRACT_DRIFT",
-            "DIFF_BASE_INVARIANT(has_handle => !closed)",
-            "EXACT"
           ]
         ],
-        "ms": 3.1
+        "ms": 2.9
       },
       {
         "id": "S2-08-redis-shutdown-ready",
@@ -639,14 +685,9 @@
             "INVARIANT_VIOLATION",
             "INV_USER_1",
             "EXACT"
-          ],
-          [
-            "CONTRACT_DRIFT",
-            "DIFF_BASE_INVARIANT(isready => isopen)",
-            "EXACT"
           ]
         ],
-        "ms": 517.5
+        "ms": 540.2
       },
       {
         "id": "S2-09-redis-connect-toctou",
@@ -679,14 +720,9 @@
             "FAULT_BROKEN_INVARIANT",
             "CONCURRENT_FAULT_BROKEN(shutdown => !isready)",
             "EXACT"
-          ],
-          [
-            "CONTRACT_DRIFT",
-            "DIFF_BASE_INVARIANT(shutdown => !isready)",
-            "EXACT"
           ]
         ],
-        "ms": 529.0
+        "ms": 555.8
       },
       {
         "id": "S2-10-redis-shutdown-open",
@@ -714,19 +750,9 @@
             "TERMINAL_RESURRECTION",
             "CONCURRENT_TERMINAL_RESURRECTION",
             "EXACT"
-          ],
-          [
-            "CONTRACT_DRIFT",
-            "DIFF_BASE_INVARIANT(isopen => isready)",
-            "EXACT"
-          ],
-          [
-            "CONTRACT_DRIFT",
-            "DIFF_BASE_INVARIANT(shutdown => !isready)",
-            "EXACT"
           ]
         ],
-        "ms": 511.5
+        "ms": 550.3
       },
       {
         "id": "S2-11-playwright-watcher-ready",
@@ -751,7 +777,7 @@
             "EXACT"
           ]
         ],
-        "ms": 5.8
+        "ms": 5.2
       },
       {
         "id": "S2-12-aiohttp-headers-buf",
@@ -776,7 +802,7 @@
             "EXACT"
           ]
         ],
-        "ms": 628.4
+        "ms": 654.1
       },
       {
         "id": "S2-13-aiohttp-14552-reset",
@@ -806,7 +832,7 @@
             "EXACT"
           ]
         ],
-        "ms": 600.2
+        "ms": 623.1
       },
       {
         "id": "S2-14-aiohttp-ws-prepare-tear",
@@ -836,7 +862,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 3188.7
+        "ms": 3387.6
       },
       {
         "id": "S2-15-mcp-py-client-aenter-tear",
@@ -856,7 +882,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 447.4
+        "ms": 473.1
       },
       {
         "id": "S2-16-mcp-py-client-session-leak",
@@ -886,7 +912,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 374.5
+        "ms": 401.2
       },
       {
         "id": "S2-17-aiohttp-14519-write-eof",
@@ -906,7 +932,7 @@
             "SYMBOLIC"
           ]
         ],
-        "ms": 1158.7
+        "ms": 1202.0
       },
       {
         "id": "S2-18-k8s-eviction-manager",
@@ -926,7 +952,7 @@
             "EXACT"
           ]
         ],
-        "ms": 2.7
+        "ms": 2.8
       },
       {
         "id": "S2-19-k8s-scheduler-snapshot",
@@ -951,7 +977,7 @@
             "EXACT"
           ]
         ],
-        "ms": 3.5
+        "ms": 3.4
       },
       {
         "id": "S2-20-java-pool-close-leak",
@@ -981,7 +1007,7 @@
             "EXACT"
           ]
         ],
-        "ms": 2.8
+        "ms": 2.7
       }
     ]
   }
