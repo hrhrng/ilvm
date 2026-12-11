@@ -1,0 +1,154 @@
+{
+  "ablation_id": "issue-11",
+  "date": "2026-12-11",
+  "kind": "production_downstream_dogfood",
+  "issue": "[Dogfood] Production Downstream Repo Integration (FVDD Codegen, Seam PR Gate & Shadow Trace Diff)",
+  "pinned_revisions": {
+    "ilvm_base_sha": "19493d608a4dfeb5e285c34e4a58020cd978f314",
+    "mabox_base_sha": "6c70b59042bd18aba3b6bbb2c12d2e2bfafc6eee",
+    "mabox_replay_window": "6c70b590..3e634b09 (15 contiguous commits, zero cherry-picking, every commit's parent = previous row's base)",
+    "mabox_window_end_full_sha": "3e634b0918515cc94c737815851051c6a5bbc20c",
+    "mabox_lab": "/Users/botty/.t3/projects/mabox-lab (not a git repository; state pinned by file content: spec/lab_machine_lifecycle.ilvm)"
+  },
+  "step1_codegen_cli_fixes": {
+    "fixes": [
+      {
+        "id": "P0-apply-if-dropped",
+        "file": "crates/ilvm-core/src/emit/rust.rs",
+        "symptom": "Stmt::If inside `effect ... apply { ... }` silently dropped by `_ => {}` in emit_apply_stmt; 5/9 mabox specs panicked in InMemoryPort::execute under `--emit harness --run`",
+        "fix": "recursively emit if/else branches inside effect apply blocks"
+      },
+      {
+        "id": "P0-enum-local-arg-prefix",
+        "file": "crates/ilvm-core/src/emit/rust.rs",
+        "symptom": "local bound to if-expression returning enum variants (e.g. `chosen` in demand_readahead_bdp/oss_bdp_estimator) not recorded in locals, mis-emitted as `LookaheadWindow::chosen` (E0599)",
+        "fix": "infer_hint handles IfExpr/Binary/Unary; inferred types recorded in locals; Expr::Ident enum prefixing guarded by actual variant membership"
+      },
+      {
+        "id": "P1-composite-emit-harness",
+        "file": "crates/ilvm-cli/src/v05_cli.rs",
+        "symptom": "`--emit rust,harness` failed with `unknown emit target 'harness'`",
+        "fix": "cmd_unified_build dispatches comma-separated combinations containing harness and/or traces"
+      }
+    ],
+    "before_after": {
+      "specs_passing": { "before": 3, "after": 10, "total": 10, "suite": "mabox 9 Rust specs + mabox-lab 1 TS spec under `ilvm build --layout fvdd --emit rust,harness --run`" },
+      "crash_points_verified": 57
+    }
+  },
+  "step2_mabox_fvdd_dogfood": {
+    "check_fvdd_py": { "verdict": "PASS", "latency_ms": 226, "pure_sans_io_fsm_modules": 65, "invariants": 41, "tla_plus_models": 12, "lean4_proofs": 5, "delegations": 162 },
+    "mabox_core_tests": { "passed": 150, "failed": 0, "includes": "ILVM lockstep equivalence tests for quorum_wal_v1 and tier2_writeback_v1" },
+    "perf": {
+      "quorum_wal_step_into_zero_alloc_ns_per_step": 1.19,
+      "quorum_wal_step_into_steps_per_sec": 838610000,
+      "quorum_wal_drive_with_port_ns_per_step": 6.18,
+      "tier2_writeback_drive_with_port_ns_per_step": 6.51
+    },
+    "mabox_lab_ts": { "harness": "ILVM_TEST_HARNESS_TS_OK (8 crash points)", "npm_test": "7/7 PASS" }
+  },
+  "step3_pr_seam_gate_replay": {
+    "window": "15 contiguous mabox commits 6c70b590 -> 3e634b09, zero cherry-picking",
+    "fixes": [
+      {
+        "id": "P0-scoped-diff-extraction",
+        "files": ["crates/ilvm-scan/src/extract.rs", "crates/ilvm-cli/src/cmd/fsm_diff.rs"],
+        "symptom": "extract_and_inject_fsms extracted ALL 250+ workspace files for head and base, then retained only changed files; PR diff latency ~7.2s per commit",
+        "fix": "new extract_stateful_fsms_for_files_with_options scopes Stage-1 scan + Stage-2 extraction to changed files, includes sibling enum-declaring files referenced by changed files in Stage-1, and uses build_rust_workspace_pre_index_scoped (lexical enum-name prefilter) so cross-file enum resolution is preserved without parsing the full workspace"
+      },
+      {
+        "id": "P1-seam-card-new-violations",
+        "file": "crates/ilvm-cli/src/cmd/fsm_diff.rs",
+        "symptom": "--format seam printed BLOCKED +2 NEW with an empty table when the violating type was newly added (absent from base_models)",
+        "fix": "seam output now renders `### New Violations` and `### Fixed Violations` sections with type, file, invariant id, fingerprint and message"
+      },
+      {
+        "id": "P1-half-duplex-latch-fp",
+        "file": "crates/ilvm-scan/src/extract.rs",
+        "symptom": "MuxStream (crates/mabox-proxy/src/ingress_tunnel.rs, commit 3e634b09) flagged INV_TEARDOWN_CLEAN + TERMINAL_RESURRECTION: promote_structural_terminal_latches promoted each independent half-close latch (read_closed / write_closed) to full-object teardown",
+        "fix": "compute_monotonic_latch_coverage maps each monotonic bool latch to the subset of resource-acquiring flows it guards; orthogonal split-half latches (distinct strict subsets) no longer promote half-close flows to full teardown, and demote_non_terminal_teardowns strips pre-existing mis-promotions; flow_early_returns_when_true now sees through AbsCond::Or (`write_closed || err`); single-latch and all-latches-set teardown recall preserved"
+      }
+    ],
+    "before_after_summary": {
+      "json_latency_median_ms": { "before": 7157.4, "after": 800.3, "speedup": "8.94x" },
+      "json_latency_mean_ms": { "before": 7243.9, "after": 1496.5, "speedup": "4.84x" },
+      "seam_latency_median_ms": { "before": 7190.0, "after": 781.0, "speedup": "9.21x" },
+      "seam_latency_mean_ms": { "before": 7200.5, "after": 1386.5, "speedup": "5.19x" },
+      "types_checked_sum": { "before": 31, "after": 31, "delta": 0 },
+      "blocking_new_violations_sum": { "before": 2, "after": 0, "note": "2 eliminated were verified false positives (MuxStream half-duplex latches); manual audit of all 15 commits found 0 true-positive blocking regressions in the window" },
+      "pre_existing_advisories_sum": { "before": 7, "after": 7, "delta": 0, "note": "GHOST_STATE_RATIO advisories on MemoryIndexes / ServerConfig / LayerStore, byte-identical before and after" },
+      "exit_codes": { "before": "14 PASS / 1 BLOCKED (3e634b09 by the 2 FPs)", "after": "15 PASS / 0 BLOCKED" }
+    },
+    "per_commit_rows": [
+      { "sha": "6c70b590", "changed_rs_files": 3, "before_json_ms": 7833.52, "after_json_ms": 2400.49, "before_seam_ms": 7537.73, "after_seam_ms": 2129.19, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 3 },
+      { "sha": "c09d5c95", "changed_rs_files": 19, "before_json_ms": 7704.65, "after_json_ms": 4426.16, "before_seam_ms": 7549.87, "after_seam_ms": 4006.75, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 2, "after_pre_existing": 2, "types_checked": 7 },
+      { "sha": "628b7ac1", "changed_rs_files": 2, "before_json_ms": 7203.99, "after_json_ms": 108.15, "before_seam_ms": 7190.02, "after_seam_ms": 111.15, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 0 },
+      { "sha": "2d5e8a44", "changed_rs_files": 2, "before_json_ms": 7201.2, "after_json_ms": 94.74, "before_seam_ms": 7251.5, "after_seam_ms": 96.56, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 0 },
+      { "sha": "18dc40f2", "changed_rs_files": 16, "before_json_ms": 7750.76, "after_json_ms": 3365.46, "before_seam_ms": 7420.21, "after_seam_ms": 3092.46, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 2, "after_pre_existing": 2, "types_checked": 4 },
+      { "sha": "6361b0e3", "changed_rs_files": 4, "before_json_ms": 7157.4, "after_json_ms": 301.53, "before_seam_ms": 7311.16, "after_seam_ms": 305.6, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 0 },
+      { "sha": "758dafe2", "changed_rs_files": 25, "before_json_ms": 7353.67, "after_json_ms": 381.31, "before_seam_ms": 7289.5, "after_seam_ms": 378.35, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 1 },
+      { "sha": "ac6085e4", "changed_rs_files": 15, "before_json_ms": 7185.67, "after_json_ms": 1446.1, "before_seam_ms": 7147.88, "after_seam_ms": 1460.27, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 1, "after_pre_existing": 1, "types_checked": 1 },
+      { "sha": "02db3a28", "changed_rs_files": 13, "before_json_ms": 7052.8, "after_json_ms": 350.26, "before_seam_ms": 7069.35, "after_seam_ms": 350.41, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 0 },
+      { "sha": "2a0e0067", "changed_rs_files": 3, "before_json_ms": 7044.06, "after_json_ms": 159.99, "before_seam_ms": 7022.61, "after_seam_ms": 163.39, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 0 },
+      { "sha": "af9c0c2a", "changed_rs_files": 9, "before_json_ms": 7144.73, "after_json_ms": 2949.32, "before_seam_ms": 7210.43, "after_seam_ms": 2515.5, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 4 },
+      { "sha": "17b247ab", "changed_rs_files": 4, "before_json_ms": 6993.91, "after_json_ms": 800.26, "before_seam_ms": 6995.88, "after_seam_ms": 780.99, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 1 },
+      { "sha": "821c1820", "changed_rs_files": 3, "before_json_ms": 6996.89, "after_json_ms": 1324.82, "before_seam_ms": 6984.44, "after_seam_ms": 1365.04, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 1, "after_pre_existing": 1, "types_checked": 1 },
+      { "sha": "022016fb", "changed_rs_files": 9, "before_json_ms": 7156.28, "after_json_ms": 3888.2, "before_seam_ms": 7095.96, "after_seam_ms": 3705.02, "before_rc": 0, "after_rc": 0, "before_new": 0, "after_new": 0, "before_pre_existing": 1, "after_pre_existing": 1, "types_checked": 8 },
+      { "sha": "3e634b09", "changed_rs_files": 2, "before_json_ms": 6879.42, "after_json_ms": 451.41, "before_seam_ms": 6930.74, "after_seam_ms": 337.51, "before_rc": 1, "after_rc": 0, "before_new": 2, "after_new": 0, "before_pre_existing": 0, "after_pre_existing": 0, "types_checked": 1 }
+    ],
+    "raw_replay_artifacts": {
+      "before": "/tmp/mabox_pr_replay_results.json",
+      "after_final": "/tmp/mabox_pr_replay_results_final.json",
+      "note": "per-commit rows embedded above are the canonical record; /tmp artifacts are regenerable via the replay script (git worktree replay of the pinned window)"
+    }
+  },
+  "step4_shadow_rv_end_to_end": {
+    "seam_gate_wiring": "mabox scripts/ci.sh gained `seam-gate` command (`ilvm diff crates --base <ref> --format seam`, ILVM_BIN / ILVM_DIFF_BASE overridable); bash -n clean; live run against HEAD~1 returned PASS (VERIFIED SAFE DELTA, 3 types UNCHANGED)",
+    "shadow_safe": {
+      "readonly_flow_reconcile_writer_state": "PASS (0 unauthorized mutating side effects, RC=0)",
+      "mutating_flow_primary_flush_batch": "correctly FAIL-CLOSED with E_SHADOW_MUTATING_EFFECT at raft_append_quorum (RC=1)"
+    },
+    "shadow_probe_corpus": {
+      "driver": "real generated --shadow-probe quorum_wal_v1::Machine::observe_shadow_jsonl, compiled with rustc --edition=2024 -O, driven against InMemoryPort with scripted fault injection",
+      "requests_per_corpus": 1200,
+      "feature_strata": ["quorum_append+nvme_wal (600)", "archival_purge+oss_r2 (300)", "failover_fence+reconcile (300)"],
+      "events": { "old_baseline": 6000, "new_buggy": 5520, "new_fixed": 6000 },
+      "pii_fields_injected_into_every_event": ["auth_token", "client_ip", "tenant_jwt"]
+    },
+    "trace_diff_buggy": {
+      "status": "DIVERGED",
+      "parity_pct": 75.0,
+      "diverging_requests": 300,
+      "unique_fingerprints": 2,
+      "quotient_compression": "240-hit stale-append cluster -> 1 fingerprint (240x); 60-hit manifest-reject cluster -> 1 fingerprint (60x); 300 raw divergences -> 2 canonical work orders (150x overall)",
+      "causal_prefix_masking": "stale-append cluster records masked_downstream [Idle, oss_put_segment]",
+      "latency_ms": 26.5,
+      "throughput_events_per_sec": 434794
+    },
+    "ab_outer_loop_clearance": {
+      "status": "CLEARED",
+      "baseline_parity_pct": 75.0,
+      "candidate_parity_pct": 100.0,
+      "entries": "both fingerprints 240->0 and 60->0 hits across comparable strata (1200 / 600 requests)",
+      "latency_ms": 46.96,
+      "throughput_events_per_sec": 500817
+    },
+    "zero_pii_audit": "0 raw secret-value hits (mbx_live_secret_tok_* / 10.42.17.* / JWT bodies) across both JSON reports and exported CEX work orders"
+  },
+  "step5_gates": {
+    "regression_suite": "crates/ilvm-cli/tests/issue11_dogfood_regressions_suite.rs: 4/4 PASS (apply-if+enum-local+composite-emit harness, scoped extraction cross-file enum parity, half-duplex zero-FP + single-latch recall, seam card new-violations for newly added type)",
+    "cargo_test_workspace": "208 passed, 0 failed (56 suites)",
+    "clippy": "cargo clippy --workspace --all-targets -- -D warnings: 0 warnings",
+    "ledger_check": "ilvm ledger-check spec/invariants.md --require-prefix INV-ILVM: 50 invariants, 168 path refs OK",
+    "spec_ledger": "ilvm check spec/ledger.ilvm: 50 obligations, 130 path refs, 11 specs, 1 Liskov-Wing subtype check OK",
+    "purity_check": "ilvm fsm-scan crates/ilvm-core/src --purity-check: 0 forbidden impure constructs across 58 pure-core files",
+    "inv_ilvm_24_cegar_zero_drift": "crates/ilvm-cli/src/cegar_verifier_v1/ untouched (empty git status)",
+    "fmt": "all 5 touched files rustfmt-clean (176 pre-existing fmt-dirty files elsewhere in repo unchanged, none introduced by this change)",
+    "third_party_zero_drift": {
+      "oss_dev": { "before": { "ast_cfg_hits": 20, "causal_field_hits": 3 }, "after": { "ast_cfg_hits": 20, "causal_field_hits": 3 }, "delta": 0 },
+      "oss_val1": { "before": { "ast_cfg_hits": 9, "causal_field_hits": 0 }, "after": { "ast_cfg_hits": 9, "causal_field_hits": 0 }, "delta": 0 },
+      "oss_holdout2_blind": { "before": { "ast_cfg_hits": 9, "causal_field_hits": 1 }, "after": { "ast_cfg_hits": 9, "causal_field_hits": 1 }, "delta": 0, "note": "evaluated black-box aggregate-counts only, no source inspection" },
+      "agent_loop_eval": "identical: Tier B1 k=1 75.0% Rec / 100.0% Spec, Tier B2 k=2 90.0% Rec / 100.0% Spec"
+    }
+  }
+}

@@ -12,7 +12,6 @@
 //!   same-expression predicate binding inside each method to eliminate mutually exclusive
 //!   spurious paths.
 
-
 mod annotations;
 mod assertions;
 mod fallback;
@@ -89,14 +88,30 @@ pub struct ExtractedField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbsCond {
-    FieldBool { ilvm_field: String, expected: bool },
-    FieldEnumEq { ilvm_field: String, variant: String },
-    FieldEnumNe { ilvm_field: String, variant: String },
-    FieldCmp { left: String, right: String, eq: bool },
+    FieldBool {
+        ilvm_field: String,
+        expected: bool,
+    },
+    FieldEnumEq {
+        ilvm_field: String,
+        variant: String,
+    },
+    FieldEnumNe {
+        ilvm_field: String,
+        variant: String,
+    },
+    FieldCmp {
+        left: String,
+        right: String,
+        eq: bool,
+    },
     Not(Box<AbsCond>),
     And(Box<AbsCond>, Box<AbsCond>),
     Or(Box<AbsCond>, Box<AbsCond>),
-    ExternalParam { param_name: String, source_hint: String },
+    ExternalParam {
+        param_name: String,
+        source_hint: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,11 +231,8 @@ pub fn inject_cli_invariants(fsm: &mut ExtractedFsm, specs: &[String]) -> Result
     if specs.is_empty() {
         return Ok(());
     }
-    let mut existing_ids: BTreeSet<String> = fsm
-        .user_invariants
-        .iter()
-        .map(|i| i.id.clone())
-        .collect();
+    let mut existing_ids: BTreeSet<String> =
+        fsm.user_invariants.iter().map(|i| i.id.clone()).collect();
     let has_rust_drop = fsm.language == Language::Rust && fsm.flows.iter().any(|f| f.is_drop);
     let mut seq = 1usize;
     for raw in specs {
@@ -277,8 +289,11 @@ pub fn extract_fsm_from_sources_with_options<'a>(
         // Fallback: check TypeScript pure-function discriminated-union reducers & transition tables
         for &(path, src) in &all_files {
             if detect_language(path) == Some(Language::TypeScript) {
-                let mut pure_fsms =
-                    crate::ts_pure_fsm::extract_ts_pure_fsms_from_file(path, src, Some(target_type));
+                let mut pure_fsms = crate::ts_pure_fsm::extract_ts_pure_fsms_from_file(
+                    path,
+                    src,
+                    Some(target_type),
+                );
                 if let Some(fsm) = pure_fsms.pop() {
                     return Ok(fsm);
                 }
@@ -296,7 +311,11 @@ pub fn extract_fsm_from_sources_with_options<'a>(
             if available.is_empty() {
                 "none".to_string()
             } else {
-                available.into_iter().take(12).collect::<Vec<_>>().join(", ")
+                available
+                    .into_iter()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
         ));
     };
@@ -331,19 +350,75 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
     options: ScanOptions,
 ) -> Vec<ExtractedFsm> {
-    let all_files: Vec<(&'a str, &'a str)> = files.into_iter().collect();
-    let report = scan_sources_with_options(all_files.iter().copied(), options);
+    extract_stateful_fsms_for_files_with_options(files, None, options)
+}
 
-    let has_rust_files = all_files.iter().any(|(p, _)| p.ends_with(".rs"));
-    let rust_pre_index = if has_rust_files {
-        Some(build_rust_workspace_pre_index(&all_files))
-    } else {
-        None
+/// Extract stateful `.ilvm` models scoped to `target_files` (normalized relative paths) while
+/// preserving full workspace cross-file `impl`/enum resolution over `files`. When `target_files`
+/// is `None`, extracts all stateful types across `files`.
+pub fn extract_stateful_fsms_for_files_with_options<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    target_files: Option<&BTreeSet<String>>,
+    options: ScanOptions,
+) -> Vec<ExtractedFsm> {
+    let all_files: Vec<(&'a str, &'a str)> = files.into_iter().collect();
+    let scan_files: Vec<(&'a str, &'a str)> = match target_files {
+        Some(targets) => {
+            if targets.is_empty() {
+                return Vec::new();
+            }
+            all_files
+                .iter()
+                .copied()
+                .filter(|(p, _)| targets.contains(&normalize_rel_path(p)))
+                .collect()
+        }
+        None => all_files.clone(),
     };
+    if scan_files.is_empty() {
+        return Vec::new();
+    }
+
+    // When scoped to `target_files`, include sibling Rust files declaring any `enum <Name>`
+    // referenced by `scan_files` during Stage-1 so cross-file enum fields get exact variant counts,
+    // while retaining only candidate matrices declared inside `target_files`.
+    let stage1_files: Vec<(&'a str, &'a str)> = if let Some(targets) = target_files {
+        let mut referenced_idents: BTreeSet<&str> = BTreeSet::new();
+        for &(path, src) in &scan_files {
+            if path.ends_with(".rs") {
+                collect_rust_ident_tokens(src, &mut referenced_idents);
+            }
+        }
+        let mut combined = scan_files.clone();
+        if !referenced_idents.is_empty() {
+            for &(path, src) in &all_files {
+                if !path.ends_with(".rs") || targets.contains(&normalize_rel_path(path)) {
+                    continue;
+                }
+                if src.contains("enum")
+                    && scan_rust_declared_enum_names(src)
+                        .into_iter()
+                        .any(|ename| referenced_idents.contains(ename))
+                {
+                    combined.push((path, src));
+                }
+            }
+        }
+        combined
+    } else {
+        scan_files.clone()
+    };
+
+    let report = scan_sources_with_options(stage1_files.iter().copied(), options);
 
     let mut seen_types = BTreeSet::new();
     let mut candidate_matrices: Vec<TypeStateMatrix> = Vec::new();
     for m in &report.matrices {
+        if let Some(targets) = target_files
+            && !targets.contains(&normalize_rel_path(&m.file))
+        {
+            continue;
+        }
         let active_count = m
             .state_fields
             .iter()
@@ -358,6 +433,35 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
         }
         candidate_matrices.push(m.clone());
     }
+
+    let annotated_files: Vec<(&str, &str)> = scan_files
+        .iter()
+        .copied()
+        .filter(|(_, src)| {
+            src.contains("@ilvm-invariant")
+                || src.contains("@ILVM-INVARIANT")
+                || src.contains("@ilvm-eventually")
+                || src.contains("@ILVM-EVENTUALLY")
+        })
+        .collect();
+
+    let has_rust_targets = candidate_matrices
+        .iter()
+        .any(|m| m.language == Language::Rust)
+        || annotated_files.iter().any(|(p, _)| p.ends_with(".rs"));
+    let rust_pre_index = if has_rust_targets {
+        if target_files.is_some() {
+            Some(build_rust_workspace_pre_index_scoped(
+                &all_files,
+                &scan_files,
+                &candidate_matrices,
+            ))
+        } else {
+            Some(build_rust_workspace_pre_index(&all_files))
+        }
+    } else {
+        None
+    };
 
     // Extract candidate matrices in bounded Rust batches on short-lived worker threads so
     // `proc-macro2`'s thread-local `u32` `SOURCE_MAP` never overflows even on 10k+ file monorepos,
@@ -417,16 +521,6 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
     // Also auto-discover any type carrying an explicit `@ilvm-invariant` or `@ilvm-eventually`
     // annotation even if it has only 1–2 boolean fields (so `ilvm fsm-check <dir>` and
     // `--diff-base` always check annotated types).
-    let annotated_files: Vec<(&str, &str)> = all_files
-        .iter()
-        .copied()
-        .filter(|(_, src)| {
-            src.contains("@ilvm-invariant")
-                || src.contains("@ILVM-INVARIANT")
-                || src.contains("@ilvm-eventually")
-                || src.contains("@ILVM-EVENTUALLY")
-        })
-        .collect();
     if !annotated_files.is_empty() {
         let extra = run_on_isolated_rust_thread(annotated_files.len() >= 8, || {
             let mut local = Vec::new();
@@ -465,7 +559,7 @@ pub fn extract_all_stateful_fsms_with_options<'a>(
 
     // Also auto-discover TypeScript pure-function discriminated-union reducers & transition tables
     // (Sans-I/O functional cores like `(state: Union, action: Union) => nextState`).
-    for &(path, src) in &all_files {
+    for &(path, src) in &scan_files {
         if detect_language(path) == Some(Language::TypeScript) {
             for fsm in crate::ts_pure_fsm::extract_ts_pure_fsms_from_file(path, src, None) {
                 let key = (fsm.file.clone(), fsm.type_name.clone());
@@ -617,6 +711,107 @@ struct RustWorkspacePreIndex {
     rust_files: Vec<(usize, String)>,
 }
 
+fn scan_rust_declared_enum_names(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 4] == b"enum" {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_ok = bytes[i + 4].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                let mut j = i + 5;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    j += 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    names.push(&src[start..j]);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    names
+}
+
+fn collect_rust_ident_tokens<'a>(src: &'a str, out: &mut BTreeSet<&'a str>) {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.insert(&src[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn build_rust_workspace_pre_index_scoped(
+    all_files: &[(&str, &str)],
+    scan_files: &[(&str, &str)],
+    candidate_matrices: &[TypeStateMatrix],
+) -> RustWorkspacePreIndex {
+    let scan_paths: BTreeSet<String> = scan_files
+        .iter()
+        .map(|(p, _)| normalize_rel_path(p))
+        .collect();
+    let mut referenced_idents: BTreeSet<&str> = BTreeSet::new();
+    for &(path, src) in scan_files {
+        if path.ends_with(".rs") {
+            collect_rust_ident_tokens(src, &mut referenced_idents);
+        }
+    }
+    let candidate_types: Vec<&str> = candidate_matrices
+        .iter()
+        .filter(|m| m.language == Language::Rust)
+        .map(|m| m.type_name.as_str())
+        .collect();
+    // Include identifiers from sibling files containing cross-file `impl <CandidateType>` blocks
+    // so enums only referenced inside cross-file impl methods are also resolved.
+    for &(path, src) in all_files {
+        if !path.ends_with(".rs") || scan_paths.contains(&normalize_rel_path(path)) {
+            continue;
+        }
+        if candidate_types.iter().any(|t| src.contains(t)) {
+            collect_rust_ident_tokens(src, &mut referenced_idents);
+        }
+    }
+
+    let mut rust_files: Vec<(usize, String)> = Vec::new();
+    let mut enum_candidate_indices: Vec<usize> = Vec::new();
+    for (idx, &(path, src)) in all_files.iter().enumerate() {
+        if !path.ends_with(".rs") {
+            continue;
+        }
+        let norm = normalize_rel_path(path);
+        rust_files.push((idx, norm.clone()));
+        if !src.contains("enum") {
+            continue;
+        }
+        if scan_paths.contains(&norm)
+            || scan_rust_declared_enum_names(src)
+                .into_iter()
+                .any(|ename| referenced_idents.contains(ename))
+        {
+            enum_candidate_indices.push(idx);
+        }
+    }
+    parse_rust_workspace_enums(all_files, rust_files, &enum_candidate_indices)
+}
+
 fn build_rust_workspace_pre_index(all_files: &[(&str, &str)]) -> RustWorkspacePreIndex {
     let mut rust_files: Vec<(usize, String)> = Vec::new();
     let mut enum_candidate_indices: Vec<usize> = Vec::new();
@@ -630,7 +825,14 @@ fn build_rust_workspace_pre_index(all_files: &[(&str, &str)]) -> RustWorkspacePr
             enum_candidate_indices.push(idx);
         }
     }
+    parse_rust_workspace_enums(all_files, rust_files, &enum_candidate_indices)
+}
 
+fn parse_rust_workspace_enums(
+    all_files: &[(&str, &str)],
+    rust_files: Vec<(usize, String)>,
+    enum_candidate_indices: &[usize],
+) -> RustWorkspacePreIndex {
     let mut workspace_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Parse in <= 128 MiB batches on fresh worker threads so `proc-macro2`'s thread-local
     // `u32` `SOURCE_MAP` can never overflow even on multi-gigabyte monorepos.
@@ -754,12 +956,20 @@ fn extract_for_matrix(
     lock_set_enabled: bool,
 ) -> Result<ExtractedFsm, String> {
     let mut fsm = match matrix.language {
-        Language::Rust => {
-            extract_rust_fsm(all_files, matrix, rust_pre_index, v06_enabled, sync_fsm_enabled)?
-        }
-        Language::TypeScript => {
-            extract_ts_fsm(all_files, matrix, v06_enabled, v06_frontend, sync_fsm_enabled)?
-        }
+        Language::Rust => extract_rust_fsm(
+            all_files,
+            matrix,
+            rust_pre_index,
+            v06_enabled,
+            sync_fsm_enabled,
+        )?,
+        Language::TypeScript => extract_ts_fsm(
+            all_files,
+            matrix,
+            v06_enabled,
+            v06_frontend,
+            sync_fsm_enabled,
+        )?,
         Language::Python => extract_py_fsm(all_files, matrix, v06_enabled, sync_fsm_enabled)?,
         Language::Go => extract_go_fsm(
             all_files,
@@ -964,6 +1174,48 @@ fn demote_reusable_reset_flows(fsm: &mut ExtractedFsm) {
         }
     }
 
+    // Structural split-half (duplex) latch demotion (100% alpha-invariant, zero wordlists):
+    // When a type has >= 2 orthogonal monotonic bool latches guarding distinct strict subsets of
+    // resource-acquiring flows (e.g., independent read-half vs write-half close latches on a
+    // full-duplex stream), a teardown flow that sets ONLY a strict subset of those orthogonal
+    // latches is a half-close rather than irreversible whole-object destruction.
+    let (acq_flow_indices, latch_coverage) = compute_monotonic_latch_coverage(fsm);
+    if latch_coverage.len() >= 2 {
+        let all_same_coverage = {
+            let mut iter = latch_coverage.values();
+            let first = iter.next();
+            iter.all(|cov| Some(cov) == first)
+        };
+        if !all_same_coverage {
+            let full_latches: BTreeSet<&str> = latch_coverage
+                .iter()
+                .filter(|(_, cov)| cov.len() == acq_flow_indices.len())
+                .map(|(k, _)| k.as_str())
+                .collect();
+            for fl in &mut fsm.flows {
+                if !fl.is_teardown || fl.is_drop {
+                    continue;
+                }
+                let sets_any = latch_coverage
+                    .keys()
+                    .any(|latch| scan_bool_writes(&fl.body, latch).0);
+                let sets_full = full_latches
+                    .iter()
+                    .any(|latch| scan_bool_writes(&fl.body, latch).0);
+                let sets_all = latch_coverage
+                    .keys()
+                    .all(|latch| scan_bool_writes(&fl.body, latch).0);
+                if sets_any && !sets_full && !sets_all {
+                    fl.is_teardown = false;
+                    if let Some(stripped) = fl.ilvm_name.strip_prefix("teardown_") {
+                        fl.ilvm_name = stripped.to_string();
+                    }
+                    demoted_any = true;
+                }
+            }
+        }
+    }
+
     if demoted_any {
         let user_uses_torn_down = fsm
             .user_invariants
@@ -1017,7 +1269,9 @@ fn flow_writes_any_field(stmts: &[AbsStmt], targets: &BTreeSet<&str>) -> bool {
 /// and guards an early return (`if latch { return ... }`) inside a resource-acquiring flow,
 /// then any flow that sets `latch = true` without acquiring any resource is structurally a
 /// terminal teardown transition — even if it forgot to release resources!
-fn promote_structural_terminal_latches(fsm: &mut ExtractedFsm) {
+fn compute_monotonic_latch_coverage(
+    fsm: &ExtractedFsm,
+) -> (Vec<usize>, BTreeMap<String, BTreeSet<usize>>) {
     let res_fields: BTreeSet<&str> = fsm
         .fields
         .iter()
@@ -1025,37 +1279,77 @@ fn promote_structural_terminal_latches(fsm: &mut ExtractedFsm) {
         .map(|f| f.ilvm_name.as_str())
         .collect();
     if res_fields.is_empty() {
-        return;
+        return (Vec::new(), BTreeMap::new());
     }
-
-    let mut terminal_latches: BTreeSet<String> = BTreeSet::new();
+    let acq_flow_indices: Vec<usize> = fsm
+        .flows
+        .iter()
+        .enumerate()
+        .filter(|(_, fl)| flow_acquires_any_resource(&fl.body, &res_fields))
+        .map(|(i, _)| i)
+        .collect();
+    if acq_flow_indices.is_empty() {
+        return (Vec::new(), BTreeMap::new());
+    }
+    let mut latch_coverage: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for fld in &fsm.fields {
-        if fld.is_resource || !matches!(fld.domain, ExtractedFieldDomain::Bool) || fld.init_expr != "false" {
+        if fld.is_resource
+            || !matches!(fld.domain, ExtractedFieldDomain::Bool)
+            || fld.init_expr != "false"
+        {
             continue;
         }
         let mut set_true = false;
         let mut reset_false = false;
-        let mut blocks_resource_flow = false;
-        for fl in &fsm.flows {
+        let mut blocked_acq = BTreeSet::new();
+        for (fi, fl) in fsm.flows.iter().enumerate() {
             let (st, rf) = scan_bool_writes(&fl.body, &fld.ilvm_name);
             set_true |= st;
             reset_false |= rf;
-            if flow_acquires_any_resource(&fl.body, &res_fields)
+            if acq_flow_indices.binary_search(&fi).is_ok()
                 && flow_early_returns_when_true(&fl.body, &fld.ilvm_name)
             {
-                blocks_resource_flow = true;
+                blocked_acq.insert(fi);
             }
         }
-        if set_true && !reset_false && blocks_resource_flow {
-            terminal_latches.insert(fld.ilvm_name.clone());
+        if set_true && !reset_false && !blocked_acq.is_empty() {
+            latch_coverage.insert(fld.ilvm_name.clone(), blocked_acq);
         }
     }
+    (acq_flow_indices, latch_coverage)
+}
 
-    if terminal_latches.is_empty() {
+fn promote_structural_terminal_latches(fsm: &mut ExtractedFsm) {
+    let res_fields: BTreeSet<&str> = fsm
+        .fields
+        .iter()
+        .filter(|f| f.is_resource)
+        .map(|f| f.ilvm_name.as_str())
+        .collect();
+    let (acq_flow_indices, latch_coverage) = compute_monotonic_latch_coverage(fsm);
+    if acq_flow_indices.is_empty() || latch_coverage.is_empty() {
         return;
     }
 
-    let mut existing_names: BTreeSet<String> = fsm.flows.iter().map(|f| f.ilvm_name.clone()).collect();
+    // Distinguish single/shared full-object terminal latches from orthogonal half-duplex latches
+    // (e.g. independent `read_closed` vs `write_closed` latches guarding disjoint resource flows):
+    // when multiple latches guard distinct strict subsets of resource-acquiring flows, setting a
+    // single half-latch is only a half-close, not full object teardown.
+    let all_same_coverage = {
+        let mut iter = latch_coverage.values();
+        let first = iter.next();
+        iter.all(|cov| Some(cov) == first)
+    };
+    let full_latches: BTreeSet<&str> = latch_coverage
+        .iter()
+        .filter(|(_, cov)| {
+            latch_coverage.len() == 1 || all_same_coverage || cov.len() == acq_flow_indices.len()
+        })
+        .map(|(k, _)| k.as_str())
+        .collect();
+
+    let mut existing_names: BTreeSet<String> =
+        fsm.flows.iter().map(|f| f.ilvm_name.clone()).collect();
     for fl in &mut fsm.flows {
         if fl.is_teardown || fl.is_drop {
             continue;
@@ -1063,10 +1357,14 @@ fn promote_structural_terminal_latches(fsm: &mut ExtractedFsm) {
         if flow_acquires_any_resource(&fl.body, &res_fields) {
             continue;
         }
-        let sets_latch = terminal_latches
+        let sets_full_latch = full_latches
             .iter()
             .any(|latch| scan_bool_writes(&fl.body, latch).0);
-        if sets_latch {
+        let sets_all_split_latches = !latch_coverage.is_empty()
+            && latch_coverage
+                .keys()
+                .all(|latch| scan_bool_writes(&fl.body, latch).0);
+        if sets_full_latch || sets_all_split_latches {
             fl.is_teardown = true;
             fsm.has_teardown = true;
             if !fl.ilvm_name.starts_with("teardown_") {
@@ -1145,17 +1443,24 @@ fn flow_acquires_any_resource(stmts: &[AbsStmt], res_fields: &BTreeSet<&str>) ->
     })
 }
 
+fn cond_holds_when_field_true(cond: &AbsCond, field: &str) -> bool {
+    match cond {
+        AbsCond::FieldBool {
+            ilvm_field,
+            expected: true,
+        } => ilvm_field == field,
+        AbsCond::Or(a, b) => {
+            cond_holds_when_field_true(a, field) || cond_holds_when_field_true(b, field)
+        }
+        _ => false,
+    }
+}
+
 fn flow_early_returns_when_true(stmts: &[AbsStmt], field: &str) -> bool {
     stmts.iter().any(|s| match s {
         AbsStmt::If {
-            cond: AbsCond::FieldBool {
-                ilvm_field,
-                expected: true,
-            },
-            then_body,
-            ..
-        } if ilvm_field == field => ends_with_abs_return(then_body),
+            cond, then_body, ..
+        } if cond_holds_when_field_true(cond, field) => ends_with_abs_return(then_body),
         _ => false,
     })
 }
-

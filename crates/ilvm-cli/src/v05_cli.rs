@@ -21,14 +21,14 @@ use ilvm_core::hyper::{
     format_lens_equivalence_json,
 };
 use ilvm_core::ledger_ilvm::{
-    ContractBindTarget, check_behavioral_subtyping, check_ledger_markdown_drift, format_ledger_json,
-    is_ledger_ilvm_source, parse_and_validate_ledger, render_ledger_markdown,
+    ContractBindTarget, check_behavioral_subtyping, check_ledger_markdown_drift,
+    format_ledger_json, is_ledger_ilvm_source, parse_and_validate_ledger, render_ledger_markdown,
     verify_architecture_layers, verify_compiled_ledger_paths,
 };
 use ilvm_core::middleware::{
     MiddlewareAdapter, MiddlewareEnvSpec, MiddlewarePortLang, MiddlewarePreset,
-    emit_middleware_adapter_skeleton, emit_middleware_port_for_lang,
-    emit_middleware_preset_ilvm, format_assumption_grounding_json, ground_middleware_assumption,
+    emit_middleware_adapter_skeleton, emit_middleware_port_for_lang, emit_middleware_preset_ilvm,
+    format_assumption_grounding_json, ground_middleware_assumption,
 };
 use ilvm_core::mutate::mutate_module;
 use ilvm_core::trace_diff::{
@@ -148,9 +148,7 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
             }
             return cmd_compose(&forwarded);
         }
-        let has_cluster = src
-            .lines()
-            .any(|l| l.trim_start().starts_with("cluster "));
+        let has_cluster = src.lines().any(|l| l.trim_start().starts_with("cluster "));
         let force_single = args.iter().any(|a| a == "--single-node");
         if has_cluster && !force_single {
             return cmd_cluster_check(args);
@@ -159,9 +157,12 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
     }
 
     // Source file or directory -> auto-dispatch Tier 1 (`--fast`/`--purity-check`) vs Tier 2 (`fsm-check`)
-    let use_scan = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--fast" | "--purity-check" | "--purity" | "--scaffold"));
+    let use_scan = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--fast" | "--purity-check" | "--purity" | "--scaffold"
+        )
+    });
     if use_scan {
         let mut forwarded = vec![target.clone()];
         let mut has_ast = false;
@@ -229,10 +230,7 @@ pub(crate) fn cmd_unified_diff(args: &[String]) -> ExitCode {
     }
 
     // Two positional arguments: `.ilvm` vs `.ilvm` upgrade vs relational parity
-    let positional: Vec<&String> = args
-        .iter()
-        .take_while(|a| !a.starts_with('-'))
-        .collect();
+    let positional: Vec<&String> = args.iter().take_while(|a| !a.starts_with('-')).collect();
     if positional.len() >= 2 {
         let left = positional[0];
         let right = positional[1];
@@ -434,7 +432,8 @@ pub(crate) fn cmd_unified_build(args: &[String]) -> ExitCode {
                 );
                 for ad in &adapters {
                     let ad_dest = out_dir.join(ad.filename(*lang));
-                    if let Err(e) = fs::write(&ad_dest, emit_middleware_adapter_skeleton(*ad, *lang))
+                    if let Err(e) =
+                        fs::write(&ad_dest, emit_middleware_adapter_skeleton(*ad, *lang))
                     {
                         eprintln!("error: cannot write '{}': {e}", ad_dest.display());
                         return ExitCode::FAILURE;
@@ -461,6 +460,88 @@ pub(crate) fn cmd_unified_build(args: &[String]) -> ExitCode {
                 i += 1;
             }
             return cmd_test_harness(&forwarded);
+        }
+        // Composite `--emit` lists containing `harness` and/or `traces` alongside standard codegen targets
+        // (e.g. `ilvm build spec.ilvm --layout fvdd --emit rust,harness --out dir`).
+        if val.contains(',') {
+            let parts: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let wants_harness = parts.contains(&"harness");
+            let wants_traces = parts.contains(&"traces");
+            if wants_harness || wants_traces {
+                let codegen_parts: Vec<&str> = parts
+                    .iter()
+                    .copied()
+                    .filter(|p| *p != "harness" && *p != "traces")
+                    .collect();
+                if !codegen_parts.is_empty() {
+                    let mut build_args = args.to_vec();
+                    build_args[pos + 1] = codegen_parts.join(",");
+                    // Filter out harness-only flags (`--run`, `--lang`) when invoking `cmd_build`.
+                    let mut cleaned = Vec::with_capacity(build_args.len());
+                    let mut idx = 0;
+                    while idx < build_args.len() {
+                        if build_args[idx] == "--run" {
+                            idx += 1;
+                            continue;
+                        }
+                        if build_args[idx] == "--lang" {
+                            idx += 2;
+                            continue;
+                        }
+                        cleaned.push(build_args[idx].clone());
+                        idx += 1;
+                    }
+                    let rc = cmd_build(&cleaned);
+                    if rc != ExitCode::SUCCESS {
+                        return rc;
+                    }
+                }
+                if wants_traces {
+                    let mut t_args = vec![target.clone()];
+                    if let Some(op) = args.iter().position(|a| a == "--out")
+                        && let Some(dir) = args.get(op + 1)
+                    {
+                        let stem = Path::new(target)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("module");
+                        let dest = PathBuf::from(dir).join(format!("{stem}_traces.json"));
+                        t_args.push("--out".to_string());
+                        t_args.push(dest.to_string_lossy().to_string());
+                    }
+                    let rc = cmd_traces(&t_args);
+                    if rc != ExitCode::SUCCESS {
+                        return rc;
+                    }
+                }
+                if wants_harness {
+                    let mut h_args = vec![target.clone()];
+                    if let Some(op) = args.iter().position(|a| a == "--out")
+                        && let Some(dir) = args.get(op + 1)
+                    {
+                        h_args.push("--out".to_string());
+                        h_args.push(dir.clone());
+                    }
+                    if let Some(lp) = args.iter().position(|a| a == "--lang")
+                        && let Some(lv) = args.get(lp + 1)
+                    {
+                        h_args.push("--lang".to_string());
+                        h_args.push(lv.clone());
+                    }
+                    if args.iter().any(|a| a == "--run") {
+                        h_args.push("--run".to_string());
+                    }
+                    let rc = cmd_test_harness(&h_args);
+                    if rc != ExitCode::SUCCESS {
+                        return rc;
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
         }
     }
 
@@ -496,7 +577,10 @@ pub(crate) fn cmd_unified_inspect(args: &[String]) -> ExitCode {
                     println!("  - {} [{}]: {}", ob.id, ob.category, ob.description);
                 }
                 for ex in &ledger.exemptions {
-                    println!("  - exempt {} (owner: {}): {}", ex.fingerprint, ex.owner, ex.reason);
+                    println!(
+                        "  - exempt {} (owner: {}): {}",
+                        ex.fingerprint, ex.owner, ex.reason
+                    );
                 }
                 return ExitCode::SUCCESS;
             }
@@ -618,7 +702,10 @@ fn load_side_ir_and_fsm(
     }
 
     let loaded = load_workspace_sources(path).map_err(|_| format!("failed to load '{path}'"))?;
-    let refs: Vec<(&str, &str)> = loaded.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
     let fsm = if let Some(tname) = wanted_type {
         extract_fsm_from_sources_with_options(refs, tname, ScanOptions::default())?
     } else {
@@ -651,7 +738,9 @@ fn parse_kv_pairs(raw: &str, target: &mut BTreeMap<String, String>) -> Result<()
             continue;
         }
         let Some((k, v)) = trimmed.split_once('=') else {
-            return Err(format!("invalid mapping '{trimmed}' (expected `left=right`)"));
+            return Err(format!(
+                "invalid mapping '{trimmed}' (expected `left=right`)"
+            ));
         };
         target.insert(k.trim().to_string(), v.trim().to_string());
     }
@@ -954,7 +1043,10 @@ fn cmd_parity_manifest(args: &[String]) -> ExitCode {
         let lhs = lhs_raw.trim();
         let mut rhs_tokens = rhs_rest.split_whitespace();
         let Some(rhs) = rhs_tokens.next() else {
-            eprintln!("error: {mpath}:{}: missing right target after `<->`", idx + 1);
+            eprintln!(
+                "error: {mpath}:{}: missing right target after `<->`",
+                idx + 1
+            );
             return ExitCode::FAILURE;
         };
         let mode = rhs_tokens.next().unwrap_or("bisim");
@@ -1340,7 +1432,10 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                 .filter(|(p, _)| {
                     let norm = p.trim_start_matches("./").replace('\\', "/");
                     layer.paths.iter().any(|lp| {
-                        let np = lp.trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+                        let np = lp
+                            .trim_start_matches("./")
+                            .trim_end_matches('/')
+                            .replace('\\', "/");
                         norm == np || norm.starts_with(&format!("{np}/"))
                     })
                 })
@@ -1388,7 +1483,10 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                         .map(|d| d.to_string())
                         .collect::<Vec<_>>()
                         .join("; ");
-                    failures.push(format!("[{}] spec '{}' failed compile: {msg}", ob.id, spec_rel));
+                    failures.push(format!(
+                        "[{}] spec '{}' failed compile: {msg}",
+                        ob.id, spec_rel
+                    ));
                 }
                 Ok((ir, rep)) => {
                     if let Some(cex) = rep.violation {
@@ -1439,7 +1537,8 @@ pub(crate) fn cmd_check_compiled_ledger(args: &[String]) -> ExitCode {
                 }
             };
             let contract_path_str = contract_path.to_string_lossy();
-            let contract_ir = match compile_file_with_imports_raw(&contract_path_str, &contract_src) {
+            let contract_ir = match compile_file_with_imports_raw(&contract_path_str, &contract_src)
+            {
                 Ok((ir, _)) => ir,
                 Err((diags, _)) => {
                     let msg = diags
@@ -1842,12 +1941,15 @@ fn cmd_trace_consistency(args: &[String]) -> ExitCode {
                     rep.broken_invariant_desc.as_deref().unwrap_or("")
                 );
                 if !rep.counterexample_steps.is_empty() {
-                    eprintln!("    business trace: {}", rep.counterexample_steps.join(" -> "));
+                    eprintln!(
+                        "    business trace: {}",
+                        rep.counterexample_steps.join(" -> ")
+                    );
                 }
             }
         }
-        let fail = rep.verdict.app_impacted()
-            || (strict_assumption && !rep.verdict.assumption_held());
+        let fail =
+            rep.verdict.app_impacted() || (strict_assumption && !rep.verdict.assumption_held());
         return if fail {
             ExitCode::FAILURE
         } else {

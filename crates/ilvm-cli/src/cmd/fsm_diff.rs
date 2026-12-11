@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use super::cegar::run_live_cegar_harness_with_options;
+use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
+use super::{json_escape_cli, load_workspace_sources, read_src};
+use crate::diff_gate_v1;
 use ilvm_core::contract_diff::{
     ContractDiffConfig, ContractDiffReport, analyze_contract_diff, canonical_fingerprint,
     format_contract_diff_json, format_seam_review_card,
@@ -11,19 +15,15 @@ use ilvm_core::graph_lint::{GraphLintConfig, format_graph_analysis_json};
 use ilvm_core::invariant_gap::{InvariantGapConfig, find_broken_base_inferred_contracts};
 use ilvm_core::ledger_ilvm::parse_and_validate_ledger;
 use ilvm_core::lint_graph_source;
-use ilvm_scan::extract::{
-    ExtractedFsm, extract_all_stateful_fsms_with_options, extract_fsm_from_sources_with_options,
-    inject_cli_invariants,
-};
 use ilvm_scan::detect_language;
+use ilvm_scan::extract::{
+    ExtractedFsm, extract_fsm_from_sources_with_options,
+    extract_stateful_fsms_for_files_with_options, inject_cli_invariants,
+};
 use ilvm_scan::model::ScanOptions;
 use ilvm_scan::repro::{
     ReproEmitOptions, ReproTraceInputStep, ReproViolationPlan, emit_repro_harness,
 };
-use crate::diff_gate_v1;
-use super::cegar::run_live_cegar_harness_with_options;
-use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
-use super::{json_escape_cli, load_workspace_sources, read_src};
 
 pub(crate) fn canonical_diff_violation_id(
     kind: ilvm_core::graph_lint::GraphLintKind,
@@ -33,9 +33,7 @@ pub(crate) fn canonical_diff_violation_id(
         ilvm_core::graph_lint::GraphLintKind::Deadlock if id.starts_with("DEADLOCK_S") => {
             "DEADLOCK".to_string()
         }
-        ilvm_core::graph_lint::GraphLintKind::LivelockTrap
-            if id.starts_with("LIVELOCK_TRAP") =>
-        {
+        ilvm_core::graph_lint::GraphLintKind::LivelockTrap if id.starts_with("LIVELOCK_TRAP") => {
             "LIVELOCK_TRAP".to_string()
         }
         _ => id.to_string(),
@@ -133,9 +131,7 @@ pub(crate) fn load_diff_base_workspace(
 
     if target_path.is_file() {
         if target_rel_repo.is_empty() {
-            return Err(format!(
-                "cannot resolve repo-relative path for '{target}'"
-            ));
+            return Err(format!("cannot resolve repo-relative path for '{target}'"));
         }
         let spec = format!("{diff_base}:{target_rel_repo}");
         let show = Command::new("git")
@@ -284,9 +280,10 @@ pub(crate) fn load_diff_base_workspace(
     })
 }
 
-pub(crate) fn extract_and_inject_fsms(
+fn extract_and_inject_fsms_scoped(
     loaded: &[(String, String)],
     target_type: Option<&str>,
+    target_files: Option<&BTreeSet<String>>,
     scan_opts: ScanOptions,
     cli_invariants: &[String],
     allow_missing_target: bool,
@@ -305,7 +302,7 @@ pub(crate) fn extract_and_inject_fsms(
             Err(e) => return Err(e),
         }
     } else {
-        extract_all_stateful_fsms_with_options(refs, scan_opts)
+        extract_stateful_fsms_for_files_with_options(refs, target_files, scan_opts)
     };
     for fsm in &mut fsms {
         if let Err(e) = inject_cli_invariants(fsm, cli_invariants) {
@@ -423,9 +420,33 @@ impl<'a> diff_gate_v1::DiffGateStatePort for CliDiffGatePort<'a> {
                 };
                 self.base_loaded = base_loaded;
 
-                let mut head_fsms = match extract_and_inject_fsms(
+                // In directory git-diff mode (without explicit --type), scope extraction strictly
+                // to changed files before scanning/parsing the full workspace.
+                let norm_changed_opt: Option<BTreeSet<String>> = if self.target_type.is_none() {
+                    if let Some(ref changed) = changed_files_opt {
+                        if changed.is_empty() {
+                            self.zero_changed_files = true;
+                            self.head_fsms.clear();
+                            state.context_verified = true;
+                            return diff_gate_v1::EffectOutcome::PrepareDiffContextOk;
+                        }
+                        Some(
+                            changed
+                                .iter()
+                                .map(|p| p.replace('\\', "/").trim_start_matches("./").to_string())
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut head_fsms = match extract_and_inject_fsms_scoped(
                     self.head_loaded,
                     self.target_type,
+                    norm_changed_opt.as_ref(),
                     self.scan_opts,
                     self.cli_invariants,
                     false,
@@ -436,9 +457,10 @@ impl<'a> diff_gate_v1::DiffGateStatePort for CliDiffGatePort<'a> {
                         return diff_gate_v1::EffectOutcome::Rejected;
                     }
                 };
-                let mut base_fsms = match extract_and_inject_fsms(
+                let mut base_fsms = match extract_and_inject_fsms_scoped(
                     &self.base_loaded,
                     self.target_type,
+                    norm_changed_opt.as_ref(),
                     self.scan_opts,
                     self.cli_invariants,
                     true,
@@ -450,26 +472,21 @@ impl<'a> diff_gate_v1::DiffGateStatePort for CliDiffGatePort<'a> {
                     }
                 };
 
-                // In directory git-diff mode (without explicit --type), scope strictly to changed files.
-                if self.target_type.is_none()
-                    && let Some(ref changed) = changed_files_opt
-                {
-                    if changed.is_empty() {
-                        self.zero_changed_files = true;
-                        self.head_fsms.clear();
-                        state.context_verified = true;
-                        return diff_gate_v1::EffectOutcome::PrepareDiffContextOk;
-                    }
-                    let norm_changed: BTreeSet<String> = changed
-                        .iter()
-                        .map(|p| p.replace('\\', "/").trim_start_matches("./").to_string())
-                        .collect();
+                if let Some(ref norm_changed) = norm_changed_opt {
                     head_fsms.retain(|f| {
-                        let nf = f.file.replace('\\', "/").trim_start_matches("./").to_string();
+                        let nf = f
+                            .file
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .to_string();
                         norm_changed.contains(&nf)
                     });
                     base_fsms.retain(|f| {
-                        let nf = f.file.replace('\\', "/").trim_start_matches("./").to_string();
+                        let nf = f
+                            .file
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .to_string();
                         norm_changed.contains(&nf)
                     });
                 }
@@ -896,16 +913,10 @@ impl<'a> diff_gate_v1::DiffGateStatePort for CliDiffGatePort<'a> {
                             h_opts.source_path = head_tmp.to_string_lossy().to_string();
                             h_opts.source_text = head_code.clone();
 
-                            let b_harness = emit_repro_harness(
-                                base_fsm,
-                                std::slice::from_ref(&plan),
-                                &b_opts,
-                            );
-                            let h_harness = emit_repro_harness(
-                                head_fsm,
-                                std::slice::from_ref(&plan),
-                                &h_opts,
-                            );
+                            let b_harness =
+                                emit_repro_harness(base_fsm, std::slice::from_ref(&plan), &b_opts);
+                            let h_harness =
+                                emit_repro_harness(head_fsm, std::slice::from_ref(&plan), &h_opts);
                             let b_repro = tmp_dir.join(format!("base_{}", b_harness.file_name));
                             let h_repro = tmp_dir.join(format!("head_{}", h_harness.file_name));
                             if fs::write(&b_repro, &b_harness.content).is_ok()
@@ -1059,9 +1070,7 @@ pub(crate) fn run_fsm_check_diff_mode(
     let pre_existing_entries = port.pre_existing_entries;
     let bidirectional_vacuous_failures = port.bidirectional_vacuous_failures;
 
-    let blocking_guard_regressions = contract_diffs
-        .iter()
-        .any(|r| r.has_blocking_regressions())
+    let blocking_guard_regressions = contract_diffs.iter().any(|r| r.has_blocking_regressions())
         || !bidirectional_vacuous_failures.is_empty();
     let blocking_regressions = match gate_machine.state.phase {
         diff_gate_v1::GatePhase::Pass | diff_gate_v1::GatePhase::Fixed => false,
@@ -1102,7 +1111,12 @@ pub(crate) fn run_fsm_check_diff_mode(
                 sarif.push_result(SarifResult {
                     rule_id,
                     level: SarifLevel::Error,
-                    message: format!("[GUARD | {}] `{}`: {}", g.kind.category(), g.type_name, g.message),
+                    message: format!(
+                        "[GUARD | {}] `{}`: {}",
+                        g.kind.category(),
+                        g.type_name,
+                        g.message
+                    ),
                     uri: uri.to_string(),
                     start_line: line,
                     fingerprint: g.fingerprint.clone(),
@@ -1114,8 +1128,11 @@ pub(crate) fn run_fsm_check_diff_mode(
             sarif.ensure_rule(SarifRule {
                 id: rule_id.clone(),
                 name: "BidirectionalCegarFailure".to_string(),
-                short_description: "Bidirectional CEGAR concrete regression check failed".to_string(),
-                full_description: "A claimed fix failed bidirectional red->green concrete execution verification.".to_string(),
+                short_description: "Bidirectional CEGAR concrete regression check failed"
+                    .to_string(),
+                full_description:
+                    "A claimed fix failed bidirectional red->green concrete execution verification."
+                        .to_string(),
                 default_level: SarifLevel::Error,
                 tags: vec!["cegar".to_string(), "pr-gate".to_string()],
             });
@@ -1189,6 +1206,38 @@ pub(crate) fn run_fsm_check_diff_mode(
                 pre_existing_entries.len(),
             )
         );
+        if !new_entries.is_empty() {
+            println!("\n### New Violations\n");
+            for e in &new_entries {
+                let fp = canonical_fingerprint(&e.type_name, e.kind.as_str(), &e.id);
+                let conf = e.head_confidence.map(|c| c.as_str()).unwrap_or("EXACT");
+                println!(
+                    "- **[NEW | {} | {}]** `{}` (`{}`) `{}` (`{}`): {}",
+                    e.kind.as_str(),
+                    conf,
+                    e.type_name,
+                    e.file,
+                    e.id,
+                    fp,
+                    e.message
+                );
+            }
+        }
+        if !fixed_entries.is_empty() {
+            println!("\n### Fixed Violations\n");
+            for e in &fixed_entries {
+                let fp = canonical_fingerprint(&e.type_name, e.kind.as_str(), &e.id);
+                println!(
+                    "- **[FIXED | {}]** `{}` (`{}`) `{}` (`{}`): {}",
+                    e.kind.as_str(),
+                    e.type_name,
+                    e.file,
+                    e.id,
+                    fp,
+                    e.message
+                );
+            }
+        }
         for bvf in &bidirectional_vacuous_failures {
             println!("- **[BLOCKING | BIDIRECTIONAL_CEGAR]** {bvf}");
         }
@@ -1339,4 +1388,3 @@ pub(crate) fn run_fsm_check_diff_mode(
         ExitCode::SUCCESS
     }
 }
-

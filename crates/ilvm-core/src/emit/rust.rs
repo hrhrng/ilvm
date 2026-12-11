@@ -92,7 +92,11 @@ pub fn emit_rust_fvdd_layout(ir: &IrModule, opts: RustEmitOptions) -> Vec<(Strin
         }
         state_rs.push('\n');
     }
-    let _ = writeln!(state_rs, "pub const MODULE_VERSION: u64 = {};\n", ir.version);
+    let _ = writeln!(
+        state_rs,
+        "pub const MODULE_VERSION: u64 = {};\n",
+        ir.version
+    );
     emit_state_section(&mut state_rs, ir, opts);
 
     // 2. invariants.rs
@@ -126,8 +130,9 @@ pub fn emit_rust_fvdd_layout(ir: &IrModule, opts: RustEmitOptions) -> Vec<(Strin
     emit_transition_section(&mut transition_rs, ir, opts);
 
     // 5. effect.rs
-    let mut effect_rs =
-        format!("{header}\nuse super::input::*;\nuse super::state::*;\nuse super::transition::*;\n");
+    let mut effect_rs = format!(
+        "{header}\nuse super::input::*;\nuse super::state::*;\nuse super::transition::*;\n"
+    );
     if !opts.no_std && (needs_btreeset(ir) || needs_btreemap(ir)) {
         if needs_btreeset(ir) {
             effect_rs.push_str("use std::collections::BTreeSet;\n");
@@ -215,10 +220,11 @@ fn any_module_type<F: Fn(&TypeExpr) -> bool>(ir: &IrModule, pred: F) -> bool {
         })
         || ir.flows.iter().any(|fl| {
             fl.params.iter().any(|p| type_contains(&p.ty, &pred))
-                || fl
-                    .checkpoints
-                    .iter()
-                    .any(|cp| cp.live_locals.iter().any(|(_, ty)| type_contains(ty, &pred)))
+                || fl.checkpoints.iter().any(|cp| {
+                    cp.live_locals
+                        .iter()
+                        .any(|(_, ty)| type_contains(ty, &pred))
+                })
         })
 }
 
@@ -308,15 +314,15 @@ fn is_rust_type_copy(ty: &TypeExpr, ir: &IrModule, opts: RustEmitOptions) -> boo
 }
 
 fn state_is_copy(ir: &IrModule, opts: RustEmitOptions) -> bool {
-    ir.fields
-        .iter()
-        .all(|f| is_rust_type_copy(&f.ty, ir, opts))
+    ir.fields.iter().all(|f| is_rust_type_copy(&f.ty, ir, opts))
 }
 
 fn checkpoints_are_copy(ir: &IrModule, opts: RustEmitOptions) -> bool {
-    ir.all_checkpoints()
-        .iter()
-        .all(|(_, cp)| cp.live_locals.iter().all(|(_, t)| is_rust_type_copy(t, ir, opts)))
+    ir.all_checkpoints().iter().all(|(_, cp)| {
+        cp.live_locals
+            .iter()
+            .all(|(_, t)| is_rust_type_copy(t, ir, opts))
+    })
 }
 
 fn effects_are_copy(ir: &IrModule, opts: RustEmitOptions) -> bool {
@@ -359,7 +365,10 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
             out,
             "/// Redacted secret wrapper (`Debug` always prints `<REDACTED>`)."
         );
-        let _ = writeln!(out, "#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]");
+        let _ = writeln!(
+            out,
+            "#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]"
+        );
         let _ = writeln!(out, "pub struct Secret<T>(T);");
         let _ = writeln!(out, "impl<T: Copy> Copy for Secret<T> {{}}");
         let _ = writeln!(out, "impl<T> Secret<T> {{");
@@ -670,18 +679,10 @@ fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
         if eff.ret == TypeExpr::Unit {
             let _ = writeln!(out, "    {vname}Ok,");
         } else {
-            let _ = writeln!(
-                out,
-                "    {vname}Ok({}),",
-                rust_type(&eff.ret, ir, opts)
-            );
+            let _ = writeln!(out, "    {vname}Ok({}),", rust_type(&eff.ret, ir, opts));
         }
         if let Some(ref rej_ty) = eff.rejects {
-            let _ = writeln!(
-                out,
-                "    {vname}Rejected({}),",
-                rust_type(rej_ty, ir, opts)
-            );
+            let _ = writeln!(out, "    {vname}Rejected({}),", rust_type(rej_ty, ir, opts));
         }
     }
     let _ = writeln!(out, "    Rejected,");
@@ -725,7 +726,10 @@ fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
         let _ = writeln!(out);
     }
 
-    let _ = writeln!(out, "/// Online Runtime Verification (RV) monitor policy (Linux `rv` style).");
+    let _ = writeln!(
+        out,
+        "/// Online Runtime Verification (RV) monitor policy (Linux `rv` style)."
+    );
     let _ = writeln!(
         out,
         "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]"
@@ -909,7 +913,11 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     // Save only monotonic scalar fields on stack for O(1) monotonicity verification (0 heap clone!)
     for f in &ir.fields {
         if f.monotonic {
-            let _ = writeln!(out, "        let __prev_{} = self.state.{};", f.name, f.name);
+            let _ = writeln!(
+                out,
+                "        let __prev_{} = self.state.{};",
+                f.name, f.name
+            );
         }
     }
     let _ = writeln!(
@@ -958,24 +966,13 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
             );
             let _ = writeln!(out, "                }}");
         }
-        emit_rust_actions(
-            out,
-            &flow.start,
-            ir,
-            &state_fields,
-            &mut locals,
-            16,
-            opts,
-        );
+        emit_rust_actions(out, &flow.start, ir, &state_fields, &mut locals, 16, opts);
         let _ = writeln!(out, "            }}");
     }
 
     // Resume checkpoint arms
     let _ = writeln!(out, "            Input::Resume(outcome) => {{");
-    let _ = writeln!(
-        out,
-        "                match self.active_frame.as_ref() {{"
-    );
+    let _ = writeln!(out, "                match self.active_frame.as_ref() {{");
     let _ = writeln!(
         out,
         "                    None => return Err(\"no active checkpoint to resume\"),"
@@ -1031,15 +1028,7 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
                 "                            EffectOutcome::{eff_pascal}Ok(_) => {{"
             );
         }
-        emit_rust_actions(
-            out,
-            &cp.on_ok,
-            ir,
-            &state_fields,
-            &mut ok_locals,
-            32,
-            opts,
-        );
+        emit_rust_actions(out, &cp.on_ok, ir, &state_fields, &mut ok_locals, 32, opts);
         let _ = writeln!(out, "                            }}");
 
         // Rejected arm (supports typed `Rejected(code)` when effect declares `rejects ErrEnum`)
@@ -1069,8 +1058,14 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
                     .unwrap_or_else(|| "Default::default()".to_string()),
                 _ => "Default::default()".to_string(),
             };
-            let _ = writeln!(out, "                            EffectOutcome::Rejected => {{");
-            let _ = writeln!(out, "                                let {err_var} = {first_v};");
+            let _ = writeln!(
+                out,
+                "                            EffectOutcome::Rejected => {{"
+            );
+            let _ = writeln!(
+                out,
+                "                                let {err_var} = {first_v};"
+            );
             let mut rej_locals2 = locals.clone();
             rej_locals2.insert(err_var.clone(), err_ty.clone());
             emit_rust_actions(
@@ -1209,22 +1204,20 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
                 out,
                 "                        let __pend_cnt = {total}usize.saturating_sub(__done_cnt);"
             );
-            let _ = writeln!(out, "                        if __ok_cnt >= {required}usize {{");
-            let mut ok_locals = locals.clone();
-            emit_rust_actions(
+            let _ = writeln!(
                 out,
-                &cp.on_ok,
-                ir,
-                &state_fields,
-                &mut ok_locals,
-                28,
-                opts,
+                "                        if __ok_cnt >= {required}usize {{"
             );
+            let mut ok_locals = locals.clone();
+            emit_rust_actions(out, &cp.on_ok, ir, &state_fields, &mut ok_locals, 28, opts);
             let _ = writeln!(
                 out,
                 "                        }} else if __ok_cnt + __pend_cnt < {required}usize {{"
             );
-            let _ = writeln!(out, "                            if quorum_amb_mask != 0 {{");
+            let _ = writeln!(
+                out,
+                "                            if quorum_amb_mask != 0 {{"
+            );
             let mut amb_locals = locals.clone();
             emit_rust_actions(
                 out,
@@ -1283,7 +1276,8 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         for (_, cp) in ir.all_checkpoints() {
             if let Some(intr) = cp.interrupts.iter().find(|x| x.name == sig) {
                 let fvar = format!("CheckpointFrame::V{}_{}", ir.version, cp.variant_name);
-                let mut locals: BTreeMap<String, TypeExpr> = cp.live_locals.iter().cloned().collect();
+                let mut locals: BTreeMap<String, TypeExpr> =
+                    cp.live_locals.iter().cloned().collect();
                 if cp.quorum.is_some() {
                     let mut pfs = vec![
                         "quorum_ok_mask: _".to_string(),
@@ -1301,22 +1295,15 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
                 } else if cp.live_locals.is_empty() {
                     let _ = writeln!(out, "                    {fvar} => {{");
                 } else {
-                    let fnames: Vec<&str> = cp.live_locals.iter().map(|(n, _)| n.as_str()).collect();
+                    let fnames: Vec<&str> =
+                        cp.live_locals.iter().map(|(n, _)| n.as_str()).collect();
                     let _ = writeln!(
                         out,
                         "                    {fvar} {{ {} }} => {{",
                         fnames.join(", ")
                     );
                 }
-                emit_rust_actions(
-                    out,
-                    &intr.actions,
-                    ir,
-                    &state_fields,
-                    &mut locals,
-                    24,
-                    opts,
-                );
+                emit_rust_actions(out, &intr.actions, ir, &state_fields, &mut locals, 24, opts);
                 let _ = writeln!(out, "                    }}");
             }
         }
@@ -1338,7 +1325,11 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
                 "        if self.state.{} < __prev_{} {{",
                 f.name, f.name
             );
-            let _ = writeln!(out, "            self.state.{} = __prev_{};", f.name, f.name);
+            let _ = writeln!(
+                out,
+                "            self.state.{} = __prev_{};",
+                f.name, f.name
+            );
             let _ = writeln!(
                 out,
                 "            return Err(\"CALM monotonicity violated\");"
@@ -1362,7 +1353,10 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     );
     let _ = writeln!(out, "        let mut count = 0usize;");
     let _ = writeln!(out, "        for input in inputs {{");
-    let _ = writeln!(out, "            let _ = self.step_into(input, &mut emit)?;");
+    let _ = writeln!(
+        out,
+        "            let _ = self.step_into(input, &mut emit)?;"
+    );
     let _ = writeln!(out, "            count += 1;");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        Ok(count)");
@@ -1383,7 +1377,10 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         "    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, input: Input, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {{"
     );
     let _ = writeln!(out, "        let fin = self.step_into(input, &mut emit)?;");
-    let _ = writeln!(out, "        if let Err((id, desc)) = self.check_invariants() {{");
+    let _ = writeln!(
+        out,
+        "        if let Err((id, desc)) = self.check_invariants() {{"
+    );
     let _ = writeln!(
         out,
         "            on_violation(ViolationEvent {{ invariant_id: id, description: desc }});"
@@ -1421,7 +1418,10 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
             out,
             "    /// Return the currently parked `@checkpoint` label, or `None` when Idle."
         );
-        let _ = writeln!(out, "    pub fn current_checkpoint(&self) -> Option<&'static str> {{");
+        let _ = writeln!(
+            out,
+            "    pub fn current_checkpoint(&self) -> Option<&'static str> {{"
+        );
         let _ = writeln!(out, "        match &self.active_frame {{");
         for (_, cp) in ir.all_checkpoints() {
             let _ = writeln!(
@@ -1466,10 +1466,7 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
             out,
             "        let state_dbg = format!(\"{{:?}}\", self.state);"
         );
-        let _ = writeln!(
-            out,
-            "        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;"
-        );
+        let _ = writeln!(out, "        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;");
         let _ = writeln!(
             out,
             "        for b in state_dbg.as_bytes() {{ hash ^= *b as u64; hash = hash.wrapping_mul(0x0000_0100_0000_01b3); }}"
@@ -1695,7 +1692,10 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
         );
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
-        let _ = writeln!(out, "impl<const N: usize> {port_name} for InMemoryPort<N> {{");
+        let _ = writeln!(
+            out,
+            "impl<const N: usize> {port_name} for InMemoryPort<N> {{"
+        );
         let _ = writeln!(
             out,
             "    fn execute(&mut self, effect: Effect, state: &mut {}) -> EffectOutcome {{",
@@ -1768,7 +1768,10 @@ fn emit_in_memory_port_apply(out: &mut String, ir: &IrModule, opts: RustEmitOpti
     ];
     for eff in ir.effects.values() {
         if eff.rejects.is_some() {
-            non_ok_pats.push(format!("EffectOutcome::{}Rejected(_)", to_pascal_case(&eff.name)));
+            non_ok_pats.push(format!(
+                "EffectOutcome::{}Rejected(_)",
+                to_pascal_case(&eff.name)
+            ));
         }
     }
     let _ = writeln!(
@@ -1799,7 +1802,11 @@ fn emit_in_memory_port_apply(out: &mut String, ir: &IrModule, opts: RustEmitOpti
                 if is_rust_type_copy(&p.ty, ir, opts) {
                     let _ = writeln!(out, "                    let {} = *{};", p.name, p.name);
                 } else {
-                    let _ = writeln!(out, "                    let {} = {}.clone();", p.name, p.name);
+                    let _ = writeln!(
+                        out,
+                        "                    let {} = {}.clone();",
+                        p.name, p.name
+                    );
                 }
             }
         }
@@ -1857,6 +1864,35 @@ fn emit_apply_stmt(
             let code = emit_rust_expr(expr, ir, state_fields, locals, elem_ty, "state.", opts);
             let _ = writeln!(out, "{pad}state.{field}.remove(&({code}));");
         }
+        crate::ast::Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            let c = emit_rust_expr(
+                cond,
+                ir,
+                state_fields,
+                locals,
+                Some(&TypeExpr::Bool),
+                "state.",
+                opts,
+            );
+            let _ = writeln!(out, "{pad}if {c} {{");
+            for s in then_body {
+                emit_apply_stmt(out, s, ir, state_fields, locals, indent + 4, opts);
+            }
+            if else_body.is_empty() {
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                let _ = writeln!(out, "{pad}}} else {{");
+                for s in else_body {
+                    emit_apply_stmt(out, s, ir, state_fields, locals, indent + 4, opts);
+                }
+                let _ = writeln!(out, "{pad}}}");
+            }
+        }
         _ => {}
     }
 }
@@ -1878,18 +1914,32 @@ fn emit_rust_actions(
     for action in actions {
         match action {
             IrAction::Let { name, expr } => {
-                let code = emit_rust_expr(expr, ir, state_fields, locals, None, "self.state.", opts);
+                let inferred = infer_hint(expr, ir, state_fields, locals);
+                let code = emit_rust_expr(
+                    expr,
+                    ir,
+                    state_fields,
+                    locals,
+                    inferred.as_ref(),
+                    "self.state.",
+                    opts,
+                );
                 let _ = writeln!(out, "{pad}let {name} = {code};");
-                if let Expr::Ident(id) = expr
-                    && let Some(ty) = state_fields.get(id).or_else(|| locals.get(id))
-                {
-                    locals.insert(name.clone(), ty.clone());
+                if let Some(ty) = inferred {
+                    locals.insert(name.clone(), ty);
                 }
             }
             IrAction::Assign { field, expr } => {
                 let expected = state_fields.get(field);
-                let code =
-                    emit_rust_expr(expr, ir, state_fields, locals, expected, "self.state.", opts);
+                let code = emit_rust_expr(
+                    expr,
+                    ir,
+                    state_fields,
+                    locals,
+                    expected,
+                    "self.state.",
+                    opts,
+                );
                 let _ = writeln!(out, "{pad}self.state.{field} = {code};");
             }
             IrAction::SetInsert { field, expr } => {
@@ -1994,8 +2044,11 @@ fn emit_rust_actions(
                         arg_inits.join(", ")
                     );
                 }
-                let cp_var =
-                    format!("CheckpointFrame::V{}_{}", ir.version, to_pascal_case(checkpoint));
+                let cp_var = format!(
+                    "CheckpointFrame::V{}_{}",
+                    ir.version,
+                    to_pascal_case(checkpoint)
+                );
                 if captured_locals.is_empty() {
                     let _ = writeln!(out, "{pad}self.active_frame = Some({cp_var});");
                 } else {
@@ -2051,8 +2104,11 @@ fn emit_rust_actions(
                         );
                     }
                 }
-                let cp_var =
-                    format!("CheckpointFrame::V{}_{}", ir.version, to_pascal_case(checkpoint));
+                let cp_var = format!(
+                    "CheckpointFrame::V{}_{}",
+                    ir.version,
+                    to_pascal_case(checkpoint)
+                );
                 let mut fields_init = vec![
                     "quorum_ok_mask: 0u64".to_string(),
                     "quorum_rej_mask: 0u64".to_string(),
@@ -2315,8 +2371,24 @@ fn emit_rust_expr(
                 state_prefix,
                 opts,
             );
-            let t = emit_rust_expr(then_expr, ir, state_fields, locals, expected, state_prefix, opts);
-            let e = emit_rust_expr(else_expr, ir, state_fields, locals, expected, state_prefix, opts);
+            let t = emit_rust_expr(
+                then_expr,
+                ir,
+                state_fields,
+                locals,
+                expected,
+                state_prefix,
+                opts,
+            );
+            let e = emit_rust_expr(
+                else_expr,
+                ir,
+                state_fields,
+                locals,
+                expected,
+                state_prefix,
+                opts,
+            );
             format!("(if {c} {{ {t} }} else {{ {e} }})")
         }
         Expr::Quantifier {
@@ -2426,7 +2498,12 @@ fn emit_rust_expr(
                 } else {
                     format!("{state_prefix}{name}.clone()")
                 }
-            } else if let Some(TypeExpr::Named(ename)) = expected {
+            } else if let Some(TypeExpr::Named(ename)) = expected
+                && ir
+                    .enums
+                    .get(ename)
+                    .is_some_and(|vs| vs.iter().any(|v| v == name))
+            {
                 format!("{ename}::{name}")
             } else {
                 for (ename, vs) in &ir.enums {
@@ -2578,11 +2655,35 @@ fn infer_hint(
             if let Some(TypeExpr::Named(sname)) = infer_hint(receiver, ir, state_fields, locals)
                 && let Some(sfields) = ir.structs.get(&sname)
             {
-                sfields.iter().find(|f| f.name == *field).map(|f| f.ty.clone())
+                sfields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .map(|f| f.ty.clone())
             } else {
                 None
             }
         }
+        Expr::IfExpr {
+            then_expr,
+            else_expr,
+            ..
+        } => infer_hint(then_expr, ir, state_fields, locals)
+            .or_else(|| infer_hint(else_expr, ir, state_fields, locals)),
+        Expr::Binary { op, .. } => match op {
+            BinOp::Add | BinOp::Sub => Some(TypeExpr::U64),
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Implies => Some(TypeExpr::Bool),
+        },
+        Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => Some(TypeExpr::Bool),
         Expr::FnCall { name, .. } => ir.functions.get(name).map(|f| f.ret.clone()),
         Expr::MethodCall {
             receiver, method, ..
