@@ -877,23 +877,39 @@ fn analyze_go_struct(
         }
     }
 
-    // Pass C (deferred): early error return state tear (excluding monotonic one-way latches)
-    for (mfile, eline, mname, mscope, raw_fields) in deferred_early_returns {
-        let fields: Vec<String> = raw_fields
-            .into_iter()
-            .filter(|f| {
-                let is_monotonic_latch = field_tracks.get(f).is_some_and(|sf| {
-                    matches!(
-                        sf.kind.as_str(),
-                        "bool" | "atomic_bool" | "atomic_updater_int"
-                    ) && !sf.populated_in.is_empty()
-                        && sf.cleared_in.is_empty()
-                        && !methods.iter().any(|m| m.clears.contains(f))
-                        && !ancestor_clears.values().any(|(_, sub)| sub.clears.contains(f))
-                });
-                !is_monotonic_latch
+    // Pass C (deferred): early error return state tear (via frozen transition_kernel)
+    let go_monotonic_latches: BTreeSet<String> = {
+        let latch_fields: Vec<ilvm_core::transition_kernel::IrResourceField> = field_tracks
+            .values()
+            .map(|sf| {
+                let cleared_anywhere = !sf.cleared_in.is_empty()
+                    || methods.iter().any(|m| m.clears.contains(&sf.name))
+                    || ancestor_clears
+                        .values()
+                        .any(|(_, sub)| sub.clears.contains(&sf.name));
+                ilvm_core::transition_kernel::IrResourceField {
+                    id: sf.name.clone(),
+                    kind: ilvm_core::transition_kernel::IrFieldKind::from_tag(&sf.kind),
+                    populated: !sf.populated_in.is_empty(),
+                    cleared_anywhere,
+                    guarded_anywhere: !sf.guarded_in.is_empty(),
+                    effectfully_removed: false,
+                    has_bulk_clear: false,
+                    always_tracked_resource: false,
+                    requires_explicit_teardown: true,
+                }
             })
             .collect();
+        ilvm_core::transition_kernel::collect_monotonic_latches(&latch_fields)
+    };
+    for (mfile, eline, mname, mscope, raw_fields) in deferred_early_returns {
+        let fields = ilvm_core::transition_kernel::evaluate_early_fault_tear(
+            &ilvm_core::transition_kernel::EarlyFaultTransitionIr {
+                mutated_before_fault: raw_fields.into_iter().collect(),
+                rolled_back_on_fault: BTreeSet::new(),
+                monotonic_latch_fields: go_monotonic_latches.clone(),
+            },
+        );
         if !fields.is_empty() {
             report.findings.push(AstFinding {
                 severity: Severity::High,
@@ -1040,102 +1056,91 @@ fn analyze_go_struct(
         });
     }
 
-    // Pass B: Asymmetric Init/Teardown Cleanup
-    let teardown_methods: Vec<&MethodFieldSummary> =
-        methods.iter().filter(|m| m.is_teardown).collect();
-    if !teardown_methods.is_empty() {
-        let mut cleared_in_teardown: BTreeSet<String> = BTreeSet::new();
-        for tm in &teardown_methods {
-            cleared_in_teardown.extend(tm.clears.iter().cloned());
-        }
-        let tracked_resources: Vec<String> = field_tracks
-            .values()
-            .filter(|f| {
-                matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
-                    && !f.populated_in.is_empty()
-                    && if v06_precision {
-                        matches!(f.kind.as_str(), "timer" | "handle")
-                            || (f.kind == "collection"
-                                && (!f.cleared_in.is_empty() || !f.guarded_in.is_empty()))
-                            || (f.kind == "option" && !f.cleared_in.is_empty())
-                    } else {
-                        matches!(f.kind.as_str(), "timer" | "handle")
-                            || !f.cleared_in.is_empty()
-                            || !f.guarded_in.is_empty()
-                    }
-            })
-            .map(|f| f.name.clone())
-            .collect();
-        let cleared_tracked_count = cleared_in_teardown
-            .iter()
-            .filter(|name| {
-                field_tracks.get(*name).is_some_and(|sf| {
-                    matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
-                })
-            })
-            .count();
-        let uncleaned: Vec<String> = tracked_resources
-            .into_iter()
-            .filter(|name| !cleared_in_teardown.contains(name))
-            .collect();
-        if !uncleaned.is_empty() {
-            let td_names: Vec<&str> = teardown_methods
-                .iter()
-                .map(|m| m.method_name.as_str())
-                .collect();
-            let mut patterns = Vec::new();
-            if cleared_tracked_count >= 2 && uncleaned.len() <= 2 {
-                patterns.push("sibling_teardown_omission".to_string());
+    // Pass B & B3: Asymmetric Init/Teardown Cleanup & Missing Teardown Cleanup (via frozen transition_kernel)
+    let teardown_methods: Vec<ilvm_core::transition_kernel::IrTeardownMethod> = methods
+        .iter()
+        .filter(|m| m.is_teardown)
+        .map(|m| ilvm_core::transition_kernel::IrTeardownMethod {
+            name: m.method_name.clone(),
+            clears: m.clears.clone(),
+        })
+        .collect();
+    let ir_fields: Vec<ilvm_core::transition_kernel::IrResourceField> = field_tracks
+        .values()
+        .map(|f| {
+            let kind = ilvm_core::transition_kernel::IrFieldKind::from_tag(&f.kind);
+            ilvm_core::transition_kernel::IrResourceField {
+                id: f.name.clone(),
+                kind,
+                populated: !f.populated_in.is_empty(),
+                cleared_anywhere: !f.cleared_in.is_empty(),
+                guarded_anywhere: !f.guarded_in.is_empty(),
+                effectfully_removed: effectful_removed_cols.contains(&f.name),
+                has_bulk_clear: methods.iter().any(|m| m.bulk_clears.contains(&f.name)),
+                always_tracked_resource: matches!(
+                    kind,
+                    ilvm_core::transition_kernel::IrFieldKind::Timer
+                        | ilvm_core::transition_kernel::IrFieldKind::Handle
+                ),
+                requires_explicit_teardown: true,
             }
-            report.findings.push(AstFinding {
-                severity: Severity::High,
-                kind: FindingKind::AsymmetricCleanup,
-                patterns,
-                language: Language::Go,
-                file: struct_file.to_string(),
-                line: struct_line,
-                type_name: type_name.clone(),
-                method_name: Some(td_names.join(",")),
-                caller_scope: None,
-                fields: uncleaned.clone(),
-                summary: format!(
-                    "struct `{type_name}` teardown [{}] does not clear tracked resource(s)/map(s)/timer(s) [{}]",
-                    td_names.join(", "),
-                    uncleaned.join(", ")
-                ),
-                fix_hint: "Stop all timers, invoke CancelFunc/Close() on handles, and clear all maps/slices in teardown paths.".to_string(),
-            });
+        })
+        .collect();
+    let lifecycle_verdict = ilvm_core::transition_kernel::evaluate_type_lifecycle(
+        &ilvm_core::transition_kernel::TypeLifecycleIr {
+            fields: ir_fields,
+            check_missing_teardown: teardown_methods.is_empty() && !effectful_removed_cols.is_empty(),
+            teardown_methods,
+            precision: if v06_precision {
+                ilvm_core::transition_kernel::LifecyclePrecision::StrictOptionRequiresClear
+            } else {
+                ilvm_core::transition_kernel::LifecyclePrecision::Standard
+            },
+            require_non_empty_teardown_clears: false,
+        },
+    );
+    if let Some(asym) = lifecycle_verdict.asymmetric_cleanup {
+        let mut patterns = Vec::new();
+        if asym.sibling_teardown_omission {
+            patterns.push("sibling_teardown_omission".to_string());
         }
-    } else if !effectful_removed_cols.is_empty() {
-        // Pass B3: Missing Teardown Cleanup
-        let missing: Vec<String> = effectful_removed_cols
-            .into_iter()
-            .filter(|col| {
-                field_tracks
-                    .get(col)
-                    .is_some_and(|sf| sf.kind == "collection" && !sf.populated_in.is_empty())
-                    && !methods.iter().any(|m| m.bulk_clears.contains(col))
-            })
-            .collect();
-        if !missing.is_empty() {
-            report.findings.push(AstFinding {
-                severity: Severity::High,
-                kind: FindingKind::MissingTeardownCleanup,
-                patterns: Vec::new(),
-                language: Language::Go,
-                file: struct_file.to_string(),
-                line: struct_line,
-                type_name: type_name.clone(),
-                method_name: None,
-                caller_scope: None,
-                fields: missing.clone(),
-                summary: format!(
-                    "struct `{type_name}` stores effectfully-released resources in [{}] without any bulk `clear()`/`Close()` teardown method",
-                    missing.join(", ")
-                ),
-                fix_hint: "Add a `Close()` teardown method that closes/cancels every remaining element and clears the map/slice.".to_string(),
-            });
-        }
+        report.findings.push(AstFinding {
+            severity: Severity::High,
+            kind: FindingKind::AsymmetricCleanup,
+            patterns,
+            language: Language::Go,
+            file: struct_file.to_string(),
+            line: struct_line,
+            type_name: type_name.clone(),
+            method_name: Some(asym.teardown_names.join(",")),
+            caller_scope: None,
+            fields: asym.uncleaned_fields.clone(),
+            summary: format!(
+                "struct `{type_name}` teardown [{}] does not clear tracked resource(s)/map(s)/timer(s) [{}]",
+                asym.teardown_names.join(", "),
+                asym.uncleaned_fields.join(", ")
+            ),
+            fix_hint: "Stop all timers, invoke CancelFunc/Close() on handles, and clear all maps/slices in teardown paths.".to_string(),
+        });
+    } else if !lifecycle_verdict.missing_teardown_fields.is_empty() {
+        let missing = lifecycle_verdict.missing_teardown_fields;
+        report.findings.push(AstFinding {
+            severity: Severity::High,
+            kind: FindingKind::MissingTeardownCleanup,
+            patterns: Vec::new(),
+            language: Language::Go,
+            file: struct_file.to_string(),
+            line: struct_line,
+            type_name: type_name.clone(),
+            method_name: None,
+            caller_scope: None,
+            fields: missing.clone(),
+            summary: format!(
+                "struct `{type_name}` stores effectfully-released resources in [{}] without any bulk `clear()`/`Close()` teardown method",
+                missing.join(", ")
+            ),
+            fix_hint: "Add a `Close()` teardown method that closes/cancels every remaining element and clears the map/slice.".to_string(),
+        });
     }
 }
 

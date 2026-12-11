@@ -34,6 +34,7 @@ pub mod trace_diff;
 pub mod trace_ingest;
 pub mod trace_mine;
 pub mod traces;
+pub mod transition_kernel;
 pub mod tv;
 pub mod upgrade;
 pub mod validate;

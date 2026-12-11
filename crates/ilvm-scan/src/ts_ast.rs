@@ -1033,31 +1033,55 @@ fn analyze_ts_class(
     // excluding pure monotonic one-way bool latches (set `true`, never reset `false` in class or ancestors)
     // and fields rolled back via an inter-procedural `this.<helper>()` called inside `catch` before `throw`.
     let cf_fp_refinement = options.cf_fp_refinement_enabled();
-    for (tline, mname, method_scope, raw_fields, rollback_callees) in deferred_early_throws {
-        let fields: Vec<String> = raw_fields
-            .into_iter()
-            .filter(|f| {
-                let is_monotonic_bool_latch = field_tracks.get(f).is_some_and(|sf| {
-                    sf.kind == "bool"
-                        && !sf.populated_in.is_empty()
-                        && sf.cleared_in.is_empty()
-                        && !methods.iter().any(|m| m.clears.contains(f))
-                        && !ancestor_clears.values().any(|(_, sub)| sub.clears.contains(f))
-                });
-                let rolled_back_by_catch_helper = cf_fp_refinement
-                    && rollback_callees.get(f).is_some_and(|callees| {
-                        callees.iter().any(|callee| {
-                            methods
-                                .iter()
-                                .any(|m| m.method_name == *callee && m.clears.contains(f))
-                                || ancestor_clears
-                                    .get(callee)
-                                    .is_some_and(|(_, sub)| sub.clears.contains(f))
-                        })
-                    });
-                !is_monotonic_bool_latch && !rolled_back_by_catch_helper
+    let ts_monotonic_latches: BTreeSet<String> = {
+        let latch_fields: Vec<ilvm_core::transition_kernel::IrResourceField> = field_tracks
+            .values()
+            .map(|sf| {
+                let cleared_anywhere = !sf.cleared_in.is_empty()
+                    || methods.iter().any(|m| m.clears.contains(&sf.name))
+                    || ancestor_clears
+                        .values()
+                        .any(|(_, sub)| sub.clears.contains(&sf.name));
+                ilvm_core::transition_kernel::IrResourceField {
+                    id: sf.name.clone(),
+                    kind: ilvm_core::transition_kernel::IrFieldKind::from_tag(&sf.kind),
+                    populated: !sf.populated_in.is_empty(),
+                    cleared_anywhere,
+                    guarded_anywhere: !sf.guarded_in.is_empty(),
+                    effectfully_removed: false,
+                    has_bulk_clear: false,
+                    always_tracked_resource: false,
+                    requires_explicit_teardown: true,
+                }
             })
             .collect();
+        ilvm_core::transition_kernel::collect_monotonic_latches(&latch_fields)
+    };
+    for (tline, mname, method_scope, raw_fields, rollback_callees) in deferred_early_throws {
+        let mut rolled_back_on_fault: BTreeSet<String> = BTreeSet::new();
+        if cf_fp_refinement {
+            for f in &raw_fields {
+                if rollback_callees.get(f).is_some_and(|callees| {
+                    callees.iter().any(|callee| {
+                        methods
+                            .iter()
+                            .any(|m| m.method_name == *callee && m.clears.contains(f))
+                            || ancestor_clears
+                                .get(callee)
+                                .is_some_and(|(_, sub)| sub.clears.contains(f))
+                    })
+                }) {
+                    rolled_back_on_fault.insert(f.clone());
+                }
+            }
+        }
+        let fields = ilvm_core::transition_kernel::evaluate_early_fault_tear(
+            &ilvm_core::transition_kernel::EarlyFaultTransitionIr {
+                mutated_before_fault: raw_fields.into_iter().collect(),
+                rolled_back_on_fault,
+                monotonic_latch_fields: ts_monotonic_latches.clone(),
+            },
+        );
         if !fields.is_empty() {
             report.findings.push(AstFinding {
                 severity: Severity::High,
@@ -1199,78 +1223,81 @@ fn analyze_ts_class(
         }
     }
 
-    // Pass B: Asymmetric Init/Teardown Cleanup (tracked lifecycle resources only — zero name blacklists!)
-    let teardown_methods: Vec<&MethodFieldSummary> =
-        methods.iter().filter(|m| m.is_teardown).collect();
-    if !teardown_methods.is_empty() {
-        let mut cleared_in_teardown: BTreeSet<String> = BTreeSet::new();
-        for tm in &teardown_methods {
-            cleared_in_teardown.extend(tm.clears.iter().cloned());
-        }
-        let tracked_resources: Vec<String> = field_tracks
-            .values()
-            .filter(|f| {
-                let is_self_clearing_single_flight = self_clearing_finally_fields.contains(&f.name)
-                    && !non_self_clearing_populates.contains(&f.name);
-                let is_once_memoized_promise = f.kind == "handle"
-                    && f.ty.contains("Promise")
-                    && f.cleared_in.is_empty()
-                    && nullish_memoized_fields.contains(&f.name)
-                    && !non_nullish_assigned_fields.contains(&f.name);
-                !is_self_clearing_single_flight
-                    && !is_once_memoized_promise
-                    && matches!(f.kind.as_str(), "collection" | "timer" | "handle" | "option")
-                    && !f.populated_in.is_empty()
-                    && (matches!(f.kind.as_str(), "timer" | "handle")
-                        || !f.cleared_in.is_empty()
-                        || !f.guarded_in.is_empty())
-            })
-            .map(|f| f.name.clone())
-            .collect();
-
-        if !tracked_resources.is_empty() {
-            let cleared_tracked_count = cleared_in_teardown
-                .iter()
-                .filter(|name| {
-                    field_tracks.get(*name).is_some_and(|sf| {
-                        matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
-                    })
-                })
-                .count();
-            let uncleaned: Vec<String> = tracked_resources
-                .into_iter()
-                .filter(|name| !cleared_in_teardown.contains(name))
-                .collect();
-            if !uncleaned.is_empty() {
-                let td_names: Vec<&str> = teardown_methods
-                    .iter()
-                    .map(|m| m.method_name.as_str())
-                    .collect();
-                let mut patterns = Vec::new();
-                if cleared_tracked_count >= 2 && uncleaned.len() <= 2 {
-                    patterns.push("sibling_teardown_omission".to_string());
-                }
-                report.findings.push(AstFinding {
-                    severity: Severity::High,
-                    kind: FindingKind::AsymmetricCleanup,
-                    patterns,
-                    language: Language::TypeScript,
-                    file: file.to_string(),
-                    line: class_line,
-                    type_name: class_name.clone(),
-                    method_name: Some(td_names.join(",")),
-                    caller_scope: None,
-                    fields: uncleaned.clone(),
-                    summary: format!(
-                        "class `{class_name}` teardown [{}] does not clear tracked resource(s)/map(s)/timer(s) [{}]",
-                        td_names.join(", "),
-                        uncleaned.join(", ")
-                    ),
-                    fix_hint: "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths.".to_string(),
-                });
+    // Pass B & B3: Asymmetric Init/Teardown Cleanup & Missing Teardown Cleanup (via frozen transition_kernel)
+    let teardown_methods: Vec<ilvm_core::transition_kernel::IrTeardownMethod> = methods
+        .iter()
+        .filter(|m| m.is_teardown)
+        .map(|m| ilvm_core::transition_kernel::IrTeardownMethod {
+            name: m.method_name.clone(),
+            clears: m.clears.clone(),
+        })
+        .collect();
+    let has_unarmed_local_timer_only =
+        teardown_methods.is_empty() && !armed_local_timers_in.is_empty() && !cleared_timers_anywhere;
+    let ir_fields: Vec<ilvm_core::transition_kernel::IrResourceField> = field_tracks
+        .values()
+        .map(|f| {
+            let kind = ilvm_core::transition_kernel::IrFieldKind::from_tag(&f.kind);
+            let is_self_clearing_single_flight = self_clearing_finally_fields.contains(&f.name)
+                && !non_self_clearing_populates.contains(&f.name);
+            let is_once_memoized_promise = f.kind == "handle"
+                && f.ty.contains("Promise")
+                && f.cleared_in.is_empty()
+                && nullish_memoized_fields.contains(&f.name)
+                && !non_nullish_assigned_fields.contains(&f.name);
+            ilvm_core::transition_kernel::IrResourceField {
+                id: f.name.clone(),
+                kind,
+                populated: !f.populated_in.is_empty(),
+                cleared_anywhere: !f.cleared_in.is_empty(),
+                guarded_anywhere: !f.guarded_in.is_empty(),
+                effectfully_removed: effectful_removed_cols.contains(&f.name),
+                has_bulk_clear: methods.iter().any(|m| m.bulk_clears.contains(&f.name)),
+                always_tracked_resource: matches!(
+                    kind,
+                    ilvm_core::transition_kernel::IrFieldKind::Timer
+                        | ilvm_core::transition_kernel::IrFieldKind::Handle
+                ),
+                requires_explicit_teardown: !is_self_clearing_single_flight
+                    && !is_once_memoized_promise,
             }
+        })
+        .collect();
+    let lifecycle_verdict = ilvm_core::transition_kernel::evaluate_type_lifecycle(
+        &ilvm_core::transition_kernel::TypeLifecycleIr {
+            fields: ir_fields,
+            check_missing_teardown: teardown_methods.is_empty()
+                && !has_unarmed_local_timer_only
+                && !effectful_removed_cols.is_empty(),
+            teardown_methods,
+            precision: ilvm_core::transition_kernel::LifecyclePrecision::Standard,
+            require_non_empty_teardown_clears: false,
+        },
+    );
+    if let Some(asym) = lifecycle_verdict.asymmetric_cleanup {
+        let mut patterns = Vec::new();
+        if asym.sibling_teardown_omission {
+            patterns.push("sibling_teardown_omission".to_string());
         }
-    } else if !armed_local_timers_in.is_empty() && !cleared_timers_anywhere {
+        report.findings.push(AstFinding {
+            severity: Severity::High,
+            kind: FindingKind::AsymmetricCleanup,
+            patterns,
+            language: Language::TypeScript,
+            file: file.to_string(),
+            line: class_line,
+            type_name: class_name.clone(),
+            method_name: Some(asym.teardown_names.join(",")),
+            caller_scope: None,
+            fields: asym.uncleaned_fields.clone(),
+            summary: format!(
+                "class `{class_name}` teardown [{}] does not clear tracked resource(s)/map(s)/timer(s) [{}]",
+                asym.teardown_names.join(", "),
+                asym.uncleaned_fields.join(", ")
+            ),
+            fix_hint: "Clear all Maps/Sets, abort AbortControllers, and clearInterval/clearTimeout in teardown paths.".to_string(),
+        });
+    } else if has_unarmed_local_timer_only {
         let armed_in: Vec<String> = armed_local_timers_in.into_iter().collect();
         report.findings.push(AstFinding {
             severity: Severity::High,
@@ -1289,36 +1316,25 @@ fn analyze_ts_class(
             ),
             fix_hint: "Store timer handles per-stream/session and guarantee `clearInterval`/`clearTimeout` on close and error paths.".to_string(),
         });
-    } else if !effectful_removed_cols.is_empty() {
-        // Pass B3: Missing Teardown Cleanup — Map/Set holding effectfully-released items without any bulk `.clear()`
-        let missing_teardown: Vec<String> = effectful_removed_cols
-            .into_iter()
-            .filter(|col| {
-                field_tracks
-                    .get(col)
-                    .is_some_and(|sf| sf.kind == "collection" && !sf.populated_in.is_empty())
-                    && !methods.iter().any(|m| m.bulk_clears.contains(col))
-            })
-            .collect();
-        if !missing_teardown.is_empty() {
-            report.findings.push(AstFinding {
-                severity: Severity::High,
-                kind: FindingKind::MissingTeardownCleanup,
-                patterns: Vec::new(),
-                language: Language::TypeScript,
-                file: file.to_string(),
-                line: class_line,
-                type_name: class_name.clone(),
-                method_name: None,
-                caller_scope: None,
-                fields: missing_teardown.clone(),
-                summary: format!(
-                    "class `{class_name}` stores effectfully-released resources in [{}] without any bulk `.clear()` teardown method",
-                    missing_teardown.join(", ")
-                ),
-                fix_hint: "Add a `close()`/`dispose()` teardown method that releases every remaining resource and clears the Map/Set.".to_string(),
-            });
-        }
+    } else if !lifecycle_verdict.missing_teardown_fields.is_empty() {
+        let missing_teardown = lifecycle_verdict.missing_teardown_fields;
+        report.findings.push(AstFinding {
+            severity: Severity::High,
+            kind: FindingKind::MissingTeardownCleanup,
+            patterns: Vec::new(),
+            language: Language::TypeScript,
+            file: file.to_string(),
+            line: class_line,
+            type_name: class_name.clone(),
+            method_name: None,
+            caller_scope: None,
+            fields: missing_teardown.clone(),
+            summary: format!(
+                "class `{class_name}` stores effectfully-released resources in [{}] without any bulk `.clear()` teardown method",
+                missing_teardown.join(", ")
+            ),
+            fix_hint: "Add a `close()`/`dispose()` teardown method that releases every remaining resource and clears the Map/Set.".to_string(),
+        });
     }
 
     // Pass E: Synchronous Re-entrant State Tear Before Resource Arming (`sync_reentrant_arm_after_stop`)

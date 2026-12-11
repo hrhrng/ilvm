@@ -1264,128 +1264,107 @@ fn scan_rust_workspace_inner(
             }
         }
 
-        // Pass B: Asymmetric Init/Teardown Cleanup (pure data-flow + Rust Drop ownership semantics)
-        let teardown_methods: Vec<&MethodFieldSummary> =
-            methods.iter().filter(|m| m.is_teardown).collect();
-        let drop_only_teardown =
-            !teardown_methods.is_empty() && teardown_methods.iter().all(|m| m.is_drop_teardown);
-        let effectful_cols = struct_effectful_cols.get(skey);
-        if !teardown_methods.is_empty() && !pure_raii_handle {
-            let mut cleared_in_teardown: BTreeSet<String> = BTreeSet::new();
-            for tm in &teardown_methods {
-                cleared_in_teardown.extend(tm.clears.iter().cloned());
-            }
-            let tracked_resources: Vec<String> = fmap
-                .values()
-                .filter(|f| {
-                    let basic = matches!(f.kind.as_str(), "option" | "collection" | "handle")
-                        && !f.populated_in.is_empty()
-                        && (f.kind == "handle"
-                            || !f.cleared_in.is_empty()
-                            || !f.guarded_in.is_empty());
-                    if !basic {
-                        return false;
-                    }
-                    // Rust ownership semantics: in `Drop::drop(&mut self)`, owned plain-data fields
-                    // (e.g. `Option<PathBuf>`, `HashMap<K, PlainSnapshot>`) are auto-dropped by rustc
-                    // without calling `.clear()`. Only handles, shared `Arc<...>`, or collections
-                    // whose elements require explicit release calls need manual cleanup in `Drop`.
-                    if drop_only_teardown {
-                        f.kind == "handle"
-                            || effectful_cols.is_some_and(|s| s.contains(&f.name))
-                            || f.ty.contains("Arc<")
-                            || f.ty.contains("JoinHandle")
-                            || f.ty.contains("AbortHandle")
-                            || f.ty.contains("Child")
-                            || f.ty.contains("Sender")
-                            || f.ty.contains("RawFd")
-                            || f.ty.contains("OwnedFd")
-                    } else {
-                        true
-                    }
-                })
-                .map(|f| f.name.clone())
-                .collect();
-
-            if !tracked_resources.is_empty() && !cleared_in_teardown.is_empty() {
-                let cleared_tracked_count = cleared_in_teardown
-                    .iter()
-                    .filter(|name| {
-                        fmap.get(*name).is_some_and(|sf| {
-                            matches!(sf.kind.as_str(), "collection" | "timer" | "handle" | "option")
-                        })
-                    })
-                    .count();
-                let uncleaned: Vec<String> = tracked_resources
-                    .into_iter()
-                    .filter(|name| !cleared_in_teardown.contains(name))
-                    .collect();
-                if !uncleaned.is_empty() {
-                    let td_names: Vec<&str> = teardown_methods
-                        .iter()
-                        .map(|m| m.method_name.as_str())
-                        .collect();
-                    let mut patterns = Vec::new();
-                    if cleared_tracked_count >= 2 && uncleaned.len() <= 2 {
-                        patterns.push("sibling_teardown_omission".to_string());
-                    }
-                    report.findings.push(AstFinding {
-                        severity: Severity::High,
-                        kind: FindingKind::AsymmetricCleanup,
-                        patterns,
-                        language: Language::Rust,
-                        file: file.to_string(),
-                        line: sinfo.line,
-                        type_name: sname.clone(),
-                        method_name: Some(td_names.join(",")),
-                        caller_scope: None,
-                        fields: uncleaned.clone(),
-                        summary: format!(
-                            "struct `{sname}` teardown [{}] clears some fields but never releases tracked resource(s) [{}]",
-                            td_names.join(", "),
-                            uncleaned.join(", ")
-                        ),
-                        fix_hint: "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks.".to_string(),
-                    });
-                }
-            }
-        }
-
-        // Pass B3: Missing Teardown Cleanup (pure data-flow):
-        // Collection populated in one method and whose removed elements are passed to an effectful
-        // release call in another method, yet the struct has NEITHER `impl Drop` NOR any bulk
-        // `.drain()`/`.clear()` teardown path.
-        if !has_drop && !pure_raii_handle
-            && let Some(ecols) = effectful_cols
+        // Pass B & B3: Asymmetric Init/Teardown Cleanup & Missing Teardown Cleanup (via frozen transition_kernel)
+        let teardown_methods: Vec<ilvm_core::transition_kernel::IrTeardownMethod> = if pure_raii_handle
         {
-            let missing_teardown: Vec<String> = ecols
+            Vec::new()
+        } else {
+            methods
                 .iter()
-                .filter(|col| {
-                    fmap.get(*col)
-                        .is_some_and(|sf| sf.kind == "collection" && !sf.populated_in.is_empty())
-                        && !methods.iter().any(|m| m.bulk_clears.contains(*col))
+                .filter(|m| m.is_teardown)
+                .map(|m| ilvm_core::transition_kernel::IrTeardownMethod {
+                    name: m.method_name.clone(),
+                    clears: m.clears.clone(),
                 })
-                .cloned()
-                .collect();
-            if !missing_teardown.is_empty() {
-                report.findings.push(AstFinding {
-                    severity: Severity::High,
-                    kind: FindingKind::MissingTeardownCleanup,
-                    patterns: Vec::new(),
-                    language: Language::Rust,
-                    file: file.to_string(),
-                    line: sinfo.line,
-                    type_name: sname.clone(),
-                    method_name: None,
-                    caller_scope: None,
-                    fields: missing_teardown.clone(),
-                    summary: format!(
-                        "struct `{sname}` stores effectfully-released resources in [{}] (insert + remove-then-release) without `impl Drop` or any bulk `.drain()`/`.clear()` teardown",
-                        missing_teardown.join(", ")
-                    ),
-                    fix_hint: "Implement `Drop` or an explicit teardown method that drains the collection and releases every remaining resource.".to_string(),
-                });
+                .collect()
+        };
+        let drop_only_teardown = !pure_raii_handle
+            && methods.iter().any(|m| m.is_teardown)
+            && methods.iter().filter(|m| m.is_teardown).all(|m| m.is_drop_teardown);
+        let effectful_cols = struct_effectful_cols.get(skey);
+        let ir_fields: Vec<ilvm_core::transition_kernel::IrResourceField> = fmap
+            .values()
+            .map(|f| {
+                let kind = ilvm_core::transition_kernel::IrFieldKind::from_tag(&f.kind);
+                // Rust ownership semantics: in `Drop::drop(&mut self)`, owned plain-data fields
+                // are auto-dropped by rustc without calling `.clear()`. Only handles, shared `Arc<...>`,
+                // or collections whose elements require explicit release calls need manual cleanup in `Drop`.
+                let requires_explicit_teardown = matches!(f.kind.as_str(), "option" | "collection" | "handle")
+                    && (!drop_only_teardown
+                        || f.kind == "handle"
+                        || effectful_cols.is_some_and(|s| s.contains(&f.name))
+                        || f.ty.contains("Arc<")
+                        || f.ty.contains("JoinHandle")
+                        || f.ty.contains("AbortHandle")
+                        || f.ty.contains("Child")
+                        || f.ty.contains("Sender")
+                        || f.ty.contains("RawFd")
+                        || f.ty.contains("OwnedFd"));
+                ilvm_core::transition_kernel::IrResourceField {
+                    id: f.name.clone(),
+                    kind,
+                    populated: !f.populated_in.is_empty(),
+                    cleared_anywhere: !f.cleared_in.is_empty(),
+                    guarded_anywhere: !f.guarded_in.is_empty(),
+                    effectfully_removed: effectful_cols.is_some_and(|s| s.contains(&f.name)),
+                    has_bulk_clear: methods.iter().any(|m| m.bulk_clears.contains(&f.name)),
+                    always_tracked_resource: f.kind == "handle",
+                    requires_explicit_teardown,
+                }
+            })
+            .collect();
+        let lifecycle_verdict = ilvm_core::transition_kernel::evaluate_type_lifecycle(
+            &ilvm_core::transition_kernel::TypeLifecycleIr {
+                fields: ir_fields,
+                teardown_methods,
+                precision: ilvm_core::transition_kernel::LifecyclePrecision::Standard,
+                require_non_empty_teardown_clears: true,
+                check_missing_teardown: !has_drop && !pure_raii_handle && effectful_cols.is_some(),
+            },
+        );
+        if let Some(asym) = lifecycle_verdict.asymmetric_cleanup {
+            let mut patterns = Vec::new();
+            if asym.sibling_teardown_omission {
+                patterns.push("sibling_teardown_omission".to_string());
             }
+            report.findings.push(AstFinding {
+                severity: Severity::High,
+                kind: FindingKind::AsymmetricCleanup,
+                patterns,
+                language: Language::Rust,
+                file: file.to_string(),
+                line: sinfo.line,
+                type_name: sname.clone(),
+                method_name: Some(asym.teardown_names.join(",")),
+                caller_scope: None,
+                fields: asym.uncleaned_fields.clone(),
+                summary: format!(
+                    "struct `{sname}` teardown [{}] clears some fields but never releases tracked resource(s) [{}]",
+                    asym.teardown_names.join(", "),
+                    asym.uncleaned_fields.join(", ")
+                ),
+                fix_hint: "Clear/take/drain every tracked handle or lifecycle map in Drop/teardown paths to prevent resource leaks.".to_string(),
+            });
+        }
+        if !lifecycle_verdict.missing_teardown_fields.is_empty() {
+            let missing_teardown = lifecycle_verdict.missing_teardown_fields;
+            report.findings.push(AstFinding {
+                severity: Severity::High,
+                kind: FindingKind::MissingTeardownCleanup,
+                patterns: Vec::new(),
+                language: Language::Rust,
+                file: file.to_string(),
+                line: sinfo.line,
+                type_name: sname.clone(),
+                method_name: None,
+                caller_scope: None,
+                fields: missing_teardown.clone(),
+                summary: format!(
+                    "struct `{sname}` stores effectfully-released resources in [{}] (insert + remove-then-release) without `impl Drop` or any bulk `.drain()`/`.clear()` teardown",
+                    missing_teardown.join(", ")
+                ),
+                fix_hint: "Implement `Drop` or an explicit teardown method that drains the collection and releases every remaining resource.".to_string(),
+            });
         }
 
         // Pass B2: Detaching `JoinHandle` held alongside live channels/collections without `impl Drop`

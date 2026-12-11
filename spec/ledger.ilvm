@@ -469,6 +469,15 @@ obligation INV-ILVM-49 {
   anti_vacuity: "test_compiled_ledger_architecture_layers_dogfood_and_6_negatives",
 }
 
+obligation INV-ILVM-50 {
+  category: "Unified Transition Kernel",
+  description: "5 语言扫描前端的生命周期清理与早退/取消状态撕裂判定必统一收口至纯核 `transition_kernel`，并与显式 BFS 参考核在 1,000 个随机状态机上满足 100% 差分等价、参数化 α 不变性与零弱化单调性",
+  formal: "`crates/ilvm-core/src/transition_kernel.rs` (enforced under `layer kernel` with `purity: strict`, zero parser/`AstFinding`/`LibraryModelRegistry` imports) provides frozen language-agnostic `evaluate_type_lifecycle`, `evaluate_early_fault_tear`, and `evaluate_suspend_cancel_tear` consumed by all 5 frontends (`rust_ast`, `ts_ast`, `py_ast`, `go_ast`, `java_ast`) with zero benchmark drift (`Δ Recall = 0, Δ FP = 0`) and verified against an explicit `{0,1}^k` BFS Naive Reference Oracle across 1,000 randomized FSMs plus an anti-vacuity append-only exemption mutant kill",
+  modules: ["crates/ilvm-core/src/transition_kernel.rs", "crates/ilvm-core/tests/transition_kernel_oracle_suite.rs", "crates/ilvm-scan/src/rust_ast.rs", "crates/ilvm-scan/src/ts_ast.rs", "crates/ilvm-scan/src/py_ast.rs", "crates/ilvm-scan/src/go_ast.rs", "crates/ilvm-scan/src/java_ast.rs"],
+  gate: "1,000-FSM BFS Oracle differential + α-invariance + no-weakening suite + 5-language zero-drift refactor ablation",
+  anti_vacuity: "test_neg_oracle_kills_append_only_collection_exemption_mutant",
+}
+
 layer kernel {
   paths: ["crates/ilvm-core/src"],
   depends_on: [],
