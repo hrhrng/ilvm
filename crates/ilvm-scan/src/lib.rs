@@ -3,6 +3,7 @@ pub mod go_ast;
 pub mod go_parser;
 pub mod java_ast;
 pub mod java_parser;
+pub mod lib_model;
 pub mod model;
 pub mod parity_replay;
 pub mod protocol_fsm;
@@ -22,6 +23,7 @@ pub mod ts_pure_fsm;
 pub mod tv_extract;
 pub mod workspace;
 
+use crate::lib_model::LibraryModelRegistry;
 use crate::model::{AstScanReport, Language, ScanOptions};
 
 /// Scan a collection of `(relative_path, source_text)` Rust, TypeScript/JS, Python, Go, and/or Java files
@@ -36,6 +38,16 @@ pub fn scan_sources<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
 pub fn scan_sources_with_options<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
     options: ScanOptions,
+) -> AstScanReport {
+    scan_sources_with_models(files, options, &LibraryModelRegistry::empty())
+}
+
+/// Scan with explicit [`ScanOptions`] and declarative [`LibraryModelRegistry`] plugins
+/// (Models-as-Data packs for Project Reactor, RxJS, Effect.js, third-party locks, etc.).
+pub fn scan_sources_with_models<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    options: ScanOptions,
+    models: &LibraryModelRegistry,
 ) -> AstScanReport {
     let mut rust_files: Vec<(&'a str, &'a str)> = Vec::new();
     let mut ts_files: Vec<(&'a str, &'a str)> = Vec::new();
@@ -56,13 +68,13 @@ pub fn scan_sources_with_options<'a>(
 
     let mut report = AstScanReport::default();
     if !rust_files.is_empty() {
-        rust_ast::scan_rust_workspace(&rust_files, options, &mut report);
+        rust_ast::scan_rust_workspace_with_models(&rust_files, options, models, &mut report);
         if options.sync_primitive_fsm_enabled() {
             sync_fsm::scan_rust_sync_primitives(&rust_files, &mut report);
         }
     }
     if !ts_files.is_empty() {
-        ts_ast::scan_ts_workspace(&ts_files, options, &mut report);
+        ts_ast::scan_ts_workspace_with_models(&ts_files, options, models, &mut report);
         if options.sync_primitive_fsm_enabled() {
             protocol_fsm::scan_ts_protocol_fsms_with_options(
                 &ts_files,
@@ -72,13 +84,13 @@ pub fn scan_sources_with_options<'a>(
         }
     }
     if !py_files.is_empty() {
-        py_ast::scan_py_workspace(&py_files, options, &mut report);
+        py_ast::scan_py_workspace_with_models(&py_files, options, models, &mut report);
         if options.sync_primitive_fsm_enabled() {
             protocol_fsm::scan_py_protocol_fsms(&py_files, &mut report);
         }
     }
     if !go_files.is_empty() {
-        go_ast::scan_go_workspace(&go_files, options, &mut report);
+        go_ast::scan_go_workspace_with_models(&go_files, options, models, &mut report);
         if options.sync_primitive_fsm_enabled() {
             sync_fsm::scan_go_sync_primitives(
                 &go_files,
@@ -88,7 +100,7 @@ pub fn scan_sources_with_options<'a>(
         }
     }
     if !java_files.is_empty() {
-        java_ast::scan_java_workspace(&java_files, options, &mut report);
+        java_ast::scan_java_workspace_with_models(&java_files, options, models, &mut report);
         if options.sync_primitive_fsm_enabled() {
             protocol_fsm::scan_java_protocol_fsms(
                 &java_files,

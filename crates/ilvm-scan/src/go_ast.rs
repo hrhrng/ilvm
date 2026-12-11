@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::go_parser::{GoExpr, GoFile, GoFuncDecl, GoStmt, GoStructDecl, parse_go_file};
+use crate::lib_model::{ActiveFileModels, LibraryModelRegistry};
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
@@ -24,15 +25,26 @@ pub fn scan_go_file(file: &str, src: &str, report: &mut AstScanReport) {
 }
 
 pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &mut AstScanReport) {
+    scan_go_workspace_with_models(files, options, &LibraryModelRegistry::empty(), report);
+}
+
+pub fn scan_go_workspace_with_models(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    models: &LibraryModelRegistry,
+    report: &mut AstScanReport,
+) {
     if files.is_empty() {
         return;
     }
 
     // Pass 1: Parse every `.go` file once via `tree-sitter-go`
     let mut parsed_files: Vec<Option<GoFile>> = Vec::with_capacity(files.len());
+    let mut file_models: Vec<ActiveFileModels> = Vec::with_capacity(files.len());
     for &(file, src) in files {
         report.files_scanned += 1;
         report.go_files += 1;
+        file_models.push(models.active_for_file(Language::Go, src));
         match parse_go_file(src) {
             Ok(gf) => parsed_files.push(Some(gf)),
             Err(err) => {
@@ -90,7 +102,13 @@ pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
             for f in &st.fields {
                 if let Some(ref fname) = f.name {
                     let v06_precision = options.v06_go_java_precision_enabled();
-                    if let Some(kind) = classify_go_field_type(&f.ty, known_enums, v06_precision) {
+                    let modeled_kind = file_models[file_idx].classify_type(&f.ty);
+                    let classified = classify_go_field_type(&f.ty, known_enums, v06_precision);
+                    let final_kind = match (modeled_kind, classified) {
+                        (Some("handle"), None | Some("option")) => Some("handle"),
+                        (_, k) => k,
+                    };
+                    if let Some(kind) = final_kind {
                         fdefs.insert(fname.clone(), (f.ty.clone(), kind));
                     } else if is_go_atomic_int_type(&f.ty, v06_precision) {
                         atom_ints.insert(fname.clone());
@@ -223,7 +241,12 @@ pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
             .unwrap_or(&[]);
         struct_method_clears.insert(
             anc_key.clone(),
-            collect_go_struct_method_clears(meths, &known, options.v06_go_java_precision_enabled()),
+            collect_go_struct_method_clears(
+                meths,
+                &known,
+                options.v06_go_java_precision_enabled(),
+                &file_models,
+            ),
         );
     }
 
@@ -252,6 +275,7 @@ pub fn scan_go_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
             meths,
             files,
             &ancestor_clears,
+            &file_models,
             options,
             report,
         );
@@ -465,11 +489,12 @@ fn collect_go_struct_method_clears(
     meths: &[(usize, &GoFuncDecl)],
     known_fields: &BTreeMap<String, &'static str>,
     v06_precision: bool,
+    file_models: &[ActiveFileModels],
 ) -> BTreeMap<String, MethodClearSummary> {
     let empty_wrappers = BTreeSet::new();
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for &(_, func) in meths {
+    for &(mfile_idx, func) in meths {
         let recv_var = func
             .receiver
             .as_ref()
@@ -478,7 +503,13 @@ fn collect_go_struct_method_clears(
         if recv_var.is_empty() {
             continue;
         }
-        let mut cfg = GoMethodCfg::new(recv_var, known_fields, &empty_wrappers, v06_precision);
+        let mut cfg = GoMethodCfg::new(
+            recv_var,
+            known_fields,
+            &empty_wrappers,
+            v06_precision,
+            &file_models[mfile_idx],
+        );
         cfg.analyze_stmts(&func.body);
         raw.insert(
             func.name.clone(),
@@ -519,6 +550,7 @@ fn analyze_go_struct(
     meths: &[(usize, &GoFuncDecl)],
     all_files: &[(&str, &str)],
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
+    file_models: &[ActiveFileModels],
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
@@ -560,7 +592,7 @@ fn analyze_go_struct(
     let direct_helper_clears: BTreeMap<String, BTreeSet<String>> = {
         let mut direct_clears: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut direct_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for &(_, func) in meths {
+        for &(mfile_idx, func) in meths {
             let recv_var = func
                 .receiver
                 .as_ref()
@@ -569,7 +601,13 @@ fn analyze_go_struct(
             if recv_var.is_empty() {
                 continue;
             }
-            let mut c = GoMethodCfg::new(recv_var, &known_fields, wrapper_fields, v06_precision);
+            let mut c = GoMethodCfg::new(
+                recv_var,
+                &known_fields,
+                wrapper_fields,
+                v06_precision,
+                &file_models[mfile_idx],
+            );
             c.analyze_stmts(&func.body);
             let mut clears_or_rebuilds = c.clears;
             clears_or_rebuilds.extend(c.whole_collection_rebuilds);
@@ -608,7 +646,13 @@ fn analyze_go_struct(
         if recv_var.is_empty() {
             continue;
         }
-        let mut cfg = GoMethodCfg::new(recv_var, &known_fields, wrapper_fields, v06_precision);
+        let mut cfg = GoMethodCfg::new(
+            recv_var,
+            &known_fields,
+            wrapper_fields,
+            v06_precision,
+            &file_models[mfile_idx],
+        );
         cfg.returns_error = func
             .return_types
             .last()
@@ -1086,6 +1130,7 @@ struct GoMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     wrapper_fields: &'a BTreeSet<String>,
     v06_precision: bool,
+    file_models: &'a ActiveFileModels,
     helper_clears: BTreeMap<String, BTreeSet<String>>,
     atomic_int_fields: BTreeSet<String>,
     returns_error: bool,
@@ -1122,12 +1167,14 @@ impl<'a> GoMethodCfg<'a> {
         known_fields: &'a BTreeMap<String, &'static str>,
         wrapper_fields: &'a BTreeSet<String>,
         v06_precision: bool,
+        file_models: &'a ActiveFileModels,
     ) -> Self {
         Self {
             recv,
             known_fields,
             wrapper_fields,
             v06_precision,
+            file_models,
             helper_clears: BTreeMap::new(),
             atomic_int_fields: BTreeSet::new(),
             returns_error: false,
@@ -1449,6 +1496,7 @@ impl<'a> GoMethodCfg<'a> {
                     self.known_fields,
                     self.wrapper_fields,
                     self.v06_precision,
+                    self.file_models,
                 );
                 sub.helper_clears = self.helper_clears.clone();
                 sub.analyze_stmts(body);
@@ -1481,7 +1529,7 @@ impl<'a> GoMethodCfg<'a> {
                     return;
                 }
                 if let Some(rf) = self.recv_field(base) {
-                    if is_go_release_method(field) {
+                    if is_go_release_method(field) || self.file_models.is_release_method(field) {
                         self.deferred_clears.insert(rf.clone());
                         self.mark_clear(&rf, true, true);
                         return;
@@ -1679,8 +1727,13 @@ impl<'a> GoMethodCfg<'a> {
                                     self.atomic_int_mutated.insert(rf);
                                 }
                             }
-                            m if is_go_release_method(m) => {
+                            m if is_go_release_method(m)
+                                || self.file_models.is_release_method(m) =>
+                            {
                                 self.mark_clear(&rf, true, true);
+                            }
+                            m if self.file_models.is_populate_method(m) => {
+                                self.mark_populate(&rf);
                             }
                             "Reset" => {
                                 self.mark_populate(&rf);

@@ -10,6 +10,7 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
+use crate::lib_model::{ActiveFileModels, LibraryModelRegistry};
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
@@ -40,6 +41,15 @@ pub fn scan_ts_file(file: &str, src: &str, report: &mut AstScanReport) {
 /// all files so subclasses inherit parent state fields and `super.<method>()` / inherited helper
 /// teardown summaries across files without invoking `tsc`.
 pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &mut AstScanReport) {
+    scan_ts_workspace_with_models(files, options, &LibraryModelRegistry::empty(), report);
+}
+
+pub fn scan_ts_workspace_with_models(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    models: &LibraryModelRegistry,
+    report: &mut AstScanReport,
+) {
     if files.is_empty() {
         return;
     }
@@ -59,10 +69,12 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
     let mut file_imports: Vec<BTreeMap<String, (usize, String)>> = vec![BTreeMap::new(); files.len()];
     let mut raw_supers: BTreeMap<TsClassKey, String> = BTreeMap::new();
     let mut parse_failed: Vec<bool> = vec![false; files.len()];
+    let mut file_models: Vec<ActiveFileModels> = Vec::with_capacity(files.len());
 
     for (file_idx, &(file, src)) in files.iter().enumerate() {
         report.files_scanned += 1;
         report.ts_files += 1;
+        file_models.push(models.active_for_file(Language::TypeScript, src));
 
         let allocator = Allocator::default();
         let source_type =
@@ -134,6 +146,7 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 class,
                 options.heuristic_audit,
                 options.v06_frontend_lifecycle_enabled(),
+                &file_models[file_idx],
             );
             class_own_fields.insert(ckey.clone(), own_f);
             class_raw_prop_types.insert(ckey, raw_props);
@@ -235,6 +248,7 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                     &line_index,
                     options.heuristic_audit,
                     options.v06_frontend_lifecycle_enabled(),
+                    &file_models[file_idx],
                 ),
             );
         }
@@ -274,6 +288,7 @@ pub fn scan_ts_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 field_defs,
                 &ancestor_clears,
                 &workspace_non_throwing,
+                &file_models[file_idx],
                 options,
                 report,
             );
@@ -309,6 +324,7 @@ fn collect_ts_class_method_clears(
     lines: &LineIndex,
     heuristic_audit: bool,
     v06_frontend: bool,
+    file_models: &ActiveFileModels,
 ) -> BTreeMap<String, MethodClearSummary> {
     let is_react_component = v06_frontend && is_react_component_class(class);
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
@@ -343,6 +359,7 @@ fn collect_ts_class_method_clears(
             v06_frontend,
             is_react_component,
             is_derived_err,
+            file_models,
         );
         cfg.analyze_stmts(&body.statements, false);
         raw.insert(
@@ -448,6 +465,7 @@ fn collect_ts_class_fields_with_raw(
     class: &Class<'_>,
     heuristic_audit: bool,
     v06_frontend: bool,
+    file_models: &ActiveFileModels,
 ) -> (TsFieldMap, BTreeMap<String, String>) {
     let mut field_defs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     let mut raw_props: BTreeMap<String, String> = BTreeMap::new();
@@ -486,8 +504,16 @@ fn collect_ts_class_fields_with_raw(
             raw_props.insert(prop_name.clone(), ty_str.clone());
             if parse_inline_string_union_from_str(&ty_str).is_some() {
                 field_defs.insert(prop_name, (ty_str, "enum"));
-            } else if let Some(kind) = classify_ts_type_with_audit(&ty_str, heuristic_audit) {
-                field_defs.insert(prop_name, (ty_str, kind));
+            } else {
+                let modeled = file_models.classify_type(&ty_str);
+                let classified = classify_ts_type_with_audit(&ty_str, heuristic_audit);
+                let final_kind = match (modeled, classified) {
+                    (Some("handle"), None | Some("option")) => Some("handle"),
+                    (_, k) => k,
+                };
+                if let Some(kind) = final_kind {
+                    field_defs.insert(prop_name, (ty_str, kind));
+                }
             }
         }
     }
@@ -659,6 +685,7 @@ fn analyze_ts_class(
     field_defs: TsFieldMap,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
     non_throwing: &WorkspaceNonThrowingAsync,
+    file_models: &ActiveFileModels,
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
@@ -820,6 +847,7 @@ fn analyze_ts_class(
             v06_frontend,
             is_react_component,
             is_derived_err,
+            file_models,
         );
         cfg.analyze_stmts(&body.statements, false);
         effectful_removed_cols.extend(cfg.effectful_removed_fields.iter().cloned());
@@ -1475,6 +1503,7 @@ struct TsMethodCfg<'a> {
     v06_frontend: bool,
     is_react_component: bool,
     is_derived_state_from_error: bool,
+    file_models: &'a ActiveFileModels,
 }
 
 impl<'a> TsMethodCfg<'a> {
@@ -1491,6 +1520,7 @@ impl<'a> TsMethodCfg<'a> {
         v06_frontend: bool,
         is_react_component: bool,
         is_derived_state_from_error: bool,
+        file_models: &'a ActiveFileModels,
     ) -> Self {
         Self {
             known_fields,
@@ -1534,6 +1564,7 @@ impl<'a> TsMethodCfg<'a> {
             v06_frontend,
             is_react_component,
             is_derived_state_from_error,
+            file_models,
         }
     }
 
@@ -1663,6 +1694,7 @@ impl<'a> TsMethodCfg<'a> {
                         self.v06_frontend,
                         self.is_react_component,
                         self.is_derived_state_from_error,
+                        self.file_models,
                     );
                     sub.analyze_stmts(&handler.body.body, true);
                     catch_clears = sub.clears;
@@ -1900,12 +1932,21 @@ impl<'a> TsMethodCfg<'a> {
                     }
                     if let Some(vname) = extract_ts_root_ident(obj)
                         && let Some(col) = self.fetched_col_vars.get(&vname).cloned()
-                        && matches!(
+                        && (matches!(
                             method.as_str(),
                             "close" | "abort" | "destroy" | "cancel" | "dispose" | "terminate" | "kill"
-                        )
+                        ) || self.file_models.is_release_method(method.as_str()))
                     {
                         self.effectful_removed_fields.insert(col);
+                    }
+                    // Modeled module/static release call (e.g. `Fiber.interrupt(this.fiber)`, `Scope.close(this.scope, Exit.void)`)
+                    if let Some(recv_ident) = extract_ts_root_ident(obj)
+                        && self.file_models.is_static_release_call(&recv_ident, method.as_str())
+                        && let Some(arg0) = call.arguments.first()
+                        && let Some(arg_expr) = arg0.as_expression()
+                        && let Some(prop) = self.extract_this_prop_v06(arg_expr)
+                    {
+                        self.record_clear(&prop, line, in_try_finally, true, true);
                     }
                     if let Some(prop) = self.extract_this_prop_v06(obj) {
                         for arg in &call.arguments {
@@ -1932,6 +1973,14 @@ impl<'a> TsMethodCfg<'a> {
                             }
                             "delete" => {
                                 self.record_clear(&prop, line, in_try_finally, false, false);
+                                return;
+                            }
+                            m if self.file_models.is_release_method(m) => {
+                                self.record_clear(&prop, line, in_try_finally, true, true);
+                                return;
+                            }
+                            m if self.file_models.is_populate_method(m) => {
+                                self.record_populate(&prop);
                                 return;
                             }
                             _ => {
@@ -1969,6 +2018,14 @@ impl<'a> TsMethodCfg<'a> {
                                 }
                                 "delete" => {
                                     self.record_clear(&prop, line, in_try_finally, false, false);
+                                    return;
+                                }
+                                m if self.file_models.is_release_method(m) => {
+                                    self.record_clear(&prop, line, in_try_finally, true, true);
+                                    return;
+                                }
+                                m if self.file_models.is_populate_method(m) => {
+                                    self.record_populate(&prop);
                                     return;
                                 }
                                 _ => {}

@@ -1,0 +1,59 @@
+# Project Reactor (Java) — Declarative ILVM Library Effect Model (Models-as-Data)
+# Declares transition primitives ONLY (acquire / release / mutate / terminal / cancel_guard).
+# Suppression/exemption directives are forbidden by schema (`INV-ILVM-47`).
+
+[library]
+name = "reactor"
+language = "java"
+imports = ["reactor.core", "reactor.netty"]
+
+[[resource_type]]
+type = "Disposable"
+acquire_calls = ["subscribe", "subscribeWith"]
+release_calls = ["dispose"]
+cancel_guards = ["doOnCancel", "doFinally", "doOnDiscard"]
+
+[[resource_type]]
+type = "Disposable.Swap"
+acquire_calls = ["update", "replace"]
+release_calls = ["dispose"]
+
+[[resource_type]]
+type = "Disposable.Composite"
+acquire_calls = ["add", "addAll"]
+release_calls = ["dispose", "clear"]
+
+[[resource_type]]
+type = "Scheduler"
+acquire_calls = ["schedule", "schedulePeriodically", "createWorker"]
+release_calls = ["dispose", "disposeGracefully"]
+
+[[resource_type]]
+type = "Scheduler.Worker"
+acquire_calls = ["schedule", "schedulePeriodically"]
+release_calls = ["dispose"]
+
+[[resource_type]]
+type = "Connection"
+acquire_calls = ["bind", "connect"]
+release_calls = ["dispose", "disposeNow"]
+
+[[resource_type]]
+type = "DisposableServer"
+acquire_calls = ["bind", "bindNow"]
+release_calls = ["dispose", "disposeNow"]
+
+[[state_sink]]
+type = "Sinks.Many"
+mutate_calls = ["tryEmitNext", "emitNext"]
+terminal_calls = ["tryEmitComplete", "emitComplete", "tryEmitError", "emitError"]
+
+[[state_sink]]
+type = "Sinks.One"
+mutate_calls = ["tryEmitValue", "emitValue"]
+terminal_calls = ["tryEmitEmpty", "emitEmpty", "tryEmitError", "emitError"]
+
+[[state_sink]]
+type = "Sinks.Empty"
+mutate_calls = ["tryEmitEmpty", "emitEmpty"]
+terminal_calls = ["tryEmitEmpty", "emitEmpty", "tryEmitError", "emitError"]

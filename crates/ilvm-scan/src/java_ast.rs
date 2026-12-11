@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::java_parser::{
     JavaClassDecl, JavaExpr, JavaFile, JavaMethodDecl, JavaStmt, parse_java_file,
 };
+use crate::lib_model::{ActiveFileModels, LibraryModelRegistry};
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
@@ -31,15 +32,26 @@ pub fn scan_java_workspace(
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
+    scan_java_workspace_with_models(files, options, &LibraryModelRegistry::empty(), report);
+}
+
+pub fn scan_java_workspace_with_models(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    models: &LibraryModelRegistry,
+    report: &mut AstScanReport,
+) {
     if files.is_empty() {
         return;
     }
 
     // Pass 1: Parse every `.java` file once via `tree-sitter-java`
     let mut parsed_files: Vec<Option<JavaFile>> = Vec::with_capacity(files.len());
+    let mut file_models: Vec<ActiveFileModels> = Vec::with_capacity(files.len());
     for &(file, src) in files {
         report.files_scanned += 1;
         report.java_files += 1;
+        file_models.push(models.active_for_file(Language::Java, src));
         match parse_java_file(src) {
             Ok(jf) => parsed_files.push(Some(jf)),
             Err(err) => {
@@ -105,14 +117,20 @@ pub fn scan_java_workspace(
                 if f.is_static {
                     continue;
                 }
-                if let Some(kind) = classify_java_field_type(
+                let modeled_kind = file_models[file_idx].classify_type(&f.ty);
+                let classified = classify_java_field_type(
                     &f.ty,
                     f.init.as_ref(),
                     p_enums,
                     &cls.nested_enums,
                     &all_enums,
                     options.v06_go_java_precision_enabled(),
-                ) {
+                );
+                let final_kind = match (modeled_kind, classified) {
+                    (Some("handle"), None | Some("option")) => Some("handle"),
+                    (_, k) => k,
+                };
+                if let Some(kind) = final_kind {
                     fdefs.insert(f.name.clone(), (f.ty.clone(), kind));
                 } else if is_java_atomic_int_type(&f.ty, options.v06_go_java_precision_enabled()) {
                     atom_ints.insert(f.name.clone());
@@ -196,7 +214,12 @@ pub fn scan_java_workspace(
             .collect();
         class_method_clears.insert(
             anc_key.clone(),
-            collect_java_class_method_clears(cls, &known, options.v06_go_java_precision_enabled()),
+            collect_java_class_method_clears(
+                cls,
+                &known,
+                options.v06_go_java_precision_enabled(),
+                &file_models[anc_key.0],
+            ),
         );
     }
 
@@ -217,6 +240,7 @@ pub fn scan_java_workspace(
             fdefs,
             atom_ints,
             &ancestor_clears,
+            &file_models[ckey.0],
             options,
             report,
         );
@@ -400,6 +424,7 @@ fn collect_java_class_method_clears(
     cls: &JavaClassDecl,
     known_fields: &BTreeMap<String, &'static str>,
     v06_precision: bool,
+    file_models: &ActiveFileModels,
 ) -> BTreeMap<String, MethodClearSummary> {
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -407,7 +432,7 @@ fn collect_java_class_method_clears(
         if m.is_constructor || m.is_static {
             continue;
         }
-        let mut cfg = JavaMethodCfg::new(known_fields, &m.params, v06_precision);
+        let mut cfg = JavaMethodCfg::new(known_fields, &m.params, v06_precision, file_models);
         cfg.analyze_stmts(&m.body, false, false);
         raw.insert(
             m.name.clone(),
@@ -445,6 +470,7 @@ fn analyze_java_class(
     field_defs: JavaFieldMap,
     atomic_int_fields: BTreeSet<String>,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
+    file_models: &ActiveFileModels,
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
@@ -490,7 +516,7 @@ fn analyze_java_class(
         if m.is_static {
             continue;
         }
-        let mut cfg = JavaMethodCfg::new(&known_fields, &m.params, v06_precision);
+        let mut cfg = JavaMethodCfg::new(&known_fields, &m.params, v06_precision, file_models);
         cfg.field_types = field_tracks
             .iter()
             .map(|(k, sf)| (k.clone(), java_simple_type_name(&sf.ty)))
@@ -983,6 +1009,7 @@ fn method_returns_this(m: &JavaMethodDecl) -> bool {
 struct JavaMethodCfg<'a> {
     known_fields: &'a BTreeMap<String, &'static str>,
     v06_precision: bool,
+    file_models: &'a ActiveFileModels,
     field_types: BTreeMap<String, String>,
     local_types: BTreeMap<String, String>,
     shadowed: BTreeSet<String>,
@@ -1014,6 +1041,7 @@ impl<'a> JavaMethodCfg<'a> {
         known_fields: &'a BTreeMap<String, &'static str>,
         params: &[crate::java_parser::JavaParam],
         v06_precision: bool,
+        file_models: &'a ActiveFileModels,
     ) -> Self {
         let shadowed: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
         let local_types: BTreeMap<String, String> = params
@@ -1023,6 +1051,7 @@ impl<'a> JavaMethodCfg<'a> {
         Self {
             known_fields,
             v06_precision,
+            file_models,
             field_types: BTreeMap::new(),
             local_types,
             shadowed,
@@ -1339,10 +1368,19 @@ impl<'a> JavaMethodCfg<'a> {
                     Some(recv) => {
                         // Effectful release on a local removed from a collection (`item.close()`)
                         if let JavaExpr::Ident { name: loc, .. } = recv
-                            && is_java_release_method(method)
+                            && (is_java_release_method(method)
+                                || self.file_models.is_release_method(method))
                             && let Some(col) = self.removed_local_to_col.get(loc).cloned()
                         {
                             self.effectful_removed_cols.insert(col);
+                        }
+                        // Modeled static/module release call (`Helper.release(this.field)`)
+                        if let JavaExpr::Ident { name: recv_ident, .. } = recv
+                            && self.file_models.is_static_release_call(recv_ident, method)
+                            && let Some(arg0) = args.first()
+                            && let Some(rf) = self.field_name(arg0)
+                        {
+                            self.mark_clear(&rf, true, true, in_finally);
                         }
                         if let Some(rf) = self.field_name(recv) {
                             match method.as_str() {
@@ -1412,8 +1450,13 @@ impl<'a> JavaMethodCfg<'a> {
                                 "clear" => {
                                     self.mark_clear(&rf, true, true, in_finally);
                                 }
-                                m if is_java_release_method(m) => {
+                                m if is_java_release_method(m)
+                                    || self.file_models.is_release_method(m) =>
+                                {
                                     self.mark_clear(&rf, true, true, in_finally);
+                                }
+                                m if self.file_models.is_populate_method(m) => {
+                                    self.mark_populate(&rf);
                                 }
                                 _ => {
                                     self.scan_expr(recv, in_guard, protected_by_finally, in_finally);

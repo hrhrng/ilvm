@@ -450,3 +450,12 @@ obligation INV-ILVM-47 {
   gate: "6-kernel `ilvm attest-lean --paranoid` attestation + `sorry`/forged-axiom negative anti-vacuity rejection",
   anti_vacuity: "test_kernel_extension_soundness_6kernel_attestation_and_anti_vacuity",
 }
+
+obligation INV-ILVM-48 {
+  category: "Declarative Library Plugins",
+  description: "可插拔第三方库语义模型（Models-as-Data）必零代码执行、严格禁止任何 suppress/ignore/exempt 放水指令、按真实 import 门控并跨 5 语言保持 100% α 不变性",
+  formal: "`crates/ilvm-scan/src/lib_model.rs` parses pure-data `.toml` library models (built-in `models/reactor.toml`, `rxjs.toml`, `effect.toml`, `py-locks.toml`, CLI `--lib-model`, and `.ilvm/models/*.toml` auto-discovery), fails closed on unknown or forbidden suppression directives, gates activation by file imports, invalidates incremental scan caches via `fingerprint()`, and enriches Java/TS/Python/Go/Rust CFG resource tracking with zero user-identifier wordlists",
+  modules: ["crates/ilvm-scan/src/lib_model.rs", "models/reactor.toml", "models/rxjs.toml", "models/effect.toml", "models/py-locks.toml", "crates/ilvm-cli/src/cmd/fsm_scan.rs"],
+  gate: "Multi-language plugin suite + CLI auto-discovery/cache/forbidden-directive E2E + OFF vs ON ablation",
+  anti_vacuity: "cli_lib_model_builtin_autodiscovery_ablation_cache_and_forbid_suppress",
+}

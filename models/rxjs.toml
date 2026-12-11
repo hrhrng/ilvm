@@ -1,0 +1,38 @@
+# RxJS (TypeScript / JavaScript) — Declarative ILVM Library Effect Model (Models-as-Data)
+# Declares transition primitives ONLY (acquire / release / mutate / terminal / cancel_guard).
+
+[library]
+name = "rxjs"
+language = "ts"
+imports = ["rxjs"]
+
+[[resource_type]]
+type = "Subscription"
+acquire_calls = ["subscribe", "add"]
+release_calls = ["unsubscribe"]
+cancel_guards = ["takeUntil", "takeUntilDestroyed", "finalize"]
+
+[[resource_type]]
+type = "Subscriber"
+acquire_calls = ["subscribe", "add"]
+release_calls = ["unsubscribe", "complete"]
+
+[[state_sink]]
+type = "Subject"
+mutate_calls = ["next"]
+terminal_calls = ["complete", "error", "unsubscribe"]
+
+[[state_sink]]
+type = "BehaviorSubject"
+mutate_calls = ["next"]
+terminal_calls = ["complete", "error", "unsubscribe"]
+
+[[state_sink]]
+type = "ReplaySubject"
+mutate_calls = ["next"]
+terminal_calls = ["complete", "error", "unsubscribe"]
+
+[[state_sink]]
+type = "AsyncSubject"
+mutate_calls = ["next"]
+terminal_calls = ["complete", "error", "unsubscribe"]

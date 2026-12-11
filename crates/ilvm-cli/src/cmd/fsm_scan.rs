@@ -10,9 +10,10 @@ use ilvm_scan::extract::{
     extract_fsm_from_sources_with_options, extract_multi_object_fsm_with_options,
     inject_cli_invariants,
 };
+use ilvm_scan::lib_model::LibraryModelRegistry;
 use ilvm_scan::model::{AstFinding, AstScanReport, FindingKind, Language, ScanOptions, Severity};
 use ilvm_scan::scaffold::scaffold_ilvm_from_matrix;
-use ilvm_scan::scan_sources_with_options;
+use ilvm_scan::scan_sources_with_models;
 use super::sarif::{SarifLevel, SarifLogBuilder, SarifResult, SarifRule, rule_name_from_code};
 use super::{
     collect_rust_and_ts_prod_files, collect_rust_prod_files, env_disable_cf_fp_refinement,
@@ -23,7 +24,7 @@ use super::{
 pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let Some(target_path_str) = args.first() else {
         eprintln!(
-            "usage: ilvm fsm-scan <file_or_dir> [--ast] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json|sarif]"
+            "usage: ilvm fsm-scan <file_or_dir> [--ast] [--lib-model <preset|file|dir>] [--no-lib-model] [--core <pure_dir>] [--purity-check] [--scaffold <Type>] [--max-suspects N] [--format text|json|sarif]"
         );
         return ExitCode::FAILURE;
     };
@@ -41,6 +42,17 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
     let mut disable_sync_fsm = env_disable_sync_primitive_fsm();
     let mut disable_lock_set = env_disable_lock_set_inference();
     let mut disable_cf_fp_refinement = env_disable_cf_fp_refinement();
+    let mut lib_model_specs: Vec<String> = Vec::new();
+    let mut disable_lib_models = matches!(
+        std::env::var("ILVM_LIB_MODEL").ok().as_deref(),
+        Some("0" | "false" | "off" | "OFF" | "none")
+    );
+    if !disable_lib_models
+        && let Ok(env_spec) = std::env::var("ILVM_LIB_MODEL")
+        && !env_spec.trim().is_empty()
+    {
+        lib_model_specs.push(env_spec);
+    }
     let mut cache_path: Option<PathBuf> = None;
 
     let mut i = 1;
@@ -143,6 +155,23 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 disable_cf_fp_refinement = true;
                 i += 1;
             }
+            "--lib-model" => {
+                if let Some(spec) = args.get(i + 1) {
+                    lib_model_specs.push(spec.clone());
+                    use_ast = true;
+                    i += 2;
+                    continue;
+                }
+                eprintln!(
+                    "error: --lib-model requires a preset (reactor|rxjs|effect|py-locks|builtin) or .toml file/dir path"
+                );
+                return ExitCode::FAILURE;
+            }
+            "--no-lib-model" => {
+                disable_lib_models = true;
+                lib_model_specs.clear();
+                i += 1;
+            }
             "--cache" => {
                 if let Some(p) = args.get(i + 1) {
                     cache_path = Some(PathBuf::from(p));
@@ -214,6 +243,26 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
             loaded.push((rel, content, is_core));
         }
 
+        let mut lib_models = LibraryModelRegistry::empty();
+        if !disable_lib_models {
+            match LibraryModelRegistry::discover_in_target(&target_canon) {
+                Ok(discovered) => lib_models.extend(discovered),
+                Err(e) => {
+                    eprintln!("error: failed to load repository .ilvm/models plugin: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            for spec in &lib_model_specs {
+                match LibraryModelRegistry::load_from_spec(spec) {
+                    Ok(loaded_reg) => lib_models.extend(loaded_reg),
+                    Err(e) => {
+                        eprintln!("error: --lib-model `{spec}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+
         let scan_opts = ScanOptions {
             audit_outer_enums: core_canon.is_some(),
             heuristic_audit: false,
@@ -233,13 +282,13 @@ pub(crate) fn cmd_fsm_scan(args: &[String]) -> ExitCode {
                 .filter(|(_, _, is_core)| !*is_core)
                 .map(|(p, s, _)| (p.as_str(), s.as_str()))
                 .collect();
-            scan_with_incremental_cache(&non_core, scan_opts, cpath)
+            scan_with_incremental_cache(&non_core, scan_opts, &lib_models, cpath)
         } else {
             let ast_input = loaded
                 .iter()
                 .filter(|(_, _, is_core)| !*is_core)
                 .map(|(p, s, _)| (p.as_str(), s.as_str()));
-            scan_sources_with_options(ast_input, scan_opts)
+            scan_sources_with_models(ast_input, scan_opts, &lib_models)
         };
         if min_score > 0 {
             ast_report
@@ -1003,9 +1052,9 @@ struct CachedFileEntry {
     findings: Vec<AstFinding>,
 }
 
-fn cache_options_fingerprint(opts: ScanOptions) -> String {
+fn cache_options_fingerprint(opts: ScanOptions, lib_models: &LibraryModelRegistry) -> String {
     let raw = format!(
-        "v3:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "v4:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         env!("CARGO_PKG_VERSION"),
         opts.audit_outer_enums as u8,
         opts.heuristic_audit as u8,
@@ -1015,6 +1064,7 @@ fn cache_options_fingerprint(opts: ScanOptions) -> String {
         opts.disable_sync_primitive_fsm as u8,
         opts.disable_lock_set_inference as u8,
         opts.disable_cf_fp_refinement as u8,
+        lib_models.fingerprint(),
     );
     fnv1a_hex(&raw)
 }
@@ -1223,9 +1273,10 @@ fn file_dir_key(rel: &str) -> &str {
 fn scan_with_incremental_cache(
     files: &[(&str, &str)],
     opts: ScanOptions,
+    lib_models: &LibraryModelRegistry,
     cache_path: &PathBuf,
 ) -> AstScanReport {
-    let fp = cache_options_fingerprint(opts);
+    let fp = cache_options_fingerprint(opts, lib_models);
     let old_cache = load_scan_cache(cache_path, &fp);
 
     let mut cur_hashes: BTreeMap<&str, String> = BTreeMap::new();
@@ -1268,7 +1319,7 @@ fn scan_with_incremental_cache(
     let delta_report = if dirty_inputs.is_empty() {
         AstScanReport::default()
     } else {
-        scan_sources_with_options(dirty_inputs.iter().copied(), opts)
+        scan_sources_with_models(dirty_inputs.iter().copied(), opts, lib_models)
     };
 
     let mut delta_findings_by_file: BTreeMap<String, Vec<AstFinding>> = BTreeMap::new();

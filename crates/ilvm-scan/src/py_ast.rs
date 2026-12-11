@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustpython_parser::ast::{self, Constant, ExceptHandler, Expr, Mod, Ranged, Stmt, UnaryOp};
 use rustpython_parser::{Mode, parse};
 
+use crate::lib_model::{ActiveFileModels, LibraryModelRegistry};
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, ScanOptions, Severity, TypeStateMatrix, is_audit_teardown_name,
@@ -21,6 +22,15 @@ pub fn scan_py_file(file: &str, src: &str, report: &mut AstScanReport) {
 /// and ancestor method clear summaries so subclasses inherit parent fields/waiters/locks and
 /// `super().<method>()` / inherited helper cleanup semantics across files without running mypy/pyright.
 pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &mut AstScanReport) {
+    scan_py_workspace_with_models(files, options, &LibraryModelRegistry::empty(), report);
+}
+
+pub fn scan_py_workspace_with_models(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    models: &LibraryModelRegistry,
+    report: &mut AstScanReport,
+) {
     if files.is_empty() {
         return;
     }
@@ -33,10 +43,12 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
     // Pass 1: Parse each Python file once
     let mut parsed_modules: Vec<Option<ast::ModModule>> = Vec::with_capacity(files.len());
     let mut line_indices: Vec<LineIndex> = Vec::with_capacity(files.len());
+    let mut file_models: Vec<ActiveFileModels> = Vec::with_capacity(files.len());
     for &(file, src) in files {
         report.files_scanned += 1;
         report.py_files += 1;
         line_indices.push(LineIndex::new(src));
+        file_models.push(models.active_for_file(Language::Python, src));
         match parse(src, Mode::Module, file) {
             Ok(Mod::Module(m)) => parsed_modules.push(Some(m)),
             Ok(_) => parsed_modules.push(None),
@@ -98,7 +110,7 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 .collect();
             raw_bases.insert(ckey.clone(), bases);
             classes_by_name.entry(cname).or_default().push(file_idx);
-            class_own_defs.insert(ckey, collect_py_class_defs(cls));
+            class_own_defs.insert(ckey, collect_py_class_defs(cls, &file_models[file_idx]));
         }
         file_classes[file_idx] = classes;
     }
@@ -188,6 +200,7 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                     &workspace_release_methods,
                     &line_indices[file_idx],
                     cf_fp_filter,
+                    &file_models[file_idx],
                 ),
             );
         }
@@ -216,6 +229,7 @@ pub fn scan_py_workspace(files: &[(&str, &str)], options: ScanOptions, report: &
                 resolved,
                 &ancestor_clears,
                 &workspace_release_methods,
+                &file_models[file_idx],
                 file_has_cancel_safe_rollback,
                 options,
                 report,
@@ -231,6 +245,7 @@ fn collect_py_class_method_clears(
     workspace_release_methods: &BTreeMap<String, BTreeSet<String>>,
     lines: &LineIndex,
     cf_fp_filter: bool,
+    file_models: &ActiveFileModels,
 ) -> BTreeMap<String, MethodClearSummary> {
     let empty_helpers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut raw: BTreeMap<String, MethodClearSummary> = BTreeMap::new();
@@ -252,6 +267,7 @@ fn collect_py_class_method_clears(
             lines,
             is_async,
             cf_fp_filter,
+            file_models,
         );
         cfg.analyze_stmts(body, false, false);
         raw.insert(
@@ -750,7 +766,10 @@ fn extract_py_base_class_name(expr: &Expr) -> Option<String> {
     }
 }
 
-fn collect_py_class_defs(cls: &ast::StmtClassDef) -> PyClassDefs {
+fn collect_py_class_defs(
+    cls: &ast::StmtClassDef,
+    file_models: &ActiveFileModels,
+) -> PyClassDefs {
     let mut defs = PyClassDefs::default();
     for stmt in &cls.body {
         match stmt {
@@ -763,6 +782,7 @@ fn collect_py_class_defs(cls: &ast::StmtClassDef) -> PyClassDefs {
                         &fname,
                         &ty_str,
                         init_ty.as_deref(),
+                        file_models,
                         &mut defs.field_defs,
                         &mut defs.sync_waiters,
                         &mut defs.sync_locks,
@@ -779,6 +799,7 @@ fn collect_py_class_defs(cls: &ast::StmtClassDef) -> PyClassDefs {
                                 &fname,
                                 &init_ty,
                                 None,
+                                file_models,
                                 &mut defs.field_defs,
                                 &mut defs.sync_waiters,
                                 &mut defs.sync_locks,
@@ -792,6 +813,7 @@ fn collect_py_class_defs(cls: &ast::StmtClassDef) -> PyClassDefs {
             {
                 collect_init_self_fields(
                     &f.body,
+                    file_models,
                     &mut defs.field_defs,
                     &mut defs.sync_waiters,
                     &mut defs.sync_locks,
@@ -884,6 +906,7 @@ fn analyze_py_class(
     resolved: PyClassDefs,
     ancestor_clears: &BTreeMap<String, (usize, MethodClearSummary)>,
     workspace_release_methods: &BTreeMap<String, BTreeSet<String>>,
+    file_models: &ActiveFileModels,
     file_has_cancel_safe_rollback: bool,
     options: ScanOptions,
     report: &mut AstScanReport,
@@ -944,6 +967,7 @@ fn analyze_py_class(
             lines,
             is_async,
             cf_fp_filter,
+            file_models,
         );
         pre.analyze_stmts(body, false, false);
         raw_method_clears.insert(mname.clone(), pre.clears);
@@ -1027,6 +1051,7 @@ fn analyze_py_class(
             lines,
             is_async,
             cf_fp_filter,
+            file_models,
         );
         cfg.analyze_stmts(body, false, false);
         if cfg.has_cancel_safe_except_rollback {
@@ -1585,6 +1610,7 @@ fn record_py_field(
     fname: &str,
     ty_str: &str,
     init_ty: Option<&str>,
+    file_models: &ActiveFileModels,
     field_defs: &mut BTreeMap<String, (String, &'static str)>,
     sync_waiters: &mut BTreeMap<String, String>,
     sync_locks: &mut BTreeMap<String, String>,
@@ -1594,6 +1620,12 @@ fn record_py_field(
     } else {
         ty_str
     };
+    if let Some(kind) = file_models.classify_type(effective) {
+        field_defs
+            .entry(fname.to_string())
+            .or_insert_with(|| (effective.to_string(), kind));
+        return;
+    }
     let lower = effective.to_ascii_lowercase();
     if is_py_sync_waiter_type(&lower) {
         sync_waiters.insert(fname.to_string(), effective.to_string());
@@ -1612,6 +1644,7 @@ fn record_py_field(
 
 fn collect_init_self_fields(
     stmts: &[Stmt],
+    file_models: &ActiveFileModels,
     field_defs: &mut BTreeMap<String, (String, &'static str)>,
     sync_waiters: &mut BTreeMap<String, String>,
     sync_locks: &mut BTreeMap<String, String>,
@@ -1626,6 +1659,7 @@ fn collect_init_self_fields(
                             &fname,
                             &init_ty,
                             None,
+                            file_models,
                             field_defs,
                             sync_waiters,
                             sync_locks,
@@ -1641,6 +1675,7 @@ fn collect_init_self_fields(
                         &fname,
                         &ty_str,
                         init_ty.as_deref(),
+                        file_models,
                         field_defs,
                         sync_waiters,
                         sync_locks,
@@ -1648,8 +1683,8 @@ fn collect_init_self_fields(
                 }
             }
             Stmt::If(ifs) => {
-                collect_init_self_fields(&ifs.body, field_defs, sync_waiters, sync_locks);
-                collect_init_self_fields(&ifs.orelse, field_defs, sync_waiters, sync_locks);
+                collect_init_self_fields(&ifs.body, file_models, field_defs, sync_waiters, sync_locks);
+                collect_init_self_fields(&ifs.orelse, file_models, field_defs, sync_waiters, sync_locks);
             }
             _ => {}
         }
@@ -1965,6 +2000,7 @@ struct PyMethodCfg<'a> {
     lines: &'a LineIndex,
     is_async: bool,
     cf_fp_filter: bool,
+    file_models: &'a ActiveFileModels,
     reads: BTreeSet<String>,
     guards: BTreeSet<String>,
     populates: BTreeSet<String>,
@@ -1997,6 +2033,7 @@ struct PyMethodCfg<'a> {
 }
 
 impl<'a> PyMethodCfg<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         known_fields: &'a BTreeMap<String, &'static str>,
         helper_clears: &'a BTreeMap<String, BTreeSet<String>>,
@@ -2005,6 +2042,7 @@ impl<'a> PyMethodCfg<'a> {
         lines: &'a LineIndex,
         is_async: bool,
         cf_fp_filter: bool,
+        file_models: &'a ActiveFileModels,
     ) -> Self {
         Self {
             known_fields,
@@ -2014,6 +2052,7 @@ impl<'a> PyMethodCfg<'a> {
             lines,
             is_async,
             cf_fp_filter,
+            file_models,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -2117,7 +2156,8 @@ impl<'a> PyMethodCfg<'a> {
         if matches!(
             mname,
             "clear" | "cancel" | "close" | "aclose" | "terminate" | "kill" | "shutdown" | "dispose"
-        ) {
+        ) || self.file_models.is_release_method(mname)
+        {
             return true;
         }
         if !self.cf_fp_filter {
@@ -2334,6 +2374,7 @@ impl<'a> PyMethodCfg<'a> {
                 self.lines,
                 self.is_async,
                 self.cf_fp_filter,
+                self.file_models,
             );
             sub.analyze_stmts(&eh.body, true, true);
             // Include 1-hop helper clears (`self._release_acquired()` / `self._close_binding_queues()`)
@@ -2437,6 +2478,7 @@ impl<'a> PyMethodCfg<'a> {
                 self.lines,
                 self.is_async,
                 self.cf_fp_filter,
+                self.file_models,
             );
             sub.analyze_stmts(&eh.body, true, true);
             let mut eh_clears = sub.clears.clone();
@@ -2516,9 +2558,16 @@ impl<'a> PyMethodCfg<'a> {
                                     | "kill"
                                     | "shutdown"
                                     | "dispose"
-                            ) || (self.cf_fp_filter && mname == "release"))
+                            ) || (self.cf_fp_filter && mname == "release")
+                                || self.file_models.is_release_method(mname))
                         {
                             self.effectful_removed_fields.insert(col);
+                        }
+                        if self.file_models.is_static_release_call(n.id.as_str(), mname)
+                            && let Some(arg0) = call.args.first()
+                            && let Some(field) = extract_self_attr(arg0)
+                        {
+                            self.record_clear(&field, line, in_cancel_safe_try, true, true);
                         }
                         if self.cf_fp_filter
                             && let Some(alias_field) = self.local_aliases.get(n.id.as_str()).cloned()
@@ -2542,7 +2591,8 @@ impl<'a> PyMethodCfg<'a> {
                                 | "put_nowait"
                                 | "setdefault"
                                 | "update"
-                        ) {
+                        ) || self.file_models.is_populate_method(mname)
+                        {
                             self.record_populate(&field);
                             return;
                         }

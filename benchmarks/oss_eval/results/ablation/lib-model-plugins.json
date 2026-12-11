@@ -1,0 +1,230 @@
+{
+  "ablation": "lib_model_plugins",
+  "flag": "--lib-model <preset|file|dir> / --no-lib-model / ILVM_LIB_MODEL",
+  "builtin_plugins": [
+    "reactor",
+    "rxjs",
+    "effect",
+    "py-locks"
+  ],
+  "oss_splits": {
+    "dev": {
+      "off": {
+        "wall_ms": 353.4,
+        "total_cases": 25,
+        "repos_covered": 13,
+        "ast_cfg_hits": 20,
+        "ast_cfg_recall_pct": 80.0,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 24.0,
+        "causal_field_hits": 3,
+        "causal_field_recall_pct": 12.0,
+        "causal_field_or_line_hits": 4,
+        "causal_field_or_line_recall_pct": 16.0,
+        "field_level_cleared_hits": 3,
+        "field_level_cleared_pct": 12.0,
+        "rust_hits": 13,
+        "rust_total": 15,
+        "ts_hits": 7,
+        "ts_total": 10,
+        "py_hits": 0,
+        "py_total": 0,
+        "l1_lexer_ablation_hits": 3,
+        "l1_lexer_ablation_recall_pct": 12.0,
+        "localized_cfg_fix_cleared": 2,
+        "avg_scan_ms": 4.71
+      },
+      "on": {
+        "wall_ms": 330.3,
+        "total_cases": 25,
+        "repos_covered": 13,
+        "ast_cfg_hits": 21,
+        "ast_cfg_recall_pct": 84.0,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 24.0,
+        "causal_field_hits": 3,
+        "causal_field_recall_pct": 12.0,
+        "causal_field_or_line_hits": 4,
+        "causal_field_or_line_recall_pct": 16.0,
+        "field_level_cleared_hits": 3,
+        "field_level_cleared_pct": 12.0,
+        "rust_hits": 13,
+        "rust_total": 15,
+        "ts_hits": 8,
+        "ts_total": 10,
+        "py_hits": 0,
+        "py_total": 0,
+        "l1_lexer_ablation_hits": 3,
+        "l1_lexer_ablation_recall_pct": 12.0,
+        "localized_cfg_fix_cleared": 2,
+        "avg_scan_ms": 4.62
+      }
+    },
+    "val1_holdout": {
+      "off": {
+        "wall_ms": 151.1,
+        "total_cases": 14,
+        "repos_covered": 6,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 42.9,
+        "causal_field_hits": 0,
+        "causal_field_recall_pct": 0.0,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 7.1,
+        "field_level_cleared_hits": 0,
+        "field_level_cleared_pct": 0.0,
+        "rust_hits": 1,
+        "rust_total": 4,
+        "ts_hits": 2,
+        "ts_total": 4,
+        "py_hits": 6,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 1,
+        "l1_lexer_ablation_recall_pct": 7.1,
+        "localized_cfg_fix_cleared": 0,
+        "avg_scan_ms": 3.57
+      },
+      "on": {
+        "wall_ms": 145.6,
+        "total_cases": 14,
+        "repos_covered": 6,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 64.3,
+        "localized_cfg_total": 6,
+        "localized_cfg_recall_pct": 42.9,
+        "causal_field_hits": 0,
+        "causal_field_recall_pct": 0.0,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 7.1,
+        "field_level_cleared_hits": 0,
+        "field_level_cleared_pct": 0.0,
+        "rust_hits": 1,
+        "rust_total": 4,
+        "ts_hits": 2,
+        "ts_total": 4,
+        "py_hits": 6,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 1,
+        "l1_lexer_ablation_recall_pct": 7.1,
+        "localized_cfg_fix_cleared": 0,
+        "avg_scan_ms": 3.4
+      }
+    },
+    "blind_holdout2": {
+      "off": {
+        "wall_ms": 185.9,
+        "total_cases": 15,
+        "repos_covered": 7,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "localized_cfg_total": 5,
+        "localized_cfg_recall_pct": 33.3,
+        "causal_field_hits": 1,
+        "causal_field_recall_pct": 6.7,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 6.7,
+        "field_level_cleared_hits": 1,
+        "field_level_cleared_pct": 6.7,
+        "rust_hits": 0,
+        "rust_total": 4,
+        "ts_hits": 4,
+        "ts_total": 5,
+        "py_hits": 5,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 0,
+        "l1_lexer_ablation_recall_pct": 0.0,
+        "localized_cfg_fix_cleared": 1,
+        "avg_scan_ms": 4.22
+      },
+      "on": {
+        "wall_ms": 184.3,
+        "total_cases": 15,
+        "repos_covered": 7,
+        "ast_cfg_hits": 9,
+        "ast_cfg_recall_pct": 60.0,
+        "localized_cfg_total": 5,
+        "localized_cfg_recall_pct": 33.3,
+        "causal_field_hits": 1,
+        "causal_field_recall_pct": 6.7,
+        "causal_field_or_line_hits": 1,
+        "causal_field_or_line_recall_pct": 6.7,
+        "field_level_cleared_hits": 1,
+        "field_level_cleared_pct": 6.7,
+        "rust_hits": 0,
+        "rust_total": 4,
+        "ts_hits": 4,
+        "ts_total": 5,
+        "py_hits": 5,
+        "py_total": 6,
+        "l1_lexer_ablation_hits": 0,
+        "l1_lexer_ablation_recall_pct": 0.0,
+        "localized_cfg_fix_cleared": 1,
+        "avg_scan_ms": 4.11
+      }
+    }
+  },
+  "reactive_repos": {
+    "reactor_netty": {
+      "preset": "reactor",
+      "off": {
+        "files_scanned": 358,
+        "total_findings": 15,
+        "implicit_fsm_count": 15,
+        "bug_class_alerts": 0,
+        "by_kind": {},
+        "wall_ms": 209.1
+      },
+      "on": {
+        "files_scanned": 358,
+        "total_findings": 19,
+        "implicit_fsm_count": 17,
+        "bug_class_alerts": 2,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 2
+        },
+        "wall_ms": 208.6
+      },
+      "delta_bug_alerts": 2,
+      "delta_implicit_fsm": 2,
+      "added_alerts": [
+        "reactor-netty-http/src/main/java/reactor/netty/http/client/WebsocketClientOperations.java:68 [ASYMMETRIC_CLEANUP] WebsocketClientOperations — class `WebsocketClientOperations` teardown [onInboundNext, onInboundClose] does not clear tracked resource(s)/map(s)/timer(s) [onCloseState]",
+        "reactor-netty-http/src/main/java/reactor/netty/http/server/WebsocketServerOperations.java:74 [ASYMMETRIC_CLEANUP] WebsocketServerOperations — class `WebsocketServerOperations` teardown [onInboundNext, onOutboundError, onInboundCancel] does not clear tracked resource(s)/map(s)/timer"
+      ],
+      "removed_alerts": []
+    },
+    "mcp_java_sdk": {
+      "preset": "reactor",
+      "off": {
+        "files_scanned": 227,
+        "total_findings": 9,
+        "implicit_fsm_count": 7,
+        "bug_class_alerts": 2,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 1,
+          "EARLY_RETURN_STATE_TEAR": 1
+        },
+        "wall_ms": 149.7
+      },
+      "on": {
+        "files_scanned": 227,
+        "total_findings": 14,
+        "implicit_fsm_count": 10,
+        "bug_class_alerts": 4,
+        "by_kind": {
+          "ASYMMETRIC_CLEANUP": 3,
+          "EARLY_RETURN_STATE_TEAR": 1
+        },
+        "wall_ms": 148.9
+      },
+      "delta_bug_alerts": 2,
+      "delta_implicit_fsm": 3,
+      "added_alerts": [
+        "mcp-core/src/main/java/io/modelcontextprotocol/client/transport/StdioClientTransport.java:43 [ASYMMETRIC_CLEANUP] StdioClientTransport — class `StdioClientTransport` teardown [handleOutbound] does not clear tracked resource(s)/map(s)/timer(s) [errorScheduler, errorSink, inboun",
+        "mcp-core/src/main/java/io/modelcontextprotocol/server/transport/StdioServerTransportProvider.java:146 [ASYMMETRIC_CLEANUP] StdioMcpSessionTransport — class `StdioMcpSessionTransport` teardown [initProcessing, handleIncomingMessages] does not clear tracked resource(s)/map(s)/timer(s) [outbo"
+      ],
+      "removed_alerts": []
+    }
+  }
+}

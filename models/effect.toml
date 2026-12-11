@@ -1,0 +1,51 @@
+# Effect.js (TypeScript) — Declarative ILVM Library Effect Model (Models-as-Data)
+# Declares transition primitives ONLY (acquire / release / static_release / mutate / terminal / cancel_guard).
+
+[library]
+name = "effect"
+language = "ts"
+imports = ["effect", "@effect/"]
+
+[[resource_type]]
+type = "Fiber"
+acquire_calls = ["fork", "forkDaemon", "forkScoped", "runFork"]
+release_calls = ["interrupt", "interruptFork", "unsafeInterruptAsFork"]
+static_release_calls = ["Fiber.interrupt", "Fiber.interruptFork", "Fiber.join", "Fiber.await"]
+cancel_guards = ["ensuring", "onInterrupt", "acquireRelease"]
+
+[[resource_type]]
+type = "RuntimeFiber"
+acquire_calls = ["runFork"]
+release_calls = ["unsafeInterruptAsFork"]
+static_release_calls = ["Fiber.interrupt", "Fiber.interruptFork"]
+cancel_guards = ["ensuring", "onInterrupt"]
+
+[[resource_type]]
+type = "CloseableScope"
+acquire_calls = ["make", "fork"]
+release_calls = ["close"]
+static_release_calls = ["Scope.close"]
+
+[[resource_type]]
+type = "Scope"
+acquire_calls = ["make", "fork"]
+release_calls = ["close"]
+static_release_calls = ["Scope.close"]
+
+[[state_sink]]
+type = "Queue"
+mutate_calls = ["offer", "offerAll", "unsafeOffer"]
+terminal_calls = ["shutdown"]
+static_release_calls = ["Queue.shutdown"]
+
+[[state_sink]]
+type = "PubSub"
+mutate_calls = ["publish", "publishAll"]
+terminal_calls = ["shutdown"]
+static_release_calls = ["PubSub.shutdown"]
+
+[[state_sink]]
+type = "Deferred"
+mutate_calls = ["succeed", "fail", "complete"]
+terminal_calls = ["succeed", "fail", "done", "interrupt"]
+static_release_calls = ["Deferred.succeed", "Deferred.fail", "Deferred.done", "Deferred.interrupt"]

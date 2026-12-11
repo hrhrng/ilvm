@@ -1,0 +1,42 @@
+# Python Third-Party Lock & Resource Libraries — Declarative ILVM Library Effect Model
+# Covers filelock, redis.lock, portalocker, fasteners, flufl.lock, etc.
+
+[library]
+name = "py-locks"
+language = "python"
+imports = ["filelock", "redis", "portalocker", "fasteners", "flufl.lock", "kazoo", "etcd3"]
+
+[[resource_type]]
+type = "FileLock"
+acquire_calls = ["acquire"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "SoftFileLock"
+acquire_calls = ["acquire"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "UnixFileLock"
+acquire_calls = ["acquire"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "WindowsFileLock"
+acquire_calls = ["acquire"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "Lock"
+acquire_calls = ["acquire"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "InterProcessLock"
+acquire_calls = ["acquire"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "InterProcessReaderWriterLock"
+acquire_calls = ["acquire_read_lock", "acquire_write_lock"]
+release_calls = ["release_read_lock", "release_write_lock"]

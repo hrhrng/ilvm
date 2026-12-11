@@ -7,6 +7,7 @@ use syn::{
     ExprTry, Fields, FnArg, ImplItem, Item, ItemFn, ItemImpl, Pat, ReturnType, Stmt, Type,
 };
 
+use crate::lib_model::{ActiveFileModels, LibraryModelRegistry};
 use crate::model::{
     AstFinding, AstScanReport, AstStateField, FindingKind, HelperClearsMap, Language,
     MethodFieldSummary, OuterEnumSummary, ScanOptions, Severity, TypeStateMatrix,
@@ -95,6 +96,15 @@ pub fn scan_rust_workspace(
     options: ScanOptions,
     report: &mut AstScanReport,
 ) {
+    scan_rust_workspace_with_models(files, options, &LibraryModelRegistry::empty(), report);
+}
+
+pub fn scan_rust_workspace_with_models(
+    files: &[(&str, &str)],
+    options: ScanOptions,
+    models: &LibraryModelRegistry,
+    report: &mut AstScanReport,
+) {
     if files.is_empty() {
         return;
     }
@@ -108,7 +118,7 @@ pub fn scan_rust_workspace(
             std::thread::Builder::new()
                 .name("ilvm-rust-scan".to_string())
                 .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(s, || scan_rust_workspace_inner(files, options, report))
+                .spawn_scoped(s, || scan_rust_workspace_inner(files, options, models, report))
                 .ok()
                 .and_then(|h| h.join().ok())
                 .is_some()
@@ -118,19 +128,22 @@ pub fn scan_rust_workspace(
         }
     }
 
-    scan_rust_workspace_inner(files, options, report);
+    scan_rust_workspace_inner(files, options, models, report);
 }
 
 fn scan_rust_workspace_inner(
     files: &[(&str, &str)],
     options: ScanOptions,
+    models: &LibraryModelRegistry,
     report: &mut AstScanReport,
 ) {
     // Pass 1: Parse each Rust file once and collect all production structs, enums, impls, and free fns
     let mut parsed_files: Vec<Option<syn::File>> = Vec::with_capacity(files.len());
+    let mut file_models: Vec<ActiveFileModels> = Vec::with_capacity(files.len());
     for &(file, src) in files {
         report.files_scanned += 1;
         report.rust_files += 1;
+        file_models.push(models.active_for_file(Language::Rust, src));
         match syn::parse_file(src) {
             Ok(f) => parsed_files.push(Some(f)),
             Err(err) => {
@@ -167,6 +180,7 @@ fn scan_rust_workspace_inner(
             &mut local_free_fns,
             &mut has_small_int,
             options.heuristic_audit,
+            &file_models[file_idx],
         );
         file_has_small_int_consts[file_idx] = has_small_int;
         for (sname, sinfo) in local_structs {
@@ -401,6 +415,7 @@ fn scan_rust_workspace_inner(
                 &type_name,
                 wrapper_targets,
                 options.cf_fp_refinement_enabled(),
+                &file_models[*impl_file_idx],
             );
             cfg.analyze_block(&method.block);
             cfg.finalize_early_return_tears();
@@ -1474,6 +1489,7 @@ fn scan_rust_workspace_inner(
     detect_rust_sync_reentrant_arm_after_stop(files, &file_impls, report);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_prod_items<'a>(
     items: &'a [Item],
     structs: &mut BTreeMap<String, RustStructInfo>,
@@ -1482,6 +1498,7 @@ fn collect_prod_items<'a>(
     free_fns: &mut Vec<&'a ItemFn>,
     has_small_int_consts: &mut bool,
     heuristic_audit: bool,
+    file_models: &ActiveFileModels,
 ) {
     for item in items {
         match item {
@@ -1498,6 +1515,7 @@ fn collect_prod_items<'a>(
                         free_fns,
                         has_small_int_consts,
                         heuristic_audit,
+                        file_models,
                     );
                 }
             }
@@ -1535,7 +1553,13 @@ fn collect_prod_items<'a>(
                         if let Some(ident) = &f.ident {
                             let fname = ident.to_string();
                             let fty = compact_type(&f.ty);
-                            if let Some(kind) = classify_rust_type_with_audit(&fty, heuristic_audit) {
+                            let modeled_kind = file_models.classify_type(&fty);
+                            let classified = classify_rust_type_with_audit(&fty, heuristic_audit);
+                            let final_kind = match (modeled_kind, classified) {
+                                (Some("handle"), None | Some("option")) => Some("handle"),
+                                (_, k) => k,
+                            };
+                            if let Some(kind) = final_kind {
                                 fields.insert(fname.clone(), (fty.clone(), kind));
                             }
                             all_fields.insert(fname, fty);
@@ -2011,6 +2035,7 @@ struct MethodCfgAnalysis<'a> {
 
     // Path-sensitive intra-procedural CFG tracking
     cf_fp_refinement: bool,
+    file_models: &'a ActiveFileModels,
     saved_field_snapshots: BTreeMap<String, String>,
     in_guard: bool,
     in_lazy_option_guard: Option<String>,
@@ -2043,12 +2068,14 @@ impl<'a> MethodCfgAnalysis<'a> {
         type_name: &'a str,
         wrapper_targets: &'a WrapperTargetsMap,
         cf_fp_refinement: bool,
+        file_models: &'a ActiveFileModels,
     ) -> Self {
         Self {
             known_fields,
             all_struct_fields,
             type_name,
             wrapper_targets,
+            file_models,
             reads: BTreeSet::new(),
             guards: BTreeSet::new(),
             populates: BTreeSet::new(),
@@ -2980,6 +3007,20 @@ impl<'ast> Visit<'ast> for StmtOrderVisitor<'_, '_> {
                     } else {
                         self.cfg.record_populate(&field);
                     }
+                    return;
+                }
+                m if self.cfg.file_models.is_release_method(m) => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg.record_clear(&field, line, true, true);
+                    return;
+                }
+                m if self.cfg.file_models.is_populate_method(m) => {
+                    for arg in &node.args {
+                        self.visit_expr(arg);
+                    }
+                    self.cfg.record_populate(&field);
                     return;
                 }
                 _ => {
