@@ -1,0 +1,512 @@
+{
+  "benchmark_id": "baseline_comparison_4way",
+  "generated_at_utc": "2026-12-11T21:34:13Z",
+  "machine": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "cpu_count": 12
+  },
+  "tool_versions": {
+    "ilvm": "ilvm 1.0.0",
+    "tlc": "TLC 2.19 (tla2tools.jar, OpenJDK 21, -workers 1)",
+    "stateright": "stateright 0.31.0 (rustc release, threads(1))",
+    "quint": "@informalsystems/quint 0.35.0 (--backend rust --n-threads 1 --max-samples 10000 --max-steps 25)"
+  },
+  "methodology": "5 sequential fresh-process runs per tool/protocol (single-threaded); median wall-clock ms and peak RSS MB measured via /usr/bin/time -l; verbatim upstream tlaplus/Examples @ efba04f0a2b0 + scaled TwoPhase5RM (8,832 states).",
+  "summary": {
+    "protocols_count": 9,
+    "verdict_agreement_all_4_tools": true,
+    "median_speedup_ilvm_vs_tlc": 183.13,
+    "median_speedup_ilvm_vs_quint_sim": 137.42,
+    "median_speedup_ilvm_vs_stateright_edit_cycle": 389.68,
+    "stateright_incremental_recompile_median_ms": 1446.21,
+    "median_rss_mb": {
+      "ilvm": 4.25,
+      "tlc_2_19": 113.52,
+      "stateright_warm": 2.25,
+      "quint_0_35_rust_sim": 138.5
+    },
+    "total_loc": {
+      "ilvm": 528,
+      "tla_plus_cfg": 524,
+      "stateright_rs": 643,
+      "quint_qnt": 478
+    }
+  },
+  "protocols": [
+    {
+      "protocol": "TCommit",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 60,
+        "tla_plus_cfg": 25,
+        "stateright_rs": 61,
+        "quint_qnt": 42
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 34,
+        "cex_steps": 0,
+        "median_ms": 3.73,
+        "min_ms": 3.56,
+        "max_ms": 3.93,
+        "median_rss_mb": 4.25,
+        "z3_smt_unbounded": {
+          "status": "PROVED_UNBOUNDED",
+          "wall_ms": 13.79
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 34,
+        "median_ms": 644.85,
+        "min_ms": 612.91,
+        "max_ms": 655.14,
+        "median_rss_mb": 107.55
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 34,
+        "cex_steps": 0,
+        "warm_median_ms": 7.31,
+        "edit_compile_plus_run_ms": 1453.52,
+        "min_ms": 6.16,
+        "max_ms": 467.89,
+        "median_rss_mb": 2.25
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 425.06,
+        "min_ms": 420.23,
+        "max_ms": 442.37,
+        "median_rss_mb": 141.61
+      },
+      "speedup_ilvm_vs_tlc": 172.88,
+      "speedup_ilvm_vs_quint_sim": 113.96,
+      "speedup_ilvm_vs_stateright_edit_cycle": 389.68
+    },
+    {
+      "protocol": "TwoPhase",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 85,
+        "tla_plus_cfg": 63,
+        "stateright_rs": 92,
+        "quint_qnt": 103
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 288,
+        "cex_steps": 0,
+        "median_ms": 6.82,
+        "min_ms": 6.6,
+        "max_ms": 7.52,
+        "median_rss_mb": 5.14,
+        "z3_smt_unbounded": {
+          "status": "INDUCTIVE_STEP_SPURIOUS",
+          "wall_ms": 43.85
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 288,
+        "median_ms": 675.1,
+        "min_ms": 638.41,
+        "max_ms": 684.32,
+        "median_rss_mb": 113.52
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 288,
+        "cex_steps": 0,
+        "warm_median_ms": 8.35,
+        "edit_compile_plus_run_ms": 1454.56,
+        "min_ms": 5.21,
+        "max_ms": 11.39,
+        "median_rss_mb": 2.47
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 1105.7,
+        "min_ms": 1098.85,
+        "max_ms": 1106.23,
+        "median_rss_mb": 140.11
+      },
+      "speedup_ilvm_vs_tlc": 98.99,
+      "speedup_ilvm_vs_quint_sim": 162.13,
+      "speedup_ilvm_vs_stateright_edit_cycle": 213.28
+    },
+    {
+      "protocol": "Lock",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 35,
+        "tla_plus_cfg": 68,
+        "stateright_rs": 58,
+        "quint_qnt": 22
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 12,
+        "cex_steps": 0,
+        "median_ms": 3.48,
+        "min_ms": 3.03,
+        "max_ms": 3.93,
+        "median_rss_mb": 4.14,
+        "z3_smt_unbounded": {
+          "status": "PROVED_UNBOUNDED",
+          "wall_ms": 10.15
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 12,
+        "median_ms": 656.33,
+        "min_ms": 618.67,
+        "max_ms": 675.84,
+        "median_rss_mb": 109.72
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 12,
+        "cex_steps": 0,
+        "warm_median_ms": 6.77,
+        "edit_compile_plus_run_ms": 1452.98,
+        "min_ms": 5.17,
+        "max_ms": 10.51,
+        "median_rss_mb": 2.19
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 713.96,
+        "min_ms": 708.85,
+        "max_ms": 725.28,
+        "median_rss_mb": 137.52
+      },
+      "speedup_ilvm_vs_tlc": 188.6,
+      "speedup_ilvm_vs_quint_sim": 205.16,
+      "speedup_ilvm_vs_stateright_edit_cycle": 417.52
+    },
+    {
+      "protocol": "Peterson",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 68,
+        "tla_plus_cfg": 136,
+        "stateright_rs": 70,
+        "quint_qnt": 38
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 42,
+        "cex_steps": 0,
+        "median_ms": 3.78,
+        "min_ms": 3.46,
+        "max_ms": 4.26,
+        "median_rss_mb": 4.33,
+        "z3_smt_unbounded": {
+          "status": "PROVED_UNBOUNDED",
+          "wall_ms": 17.42
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 42,
+        "median_ms": 692.25,
+        "min_ms": 650.29,
+        "max_ms": 696.79,
+        "median_rss_mb": 120.66
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 42,
+        "cex_steps": 0,
+        "warm_median_ms": 6.78,
+        "edit_compile_plus_run_ms": 1452.99,
+        "min_ms": 5.39,
+        "max_ms": 10.75,
+        "median_rss_mb": 2.25
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 985.72,
+        "min_ms": 983.69,
+        "max_ms": 1012.11,
+        "median_rss_mb": 139.34
+      },
+      "speedup_ilvm_vs_tlc": 183.13,
+      "speedup_ilvm_vs_quint_sim": 260.77,
+      "speedup_ilvm_vs_stateright_edit_cycle": 384.39
+    },
+    {
+      "protocol": "CigaretteSmokers",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 43,
+        "tla_plus_cfg": 30,
+        "stateright_rs": 61,
+        "quint_qnt": 35
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 6,
+        "cex_steps": 0,
+        "median_ms": 3.21,
+        "min_ms": 2.99,
+        "max_ms": 3.93,
+        "median_rss_mb": 4.0,
+        "z3_smt_unbounded": {
+          "status": "PROVED_UNBOUNDED",
+          "wall_ms": 7.68
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 6,
+        "median_ms": 662.26,
+        "min_ms": 646.11,
+        "max_ms": 674.19,
+        "median_rss_mb": 106.27
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 6,
+        "cex_steps": 0,
+        "warm_median_ms": 6.32,
+        "edit_compile_plus_run_ms": 1452.53,
+        "min_ms": 3.71,
+        "max_ms": 11.46,
+        "median_rss_mb": 2.2
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 465.98,
+        "min_ms": 459.69,
+        "max_ms": 471.51,
+        "median_rss_mb": 135.75
+      },
+      "speedup_ilvm_vs_tlc": 206.31,
+      "speedup_ilvm_vs_quint_sim": 145.17,
+      "speedup_ilvm_vs_stateright_edit_cycle": 452.5
+    },
+    {
+      "protocol": "DieHard",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 42,
+        "tla_plus_cfg": 30,
+        "stateright_rs": 57,
+        "quint_qnt": 36
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 16,
+        "cex_steps": 0,
+        "median_ms": 3.21,
+        "min_ms": 3.11,
+        "max_ms": 4.03,
+        "median_rss_mb": 3.92,
+        "z3_smt_unbounded": {
+          "status": "PROVED_UNBOUNDED",
+          "wall_ms": 15.38
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 16,
+        "median_ms": 654.56,
+        "min_ms": 613.44,
+        "max_ms": 666.93,
+        "median_rss_mb": 104.03
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 16,
+        "cex_steps": 0,
+        "warm_median_ms": 6.91,
+        "edit_compile_plus_run_ms": 1453.12,
+        "min_ms": 5.37,
+        "max_ms": 11.07,
+        "median_rss_mb": 2.19
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 393.42,
+        "min_ms": 390.16,
+        "max_ms": 410.67,
+        "median_rss_mb": 137.05
+      },
+      "speedup_ilvm_vs_tlc": 203.91,
+      "speedup_ilvm_vs_quint_sim": 122.56,
+      "speedup_ilvm_vs_stateright_edit_cycle": 452.69
+    },
+    {
+      "protocol": "EWD840",
+      "suite": "tlaplus_examples",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 73,
+        "tla_plus_cfg": 76,
+        "stateright_rs": 90,
+        "quint_qnt": 59
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 110,
+        "cex_steps": 0,
+        "median_ms": 4.6,
+        "min_ms": 4.4,
+        "max_ms": 5.45,
+        "median_rss_mb": 4.52,
+        "z3_smt_unbounded": {
+          "status": "INDUCTIVE_STEP_SPURIOUS",
+          "wall_ms": 57.08
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 302,
+        "median_ms": 761.22,
+        "min_ms": 712.59,
+        "max_ms": 768.72,
+        "median_rss_mb": 164.86
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 110,
+        "cex_steps": 0,
+        "warm_median_ms": 6.93,
+        "edit_compile_plus_run_ms": 1453.14,
+        "min_ms": 5.26,
+        "max_ms": 10.82,
+        "median_rss_mb": 2.39
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 632.15,
+        "min_ms": 626.94,
+        "max_ms": 637.31,
+        "median_rss_mb": 138.5
+      },
+      "speedup_ilvm_vs_tlc": 165.48,
+      "speedup_ilvm_vs_quint_sim": 137.42,
+      "speedup_ilvm_vs_stateright_edit_cycle": 315.9
+    },
+    {
+      "protocol": "MissionariesAndCannibals",
+      "suite": "tlaplus_examples_cex",
+      "expected_verdict": "VIOLATION",
+      "loc": {
+        "ilvm": 52,
+        "tla_plus_cfg": 33,
+        "stateright_rs": 78,
+        "quint_qnt": 40
+      },
+      "ilvm": {
+        "verdict": "VIOLATION",
+        "distinct_states": 14,
+        "cex_steps": 11,
+        "median_ms": 3.47,
+        "min_ms": 3.36,
+        "max_ms": 4.21,
+        "median_rss_mb": 4.19,
+        "z3_smt_unbounded": null
+      },
+      "tlc_2_19": {
+        "verdict": "VIOLATION",
+        "distinct_states": 61,
+        "median_ms": 677.06,
+        "min_ms": 644.09,
+        "max_ms": 682.67,
+        "median_rss_mb": 114.86
+      },
+      "stateright_0_31": {
+        "verdict": "VIOLATION",
+        "distinct_states": 16,
+        "cex_steps": 11,
+        "warm_median_ms": 7.72,
+        "edit_compile_plus_run_ms": 1453.93,
+        "min_ms": 5.02,
+        "max_ms": 10.61,
+        "median_rss_mb": 2.2
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "VIOLATION",
+        "exhaustive": false,
+        "median_ms": 164.42,
+        "min_ms": 161.06,
+        "max_ms": 170.23,
+        "median_rss_mb": 134.91
+      },
+      "speedup_ilvm_vs_tlc": 195.12,
+      "speedup_ilvm_vs_quint_sim": 47.38,
+      "speedup_ilvm_vs_stateright_edit_cycle": 419.0
+    },
+    {
+      "protocol": "TwoPhase5RM",
+      "suite": "scaled_throughput",
+      "expected_verdict": "PASS",
+      "loc": {
+        "ilvm": 70,
+        "tla_plus_cfg": 63,
+        "stateright_rs": 76,
+        "quint_qnt": 103
+      },
+      "ilvm": {
+        "verdict": "PASS",
+        "distinct_states": 8832,
+        "cex_steps": 0,
+        "median_ms": 219.2,
+        "min_ms": 216.8,
+        "max_ms": 225.86,
+        "median_rss_mb": 34.62,
+        "z3_smt_unbounded": {
+          "status": "INDUCTIVE_STEP_SPURIOUS",
+          "wall_ms": 163.86
+        }
+      },
+      "tlc_2_19": {
+        "verdict": "PASS",
+        "distinct_states": 8832,
+        "median_ms": 740.49,
+        "min_ms": 726.64,
+        "max_ms": 757.69,
+        "median_rss_mb": 163.06
+      },
+      "stateright_0_31": {
+        "verdict": "PASS",
+        "distinct_states": 8832,
+        "cex_steps": 0,
+        "warm_median_ms": 10.64,
+        "edit_compile_plus_run_ms": 1456.85,
+        "min_ms": 7.47,
+        "max_ms": 19.58,
+        "median_rss_mb": 4.16
+      },
+      "quint_0_35_rust_sim": {
+        "verdict": "PASS_SIM_BOUNDED",
+        "exhaustive": false,
+        "median_ms": 1737.24,
+        "min_ms": 1728.34,
+        "max_ms": 1747.39,
+        "median_rss_mb": 139.16
+      },
+      "speedup_ilvm_vs_tlc": 3.38,
+      "speedup_ilvm_vs_quint_sim": 7.93,
+      "speedup_ilvm_vs_stateright_edit_cycle": 6.65
+    }
+  ]
+}

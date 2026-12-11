@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "ilvm_stateright_baseline"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+stateright = "0.31.0"
+
+[profile.release]
+lto = "thin"
