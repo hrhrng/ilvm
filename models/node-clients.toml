@@ -1,0 +1,52 @@
+# Node.js Database, Cache & Queue Clients (TypeScript / JavaScript)
+# Covers ioredis, pg, amqplib, kafkajs, bullmq, mongoose.
+
+[library]
+name = "node-clients"
+language = "ts"
+imports = ["ioredis", "pg", "amqplib", "kafkajs", "bullmq", "mongoose"]
+
+[[resource_type]]
+type = "Redis"
+acquire_calls = ["connect", "subscribe", "psubscribe"]
+release_calls = ["quit", "disconnect"]
+
+[[resource_type]]
+type = "Cluster"
+acquire_calls = ["connect", "subscribe"]
+release_calls = ["quit", "disconnect"]
+
+[[resource_type]]
+type = "Pool"
+acquire_calls = ["connect", "query"]
+release_calls = ["end"]
+
+[[resource_type]]
+type = "PoolClient"
+acquire_calls = ["connect", "query"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "ConfirmChannel"
+acquire_calls = ["consume", "assertQueue"]
+release_calls = ["close"]
+
+[[resource_type]]
+type = "Consumer"
+acquire_calls = ["connect", "subscribe", "run"]
+release_calls = ["disconnect", "stop"]
+
+[[resource_type]]
+type = "Producer"
+acquire_calls = ["connect", "send"]
+release_calls = ["disconnect"]
+
+[[resource_type]]
+type = "Worker"
+acquire_calls = ["run"]
+release_calls = ["close"]
+
+[[resource_type]]
+type = "QueueEvents"
+acquire_calls = ["on"]
+release_calls = ["close"]

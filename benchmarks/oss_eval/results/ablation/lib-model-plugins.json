@@ -1,16 +1,22 @@
 {
-  "ablation": "lib_model_plugins",
+  "ablation": "lib_model_plugins_10packs",
   "flag": "--lib-model <preset|file|dir> / --no-lib-model / ILVM_LIB_MODEL",
   "builtin_plugins": [
     "reactor",
+    "rxjava",
+    "netty",
     "rxjs",
     "effect",
-    "py-locks"
+    "node-clients",
+    "py-locks",
+    "py-async-clients",
+    "rust-tokio-eco",
+    "go-cloud-eco"
   ],
   "oss_splits": {
     "dev": {
       "off": {
-        "wall_ms": 353.4,
+        "wall_ms": 1030.3,
         "total_cases": 25,
         "repos_covered": 13,
         "ast_cfg_hits": 20,
@@ -32,10 +38,10 @@
         "l1_lexer_ablation_hits": 3,
         "l1_lexer_ablation_recall_pct": 12.0,
         "localized_cfg_fix_cleared": 2,
-        "avg_scan_ms": 4.71
+        "avg_scan_ms": 31.55
       },
       "on": {
-        "wall_ms": 330.3,
+        "wall_ms": 342.0,
         "total_cases": 25,
         "repos_covered": 13,
         "ast_cfg_hits": 21,
@@ -57,12 +63,12 @@
         "l1_lexer_ablation_hits": 3,
         "l1_lexer_ablation_recall_pct": 12.0,
         "localized_cfg_fix_cleared": 2,
-        "avg_scan_ms": 4.62
+        "avg_scan_ms": 4.81
       }
     },
     "val1_holdout": {
       "off": {
-        "wall_ms": 151.1,
+        "wall_ms": 176.0,
         "total_cases": 14,
         "repos_covered": 6,
         "ast_cfg_hits": 9,
@@ -84,10 +90,10 @@
         "l1_lexer_ablation_hits": 1,
         "l1_lexer_ablation_recall_pct": 7.1,
         "localized_cfg_fix_cleared": 0,
-        "avg_scan_ms": 3.57
+        "avg_scan_ms": 4.16
       },
       "on": {
-        "wall_ms": 145.6,
+        "wall_ms": 151.4,
         "total_cases": 14,
         "repos_covered": 6,
         "ast_cfg_hits": 9,
@@ -109,12 +115,12 @@
         "l1_lexer_ablation_hits": 1,
         "l1_lexer_ablation_recall_pct": 7.1,
         "localized_cfg_fix_cleared": 0,
-        "avg_scan_ms": 3.4
+        "avg_scan_ms": 3.53
       }
     },
     "blind_holdout2": {
       "off": {
-        "wall_ms": 185.9,
+        "wall_ms": 188.1,
         "total_cases": 15,
         "repos_covered": 7,
         "ast_cfg_hits": 9,
@@ -136,10 +142,10 @@
         "l1_lexer_ablation_hits": 0,
         "l1_lexer_ablation_recall_pct": 0.0,
         "localized_cfg_fix_cleared": 1,
-        "avg_scan_ms": 4.22
+        "avg_scan_ms": 4.27
       },
       "on": {
-        "wall_ms": 184.3,
+        "wall_ms": 188.3,
         "total_cases": 15,
         "repos_covered": 7,
         "ast_cfg_hits": 9,
@@ -161,36 +167,35 @@
         "l1_lexer_ablation_hits": 0,
         "l1_lexer_ablation_recall_pct": 0.0,
         "localized_cfg_fix_cleared": 1,
-        "avg_scan_ms": 4.11
+        "avg_scan_ms": 4.25
       }
     }
   },
   "reactive_repos": {
     "reactor_netty": {
-      "preset": "reactor",
+      "preset": "reactor,netty",
       "off": {
         "files_scanned": 358,
         "total_findings": 15,
         "implicit_fsm_count": 15,
         "bug_class_alerts": 0,
         "by_kind": {},
-        "wall_ms": 209.1
+        "wall_ms": 337.3
       },
       "on": {
         "files_scanned": 358,
-        "total_findings": 19,
+        "total_findings": 18,
         "implicit_fsm_count": 17,
-        "bug_class_alerts": 2,
+        "bug_class_alerts": 1,
         "by_kind": {
-          "ASYMMETRIC_CLEANUP": 2
+          "ASYMMETRIC_CLEANUP": 1
         },
-        "wall_ms": 208.6
+        "wall_ms": 213.7
       },
-      "delta_bug_alerts": 2,
+      "delta_bug_alerts": 1,
       "delta_implicit_fsm": 2,
       "added_alerts": [
-        "reactor-netty-http/src/main/java/reactor/netty/http/client/WebsocketClientOperations.java:68 [ASYMMETRIC_CLEANUP] WebsocketClientOperations — class `WebsocketClientOperations` teardown [onInboundNext, onInboundClose] does not clear tracked resource(s)/map(s)/timer(s) [onCloseState]",
-        "reactor-netty-http/src/main/java/reactor/netty/http/server/WebsocketServerOperations.java:74 [ASYMMETRIC_CLEANUP] WebsocketServerOperations — class `WebsocketServerOperations` teardown [onInboundNext, onOutboundError, onInboundCancel] does not clear tracked resource(s)/map(s)/timer"
+        "reactor-netty-http/src/main/java/reactor/netty/http/client/HttpClientOperations.java:110 [ASYMMETRIC_CLEANUP] HttpClientOperations — class `HttpClientOperations` teardown [onInboundCancel, onInboundClose, onOutboundError, onInboundNext] does not clear tracked resource(s)/map(s)/time"
       ],
       "removed_alerts": []
     },
@@ -205,25 +210,47 @@
           "ASYMMETRIC_CLEANUP": 1,
           "EARLY_RETURN_STATE_TEAR": 1
         },
-        "wall_ms": 149.7
+        "wall_ms": 176.1
       },
       "on": {
         "files_scanned": 227,
-        "total_findings": 14,
+        "total_findings": 13,
         "implicit_fsm_count": 10,
-        "bug_class_alerts": 4,
+        "bug_class_alerts": 3,
         "by_kind": {
-          "ASYMMETRIC_CLEANUP": 3,
+          "ASYMMETRIC_CLEANUP": 2,
           "EARLY_RETURN_STATE_TEAR": 1
         },
-        "wall_ms": 148.9
+        "wall_ms": 150.0
       },
-      "delta_bug_alerts": 2,
+      "delta_bug_alerts": 1,
       "delta_implicit_fsm": 3,
       "added_alerts": [
-        "mcp-core/src/main/java/io/modelcontextprotocol/client/transport/StdioClientTransport.java:43 [ASYMMETRIC_CLEANUP] StdioClientTransport — class `StdioClientTransport` teardown [handleOutbound] does not clear tracked resource(s)/map(s)/timer(s) [errorScheduler, errorSink, inboun",
-        "mcp-core/src/main/java/io/modelcontextprotocol/server/transport/StdioServerTransportProvider.java:146 [ASYMMETRIC_CLEANUP] StdioMcpSessionTransport — class `StdioMcpSessionTransport` teardown [initProcessing, handleIncomingMessages] does not clear tracked resource(s)/map(s)/timer(s) [outbo"
+        "mcp-core/src/main/java/io/modelcontextprotocol/client/transport/StdioClientTransport.java:43 [ASYMMETRIC_CLEANUP] StdioClientTransport — class `StdioClientTransport` teardown [handleOutbound] does not clear tracked resource(s)/map(s)/timer(s) [errorScheduler, errorSink, inboundScheduler"
       ],
+      "removed_alerts": []
+    },
+    "hivemq_mqtt_client": {
+      "preset": "rxjava,netty",
+      "off": {
+        "files_scanned": 529,
+        "total_findings": 11,
+        "implicit_fsm_count": 11,
+        "bug_class_alerts": 0,
+        "by_kind": {},
+        "wall_ms": 289.6
+      },
+      "on": {
+        "files_scanned": 529,
+        "total_findings": 11,
+        "implicit_fsm_count": 11,
+        "bug_class_alerts": 0,
+        "by_kind": {},
+        "wall_ms": 157.4
+      },
+      "delta_bug_alerts": 0,
+      "delta_implicit_fsm": 0,
+      "added_alerts": [],
       "removed_alerts": []
     }
   }

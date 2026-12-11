@@ -50,8 +50,7 @@ terminal_calls = ["tryEmitComplete", "emitComplete", "tryEmitError", "emitError"
 
 [[state_sink]]
 type = "Sinks.One"
-mutate_calls = ["tryEmitValue", "emitValue"]
-terminal_calls = ["tryEmitEmpty", "emitEmpty", "tryEmitError", "emitError"]
+terminal_calls = ["tryEmitValue", "emitValue", "tryEmitEmpty", "emitEmpty", "tryEmitError", "emitError"]
 
 [[state_sink]]
 type = "Sinks.Empty"

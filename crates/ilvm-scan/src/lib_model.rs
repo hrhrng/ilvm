@@ -20,9 +20,15 @@ use std::path::Path;
 use crate::model::Language;
 
 const BUILTIN_REACTOR_TOML: &str = include_str!("../../../models/reactor.toml");
+const BUILTIN_RXJAVA_TOML: &str = include_str!("../../../models/rxjava.toml");
+const BUILTIN_NETTY_TOML: &str = include_str!("../../../models/netty.toml");
 const BUILTIN_RXJS_TOML: &str = include_str!("../../../models/rxjs.toml");
 const BUILTIN_EFFECT_TOML: &str = include_str!("../../../models/effect.toml");
+const BUILTIN_NODE_CLIENTS_TOML: &str = include_str!("../../../models/node-clients.toml");
 const BUILTIN_PY_LOCKS_TOML: &str = include_str!("../../../models/py-locks.toml");
+const BUILTIN_PY_ASYNC_CLIENTS_TOML: &str = include_str!("../../../models/py-async-clients.toml");
+const BUILTIN_RUST_TOKIO_ECO_TOML: &str = include_str!("../../../models/rust-tokio-eco.toml");
+const BUILTIN_GO_CLOUD_ECO_TOML: &str = include_str!("../../../models/go-cloud-eco.toml");
 
 const FORBIDDEN_DIRECTIVES: &[&str] = &[
     "suppress",
@@ -282,25 +288,47 @@ impl LibraryModelRegistry {
         format!("{}@{h:016x}", names.join("+"))
     }
 
-    /// Built-in official plugin packs shipped with ILVM (`reactor`, `rxjs`, `effect`, `py-locks`).
+    /// Built-in official plugin packs shipped with ILVM (10 packs spanning all 5 languages).
     pub fn from_builtin(name: &str) -> Result<Self, String> {
         let mut reg = Self::empty();
         match name.trim().to_ascii_lowercase().as_str() {
             "reactor" => reg.push(parse_model_toml(BUILTIN_REACTOR_TOML)?),
+            "rxjava" => reg.push(parse_model_toml(BUILTIN_RXJAVA_TOML)?),
+            "netty" => reg.push(parse_model_toml(BUILTIN_NETTY_TOML)?),
             "rxjs" => reg.push(parse_model_toml(BUILTIN_RXJS_TOML)?),
             "effect" | "effectjs" | "effect-ts" => reg.push(parse_model_toml(BUILTIN_EFFECT_TOML)?),
+            "node-clients" | "node" => reg.push(parse_model_toml(BUILTIN_NODE_CLIENTS_TOML)?),
             "py-locks" | "pylocks" | "python-locks" => {
                 reg.push(parse_model_toml(BUILTIN_PY_LOCKS_TOML)?)
             }
+            "py-async-clients" | "py-async" => {
+                reg.push(parse_model_toml(BUILTIN_PY_ASYNC_CLIENTS_TOML)?)
+            }
+            "rust-tokio-eco" | "tokio-eco" | "tokio" => {
+                reg.push(parse_model_toml(BUILTIN_RUST_TOKIO_ECO_TOML)?)
+            }
+            "go-cloud-eco" | "go-cloud" => {
+                reg.push(parse_model_toml(BUILTIN_GO_CLOUD_ECO_TOML)?)
+            }
             "builtin" | "all" => {
-                reg.push(parse_model_toml(BUILTIN_REACTOR_TOML)?);
-                reg.push(parse_model_toml(BUILTIN_RXJS_TOML)?);
-                reg.push(parse_model_toml(BUILTIN_EFFECT_TOML)?);
-                reg.push(parse_model_toml(BUILTIN_PY_LOCKS_TOML)?);
+                for src in [
+                    BUILTIN_REACTOR_TOML,
+                    BUILTIN_RXJAVA_TOML,
+                    BUILTIN_NETTY_TOML,
+                    BUILTIN_RXJS_TOML,
+                    BUILTIN_EFFECT_TOML,
+                    BUILTIN_NODE_CLIENTS_TOML,
+                    BUILTIN_PY_LOCKS_TOML,
+                    BUILTIN_PY_ASYNC_CLIENTS_TOML,
+                    BUILTIN_RUST_TOKIO_ECO_TOML,
+                    BUILTIN_GO_CLOUD_ECO_TOML,
+                ] {
+                    reg.push(parse_model_toml(src)?);
+                }
             }
             other => {
                 return Err(format!(
-                    "unknown built-in library model `{other}` (available: reactor, rxjs, effect, py-locks, builtin; or pass a .toml file/directory path)"
+                    "unknown built-in library model `{other}` (available: reactor, rxjava, netty, rxjs, effect, node-clients, py-locks, py-async-clients, rust-tokio-eco, go-cloud-eco, builtin; or pass a .toml file/directory path)"
                 ));
             }
         }

@@ -1,0 +1,32 @@
+# Rust Tokio & Async Cloud Ecosystem — Declarative ILVM Library Effect Model
+# Covers tokio_util, tokio::task::JoinSet, sqlx, tonic, deadpool.
+
+[library]
+name = "rust-tokio-eco"
+language = "rust"
+imports = ["tokio_util", "tokio::task", "sqlx", "tonic", "deadpool"]
+
+[[resource_type]]
+type = "CancellationToken"
+acquire_calls = ["child_token"]
+release_calls = ["cancel"]
+
+[[resource_type]]
+type = "TaskTracker"
+acquire_calls = ["spawn", "spawn_local", "spawn_blocking"]
+release_calls = ["close"]
+
+[[resource_type]]
+type = "JoinSet"
+acquire_calls = ["spawn", "spawn_local", "spawn_blocking"]
+release_calls = ["abort_all", "shutdown", "detach_all"]
+
+[[resource_type]]
+type = "PgListener"
+acquire_calls = ["listen", "listen_all"]
+release_calls = ["unlisten_all"]
+
+[[resource_type]]
+type = "Pool"
+acquire_calls = ["acquire", "begin"]
+release_calls = ["close"]

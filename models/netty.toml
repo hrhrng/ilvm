@@ -1,0 +1,47 @@
+# Netty (Java) — Declarative ILVM Library Effect Model (Models-as-Data)
+# Declares transition primitives ONLY (acquire / release / mutate / terminal).
+
+[library]
+name = "netty"
+language = "java"
+imports = ["io.netty"]
+
+[[resource_type]]
+type = "EventLoopGroup"
+acquire_calls = ["register", "submit", "schedule", "scheduleAtFixedRate", "scheduleWithFixedDelay"]
+release_calls = ["shutdownGracefully", "shutdownNow"]
+
+[[resource_type]]
+type = "ChannelFuture"
+acquire_calls = ["addListener", "addListeners"]
+release_calls = ["cancel"]
+
+[[resource_type]]
+type = "HashedWheelTimer"
+acquire_calls = ["newTimeout"]
+release_calls = ["stop"]
+
+[[resource_type]]
+type = "Timeout"
+acquire_calls = ["newTimeout"]
+release_calls = ["cancel"]
+
+[[resource_type]]
+type = "ByteBuf"
+acquire_calls = ["retain", "retainedDuplicate", "retainedSlice"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "ReferenceCounted"
+acquire_calls = ["retain"]
+release_calls = ["release"]
+
+[[resource_type]]
+type = "ChannelGroup"
+acquire_calls = ["add", "addAll"]
+release_calls = ["close", "disconnect", "clear"]
+
+[[state_sink]]
+type = "ChannelPromise"
+mutate_calls = ["trySuccess", "setSuccess"]
+terminal_calls = ["trySuccess", "setSuccess", "tryFailure", "setFailure", "cancel"]

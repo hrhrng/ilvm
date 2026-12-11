@@ -1,0 +1,37 @@
+# Python Async Network, RPC & Database Clients — Declarative ILVM Library Effect Model
+# Covers aiohttp, httpx, sqlalchemy, grpc.aio, websockets, pika.
+
+[library]
+name = "py-async-clients"
+language = "python"
+imports = ["aiohttp", "httpx", "sqlalchemy", "grpc", "websockets", "pika"]
+
+[[resource_type]]
+type = "ClientSession"
+acquire_calls = ["get", "post", "request", "ws_connect"]
+release_calls = ["close"]
+
+[[resource_type]]
+type = "ClientWebSocketResponse"
+acquire_calls = ["send_str", "send_bytes", "send_json"]
+release_calls = ["close"]
+
+[[resource_type]]
+type = "AsyncClient"
+acquire_calls = ["get", "post", "send", "stream"]
+release_calls = ["aclose"]
+
+[[resource_type]]
+type = "AsyncSession"
+acquire_calls = ["begin", "execute", "add"]
+release_calls = ["close", "rollback"]
+
+[[resource_type]]
+type = "AsyncEngine"
+acquire_calls = ["connect", "begin"]
+release_calls = ["dispose"]
+
+[[resource_type]]
+type = "Channel"
+acquire_calls = ["unary_unary", "unary_stream", "stream_stream"]
+release_calls = ["close"]

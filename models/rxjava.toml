@@ -1,0 +1,63 @@
+# RxJava 2/3 (Java) — Declarative ILVM Library Effect Model (Models-as-Data)
+# Declares transition primitives ONLY (acquire / release / mutate / terminal / cancel_guard).
+
+[library]
+name = "rxjava"
+language = "java"
+imports = ["io.reactivex"]
+
+[[resource_type]]
+type = "Disposable"
+acquire_calls = ["subscribe", "subscribeWith"]
+release_calls = ["dispose"]
+cancel_guards = ["doOnDispose", "doFinally", "doOnCancel"]
+
+[[resource_type]]
+type = "CompositeDisposable"
+acquire_calls = ["add", "addAll"]
+release_calls = ["dispose", "clear"]
+
+[[resource_type]]
+type = "SerialDisposable"
+acquire_calls = ["set", "replace"]
+release_calls = ["dispose"]
+
+[[resource_type]]
+type = "Scheduler"
+acquire_calls = ["scheduleDirect", "schedulePeriodicallyDirect", "createWorker"]
+release_calls = ["shutdown"]
+
+[[resource_type]]
+type = "Scheduler.Worker"
+acquire_calls = ["schedule", "schedulePeriodically"]
+release_calls = ["dispose"]
+
+[[state_sink]]
+type = "Subject"
+mutate_calls = ["onNext"]
+terminal_calls = ["onComplete", "onError"]
+
+[[state_sink]]
+type = "PublishSubject"
+mutate_calls = ["onNext"]
+terminal_calls = ["onComplete", "onError"]
+
+[[state_sink]]
+type = "BehaviorSubject"
+mutate_calls = ["onNext"]
+terminal_calls = ["onComplete", "onError"]
+
+[[state_sink]]
+type = "ReplaySubject"
+mutate_calls = ["onNext"]
+terminal_calls = ["onComplete", "onError"]
+
+[[state_sink]]
+type = "FlowableProcessor"
+mutate_calls = ["onNext"]
+terminal_calls = ["onComplete", "onError"]
+
+[[state_sink]]
+type = "PublishProcessor"
+mutate_calls = ["onNext"]
+terminal_calls = ["onComplete", "onError"]

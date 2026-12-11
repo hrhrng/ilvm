@@ -1,0 +1,42 @@
+# Go Cloud, RPC & Messaging Ecosystem — Declarative ILVM Library Effect Model
+# Covers golang.org/x/sync/errgroup, google.golang.org/grpc, nats.go, go-redis, sarama.
+
+[library]
+name = "go-cloud-eco"
+language = "go"
+imports = ["golang.org/x/sync/errgroup", "google.golang.org/grpc", "github.com/nats-io/nats.go", "github.com/redis/go-redis", "github.com/IBM/sarama", "github.com/Shopify/sarama"]
+
+[[resource_type]]
+type = "errgroup.Group"
+acquire_calls = ["Go", "TryGo"]
+release_calls = ["Wait"]
+
+[[resource_type]]
+type = "grpc.ClientConn"
+acquire_calls = ["Invoke", "NewStream"]
+release_calls = ["Close"]
+
+[[resource_type]]
+type = "grpc.Server"
+acquire_calls = ["Serve", "RegisterService"]
+release_calls = ["GracefulStop", "Stop"]
+
+[[resource_type]]
+type = "nats.Subscription"
+acquire_calls = ["Subscribe", "QueueSubscribe"]
+release_calls = ["Unsubscribe", "Drain"]
+
+[[resource_type]]
+type = "nats.Conn"
+acquire_calls = ["Subscribe", "Publish", "Request"]
+release_calls = ["Close", "Drain"]
+
+[[resource_type]]
+type = "redis.PubSub"
+acquire_calls = ["Subscribe", "PSubscribe"]
+release_calls = ["Close", "Unsubscribe"]
+
+[[resource_type]]
+type = "sarama.ConsumerGroup"
+acquire_calls = ["Consume"]
+release_calls = ["Close"]

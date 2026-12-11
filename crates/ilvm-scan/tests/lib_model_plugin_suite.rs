@@ -71,10 +71,21 @@ unknown_key = ["x"]
     }
 
     let all = LibraryModelRegistry::from_builtin("builtin").expect("all built-in packs must parse");
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 10);
     assert_eq!(
         all.model_names(),
-        vec!["reactor", "rxjs", "effect", "py-locks"]
+        vec![
+            "reactor",
+            "rxjava",
+            "netty",
+            "rxjs",
+            "effect",
+            "node-clients",
+            "py-locks",
+            "py-async-clients",
+            "rust-tokio-eco",
+            "go-cloud-eco",
+        ]
     );
 }
 
@@ -548,4 +559,155 @@ impl ZzNode {
         "custom Rust plugin must accept drop_lease(): {:?}",
         r_rs_ok.findings
     );
+}
+
+#[test]
+fn lib_model_six_new_flagship_packs_catch_leaks_and_clear_on_fix() {
+    let all = LibraryModelRegistry::from_builtin("builtin").unwrap();
+    let opts = ScanOptions::default();
+
+    // 1. RxJava (CompositeDisposable + PublishSubject)
+    let rxjava_bug = r#"
+import io.reactivex.disposables.CompositeDisposable;
+import io.reactivex.subjects.PublishSubject;
+
+public class ZzRx {
+    private final CompositeDisposable bag = new CompositeDisposable();
+    private final PublishSubject<String> bus = PublishSubject.create();
+    private boolean closed = false;
+
+    public void push(io.reactivex.disposables.Disposable d, String msg) {
+        this.bag.add(d);
+        this.bus.onNext(msg);
+    }
+
+    public void close() {
+        this.closed = true;
+        this.bag.dispose();
+    }
+}
+"#;
+    let rxjava_ok = rxjava_bug.replace("this.bag.dispose();", "this.bag.dispose();\n        this.bus.onComplete();");
+    let r = scan_sources_with_models([("ZzRx.java", rxjava_bug)], opts, &all);
+    assert!(r.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"bus".to_string())), "rxjava must catch uncompleted PublishSubject: {:?}", r.findings);
+    let r_ok = scan_sources_with_models([("ZzRx.java", rxjava_ok.as_str())], opts, &all);
+    assert!(!r_ok.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup), "rxjava must accept onComplete(): {:?}", r_ok.findings);
+
+    // 2. Netty (EventLoopGroup + HashedWheelTimer)
+    let netty_bug = r#"
+import io.netty.channel.EventLoopGroup;
+import io.netty.util.HashedWheelTimer;
+
+public class ZzNetty {
+    private final EventLoopGroup group;
+    private final HashedWheelTimer wheel;
+    private boolean closed = false;
+
+    public ZzNetty(EventLoopGroup g, HashedWheelTimer w) {
+        this.group = g;
+        this.wheel = w;
+    }
+
+    public void run(Runnable r) {
+        this.group.submit(r);
+        this.wheel.newTimeout(t -> {}, 1, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    public void close() {
+        this.closed = true;
+        this.group.shutdownGracefully();
+    }
+}
+"#;
+    let netty_ok = netty_bug.replace("this.group.shutdownGracefully();", "this.group.shutdownGracefully();\n        this.wheel.stop();");
+    let r = scan_sources_with_models([("ZzNetty.java", netty_bug)], opts, &all);
+    assert!(r.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"wheel".to_string())), "netty must catch unstopped HashedWheelTimer: {:?}", r.findings);
+    let r_ok = scan_sources_with_models([("ZzNetty.java", netty_ok.as_str())], opts, &all);
+    assert!(!r_ok.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup), "netty must accept wheel.stop(): {:?}", r_ok.findings);
+
+    // 3. Node clients (`ioredis` Redis + `pg` Pool)
+    let node_bug = r#"
+import Redis from "ioredis";
+import { Pool } from "pg";
+
+export class ZzStore {
+    private cache: Redis | null = null;
+    private db: Pool | null = null;
+
+    start(c: Redis, d: Pool) {
+        this.cache = c;
+        this.cache.connect();
+        this.db = d;
+        this.db.connect();
+    }
+
+    stop() {
+        this.cache?.quit();
+    }
+}
+"#;
+    let node_ok = node_bug.replace("this.cache?.quit();", "this.cache?.quit();\n        this.db?.end();");
+    let r = scan_sources_with_models([("store.ts", node_bug)], opts, &all);
+    assert!(r.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"db".to_string())), "node-clients must catch un-ended pg Pool: {:?}", r.findings);
+    let r_ok = scan_sources_with_models([("store.ts", node_ok.as_str())], opts, &all);
+    assert!(!r_ok.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup), "node-clients must accept db.end(): {:?}", r_ok.findings);
+
+    // 4. Rust Tokio ecosystem (`tokio::task::JoinSet` + `tokio_util::sync::CancellationToken`)
+    let rs_bug = r#"
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+pub struct ZzSupervisor {
+    tasks: JoinSet<()>,
+    token: CancellationToken,
+}
+
+impl ZzSupervisor {
+    pub fn spawn_job(&mut self) {
+        let _c = self.token.child_token();
+        self.tasks.spawn(async {});
+    }
+
+    pub fn stop(&mut self) {
+        self.token.cancel();
+    }
+}
+"#;
+    let rs_ok = rs_bug.replace("self.token.cancel();", "self.token.cancel();\n        self.tasks.abort_all();");
+    let r = scan_sources_with_models([("sup.rs", rs_bug)], opts, &all);
+    assert!(r.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"tasks".to_string())), "rust-tokio-eco must catch un-aborted JoinSet: {:?}", r.findings);
+    let r_ok = scan_sources_with_models([("sup.rs", rs_ok.as_str())], opts, &all);
+    assert!(!r_ok.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup), "rust-tokio-eco must accept tasks.abort_all(): {:?}", r_ok.findings);
+
+    // 5. Go cloud ecosystem (`nats.Subscription` + `grpc.ClientConn`)
+    let go_bug = r#"
+package broker
+
+import (
+    "github.com/nats-io/nats.go"
+    "google.golang.org/grpc"
+)
+
+type ZzRelay struct {
+    sub    *nats.Subscription
+    rpc    *grpc.ClientConn
+    closed bool
+}
+
+func (r *ZzRelay) Start(s *nats.Subscription, c *grpc.ClientConn) {
+    r.sub = s
+    r.rpc = c
+    r.rpc.Invoke()
+}
+
+func (r *ZzRelay) Close() {
+    r.closed = true
+    r.rpc.Close()
+}
+"#;
+    let go_ok = go_bug.replace("r.rpc.Close()", "r.rpc.Close()\n    r.sub.Unsubscribe()");
+    let r = scan_sources_with_models([("relay.go", go_bug)], opts, &all);
+    assert!(r.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup && f.fields.contains(&"sub".to_string())), "go-cloud-eco must catch un-unsubscribed nats.Subscription: {:?}", r.findings);
+    let r_ok = scan_sources_with_models([("relay.go", go_ok.as_str())], opts, &all);
+    assert!(!r_ok.findings.iter().any(|f| f.kind == FindingKind::AsymmetricCleanup), "go-cloud-eco must accept sub.Unsubscribe(): {:?}", r_ok.findings);
 }
