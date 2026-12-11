@@ -441,3 +441,12 @@ obligation INV-ILVM-46 {
   gate: "Zero-drift + 100% mutation + Fail-Closed D27/sandbox/axiom state-machine verification + Pillar 9 E2E",
   anti_vacuity: "test_strict_self_hosting_5_of_5_p0_cores_zero_drift_and_100pct_mutation",
 }
+
+obligation INV-ILVM-47 {
+  category: "Kernel Extension Soundness (Lean 4)",
+  description: "内核微核扩展必满足四大形式化公理（保守扩展、禁弱化、非空洞、参数化 α 不变性）与 LCF 脱糖优先原则，任何单字段豁免类特判在数学上必被 Lean 4 证伪拒收",
+  formal: "`spec/proofs/kernel_extension_soundness.lean` formally proves parametric α-invariance (`core_alpha_invariant`), LCF definitional elaboration (`lcf_elaboration_alpha_invariant`), `ValidKernelExtension` (`conservative`, `no_weakening`, `non_vacuous`, `alpha_invariant`) instantiated for CALM `monotonic` (`monotonic_extension_is_valid`), and refutes single-field append-only exemptions (`append_only_exemption_violates_no_weakening`, `append_only_radar_is_unsound`) across all 6 independent Pillar 9 proof kernels with zero `sorryAx` and constructive axioms `[Quot.sound, propext]` only",
+  modules: ["spec/proofs/kernel_extension_soundness.lean", "crates/ilvm-cli/tests/pillar9_cli_attestation_suite.rs"],
+  gate: "6-kernel `ilvm attest-lean --paranoid` attestation + `sorry`/forged-axiom negative anti-vacuity rejection",
+  anti_vacuity: "test_kernel_extension_soundness_6kernel_attestation_and_anti_vacuity",
+}

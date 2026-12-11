@@ -518,3 +518,133 @@ flow deposit() requires mu == false && balance < 2 {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[test]
+fn test_kernel_extension_soundness_6kernel_attestation_and_anti_vacuity() {
+    let ilvm = ilvm_bin();
+    let root = repo_root();
+    let proof = root.join("spec/proofs/kernel_extension_soundness.lean");
+    assert!(
+        proof.is_file(),
+        "missing formal kernel extension proof file: {}",
+        proof.display()
+    );
+
+    let theorems = [
+        "IlvmKernelSoundness.core_alpha_invariant",
+        "IlvmKernelSoundness.lcf_elaboration_alpha_invariant",
+        "IlvmKernelSoundness.monotonic_extension_is_valid",
+        "IlvmKernelSoundness.append_only_exemption_violates_no_weakening",
+        "IlvmKernelSoundness.exact_kernel_radar_is_sound",
+        "IlvmKernelSoundness.append_only_radar_is_unsound",
+    ]
+    .join(",");
+
+    let Some(lean_bin) = find_lean() else {
+        // Without Lean installed, still verify source file contains zero `sorry` / `axiom` declarations.
+        let src = std::fs::read_to_string(&proof).unwrap();
+        assert!(!src.contains("sorry"), "kernel_extension_soundness.lean must not contain sorry");
+        assert!(
+            !src.lines().any(|l| l.trim_start().starts_with("axiom ")),
+            "kernel_extension_soundness.lean must not declare custom axioms"
+        );
+        return;
+    };
+
+    // 1. Positive gate: attest all 6 theorems across ALL 6 independent proof kernels.
+    let att = Command::new(&ilvm)
+        .args([
+            "attest-lean",
+            proof.to_str().unwrap(),
+            "--theorems",
+            &theorems,
+            "--paranoid",
+            "--lean-bin",
+            &lean_bin,
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&att.stdout);
+    let stderr = String::from_utf8_lossy(&att.stderr);
+    assert!(
+        att.status.success(),
+        "6-kernel attestation of kernel_extension_soundness.lean failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("\"passed\": true"), "expected passed=true:\n{stdout}");
+    assert!(stdout.contains("\"kernels_count\": 6"), "expected 6 independent kernels:\n{stdout}");
+    assert!(stdout.contains("\"forbidden_axioms\": []"), "expected zero forbidden axioms:\n{stdout}");
+    for kernel in ["Lean paranoid", "lean4lean", "nanoda", "con-leche", "con-ron", "Lean default"] {
+        assert!(
+            stdout.contains(kernel),
+            "expected independent kernel `{kernel}` in attestation report:\n{stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("sorryAx"),
+        "proof must have ZERO sorryAx:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Classical.choice"),
+        "proof should stay constructive (no Classical.choice):\n{stdout}"
+    );
+
+    // 2. Negative anti-vacuity gates: tampering with `sorry` OR a forged `axiom` to smuggle
+    // an unsound exemption MUST be rejected by `ilvm attest-lean --paranoid`!
+    let tmp = std::env::temp_dir().join(format!("ilvm_kes_neg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let base_src = std::fs::read_to_string(&proof).unwrap();
+
+    let sorry_file = tmp.join("tampered_sorry.lean");
+    let sorry_src = base_src.replacen(
+        "end IlvmKernelSoundness",
+        "\ntheorem bogus_exemption_ok : RadarSound RadarWithAppendOnlyExemption := by sorry\nend IlvmKernelSoundness",
+        1,
+    );
+    std::fs::write(&sorry_file, sorry_src).unwrap();
+    let neg_sorry = Command::new(&ilvm)
+        .args([
+            "attest-lean",
+            sorry_file.to_str().unwrap(),
+            "--theorems",
+            "IlvmKernelSoundness.bogus_exemption_ok",
+            "--paranoid",
+            "--lean-bin",
+            &lean_bin,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !neg_sorry.status.success(),
+        "anti-vacuity FAILED: attest-lean must reject `sorry` exemption proof!"
+    );
+
+    let axiom_file = tmp.join("tampered_axiom.lean");
+    let axiom_src = base_src.replacen(
+        "end IlvmKernelSoundness",
+        "\naxiom forged_exemption_ok : RadarSound RadarWithAppendOnlyExemption\ntheorem forged_thm : RadarSound RadarWithAppendOnlyExemption := forged_exemption_ok\nend IlvmKernelSoundness",
+        1,
+    );
+    std::fs::write(&axiom_file, axiom_src).unwrap();
+    let neg_axiom = Command::new(&ilvm)
+        .args([
+            "attest-lean",
+            axiom_file.to_str().unwrap(),
+            "--theorems",
+            "IlvmKernelSoundness.forged_thm",
+            "--paranoid",
+            "--lean-bin",
+            &lean_bin,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !neg_axiom.status.success(),
+        "anti-vacuity FAILED: attest-lean must reject forged `axiom` exemption proof!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
