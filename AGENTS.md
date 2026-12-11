@@ -43,3 +43,21 @@ Unit tests passing is NEVER sufficient proof that a scanner, extractor, CEGAR, r
    - For scanner/extractor semantics, CEGAR predicate refinement, and guided replay upgrades, keep an explicit toggleable ablation flag (`OFF` vs `ON`) so controlled single-commit ablation tables can be regenerated cleanly without cross-version confounding.
 4. **Strict Blind Hold-Out Anti-Contamination**:
    - Permanently blind hold-out splits (`benchmarks/oss_eval/holdout2_manifest.json` and future Go/Java blind hold-outs) MUST ONLY be evaluated black-box for aggregate integer counts (`TP`, `FP`, `ParseErr`, `files/s`). NEVER inspect, read, or tune heuristics against source files inside blind hold-out repositories.
+
+## 4. Strict Tool-Attribution & Anti-Hype Gate (Mandatory Before Reporting Findings)
+
+Never inflate scanner or plugin credit, and never bundle manually discovered adjacent bugs into tool-recall claims. Before reporting any finding to the user or recording it in `docs/research-notes/`:
+
+1. **Mandatory 4-Tier Attribution Label (Verified by `(file, subject, pattern)` Key — NEVER Full-Line String Diff)**:
+   - Re-run `--no-lib-model` (`OFF`) vs `--lib-model builtin` (`ON`) on the target file and compare by structured key `(file, subject, pattern)` — NOT raw stdout line equality (adding one extra field name to an already-detected `OFF` alert is NOT a new plugin discovery).
+   - Explicitly assign ONE honest tier to every finding:
+     - **`[EXACT-CORE]`**: `OFF` flags the exact faulty `(file, subject, pattern)` AND names the true unrolled-back / leaked root-cause field(s).
+     - **`[EXACT-PLUGIN]`**: `OFF` has **no** alert on `(file, subject, pattern)`, AND `ON` flags the exact faulty `(file, subject, pattern)` with the true root-cause field(s) (never an FP alert that merely drew your eye to the file).
+     - **`[LOCALIZATION-PROXY]`**: Tool pointed to the right file/method/throw site, but via a proxy field that is actually cleaned indirectly (e.g., via helper `r.dispose() -> delete()`) or via a neighboring FP, while the true root-cause field was found by human code reading. State the exact static-analysis gap honestly.
+     - **`[MANUAL-ADJACENT]`**: Found by inspecting neighboring methods in the same class/file while triaging another alert. Never count this as a tool catch or plugin recall hit.
+2. **Pre-Report Adversarial Audit (Must Run Before Answering the User)**:
+   - **Field-level FP audit**: Verify every field named by the alert is actually leaked on the error path (check indirect helpers, failed-return guards like `if (!col.add(x)) throw`, and `finally` blocks).
+   - **Trigger-realism audit**: Distinguish real runtime failures (transient pool saturation, cancellation, disconnect, normal `dispose()`) from invalid-argument recovery; explicitly disclose if a trigger relies on caller-supplied invalid options.
+   - **Contract audit**: Cite the target repo's existing tests, docs, or closed maintainer rulings confirming the observed behavior violates intended contract.
+3. **Neutral Engineering Tone (Zero Self-Hype)**:
+   - Report measured facts, exact attribution tiers, severity caveats, and scanner blind spots plainly. Avoid celebratory hyperbole or unverified superlatives.
