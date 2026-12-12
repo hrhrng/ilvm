@@ -277,13 +277,13 @@ pub fn analyze_contract_diff(
         ) {
             let delta = MutationDelta {
                 base_killed: bm.killed,
-                base_total: bm.total_mutants,
+                base_total: bm.effective_mutants(),
                 base_score_pct: bm.mutation_score_pct(),
                 head_killed: hm.killed,
-                head_total: hm.total_mutants,
+                head_total: hm.effective_mutants(),
                 head_score_pct: hm.mutation_score_pct(),
             };
-            if bm.total_mutants > 0
+            if bm.effective_mutants() > 0
                 && bm.killed > 0
                 && hm.killed < bm.killed
                 && hm.mutation_score_pct() < bm.mutation_score_pct()
@@ -298,10 +298,10 @@ pub fn analyze_contract_diff(
                     message: format!(
                         "anti-vacuity mutation kill-set regressed: base {}/{} ({}%) -> head {}/{} ({}%)",
                         bm.killed,
-                        bm.total_mutants,
+                        bm.effective_mutants(),
                         bm.mutation_score_pct(),
                         hm.killed,
-                        hm.total_mutants,
+                        hm.effective_mutants(),
                         hm.mutation_score_pct()
                     ),
                     witness_state: None,
