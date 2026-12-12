@@ -788,14 +788,30 @@ pub(crate) fn cmd_mutate(args: &[String]) -> ExitCode {
         }
         Ok(rep) => {
             let score = rep.mutation_score_pct();
-            println!(
-                "mutate `{}`: {}/{} mutants killed ({score}%)",
-                rep.module_name, rep.killed, rep.total_mutants
-            );
+            if rep.equivalent > 0 {
+                println!(
+                    "mutate `{}`: {}/{} non-equivalent mutants killed ({score}%, {} equivalent excluded)",
+                    rep.module_name,
+                    rep.killed,
+                    rep.effective_mutants(),
+                    rep.equivalent
+                );
+            } else {
+                println!(
+                    "mutate `{}`: {}/{} mutants killed ({score}%)",
+                    rep.module_name, rep.killed, rep.total_mutants
+                );
+            }
             for r in &rep.results {
                 match &r.status {
                     MutantStatus::Killed { invariant_id, .. } => {
                         println!("  [KILLED by {invariant_id}] {} — {}", r.id, r.description);
+                    }
+                    MutantStatus::Equivalent { pairs_explored } => {
+                        println!(
+                            "  [EQUIVALENT (bisim {pairs_explored} pairs)] {} — {}",
+                            r.id, r.description
+                        );
                     }
                     MutantStatus::Survived => {
                         println!("  [SURVIVED] {} — {}", r.id, r.description);

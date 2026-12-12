@@ -63,6 +63,111 @@ flow run() requires phase == Idle {
         vrep.results
     );
     assert_eq!(vrep.mutation_score_pct(), 0);
+    assert_eq!(vrep.equivalent, 0, "real non-equivalent mutants must not be marked equivalent");
+}
+
+#[test]
+fn test_spec_mutation_detects_bisimilar_equivalent_mutants_fail_closed() {
+    // 1. Redundant `requires armed == true` (armed is invariant true) is strongly bisimilar
+    //    to baseline, while `@step1` mutants remain killed by `INV_ACTIVE_DONE` -> 100% score!
+    let src = r#"
+module equiv_mutant_test version 1
+type Phase = enum { Idle, Active }
+state S { phase: Phase = Idle, armed: bool = true, done: bool = false }
+effects {
+  mutating work() -> () apply { done = true; };
+}
+invariant INV_ACTIVE_DONE "Active implies work applied" {
+  !(phase == Active) || done
+}
+flow trigger() requires armed == true {
+  @step1
+  perform work() on {
+    Rejected | Ambiguous => { phase = Idle; return Err("fail"); }
+  };
+  phase = Active;
+}
+"#;
+    let (_, rep) = mutate_source(src, &CheckConfig::default()).expect("mutate succeeds");
+    assert!(
+        rep.results.iter().any(|r| r.id == "M_DROP_REQ_trigger"
+            && matches!(r.status, MutantStatus::Equivalent { pairs_explored } if pairs_explored > 0)),
+        "redundant requires guard must be classified Equivalent via strong bisimulation: {:?}",
+        rep.results
+    );
+    assert!(
+        rep.results
+            .iter()
+            .any(|r| r.id == "M_SKIP_CP_step1" && matches!(r.status, MutantStatus::Killed { .. })),
+        "skipping mutating checkpoint @step1 must still be killed by INV_ACTIVE_DONE: {:?}",
+        rep.results
+    );
+    assert!(
+        rep.results
+            .iter()
+            .any(|r| r.id == "M_AMB_AS_OK_step1" && matches!(r.status, MutantStatus::Killed { .. })),
+        "optimistic Ambiguous on @step1 must still be killed by INV_ACTIVE_DONE: {:?}",
+        rep.results
+    );
+    assert_eq!(rep.equivalent, 1);
+    assert_eq!(rep.killed, 2);
+    assert_eq!(rep.survived, 0);
+    assert_eq!(rep.effective_mutants(), 2);
+    assert_eq!(
+        rep.mutation_score_pct(),
+        100,
+        "score must exclude proven equivalent mutants from denominator: {:?}",
+        rep
+    );
+
+    // 2. Syntactically distinct but semantically identical `Ambiguous` branch (`armed = true`
+    //    is a no-op because `armed` is always true) is also proven Equivalent via bisimulation.
+    let amb_equiv_src = r#"
+module amb_equiv_test version 1
+type Phase = enum { Idle, Active }
+state S { phase: Phase = Idle, armed: bool = true }
+effects {
+  mutating ping() -> ();
+}
+invariant INV_ARMED "armed stays true" { armed == true }
+flow reset() {
+  @ping_cp
+  perform ping() on {
+    Rejected => { phase = Idle; return Err("rej"); }
+    Ambiguous => { armed = true; phase = Idle; }
+  };
+  phase = Idle;
+}
+"#;
+    let (_, arep) = mutate_source(amb_equiv_src, &CheckConfig::default()).expect("amb mutate");
+    assert!(
+        arep.results.iter().any(|r| r.id == "M_AMB_AS_OK_ping_cp"
+            && matches!(r.status, MutantStatus::Equivalent { pairs_explored } if pairs_explored > 0)),
+        "semantically identical Ambiguous branch must be classified Equivalent: {:?}",
+        arep.results
+    );
+    // Skipping `@ping_cp` removes the suspension step/event, so strong bisimulation conservatively
+    // refuses to classify it Equivalent (stays Survived).
+    assert!(
+        arep.results
+            .iter()
+            .any(|r| r.id == "M_SKIP_CP_ping_cp" && r.status == MutantStatus::Survived),
+        "step-dropping SkipCheckpoint must remain Survived under strong bisimulation: {:?}",
+        arep.results
+    );
+
+    // 3. Fail-closed under truncation: with max_states = 1, bisimulation truncates and MUST NOT
+    //    falsely mark any mutant as Equivalent.
+    let trunc_cfg = CheckConfig {
+        max_states: 1,
+        ..CheckConfig::default()
+    };
+    let (_, trunc_rep) = mutate_source(src, &trunc_cfg).expect("truncated mutate succeeds");
+    assert_eq!(
+        trunc_rep.equivalent, 0,
+        "truncated BFS/bisimulation must fail closed and never emit Equivalent: {:?}",
+        trunc_rep.results
+    );
 }
 
 #[test]
