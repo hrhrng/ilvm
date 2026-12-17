@@ -78,14 +78,14 @@ Every workflow is unified under **6 canonical CLI verbs** (`check`, `diff`, `tra
 | **`ilvm check --static`** (`validate`) & **`--shadow-safe`** | Fast `<1ms` static check (syntax, `struct`/`map`/`secret<T>`/`opaque`/pure `fn`/`forall`/`exists`, `requires_cap`, Fail-Closed `Ambiguous`, CALM `monotonic`, TrueTime `lease`, and static type-and-effect shadow write non-interference) |
 | **`ilvm check`** | Multi-shot BFS (`Ok`, `StaleRead`, typed `Rejected(code)`, `idempotent(key)`, `Ambiguous(applied=false\|true)`, `Cancel`, TrueTime `@clock` drift, `on <sig> while @cp` interrupts), **`quorum(k of n)`**, **multi-frame concurrency (`--concurrency K --por`)**, **Emerson-Lei `WF`/`SF`/`None` Liveness (`--fairness`)**, **Swarm DST (`--seed N --swarm`)**, **`u64_bound_clipped` anti-masking guard**, `--suggest-invariants`, `<1ms` CEGIS bank, plus **Official TLA+ (`--emit-tla`)** and **unbounded zero-`sorryAx` Lean 4 proof export**: **`--emit-lean`** (safety + CALM, single & `--concurrency K`), **`--emit-lean-liveness`** (infinite-trace `WF1`/`SF1`/`rank_leads_to`), and **`--emit-lean-refinement`** (CompCert-style `BitVec 64` strong bisimulation) |
 | **`ilvm check <cluster.ilvm>`** (`cluster-check`) | Multi-node distributed `cluster` verifier over adversarial network (drop, duplicate, reorder, partition, crash-restart) with exact $S_N$ node symmetry reduction, two-phase cluster `WF`/`SF` liveness, Swarm DST, **`--emit-tla`**, **`--emit-lean`** (unbounded fixed-$N$ cluster + unbounded message soup), and **`--emit-lean-param`** (`∀N : Nat` parameterized cluster & `∀N, ∀term` Raft majority-quorum election safety) |
-| **`ilvm check --compose` / `--hyper` / `--mutate`** | Cross-service Assume-Guarantee composition (`--link`, `--joint-invariant`, `--strict-ag`), dual-trace hyperproperties (Multi-Tenant Non-Interference, Crash/Sleep Transparency, Reference-vs-Optimized Equivalence), and anti-vacuity `FlowIR` spec mutation testing |
+| **`ilvm check --compose` / `--hyper` / `--check-hidden` / `--mutate`** | Cross-service Assume-Guarantee composition (`--link`, `--joint-invariant`, `--strict-ag`), dual-trace hyperproperties (Multi-Tenant Non-Interference, first-class `hidden` + `reveals(...)` 2-Safety Non-Interference via `--check-hidden`, Crash/Sleep Transparency, Reference-vs-Optimized Equivalence), and anti-vacuity `FlowIR` spec mutation testing with fail-closed bisimilar equivalent-mutant detection |
 | **`ilvm diff <v1.ilvm> <v2.ilvm>`** | Rolling-upgrade & **bidirectional canary rollback (`--bidirectional` `v1 ↔ v2`)** lens verifier across all reachable states |
 | **`ilvm build`** (`test-harness`, `graph`, `traces`) | Fail-closed zero-alloc codegen into **Rust** (`u64` bitmask sets, `step_into`/`step_batch`, Linux `rv`-style `observe()` monitor, `--shadow-probe`, thin `Port`/`InMemoryPort` TCK, `--layout fvdd` 5-file emission, `--no-std`), **TypeScript**, **Go** (zero-dependency Go 1.21+), **Java** (zero-dependency Java 11+/17+/21+), **Quint**, **TLA+ (`.tla` + `.cfg`)**, **Lean 4**, **Mermaid**, Differential TCK harnesses (`--emit harness` / `test-harness --run`), and JSON DRT trace vectors |
 | **`ilvm inspect`** (`grammar`) | Read-only `FlowIR` / compiled-ledger inspection and `<400`-token LLM grammar card (`--grammar`) |
 
 ---
 
-## Install & 1-Step GitHub PR Action (`v1.0.0`)
+## Install & 1-Step GitHub PR Action (`v1.1.0`)
 
 Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Homebrew formula (`ilvm.rb`) are published automatically on every tagged release for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**:
 
@@ -94,14 +94,18 @@ Prebuilt stripped single binaries with verified `SHA256SUMS.txt` and rendered Ho
 - **1-Step GitHub PR Diff Gate + SARIF 2.1.0 Code Scanning** ([`action.yml`](action.yml)):
 
 ```yaml
-- uses: hrhrng/ilvm@v1.0.0
+- uses: hrhrng/ilvm@v1.1.0
   with:
     path: src
     format: seam
     sarif-file: ilvm.sarif
 ```
 
-- **What's New in `v1.0.0`** (Frozen Contracts: [`docs/v1.0-compatibility.md`](docs/v1.0-compatibility.md), Single-Commit Rollup: [`benchmarks/oss_eval/results/ablation/v1.0.0-rollup.json`](benchmarks/oss_eval/results/ablation/v1.0.0-rollup.json)):
+- **What's New in `v1.1.0`** *(100% Backwards-Compatible SemVer Minor — see [`docs/v1.0-compatibility.md`](docs/v1.0-compatibility.md))*:
+  - **First-Class `hidden` State Fields, `reveals(...)` Clauses & 2-Safety Non-Interference**: `.ilvm` adds additive epistemic observability primitives (`hidden` state fields + `reveals(...)` on flows and effects, validated with `E_HIDDEN_GHOST`, `E_REVEALS_NOT_HIDDEN`, `E_REVEALS_UNKNOWN_FIELD` and formatted idempotently by `ilvm fmt`), backed by `ilvm_core::hyper::check_hidden_non_interference` and CLI `ilvm check <spec.ilvm> --check-hidden [--high <flows>] [--json]` (also `--hyper hidden-non-interference`).
+  - **Fail-Closed Bisimilar Equivalent-Mutant Detection**: `ilvm check --mutate` proves observationally equivalent mutants via bounded strong bisimulation (`MutantStatus::Equivalent`) only when both base and mutant explorations are non-truncated and liveness-clean, excluding proven-equivalent mutants from the mutation-score denominator.
+  - **4-Way Quantitative Baseline**: Reproducible benchmark suite comparing ILVM against Official TLC 2.19, Stateright, and Quint across canonical distributed specs ([`benchmarks/baseline_comparison/BASELINE_COMPARISON_REPORT.md`](benchmarks/baseline_comparison/BASELINE_COMPARISON_REPORT.md)).
+- **Included from `v1.0.0`** (Frozen Contracts: [`docs/v1.0-compatibility.md`](docs/v1.0-compatibility.md), Single-Commit Rollup: [`benchmarks/oss_eval/results/ablation/v1.0.0-rollup.json`](benchmarks/oss_eval/results/ablation/v1.0.0-rollup.json)):
   - **Hardened Minimal-TCB & Kernel Soundness (`#2`, `INV-ILVM-47..50`)**: Linux `bwrap`-sandboxed `.ndjson` proof bundles + Csmith-style 4-lang compiler TV/lowering fuzzer (`185/185` zero-`sorryAx`, `D15–D27`), Lean 4 kernel-extension soundness proofs attested across all **6 independent proof kernels**, 10-pack declarative `--lib-model` plugins across all 5 languages, compiled 4-layer architecture DAG enforcement in `spec/ledger.ilvm`, and frozen `transition_kernel` verified against a 1,000-FSM BFS oracle.
   - **5-Language Codegen, Ergonomics & Composable Middleware (`#10`, `#16`, `#19`)**: Zero-dependency Python 3 codegen (`--emit python`, `60/60` 5-lang TCK closure), multi-file `.ilvm` imports + canonical `ilvm fmt` + `100%` rich spans/hints (`205/205`), and composable `--env` User-App × Middleware verification + Jepsen/Elle DSG audit.
   - **Production Downstream Dogfooding (`#11`)**: Verified end-to-end on `mabox` (9 Rust specs + 15 contiguous commits) & `mabox-lab` (TS): `10/10` FVDD specs passing (`1.19 ns/step` zero-alloc `quorum_wal`), `9.21×` faster scoped PR seam gate (`781 ms` median, `0 FP`), and `150×` shadow `trace diff` compression at `435k–501k ev/s` with `0` PII leaks.
