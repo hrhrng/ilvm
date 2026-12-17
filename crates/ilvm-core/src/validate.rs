@@ -183,6 +183,20 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
         }
     }
 
+    // Validate `hidden` cannot be combined with `ghost`
+    for field in &module.state.fields {
+        if field.hidden && field.ghost {
+            errors.push(Diagnostic::new(
+                Some(field.span),
+                "E_HIDDEN_GHOST",
+                format!(
+                    "field '{}' cannot be both 'hidden' and 'ghost' (ghost fields are already verification-only)",
+                    field.name
+                ),
+            ));
+        }
+    }
+
     // Validate `guarded_by(<lock_field>)` lock-set declarations: lock field must exist, be `bool`, and != self
     for field in &module.state.fields {
         if let Some(lock_name) = &field.guarded_by {
@@ -241,6 +255,41 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
                     eff.name
                 ),
             ));
+        }
+        for rev_field in &eff.reveals {
+            match fields.get(rev_field) {
+                None => {
+                    let mut d = Diagnostic::new(
+                        Some(eff.span),
+                        "E_REVEALS_UNKNOWN_FIELD",
+                        format!(
+                            "effect '{}' declares reveals({rev_field}), but state has no field '{rev_field}'",
+                            eff.name
+                        ),
+                    );
+                    if let Some(cand) = suggest_similar(
+                        rev_field,
+                        fields
+                            .values()
+                            .filter(|f| f.hidden)
+                            .map(|f| f.name.as_str()),
+                    ) {
+                        d = d.with_hint(format!(
+                            "did you mean `reveals({cand})`? Otherwise declare `hidden {rev_field}` in `state`"
+                        ));
+                    }
+                    errors.push(d);
+                }
+                Some(sf) if !sf.hidden => errors.push(Diagnostic::new(
+                    Some(eff.span),
+                    "E_REVEALS_NOT_HIDDEN",
+                    format!(
+                        "effect '{}' declares reveals({rev_field}), but state field '{rev_field}' is not marked 'hidden'",
+                        eff.name
+                    ),
+                )),
+                Some(_) => {}
+            }
         }
         if let Some(ref key_param) = eff.idempotent_key {
             if eff.kind != EffectKind::Mutating {
@@ -488,6 +537,41 @@ pub fn validate_module(module: &Module) -> Result<TypeEnv, Vec<Diagnostic>> {
             );
         } else {
             flow_names.insert(flow.name.clone(), flow.span);
+        }
+        for rev_field in &flow.reveals {
+            match env.fields.get(rev_field) {
+                None => {
+                    let mut d = Diagnostic::new(
+                        Some(flow.span),
+                        "E_REVEALS_UNKNOWN_FIELD",
+                        format!(
+                            "flow '{}' declares reveals({rev_field}), but state has no field '{rev_field}'",
+                            flow.name
+                        ),
+                    );
+                    if let Some(cand) = suggest_similar(
+                        rev_field,
+                        env.fields
+                            .values()
+                            .filter(|f| f.hidden)
+                            .map(|f| f.name.as_str()),
+                    ) {
+                        d = d.with_hint(format!(
+                            "did you mean `reveals({cand})`? Otherwise declare `hidden {rev_field}` in `state`"
+                        ));
+                    }
+                    errors.push(d);
+                }
+                Some(sf) if !sf.hidden => errors.push(Diagnostic::new(
+                    Some(flow.span),
+                    "E_REVEALS_NOT_HIDDEN",
+                    format!(
+                        "flow '{}' declares reveals({rev_field}), but state field '{rev_field}' is not marked 'hidden'",
+                        flow.name
+                    ),
+                )),
+                Some(_) => {}
+            }
         }
         let mut locals = BTreeMap::new();
         for p in &flow.params {

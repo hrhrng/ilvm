@@ -163,6 +163,10 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --fairness requires 'none', 'weak', or 'strong'");
                 return ExitCode::FAILURE;
             }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
             "--format" => {
                 if let Some(fmt) = args.get(i + 1) {
                     match fmt.as_str() {

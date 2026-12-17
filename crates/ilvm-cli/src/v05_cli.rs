@@ -66,7 +66,8 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
                --static                 Fast static-only validation (<1ms, replaces `validate`)\n\
                --mutate [--min-score N] Anti-vacuity spec mutation test (replaces `mutate`)\n\
                --shadow-safe            Static type-and-effect shadow non-interference check\n\
-               --hyper <mode>           Hyperproperties (`non-interference|crash-transparency|equivalence`)\n\
+               --check-hidden           2-Safety non-interference check for `hidden` fields & `reveals(...)`\n\
+               --hyper <mode>           Hyperproperties (`non-interference|hidden-non-interference|crash-transparency|equivalence`)\n\
                --compose <b.ilvm>       Assume-Guarantee composition with peer module\n\
                --env <layers>           Compose user app with adversarial middleware (storage:rc|si|ser|eventual|linearizable,cache:lookaside|lookaside-fenced,queue:at_least_once|at_least_once_idempotent|partition_fifo)\n\
                --fast | --purity-check  Tier 1 structural AST/CFG radar / pure-core gate\n\
@@ -111,6 +112,20 @@ pub(crate) fn cmd_unified_check(args: &[String]) -> ExitCode {
         }
         if args.iter().any(|a| a == "--shadow-safe") {
             return cmd_check_shadow_safety(args);
+        }
+        if args.iter().any(|a| a == "--check-hidden") {
+            let mut forwarded = vec![
+                target.clone(),
+                "--mode".to_string(),
+                "hidden-non-interference".to_string(),
+            ];
+            for arg in &args[1..] {
+                if arg == "--check-hidden" {
+                    continue;
+                }
+                forwarded.push(arg.clone());
+            }
+            return cmd_hyper_check(&forwarded);
         }
         if let Some(pos) = args.iter().position(|a| a == "--hyper") {
             let mut forwarded = vec![target.clone()];

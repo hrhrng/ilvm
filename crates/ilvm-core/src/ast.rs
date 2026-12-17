@@ -244,6 +244,11 @@ pub struct StateField {
     /// reading/writing this field while `mu == false` violates `INV_LOCK_GUARD_<field>` across
     /// BFS, Z3 SMT, TLA+, Lean 4, and generated `observe()` monitors.
     pub guarded_by: Option<String>,
+    /// First-class epistemic observability modifier (`hidden`). Marks state fields that are
+    /// initially hidden from an interacting agent/low observer until revealed by a flow or
+    /// readonly effect declaring `reveals(<field>)`. Enables both 2-safety Non-Interference
+    /// verification and deterministic POMDP belief-state `(obs, known_mask)` planning.
+    pub hidden: bool,
     pub span: Span,
 }
 
@@ -275,6 +280,8 @@ pub struct EffectDecl {
     pub rejects: Option<TypeExpr>,
     /// Optional capability required to invoke this effect (`requires_cap(CapName)`).
     pub requires_cap: Option<String>,
+    /// Optional list of `hidden` state fields deterministically revealed by this effect (`reveals(f1, f2)`).
+    pub reveals: Vec<String>,
     pub apply: Vec<Stmt>,
     pub span: Span,
 }
@@ -415,6 +422,8 @@ pub struct FlowDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub required_caps: Vec<String>,
+    /// Optional list of `hidden` state fields deterministically revealed by invoking this flow (`reveals(f1, f2)`).
+    pub reveals: Vec<String>,
     pub requires: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,

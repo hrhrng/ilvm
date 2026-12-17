@@ -14,8 +14,8 @@ use ilvm_core::compose::{
 };
 use ilvm_core::distributed::{ClusterCheckConfig, format_cluster_report_json};
 use ilvm_core::hyper::{
-    HyperConfig, check_crash_transparency, check_non_interference, check_refinement_equivalence,
-    format_hyper_report_json,
+    HyperConfig, check_crash_transparency, check_hidden_non_interference, check_non_interference,
+    check_refinement_equivalence, format_hyper_report_json,
 };
 use ilvm_core::compose::check_composition;
 use ilvm_core::distributed::check_cluster;
@@ -514,7 +514,7 @@ pub(crate) fn print_composition_result(
 pub(crate) fn cmd_hyper_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm hyper-check <file.ilvm> --mode non-interference|crash-transparency|equivalence --obs <f1,f2> [--high <fl1,fl2>] [--volatile <f1,f2>] [--other <opt.ilvm>] [--max-states N] [--format text|json]"
+            "usage: ilvm hyper-check <file.ilvm> --mode non-interference|hidden-non-interference|crash-transparency|equivalence [--obs <f1,f2>] [--high <fl1,fl2>] [--volatile <f1,f2>] [--other <opt.ilvm>] [--max-states N] [--max-u64 N] [--concurrency K] [--format text|json | --json]"
         );
         return ExitCode::FAILURE;
     };
@@ -600,6 +600,33 @@ pub(crate) fn cmd_hyper_check(args: &[String]) -> ExitCode {
                 eprintln!("error: --max-states requires an integer");
                 return ExitCode::FAILURE;
             }
+            "--max-u64" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(n) = v.parse::<u64>()
+                {
+                    cfg.max_u64_bound = n;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --max-u64 requires an unsigned integer");
+                return ExitCode::FAILURE;
+            }
+            "--concurrency" => {
+                if let Some(v) = args.get(i + 1)
+                    && let Ok(k) = v.parse::<usize>()
+                    && k >= 1
+                {
+                    cfg.max_concurrent_frames = k;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --concurrency requires an integer >= 1");
+                return ExitCode::FAILURE;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
             "--format" => {
                 if let Some(v) = args.get(i + 1) {
                     match v.as_str() {
@@ -624,7 +651,7 @@ pub(crate) fn cmd_hyper_check(args: &[String]) -> ExitCode {
     }
 
     let Some(mode_str) = mode else {
-        eprintln!("error: --mode is required (non-interference | crash-transparency | equivalence)");
+        eprintln!("error: --mode is required (non-interference | hidden-non-interference | crash-transparency | equivalence)");
         return ExitCode::FAILURE;
     };
     let Ok(src) = read_src(path) else {
@@ -636,6 +663,7 @@ pub(crate) fn cmd_hyper_check(args: &[String]) -> ExitCode {
 
     let report_res = match mode_str.as_str() {
         "non-interference" => check_non_interference(&ir, &obs, &high, &cfg),
+        "hidden-non-interference" => check_hidden_non_interference(&ir, &high, &cfg),
         "crash-transparency" => check_crash_transparency(&ir, &obs, &volatile, &cfg),
         "equivalence" => {
             let Some(ref op) = other_path else {

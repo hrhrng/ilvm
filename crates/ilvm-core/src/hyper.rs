@@ -13,10 +13,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ast::{Diagnostic, Expr};
+use crate::ast::{Diagnostic, Expr, TypeExpr};
 use crate::checker::{
-    CheckConfig, MachineState, TraceStep, Value, build_initial_state, check_module, eval_expr,
-    json_esc, next_transitions, next_transitions_classified,
+    CheckConfig, MachineState, TraceStep, Value, build_initial_state, check_all_invariants,
+    check_module, eval_expr, json_esc, next_transitions, next_transitions_classified,
 };
 use crate::ir::IrModule;
 use crate::parser::parse_standalone_expr;
@@ -1669,4 +1669,625 @@ pub fn format_lens_equivalence_json(rep: &LensEquivalenceReport) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+fn event_flow_name<'a>(ev: &'a str, state: &'a MachineState) -> Option<&'a str> {
+    if let Some(rest) = ev
+        .strip_prefix("concurrent call ")
+        .or_else(|| ev.strip_prefix("call "))
+        && let Some((fname, _)) = rest.split_once('(')
+    {
+        return Some(fname);
+    }
+    if let Some(rest) = ev.strip_prefix('@')
+        && let Some((cp_label, _)) = rest.split_once(' ')
+    {
+        let clean_cp = cp_label.split('[').next().unwrap_or(cp_label);
+        if let Some(frame) = state
+            .active_frames
+            .iter()
+            .find(|f| f.checkpoint == clean_cp)
+        {
+            return Some(frame.flow.as_str());
+        }
+    }
+    None
+}
+
+fn alternate_hidden_values(
+    ir: &IrModule,
+    ty: &TypeExpr,
+    init_val: &Value,
+    max_u64_bound: u64,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    match (ty, init_val) {
+        (TypeExpr::Bool, Value::Bool(b)) => out.push(Value::Bool(!b)),
+        (
+            TypeExpr::Named(ename),
+            Value::Enum {
+                enum_name: cur_e,
+                variant: cur_v,
+            },
+        ) => {
+            if let Some(variants) = ir.enums.get(ename) {
+                for v in variants {
+                    if v != cur_v {
+                        out.push(Value::Enum {
+                            enum_name: cur_e.clone(),
+                            variant: v.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        (TypeExpr::U64, Value::U64(n)) => {
+            let mut candidates = BTreeSet::new();
+            if *n != 0 {
+                candidates.insert(0u64);
+            }
+            if *n < max_u64_bound {
+                candidates.insert(n + 1);
+            } else if *n > 1 {
+                candidates.insert(n - 1);
+            } else if *n == 0 && max_u64_bound >= 1 {
+                candidates.insert(1);
+            }
+            for c in candidates {
+                if c != *n {
+                    out.push(Value::U64(c));
+                }
+            }
+        }
+        (TypeExpr::Option(inner), Value::None) => match inner.as_ref() {
+            TypeExpr::Bool => out.push(Value::Some(Box::new(Value::Bool(true)))),
+            TypeExpr::U64 => out.push(Value::Some(Box::new(Value::U64(0)))),
+            TypeExpr::Named(ename) => {
+                if let Some(first) = ir.enums.get(ename).and_then(|vs| vs.first()) {
+                    out.push(Value::Some(Box::new(Value::Enum {
+                        enum_name: ename.clone(),
+                        variant: first.clone(),
+                    })));
+                }
+            }
+            _ => {}
+        },
+        (TypeExpr::Option(_), Value::Some(_)) => {
+            out.push(Value::None);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// First-class 2-Safety Non-Interference check derived automatically from `.ilvm` `hidden` fields.
+///
+/// Uses `ir.observable_fields()` (all non-`hidden`, non-`ghost` state fields) as the public low
+/// projection and proves that unrevealed `hidden` state values and `high_flows` (if empty,
+/// automatically inferred as `ir.hidden_mutating_flows()`) never alter observable fields or
+/// low-flow enabledness. Flows and effects declaring `reveals(f1, ...)` are treated as authorized
+/// declassification channels for those listed `hidden` fields, while remaining strictly checked
+/// against leaks of any other unrevealed `hidden` fields.
+pub fn check_hidden_non_interference(
+    ir: &IrModule,
+    high_flows: &[String],
+    cfg: &HyperConfig,
+) -> Result<HyperReport, Diagnostic> {
+    let known_flows: BTreeSet<&str> = ir.flows.iter().map(|f| f.name.as_str()).collect();
+    for hf in high_flows {
+        if !known_flows.contains(hf.as_str()) {
+            return Err(Diagnostic::new(
+                None,
+                "E_HYPER_UNKNOWN_FLOW",
+                format!("module '{}' has no flow '{hf}' (specified as high)", ir.name),
+            ));
+        }
+    }
+
+    let hidden_fields = ir.hidden_fields();
+    if hidden_fields.is_empty() && high_flows.is_empty() {
+        return Ok(HyperReport {
+            mode: "hidden-non-interference".to_string(),
+            pairs_explored: 0,
+            edges_explored: 0,
+            violation: None,
+            truncated: false,
+        });
+    }
+
+    let obs: Vec<String> = ir
+        .observable_fields()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let high_set: BTreeSet<String> = if high_flows.is_empty() {
+        ir.hidden_mutating_flows()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        high_flows.iter().cloned().collect()
+    };
+
+    let init = build_initial_state(ir)?;
+    let check_cfg = CheckConfig {
+        max_states: cfg.max_states,
+        max_u64_bound: cfg.max_u64_bound,
+        max_concurrent_frames: cfg.max_concurrent_frames,
+        ..CheckConfig::default()
+    };
+
+    type Pair = (MachineState, MachineState);
+    let mut visited: BTreeSet<Pair> = BTreeSet::new();
+    let mut parents: BTreeMap<Pair, (Option<Pair>, String, String)> = BTreeMap::new();
+    let mut queue: VecDeque<Pair> = VecDeque::new();
+    let mut edges_explored = 0usize;
+    let mut truncated = false;
+
+    let start_pair: Pair = (init.clone(), init.clone());
+    visited.insert(start_pair.clone());
+    parents.insert(
+        start_pair.clone(),
+        (None, "Init".to_string(), "Init".to_string()),
+    );
+    queue.push_back(start_pair);
+
+    // Seed invariant-satisfying alternative initial values for each `hidden` field so
+    // unrevealed hidden-state leaks are caught even when no flow mutates the hidden field.
+    for f in ir.fields.iter().filter(|f| f.hidden) {
+        let Some(init_val) = init.fields.get(&f.name) else {
+            continue;
+        };
+        for alt_val in alternate_hidden_values(ir, &f.ty, init_val, cfg.max_u64_bound) {
+            let mut alt_state = init.clone();
+            alt_state.fields.insert(f.name.clone(), alt_val.clone());
+            if check_all_invariants(ir, &alt_state)?.is_some() {
+                continue;
+            }
+            let pair = (init.clone(), alt_state);
+            if visited.len() < cfg.max_states && visited.insert(pair.clone()) {
+                parents.insert(
+                    pair.clone(),
+                    (None, "Init".to_string(), format!("Init({}={alt_val})", f.name)),
+                );
+                queue.push_back(pair);
+            }
+        }
+    }
+
+    while let Some(pair) = queue.pop_front() {
+        if visited.len() >= cfg.max_states {
+            truncated = true;
+            break;
+        }
+        let (ref left, ref right) = pair;
+        let left_steps = next_transitions(ir, left, &check_cfg)?;
+        let right_steps = next_transitions(ir, right, &check_cfg)?;
+
+        let mut left_low: BTreeMap<String, Vec<MachineState>> = BTreeMap::new();
+        let mut right_low: BTreeMap<String, Vec<MachineState>> = BTreeMap::new();
+
+        // 1. High steps on Left (Right stutters)
+        for (ev, _, next_l) in left_steps {
+            if is_high_event(&ev, left, &high_set) {
+                edges_explored += 1;
+                let obs_l = project_obs(&next_l, &obs);
+                let obs_r = project_obs(right, &obs);
+                if obs_l != obs_r {
+                    let (mut lt, mut rt) = reconstruct_dual_traces(&parents, &pair);
+                    lt.push(TraceStep {
+                        event: ev.clone(),
+                        state_summary: next_l.format_summary(),
+                    });
+                    rt.push(TraceStep {
+                        event: "<stutter>".to_string(),
+                        state_summary: right.format_summary(),
+                    });
+                    return Ok(HyperReport {
+                        mode: "hidden-non-interference".to_string(),
+                        pairs_explored: visited.len(),
+                        edges_explored,
+                        violation: Some(HyperCounterexample {
+                            kind: "NON_INTERFERENCE_VIOLATION".to_string(),
+                            description: format!(
+                                "high event '{ev}' altered observable state: left={obs_l:?} != right={obs_r:?}"
+                            ),
+                            left_trace: lt,
+                            right_trace: rt,
+                            left_obs: obs_l,
+                            right_obs: obs_r,
+                        }),
+                        truncated: false,
+                    });
+                }
+                let next_pair = (next_l, right.clone());
+                if !visited.contains(&next_pair) {
+                    if visited.len() < cfg.max_states {
+                        visited.insert(next_pair.clone());
+                        parents.insert(
+                            next_pair.clone(),
+                            (Some(pair.clone()), ev, "<stutter>".to_string()),
+                        );
+                        queue.push_back(next_pair);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            } else {
+                left_low.entry(ev).or_default().push(next_l);
+            }
+        }
+
+        // 2. High steps on Right (Left stutters)
+        for (ev, _, next_r) in right_steps {
+            if is_high_event(&ev, right, &high_set) {
+                edges_explored += 1;
+                let obs_l = project_obs(left, &obs);
+                let obs_r = project_obs(&next_r, &obs);
+                if obs_l != obs_r {
+                    let (mut lt, mut rt) = reconstruct_dual_traces(&parents, &pair);
+                    lt.push(TraceStep {
+                        event: "<stutter>".to_string(),
+                        state_summary: left.format_summary(),
+                    });
+                    rt.push(TraceStep {
+                        event: ev.clone(),
+                        state_summary: next_r.format_summary(),
+                    });
+                    return Ok(HyperReport {
+                        mode: "hidden-non-interference".to_string(),
+                        pairs_explored: visited.len(),
+                        edges_explored,
+                        violation: Some(HyperCounterexample {
+                            kind: "NON_INTERFERENCE_VIOLATION".to_string(),
+                            description: format!(
+                                "high event '{ev}' altered observable state: left={obs_l:?} != right={obs_r:?}"
+                            ),
+                            left_trace: lt,
+                            right_trace: rt,
+                            left_obs: obs_l,
+                            right_obs: obs_r,
+                        }),
+                        truncated: false,
+                    });
+                }
+                let next_pair = (left.clone(), next_r);
+                if !visited.contains(&next_pair) {
+                    if visited.len() < cfg.max_states {
+                        visited.insert(next_pair.clone());
+                        parents.insert(
+                            next_pair.clone(),
+                            (Some(pair.clone()), "<stutter>".to_string(), ev),
+                        );
+                        queue.push_back(next_pair);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            } else {
+                right_low.entry(ev).or_default().push(next_r);
+            }
+        }
+
+        // 3. Low steps: must preserve enabledness & observable projection unless the flow
+        //    explicitly `reveals(...)` a hidden field on which `left` and `right` currently differ.
+        let all_low_keys: BTreeSet<&String> = left_low.keys().chain(right_low.keys()).collect();
+        for ev in all_low_keys {
+            let revealed = event_flow_name(ev, left)
+                .or_else(|| event_flow_name(ev, right))
+                .map(|fname| ir.flow_reveals(fname))
+                .unwrap_or_default();
+            if !revealed.is_empty()
+                && revealed
+                    .iter()
+                    .any(|rf| left.fields.get(*rf) != right.fields.get(*rf))
+            {
+                // Authorized declassification via `reveals(...)`: `left` and `right` disagree on
+                // an explicitly revealed hidden field, so divergence on this probe event is allowed.
+                continue;
+            }
+
+            match (left_low.get(ev), right_low.get(ev)) {
+                (Some(ls), Some(rs)) => {
+                    for nl in ls {
+                        for nr in rs {
+                            edges_explored += 1;
+                            let obs_l = project_obs(nl, &obs);
+                            let obs_r = project_obs(nr, &obs);
+                            if obs_l != obs_r {
+                                let (mut lt, mut rt) = reconstruct_dual_traces(&parents, &pair);
+                                lt.push(TraceStep {
+                                    event: ev.clone(),
+                                    state_summary: nl.format_summary(),
+                                });
+                                rt.push(TraceStep {
+                                    event: ev.clone(),
+                                    state_summary: nr.format_summary(),
+                                });
+                                return Ok(HyperReport {
+                                    mode: "hidden-non-interference".to_string(),
+                                    pairs_explored: visited.len(),
+                                    edges_explored,
+                                    violation: Some(HyperCounterexample {
+                                        kind: "NON_INTERFERENCE_VIOLATION".to_string(),
+                                        description: format!(
+                                            "low event '{ev}' leaked unrevealed hidden state into observable fields: left={obs_l:?} != right={obs_r:?}"
+                                        ),
+                                        left_trace: lt,
+                                        right_trace: rt,
+                                        left_obs: obs_l,
+                                        right_obs: obs_r,
+                                    }),
+                                    truncated: false,
+                                });
+                            }
+                            let next_pair = (nl.clone(), nr.clone());
+                            if !visited.contains(&next_pair) {
+                                if visited.len() < cfg.max_states {
+                                    visited.insert(next_pair.clone());
+                                    parents.insert(
+                                        next_pair.clone(),
+                                        (Some(pair.clone()), ev.clone(), ev.clone()),
+                                    );
+                                    queue.push_back(next_pair);
+                                } else {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    let (lt, rt) = reconstruct_dual_traces(&parents, &pair);
+                    let side = if left_low.contains_key(ev) {
+                        "left"
+                    } else {
+                        "right"
+                    };
+                    return Ok(HyperReport {
+                        mode: "hidden-non-interference".to_string(),
+                        pairs_explored: visited.len(),
+                        edges_explored,
+                        violation: Some(HyperCounterexample {
+                            kind: "NON_INTERFERENCE_ENABLEDNESS_LEAK".to_string(),
+                            description: format!(
+                                "low event '{ev}' is enabled on {side} trace but blocked on peer trace (unrevealed hidden-field control-flow leak)"
+                            ),
+                            left_trace: lt,
+                            right_trace: rt,
+                            left_obs: project_obs(left, &obs),
+                            right_obs: project_obs(right, &obs),
+                        }),
+                        truncated: false,
+                    });
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    Ok(HyperReport {
+        mode: "hidden-non-interference".to_string(),
+        pairs_explored: visited.len(),
+        edges_explored,
+        violation: None,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod hidden_observability_tests {
+    use super::*;
+    use crate::fmt::format_ilvm_source;
+    use crate::lower::lower_module;
+    use crate::parser::parse_module;
+    use crate::validate::validate_module;
+
+    #[test]
+    fn hidden_and_reveals_parse_validate_format_and_check_non_interference() {
+        let src = r#"module hidden_probe_test version 1
+
+state Vault {
+  hidden secret_quota: u64 = 5,
+  visible_status: u64 = 0,
+  probed: bool = false,
+}
+
+effects {
+  readonly inspect_quota() -> u64 reveals(secret_quota);
+}
+
+flow probe_quota() reveals(secret_quota) {
+  probed = true;
+  return Ok(());
+}
+
+flow rotate_secret() {
+  secret_quota = 3;
+  return Ok(());
+}
+
+flow bump_visible() requires visible_status < 2 {
+  visible_status = visible_status + 1;
+  return Ok(());
+}
+"#;
+        let ast = parse_module(src).expect("parse hidden/reveals");
+        let env = validate_module(&ast).expect("validate hidden/reveals");
+        let ir = lower_module(&ast, &env).expect("lower hidden/reveals");
+
+        assert_eq!(ir.hidden_fields(), vec!["secret_quota"]);
+        assert_eq!(ir.observable_fields(), vec!["visible_status", "probed"]);
+        assert_eq!(ir.flow_reveals("probe_quota"), vec!["secret_quota"]);
+        assert!(ir.flow_reveals("bump_visible").is_empty());
+
+        // Round-trip format check (and idempotence)
+        let formatted = format_ilvm_source(src).expect("format hidden/reveals");
+        let formatted2 = format_ilvm_source(&formatted).expect("re-format idempotent");
+        assert_eq!(formatted, formatted2);
+        let ast2 = parse_module(&formatted).expect("re-parse formatted hidden/reveals");
+        assert_eq!(ast.state.fields.len(), ast2.state.fields.len());
+        assert!(ast2.state.fields[0].hidden);
+        assert_eq!(ast2.flows[0].reveals, vec!["secret_quota"]);
+        assert_eq!(ast2.effects[0].reveals, vec!["secret_quota"]);
+
+        // 2-Safety Non-Interference: rotating hidden secret_quota must not affect visible fields
+        let hcfg = HyperConfig {
+            max_u64_bound: 8,
+            ..HyperConfig::default()
+        };
+        let rep = check_hidden_non_interference(&ir, &["rotate_secret".to_string()], &hcfg)
+            .expect("check_hidden_non_interference");
+        assert!(rep.is_ok(), "expected non-interference to hold: {rep:?}");
+
+        // Negative test: a flow leaking hidden secret_quota into visible_status MUST be caught!
+        let leaky_src = r#"module leaky_hidden_test version 1
+
+state Vault {
+  hidden secret_quota: u64 = 3,
+  visible_status: u64 = 0,
+}
+
+flow rotate_secret() {
+  secret_quota = 2;
+  return Ok(());
+}
+
+flow leak_to_visible() {
+  visible_status = secret_quota;
+  return Ok(());
+}
+"#;
+        let last = parse_module(leaky_src).expect("parse leaky");
+        let lenv = validate_module(&last).expect("validate leaky");
+        let lir = lower_module(&last, &lenv).expect("lower leaky");
+        let lrep = check_hidden_non_interference(&lir, &["rotate_secret".to_string()], &hcfg)
+            .expect("check leaky");
+        assert!(
+            !lrep.is_ok(),
+            "expected leaky hidden->visible flow to violate 2-safety non-interference"
+        );
+        assert_eq!(lrep.mode, "hidden-non-interference");
+
+        // Auto-inferred high flows (`high_flows = &[]`) MUST agree on both clean & leaky specs
+        let rep_auto = check_hidden_non_interference(&ir, &[], &hcfg)
+            .expect("auto check_hidden_non_interference clean");
+        assert!(rep_auto.is_ok(), "auto clean should pass: {rep_auto:?}");
+        assert_eq!(ir.hidden_mutating_flows(), vec!["rotate_secret"]);
+        let lrep_auto = check_hidden_non_interference(&lir, &[], &hcfg)
+            .expect("auto check_hidden_non_interference leaky");
+        assert!(
+            !lrep_auto.is_ok(),
+            "auto leaky should fail without explicit --high"
+        );
+    }
+
+    #[test]
+    fn hidden_reveals_declassification_allows_declared_field_but_catches_unrevealed_leaks() {
+        let hcfg = HyperConfig {
+            max_u64_bound: 6,
+            ..HyperConfig::default()
+        };
+
+        // Authorized declassification: `probe_a` declares `reveals(secret_a)` and reads `secret_a`.
+        let clean_declass = r#"module declass_ok version 1
+
+state Vault {
+  hidden secret_a: u64 = 3,
+  hidden secret_b: bool = false,
+  visible_a: u64 = 0,
+}
+
+flow probe_a() reveals(secret_a) {
+  visible_a = secret_a;
+  return Ok(());
+}
+"#;
+        let ast = parse_module(clean_declass).expect("parse declass_ok");
+        let env = validate_module(&ast).expect("validate declass_ok");
+        let ir = lower_module(&ast, &env).expect("lower declass_ok");
+        let rep = check_hidden_non_interference(&ir, &[], &hcfg).expect("check declass_ok");
+        assert!(
+            rep.is_ok(),
+            "declared reveals(secret_a) should be permitted: {rep:?}"
+        );
+
+        // Partial reveal leak: `probe_a` declares `reveals(secret_a)` ONLY, but branches on unrevealed `secret_b`!
+        let partial_leak = r#"module declass_partial_leak version 1
+
+state Vault {
+  hidden secret_a: u64 = 3,
+  hidden secret_b: bool = true,
+  visible_a: u64 = 0,
+}
+
+flow probe_a() reveals(secret_a) requires secret_b {
+  visible_a = secret_a;
+  return Ok(());
+}
+"#;
+        let ast2 = parse_module(partial_leak).expect("parse partial_leak");
+        let env2 = validate_module(&ast2).expect("validate partial_leak");
+        let ir2 = lower_module(&ast2, &env2).expect("lower partial_leak");
+        let rep2 = check_hidden_non_interference(&ir2, &[], &hcfg).expect("check partial_leak");
+        assert!(
+            !rep2.is_ok(),
+            "reveals(secret_a) must NOT mask an enabledness leak of unrevealed secret_b"
+        );
+        assert_eq!(
+            rep2.violation.as_ref().unwrap().kind,
+            "NON_INTERFERENCE_ENABLEDNESS_LEAK"
+        );
+
+        // Direct output leak with NO hidden-mutating flow at all: caught via initial hidden perturbation
+        let static_leak = r#"module static_hidden_leak version 1
+
+state Vault {
+  hidden secret_key: u64 = 4,
+  public_out: u64 = 0,
+}
+
+flow read_without_reveal() {
+  public_out = secret_key;
+  return Ok(());
+}
+"#;
+        let ast3 = parse_module(static_leak).expect("parse static_leak");
+        let env3 = validate_module(&ast3).expect("validate static_leak");
+        let ir3 = lower_module(&ast3, &env3).expect("lower static_leak");
+        let rep3 = check_hidden_non_interference(&ir3, &[], &hcfg).expect("check static_leak");
+        assert!(
+            !rep3.is_ok(),
+            "unrevealed hidden field read must be caught even with no mutating high flow"
+        );
+        assert_eq!(
+            rep3.violation.as_ref().unwrap().kind,
+            "NON_INTERFERENCE_VIOLATION"
+        );
+    }
+
+    #[test]
+    fn reveals_rejects_non_hidden_and_unknown_fields() {
+        let bad_non_hidden = r#"module bad_rev version 1
+state S { x: u64 = 0 }
+flow f() reveals(x) { return Ok(()); }
+"#;
+        let ast = parse_module(bad_non_hidden).expect("parse");
+        let errs = validate_module(&ast).unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.code == "E_REVEALS_NOT_HIDDEN"),
+            "expected E_REVEALS_NOT_HIDDEN, got {errs:?}"
+        );
+
+        let bad_unknown = r#"module bad_unk version 1
+state S { hidden x: u64 = 0 }
+flow f() reveals(y) { return Ok(()); }
+"#;
+        let ast = parse_module(bad_unknown).expect("parse");
+        let errs = validate_module(&ast).unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.code == "E_REVEALS_UNKNOWN_FIELD"),
+            "expected E_REVEALS_UNKNOWN_FIELD, got {errs:?}"
+        );
+    }
 }

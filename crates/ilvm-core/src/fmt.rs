@@ -428,6 +428,9 @@ fn format_state_field(out: &mut String, f: &StateField) {
     if f.lease {
         out.push_str("lease ");
     }
+    if f.hidden {
+        out.push_str("hidden ");
+    }
     if let Some(ref lock) = f.guarded_by {
         let _ = write!(out, "guarded_by({lock}) ");
     }
@@ -476,20 +479,29 @@ fn format_effect(out: &mut String, eff: &EffectDecl) {
         format_params(&eff.params),
         eff.ret
     );
-    let has_clauses =
-        eff.rejects.is_some() || eff.requires_cap.is_some() || !eff.apply.is_empty();
+    let has_clauses = eff.rejects.is_some()
+        || eff.requires_cap.is_some()
+        || !eff.reveals.is_empty()
+        || !eff.apply.is_empty();
     if let Some(ref rej) = eff.rejects {
-        if has_clauses && (eff.requires_cap.is_some() || !eff.apply.is_empty()) {
+        if has_clauses && (eff.requires_cap.is_some() || !eff.reveals.is_empty() || !eff.apply.is_empty()) {
             let _ = write!(out, "\n    rejects {rej}");
         } else {
             let _ = write!(out, " rejects {rej}");
         }
     }
     if let Some(ref cap) = eff.requires_cap {
-        if eff.rejects.is_some() || !eff.apply.is_empty() {
+        if eff.rejects.is_some() || !eff.reveals.is_empty() || !eff.apply.is_empty() {
             let _ = write!(out, "\n    requires_cap({cap})");
         } else {
             let _ = write!(out, " requires_cap({cap})");
+        }
+    }
+    if !eff.reveals.is_empty() {
+        if eff.rejects.is_some() || eff.requires_cap.is_some() || !eff.apply.is_empty() {
+            let _ = write!(out, "\n    reveals({})", eff.reveals.join(", "));
+        } else {
+            let _ = write!(out, " reveals({})", eff.reveals.join(", "));
         }
     }
     if !eff.apply.is_empty() {
@@ -499,7 +511,7 @@ fn format_effect(out: &mut String, eff: &EffectDecl) {
             .filter_map(format_single_line_stmt)
             .collect();
         if inline_stmts.len() == eff.apply.len() && inline_stmts.iter().map(String::len).sum::<usize>() <= 72 {
-            if eff.rejects.is_some() || eff.requires_cap.is_some() {
+            if eff.rejects.is_some() || eff.requires_cap.is_some() || !eff.reveals.is_empty() {
                 let _ = write!(out, "\n    apply {{ {} }}", inline_stmts.join(" "));
             } else {
                 let _ = write!(out, " apply {{ {} }}", inline_stmts.join(" "));
@@ -581,6 +593,9 @@ fn format_flow(out: &mut String, flow: &FlowDecl, comments: &mut CommentIndex<'_
     let _ = write!(out, "flow {}({})", flow.name, format_params(&flow.params));
     if !flow.required_caps.is_empty() {
         let _ = write!(out, " requires_cap({})", flow.required_caps.join(", "));
+    }
+    if !flow.reveals.is_empty() {
+        let _ = write!(out, " reveals({})", flow.reveals.join(", "));
     }
     if let Some(ref req) = flow.requires {
         let _ = write!(out, " requires {}", format_expr(req));

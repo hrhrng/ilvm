@@ -99,6 +99,7 @@ fn instrument_guarded_by_locks(ir: &mut IrModule) {
             ghost: true,
             lease: false,
             guarded_by: None,
+            hidden: false,
             span: synth_span,
         });
         ir.invariants.push(InvariantDecl {
@@ -325,6 +326,7 @@ fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {
     Ok(IrFlow {
         name: flow.name.clone(),
         params: flow.params.clone(),
+        reveals: flow.reveals.clone(),
         requires: flow.requires.clone(),
         start,
         checkpoints,

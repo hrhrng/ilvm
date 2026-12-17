@@ -84,7 +84,7 @@ fn print_usage() {
          \n\
          6 ORTHOGONAL CORE COMMANDS (zero-TLA+, zero-JVM; Rust/TS/Python/Go/Java + .ilvm):\n\
            ilvm check   <target>   Single-target verification (auto-dispatches .ilvm, cluster, compiled ledger.ilvm, invariants.md, or source code)\n\
-                                   [--static | --smt [--mode bmc|kinduction --depth K --solver z3|cvc5] | --mutate | --shadow-safe | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json|sarif]\n\
+                                   [--static | --smt [--mode bmc|kinduction --depth K --solver z3|cvc5] | --mutate | --shadow-safe | --check-hidden | --hyper <mode> | --compose <b.ilvm> | --fast | --purity-check | --concurrency K | --fairness none|weak|strong | --swarm | --suggest-invariants | --verify-repro | --root <dir> | --format text|json|sarif]\n\
            ilvm diff    <a> [b]    Relational comparison: rolling upgrade (v1.ilvm v2.ilvm [--bidirectional]), tamper-resistant PR gate (--base <ref> [--ledger <l.ilvm>] [--format text|json|seam|sarif]), same/cross-language parity (<left> <right> --mode bisim|refine [--map l=r] [--proj f=expr] [--emit-parity-replay <dir>]), or --parity-manifest / --sync\n\
            ilvm trace   <subcmd>   Formal Runtime Verification lifecycle:\n\
                                      ingest <input.json|jsonl> [--format auto|otel|log] [--target auto|trace|shadow|consistency] [--spec <s.ilvm>] [--out <o.jsonl>]\n\

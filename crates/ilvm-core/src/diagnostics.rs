@@ -162,6 +162,15 @@ pub fn default_hint_for_code(code: &str) -> Option<&'static str> {
         "E_STALE_MUTATING" | "E_STALE_ON_MUTATING" => {
             "`stale_allowed` is only valid on `readonly` effects, not `mutating` effects"
         }
+        "E_HIDDEN_GHOST" => {
+            "remove either `hidden` or `ghost`: `hidden` marks real epistemic state revealed by `reveals(...)`, while `ghost` is verification-only"
+        }
+        "E_REVEALS_UNKNOWN_FIELD" => {
+            "declare the revealed field as `hidden <name>: <Type> = <init>` in `state { ... }`"
+        }
+        "E_REVEALS_NOT_HIDDEN" => {
+            "add the `hidden` modifier to the target field in `state { ... }` before listing it in `reveals(...)`"
+        }
         "E_ARITY" | "E_BAD_ARITY" | "E_EFFECT_ARITY" | "E_FN_ARITY" | "E_METHOD_ARITY" => {
             "pass the exact number of arguments declared by the effect, function, or method"
         }

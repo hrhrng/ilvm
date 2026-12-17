@@ -892,6 +892,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                     ghost: true,
                     lease: false,
                     guarded_by: None,
+                    hidden: false,
                     span: synth_span,
                 });
                 out.invariants.push(InvariantDecl {
@@ -976,6 +977,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                         ghost: true,
                         lease: false,
                         guarded_by: None,
+                        hidden: false,
                         span: synth_span,
                     });
                     for wf in &all_written {
@@ -987,6 +989,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                             ghost: true,
                             lease: false,
                             guarded_by: None,
+                            hidden: false,
                             span: synth_span,
                         });
                     }
@@ -1173,6 +1176,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                                 idempotent_key: None,
                                 stale_allowed: false,
                                 requires_cap: None,
+                                reveals: Vec::new(),
                                 rejects: None,
                                 params: Vec::new(),
                                 ret: TypeExpr::Unit,
@@ -1225,6 +1229,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                         ghost: true,
                         lease: false,
                         guarded_by: None,
+                        hidden: false,
                         span: synth_span,
                     });
                 }
@@ -1252,6 +1257,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                 out.flows.push(IrFlow {
                     name: "__mw_cache_begin_load".to_string(),
                     params: Vec::new(),
+                    reveals: Vec::new(),
                     requires: Some(Expr::Binary {
                         op: BinOp::And,
                         left: Box::new(Expr::Unary {
@@ -1325,6 +1331,7 @@ pub fn compose_module_with_env(ir: &IrModule, env: &MiddlewareEnvSpec) -> Compos
                 out.flows.push(IrFlow {
                     name: "__mw_cache_fill".to_string(),
                     params: Vec::new(),
+                    reveals: Vec::new(),
                     requires: Some(Expr::Ident("__mw_cache_loading".to_string())),
                     start: fill_actions,
                     checkpoints: Vec::new(),

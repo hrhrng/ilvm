@@ -450,6 +450,7 @@ impl Parser {
             let mut monotonic = false;
             let mut ghost = false;
             let mut lease = false;
+            let mut hidden = false;
             let mut guarded_by: Option<String> = None;
             loop {
                 match self.peek_kind() {
@@ -466,6 +467,12 @@ impl Parser {
                     {
                         self.bump();
                         lease = true;
+                    }
+                    TokenKind::Ident(s)
+                        if s == "hidden" && !matches!(self.peek_next_kind(), Some(TokenKind::Colon)) =>
+                    {
+                        self.bump();
+                        hidden = true;
                     }
                     TokenKind::Ident(s)
                         if s == "guarded_by"
@@ -493,6 +500,7 @@ impl Parser {
                 ghost,
                 lease,
                 guarded_by,
+                hidden,
                 span: field_span,
             });
             if matches!(self.peek_kind(), TokenKind::Comma) {
@@ -554,6 +562,7 @@ impl Parser {
             let ret = self.parse_type_expr()?;
             let mut rejects = None;
             let mut requires_cap = None;
+            let mut reveals = Vec::new();
             loop {
                 if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "rejects") {
                     self.bump();
@@ -564,6 +573,19 @@ impl Parser {
                     let (cap, _) = self.expect_ident("capability name")?;
                     self.expect(&TokenKind::RParen, "')'")?;
                     requires_cap = Some(cap);
+                } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "reveals") {
+                    self.bump();
+                    self.expect(&TokenKind::LParen, "'('")?;
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        let (rf, _) = self.expect_ident("revealed hidden field name")?;
+                        reveals.push(rf);
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "')'")?;
                 } else {
                     break;
                 }
@@ -584,6 +606,7 @@ impl Parser {
                 ret,
                 rejects,
                 requires_cap,
+                reveals,
                 apply,
                 span,
             });
@@ -865,19 +888,37 @@ impl Parser {
         let (name, _) = self.expect_ident("flow name")?;
         let params = self.parse_param_list()?;
         let mut required_caps = Vec::new();
-        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "requires_cap") {
-            self.bump();
-            self.expect(&TokenKind::LParen, "'('")?;
-            while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                let (cap, _) = self.expect_ident("capability name")?;
-                required_caps.push(cap);
-                if matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                } else {
-                    break;
+        let mut reveals = Vec::new();
+        loop {
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "requires_cap") {
+                self.bump();
+                self.expect(&TokenKind::LParen, "'('")?;
+                while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    let (cap, _) = self.expect_ident("capability name")?;
+                    required_caps.push(cap);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
                 }
+                self.expect(&TokenKind::RParen, "')'")?;
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "reveals") {
+                self.bump();
+                self.expect(&TokenKind::LParen, "'('")?;
+                while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    let (rf, _) = self.expect_ident("revealed hidden field name")?;
+                    reveals.push(rf);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+            } else {
+                break;
             }
-            self.expect(&TokenKind::RParen, "')'")?;
         }
         let requires = if matches!(self.peek_kind(), TokenKind::Requires) {
             self.bump();
@@ -890,6 +931,7 @@ impl Parser {
             name,
             params,
             required_caps,
+            reveals,
             requires,
             body,
             span,
