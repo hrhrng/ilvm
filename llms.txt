@@ -1,0 +1,52 @@
+# ILVM — Intent-Level Virtual Machine
+
+> Zero-TLA+, zero-JVM formal state-machine verification & verifiable intent compilation in one native Rust binary. Works across existing Rust, TypeScript/JS, Python, Go, and Java repositories with zero rewrite, and scales to `.ilvm` specs, Z3 unbounded k-induction, 6-kernel Lean 4 proofs, and 5-language zero-alloc codegen.
+
+## Skill
+
+Install or load the ILVM coding-agent skill before verifying a codebase:
+
+```shell
+npx skills add hrhrng/ilvm --skill ilvm -y
+```
+
+Or read [SKILL.md](skills/ilvm/SKILL.md) directly. For the compact `<400`-token `.ilvm` syntax reference, run:
+
+```shell
+ilvm inspect --grammar
+```
+
+## Quick Start (6 Canonical CLI Verbs)
+
+- `ilvm check <path> --fast` — Zero-build 5-language workspace AST + CFG radar (`IMPLICIT_FSM`, `ASYMMETRIC_CLEANUP`, `MISSING_TEARDOWN_CLEANUP`, `EARLY_RETURN_STATE_TEAR`, `ASYNC_AWAIT_CANCEL_UNSAFE`).
+- `ilvm check <file> --type <Type> --verify-repro` — Zero-intrusion code-first FSM extraction, native Rust BFS + Tarjan SCC model checking, and live concrete CEGAR reproduction (`CONFIRMED_REAL_BUG` vs `[CEGAR-REFUTED]`).
+- `ilvm check <spec.ilvm> [--smt --mode kinduction --solver z3] [--fairness weak|strong] [--mutate] [--check-hidden]` — Exhaustive BFS, Emerson-Lei WF/SF liveness, spec mutation testing, 2-safety hidden non-interference, and unbounded Z3 / Lean 4 proofs.
+- `ilvm diff <path> --base <ref> --format seam` — Tamper-resistant PR contract gate and cross-language bisimulation/refinement parity (`--mode bisim|refine`).
+- `ilvm trace ingest|check|cov|mine|diff|consistency` — Runtime verification against `.ilvm` specs, zero-PII shadow diffing, and transactional consistency auditing (`linearizable`, `si`, `serializable`, etc.).
+- `ilvm extract <file> --type <Type> --out <spec.ilvm>` — Reverse-project existing pure or impure code into valid `.ilvm`.
+- `ilvm build <spec.ilvm> --emit rust,ts,python,go,java,tla,lean,smt,mermaid,harness --out <dir>` — Fail-closed verified codegen, TCK harnesses, and proof exports.
+- `ilvm inspect <target>` / `ilvm inspect --grammar` — FlowIR inspection and compact LLM grammar card.
+
+## Docs
+
+### Core Reference
+
+- [README](README.md): Overview, 9-pillar Minimal-TCB formal trust gate, 4-tier adoption ladder, and install instructions.
+- [CLI Reference](docs/cli-reference.md): Complete flags, exit codes, proof exporters (`--emit-lean*`, `--emit-tla`), and all 20 backward-compatible aliases.
+- [Code-First & CEGAR Guide](docs/code-first-and-cegar.md): Tiers 1 → 2 → 2.8 pipeline (`fsm-scan`, `fsm-extract`, `fsm-check`, `--verify-repro`, zero-`Clone` stateless `--emit-replay`).
+- [Language Guide](docs/language-guide.md): `.ilvm` syntax, CPS `@checkpoint` lowering, Fail-Closed `Ambiguous`, CALM `monotonic`, `opaque`, `hidden` + `reveals(...)`, `--concurrency K`, `cluster`, `WF`/`SF` liveness, and rolling-upgrade lenses.
+- [v1.0 Compatibility Contract](docs/v1.0-compatibility.md): Frozen 6-primitive syntax, 6-verb CLI surface, diagnostic fingerprints, and JSONL trace schema.
+- [Editor & LSP Integration](docs/editor-integration.md): Zero-dependency `ilvm lsp` setup for VS Code and Zed.
+- [Roadmap](docs/roadmap.md): Architecture, self-verification ladder, and milestone history.
+
+### Verification Evidence & Benchmarks
+
+- [9-Pillar Minimal-TCB Formal Trust Report](benchmarks/tlc_oracle/TLC_CROSS_ORACLE_REPORT.md): Official TLC 2.19 cross-oracle (`1,262/1,262`), 4-lang live TCK, Official Lean 4.36.0 + 6 independent proof kernels, verbatim `tlaplus/Examples`, and discrepancy ledger (`D1–D27`).
+- [5-Way Quantitative Baseline Comparison](benchmarks/baseline_comparison/BASELINE_COMPARISON_REPORT.md): Head-to-head latency, distinct states, RSS, and LOC comparing ILVM vs. Official TLC 2.19, TLA-ts (`.tla` & `.tla.ts`), Stateright 0.31.0, and Quint 0.35.0.
+- [OSS Bug Discovery & CodeQL Benchmark](benchmarks/oss_eval/README.md): 3-split 54-PR benchmark, blind Hold-Out-2, and CodeQL head-to-head.
+- [TLA-ts Deep Comparison](docs/research-notes/tla-ts-deep-comparison.md): Architectural and empirical comparison of ILVM and TLA-ts.
+- [Compiled Invariant Ledger](spec/ledger.ilvm) & [Markdown View](spec/invariants.md): Self-hosted `INV-ILVM-1..50` architecture and soundness obligations.
+
+## Source
+
+- [GitHub](https://github.com/hrhrng/ilvm): Source code, releases, and GitHub Action (`hrhrng/ilvm@v1.1.0`).
