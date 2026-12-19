@@ -975,6 +975,11 @@ fn stmt_touched_fields(stmt: &Stmt, locals: &BTreeMap<String, String>) -> BTreeS
             collect_ast_expr_reads(value, locals, &mut touched);
         }
         Stmt::If { cond, .. } => collect_ast_expr_reads(cond, locals, &mut touched),
+        Stmt::For {
+            domain: crate::ast::QuantifierDomain::Expr(de),
+            ..
+        } => collect_ast_expr_reads(de, locals, &mut touched),
+        Stmt::For { .. } => {}
         Stmt::Perform { args, .. } => {
             for a in args {
                 collect_ast_expr_reads(a, locals, &mut touched);
@@ -1158,6 +1163,25 @@ fn eval_ast_stmts(
                 ));
                 return out;
             }
+            Stmt::For { .. } => {
+                if let Some(te) = type_env
+                    && let Ok(expanded) = crate::lower::expand_for_loops_in_stmts(
+                        std::slice::from_ref(stmt),
+                        te,
+                        &env.local_types,
+                    )
+                {
+                    return eval_ast_stmts(
+                        &expanded,
+                        &combined_tail,
+                        ir_types,
+                        type_env,
+                        ast_guarded,
+                        env,
+                        guards,
+                    );
+                }
+            }
             Stmt::Perform {
                 label,
                 effect,
@@ -1335,6 +1359,27 @@ fn eval_ast_stmt_after_checks(
                 g_else,
             ));
             out
+        }
+        Stmt::For { .. } => {
+            if let Some(te) = type_env
+                && let Ok(expanded) = crate::lower::expand_for_loops_in_stmts(
+                    std::slice::from_ref(stmt),
+                    te,
+                    &env.local_types,
+                )
+            {
+                eval_ast_stmts(
+                    &expanded,
+                    combined_tail,
+                    ir_types,
+                    type_env,
+                    ast_guarded,
+                    env,
+                    guards,
+                )
+            } else {
+                eval_ast_stmts(combined_tail, &[], ir_types, type_env, ast_guarded, env, guards)
+            }
         }
         Stmt::Perform {
             label,

@@ -731,6 +731,7 @@ fn stmt_span_line(stmt: &Stmt) -> usize {
         | Stmt::MapInsert { span, .. }
         | Stmt::SetRemove { span, .. }
         | Stmt::If { span, .. }
+        | Stmt::For { span, .. }
         | Stmt::Perform { span, .. }
         | Stmt::Quorum { span, .. }
         | Stmt::Return { span, .. } => span.line,
@@ -808,6 +809,21 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize, comments: &mut Comm
                 format_stmt_list(out, else_body, indent + 2, else_start, else_close, comments);
                 let _ = writeln!(out, "{pad}}}");
             }
+        }
+        Stmt::For {
+            var,
+            domain,
+            body,
+            span,
+        } => {
+            let dom_str = match domain {
+                QuantifierDomain::EnumType(ename) => format!("in {ename}"),
+                QuantifierDomain::Expr(e) => format!("in {}", format_expr(e)),
+            };
+            let _ = writeln!(out, "{pad}for {var} {dom_str} {{");
+            let close_line = comments.find_block_close_line(span.line);
+            format_stmt_list(out, body, indent + 2, span.line, close_line, comments);
+            let _ = writeln!(out, "{pad}}}");
         }
         Stmt::Perform {
             label,

@@ -204,6 +204,11 @@ fn stmts_mutate_any(stmts: &[crate::ast::Stmt], target_fields: &BTreeSet<&str>) 
                     return true;
                 }
             }
+            Stmt::For { body, .. } => {
+                if stmts_mutate_any(body, target_fields) {
+                    return true;
+                }
+            }
             Stmt::Perform { handlers, .. } => {
                 if handlers
                     .iter()

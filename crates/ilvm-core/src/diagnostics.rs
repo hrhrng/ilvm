@@ -117,6 +117,8 @@ pub fn default_hint_for_code(code: &str) -> Option<&'static str> {
             "the field referenced by `guarded_by(<lock>)` must have type `bool`"
         }
         "E_GUARDED_BY_SELF" => "a field cannot guard itself; point `guarded_by(<mu>)` to a distinct `bool` lock field",
+        "E_FOR_DOMAIN" => "finite `for` loops require an enum type (`for x in MyEnum`), `set<Enum|bool>`, or `map<Enum|bool, V>` domain",
+        "E_FOR_UNROLL_LIMIT" => "reduce nested finite `for` loop cardinality so static unrolling stays within the finite bound",
         "E_TYPE_MISMATCH" | "E_FN_RET_TYPE" | "E_INIT_TYPE" | "E_ASSIGN_TYPE"
         | "E_EFFECT_ARG_TYPE" | "E_FN_ARG_TYPE" | "E_STRUCT_FIELD_TYPE" | "E_SET_ELEM_TYPE"
         | "E_SET_LIT_MISMATCH" | "E_MAP_KEY_TYPE" | "E_MAP_VAL_TYPE" | "E_MAP_LIT_MISMATCH"

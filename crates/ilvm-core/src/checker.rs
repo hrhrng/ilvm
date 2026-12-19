@@ -206,6 +206,14 @@ pub struct CheckConfig {
     /// per reachable state, integer parent/queue indices) instead of 3x `BTreeSet`/`BTreeMap` copies.
     /// Default = `true`; toggle `false` for controlled Issue #18 BFS scalability ablation.
     pub compact_table: bool,
+    /// Use the flat-slot compiled `u64` arena BFS fast path for eligible scalar/bitmask-set modules
+    /// (with constant-folded per-parameter transition specialization and zero `BTreeMap` hot-loop allocations).
+    /// Default = `true`; toggle `false` for controlled `OFF vs ON` ablation against `CompactStateTable`.
+    pub fast_slot_bfs: bool,
+    /// Materialize `CheckReport::reachable_states` as `Vec<MachineState>`.
+    /// Default = `true` for full library API compatibility; CLI `ilvm check` sets `false` when
+    /// reachable state structs are not needed (e.g., no `--emit-lean` hints).
+    pub materialize_states: bool,
 }
 
 impl Default for CheckConfig {
@@ -221,6 +229,8 @@ impl Default for CheckConfig {
             dst_swarm: false,
             fairness: FairnessMode::Strong,
             compact_table: true,
+            fast_slot_bfs: true,
+            materialize_states: true,
         }
     }
 }
@@ -820,6 +830,13 @@ fn check_module_compact(
     cfg: &CheckConfig,
     init: MachineState,
 ) -> Result<CheckReport, Diagnostic> {
+    if cfg.fast_slot_bfs
+        && let Some(report) = crate::fast_bfs::try_check_module_fast(ir, cfg, &init)?
+    {
+        return Ok(report);
+    }
+
+    let need_liveness = !ir.liveness.is_empty();
     let mut table = CompactStateTable::with_capacity(cfg.max_states.min(1024));
     let mut parents_idx: Vec<(Option<usize>, String)> = Vec::new();
     let mut adj: Vec<Vec<(String, usize)>> = Vec::new();
@@ -834,7 +851,9 @@ fn check_module_compact(
     let init_hash = DetFnvHasher::hash_state(&init);
     reachable_states.push(init);
     parents_idx.push((None, "Init".to_string()));
-    adj.push(Vec::new());
+    if need_liveness {
+        adj.push(Vec::new());
+    }
     table.insert(init_hash, 0);
     queue.push_back(0);
 
@@ -924,22 +943,34 @@ fn check_module_compact(
             }
 
             let h = DetFnvHasher::hash_state(&next_state);
-            let v_idx_opt = if let Some(existing) = table.get(&reachable_states, &next_state, h) {
-                Some(existing)
-            } else if reachable_states.len() < cfg.max_states {
-                let new_idx = reachable_states.len();
-                reachable_states.push(next_state);
-                parents_idx.push((Some(u_idx), event.clone()));
-                adj.push(Vec::new());
-                table.insert(h, new_idx);
-                queue.push_back(new_idx);
-                Some(new_idx)
-            } else {
-                truncated = true;
-                None
-            };
-            if let Some(v_idx) = v_idx_opt {
-                adj[u_idx].push((event, v_idx));
+            if need_liveness {
+                let v_idx_opt = if let Some(existing) = table.get(&reachable_states, &next_state, h) {
+                    Some(existing)
+                } else if reachable_states.len() < cfg.max_states {
+                    let new_idx = reachable_states.len();
+                    reachable_states.push(next_state);
+                    parents_idx.push((Some(u_idx), event.clone()));
+                    adj.push(Vec::new());
+                    table.insert(h, new_idx);
+                    queue.push_back(new_idx);
+                    Some(new_idx)
+                } else {
+                    truncated = true;
+                    None
+                };
+                if let Some(v_idx) = v_idx_opt {
+                    adj[u_idx].push((event, v_idx));
+                }
+            } else if table.get(&reachable_states, &next_state, h).is_none() {
+                if reachable_states.len() < cfg.max_states {
+                    let new_idx = reachable_states.len();
+                    reachable_states.push(next_state);
+                    parents_idx.push((Some(u_idx), event));
+                    table.insert(h, new_idx);
+                    queue.push_back(new_idx);
+                } else {
+                    truncated = true;
+                }
             }
         }
     }
@@ -1110,7 +1141,7 @@ impl SwarmProfile {
     }
 }
 
-fn run_seeded_dst(
+pub(crate) fn run_seeded_dst(
     ir: &IrModule,
     init: &MachineState,
     cfg: &CheckConfig,
@@ -1838,10 +1869,8 @@ fn next_transitions_inner(
             let param_tuples = enumerate_params(ir, &flow.params);
             for args in param_tuples {
                 let mut locals = BTreeMap::new();
-                let mut arg_strs = Vec::new();
                 for (p, v) in flow.params.iter().zip(args.iter()) {
                     locals.insert(p.name.clone(), v.clone());
-                    arg_strs.push(format!("{v}"));
                 }
                 if let Some(req) = &flow.requires {
                     let ok = eval_expr(req, ir, &state.fields, &locals, Some(&TypeExpr::Bool))?;
@@ -1866,6 +1895,7 @@ fn next_transitions_inner(
                 if is_concurrent_spawn && next_frame.is_none() && fields == state.fields {
                     continue;
                 }
+                let arg_strs: Vec<String> = args.iter().map(|v| format!("{v}")).collect();
                 out.push((
                     format!("{prefix} {}({})", flow.name, arg_strs.join(", ")),
                     None,
@@ -2424,7 +2454,7 @@ fn exec_raw_stmts(
                     exec_raw_stmts(ir, else_body, fields, locals)?;
                 }
             }
-            Stmt::Perform { .. } | Stmt::Quorum { .. } | Stmt::Return { .. } => {}
+            Stmt::For { .. } | Stmt::Perform { .. } | Stmt::Quorum { .. } | Stmt::Return { .. } => {}
         }
     }
     Ok(())

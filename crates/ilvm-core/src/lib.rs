@@ -13,6 +13,7 @@ pub mod contract_diff;
 pub mod diagnostics;
 pub mod distributed;
 pub mod emit;
+mod fast_bfs;
 pub mod fmt;
 pub mod fsm_scan;
 pub mod graph_lint;
