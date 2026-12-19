@@ -1159,6 +1159,86 @@ fn validate_stmts(
                     errors,
                 );
             }
+            Stmt::For {
+                var,
+                domain,
+                body,
+                span,
+            } => {
+                let elem_ty = match domain {
+                    QuantifierDomain::EnumType(ename) => {
+                        if env.enums.contains_key(ename) {
+                            Some(TypeExpr::Named(ename.clone()))
+                        } else {
+                            let mut d = Diagnostic::new(
+                                Some(*span),
+                                "E_UNKNOWN_TYPE",
+                                format!("unknown finite enum type '{ename}' in 'for' loop"),
+                            );
+                            if let Some(cand) =
+                                suggest_similar(ename, env.enums.keys().map(String::as_str))
+                            {
+                                d = d.with_hint(format!("did you mean enum `{cand}`?"));
+                            }
+                            errors.push(d);
+                            None
+                        }
+                    }
+                    QuantifierDomain::Expr(dom_expr) => {
+                        if let Expr::Ident(name) = dom_expr.as_ref()
+                            && !locals.contains_key(name)
+                            && !env.fields.contains_key(name)
+                            && env.enums.contains_key(name)
+                        {
+                            Some(TypeExpr::Named(name.clone()))
+                        } else {
+                            match infer_expr(dom_expr, env, locals, None, *span) {
+                                Ok(TypeExpr::Set(inner))
+                                    if matches!(inner.as_ref(), TypeExpr::Bool)
+                                        || matches!(inner.as_ref(), TypeExpr::Named(e) if env.enums.contains_key(e)) =>
+                                {
+                                    Some(*inner)
+                                }
+                                Ok(TypeExpr::Map(k, _))
+                                    if matches!(k.as_ref(), TypeExpr::Bool)
+                                        || matches!(k.as_ref(), TypeExpr::Named(e) if env.enums.contains_key(e)) =>
+                                {
+                                    Some(*k)
+                                }
+                                Ok(other) => {
+                                    errors.push(Diagnostic::new(
+                                        Some(*span),
+                                        "E_FOR_DOMAIN",
+                                        format!(
+                                            "finite 'for' loop domain must be an enum type, set<Enum|bool>, or map<Enum|bool, V>, got '{other}'"
+                                        ),
+                                    ));
+                                    None
+                                }
+                                Err(d) => {
+                                    errors.push(d);
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some(et) = elem_ty {
+                    let mut body_locals = locals.clone();
+                    body_locals.insert(var.clone(), et);
+                    // For loops are atomic finite unrolls: disallow `@checkpoint perform` / `quorum` inside body.
+                    validate_stmts(
+                        body,
+                        env,
+                        &mut body_locals,
+                        labels,
+                        cp_locals,
+                        flow_caps,
+                        false,
+                        errors,
+                    );
+                }
+            }
             Stmt::Perform {
                 label,
                 bind,

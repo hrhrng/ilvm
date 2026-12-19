@@ -1089,6 +1089,28 @@ impl Parser {
                 self.expect(&TokenKind::Semi, "';'")?;
                 Ok(Stmt::Return { value, span })
             }
+            TokenKind::Ident(kw)
+                if kw == "for" && self.peek_next_kind().is_some_and(Self::is_ident_like) =>
+            {
+                let span = self.bump().span;
+                let (var, _) = self.expect_ident("loop variable")?;
+                let domain = if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "in") {
+                    self.bump();
+                    let dom_expr = self.parse_postfix()?;
+                    QuantifierDomain::Expr(Box::new(dom_expr))
+                } else {
+                    self.expect(&TokenKind::Colon, "'in' or ':'")?;
+                    let (ename, _) = self.expect_ident("finite enum type name")?;
+                    QuantifierDomain::EnumType(ename)
+                };
+                let body = self.parse_block()?;
+                Ok(Stmt::For {
+                    var,
+                    domain,
+                    body,
+                    span,
+                })
+            }
             TokenKind::Ident(_)
             | TokenKind::Migrate
             | TokenKind::Version

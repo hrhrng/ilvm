@@ -564,6 +564,15 @@ pub enum Stmt {
         else_body: Vec<Stmt>,
         span: Span,
     },
+    /// Compile-time finite-domain iteration (`for x in EnumType { ... }` or `for x in set_expr { ... }`).
+    /// Statically unrolled during `lower_module`, preserving guaranteed termination, zero-alloc codegen,
+    /// and full Z3 / Lean 4 / TLC / `fast_bfs` compatibility.
+    For {
+        var: String,
+        domain: QuantifierDomain,
+        body: Vec<Stmt>,
+        span: Span,
+    },
     Perform {
         label: String,
         bind: Option<String>,

@@ -713,7 +713,7 @@ fn flatten_stmts_rec(
                 flatten_stmts_rec(ir, else_body, &next_rest, env, g_else, out);
                 return;
             }
-            Stmt::Perform { .. } | Stmt::Quorum { .. } | Stmt::Return { .. } => {}
+            Stmt::For { .. } | Stmt::Perform { .. } | Stmt::Quorum { .. } | Stmt::Return { .. } => {}
         }
     }
     if let Some((first_rest, tail_rest)) = rest.split_first() {

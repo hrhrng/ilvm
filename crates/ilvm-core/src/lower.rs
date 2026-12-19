@@ -25,8 +25,9 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
                     let mut intr_locals: BTreeMap<String, TypeExpr> =
                         cp.live_locals.iter().cloned().collect();
                     let mut dummy_cps = Vec::new();
+                    let expanded_intr = expand_for_loops_in_stmts(&intr.body, env, &intr_locals)?;
                     let mut actions = lower_seq(
-                        &intr.body,
+                        &expanded_intr,
                         &[],
                         false,
                         env,
@@ -50,6 +51,19 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         }
     }
 
+    // Statically unroll any finite `for` loops inside `effect apply { ... }` blocks
+    let mut lowered_effects = env.effects.clone();
+    for eff in lowered_effects.values_mut() {
+        if !eff.apply.is_empty() {
+            let eff_locals: BTreeMap<String, TypeExpr> = eff
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone()))
+                .collect();
+            eff.apply = expand_for_loops_in_stmts(&eff.apply, env, &eff_locals)?;
+        }
+    }
+
     let mut ir = IrModule {
         name: module.name.clone(),
         version: module.version,
@@ -59,7 +73,7 @@ pub fn lower_module(module: &Module, env: &TypeEnv) -> Result<IrModule, Diagnost
         functions: env.functions.clone(),
         state_name: module.state.name.clone(),
         fields: module.state.fields.clone(),
-        effects: env.effects.clone(),
+        effects: lowered_effects,
         invariants: module.invariants.clone(),
         liveness: module.liveness.clone(),
         flows,
@@ -321,8 +335,9 @@ fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {
     for p in &flow.params {
         locals.insert(p.name.clone(), p.ty.clone());
     }
+    let expanded_body = expand_for_loops_in_stmts(&flow.body, env, &locals)?;
     let mut checkpoints = Vec::new();
-    let start = lower_seq(&flow.body, &[], true, env, &mut locals, &mut checkpoints)?;
+    let start = lower_seq(&expanded_body, &[], true, env, &mut locals, &mut checkpoints)?;
     Ok(IrFlow {
         name: flow.name.clone(),
         params: flow.params.clone(),
@@ -331,6 +346,452 @@ fn lower_flow(flow: &FlowDecl, env: &TypeEnv) -> Result<IrFlow, Diagnostic> {
         start,
         checkpoints,
     })
+}
+
+const MAX_FOR_UNROLL_ITERS: usize = 256;
+
+/// Statically unroll every finite `Stmt::For` inside `stmts` into standard `Stmt`s
+/// (`Let`, `If`, `Assign`, `SetInsert`, `MapInsert`, `SetRemove`, `Return`),
+/// preserving exact lexical scoping and snapshot-on-entry iteration over mutable sets/maps.
+pub(crate) fn expand_for_loops_in_stmts(
+    stmts: &[Stmt],
+    env: &TypeEnv,
+    locals: &BTreeMap<String, TypeExpr>,
+) -> Result<Vec<Stmt>, Diagnostic> {
+    let mut counter = 0usize;
+    let mut budget = MAX_FOR_UNROLL_ITERS;
+    let mut cur_locals = locals.clone();
+    expand_for_inner(stmts, env, &mut cur_locals, &mut counter, &mut budget)
+}
+
+fn finite_domain_values(ty: &TypeExpr, env: &TypeEnv) -> Option<Vec<Expr>> {
+    match ty {
+        TypeExpr::Bool => Some(vec![Expr::Bool(false), Expr::Bool(true)]),
+        TypeExpr::Named(ename) => env.enums.get(ename).map(|vs| {
+            vs.iter()
+                .map(|v| Expr::EnumVariant {
+                    enum_name: ename.clone(),
+                    variant: v.clone(),
+                })
+                .collect()
+        }),
+        _ => None,
+    }
+}
+
+fn expand_for_inner(
+    stmts: &[Stmt],
+    env: &TypeEnv,
+    locals: &mut BTreeMap<String, TypeExpr>,
+    counter: &mut usize,
+    budget: &mut usize,
+) -> Result<Vec<Stmt>, Diagnostic> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, expr, span } => {
+                if let Ok(ty) = infer_expr(expr, env, locals, None, *span) {
+                    locals.insert(name.clone(), ty);
+                }
+                out.push(stmt.clone());
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => {
+                let mut tl = locals.clone();
+                let tb = expand_for_inner(then_body, env, &mut tl, counter, budget)?;
+                let mut el = locals.clone();
+                let eb = expand_for_inner(else_body, env, &mut el, counter, budget)?;
+                out.push(Stmt::If {
+                    cond: cond.clone(),
+                    then_body: tb,
+                    else_body: eb,
+                    span: *span,
+                });
+            }
+            Stmt::Perform {
+                label,
+                bind,
+                effect,
+                args,
+                handlers,
+                span,
+            } => {
+                let mut new_handlers = Vec::with_capacity(handlers.len());
+                let eff_decl = env.effects.get(effect);
+                for h in handlers {
+                    let mut hl = locals.clone();
+                    if let (Some(rv), Some(e)) = (h.pattern.rejected_bind(), eff_decl)
+                        && let Some(rty) = &e.rejects
+                    {
+                        hl.insert(rv.to_string(), rty.clone());
+                    }
+                    let nb = expand_for_inner(&h.body, env, &mut hl, counter, budget)?;
+                    let mut nh = h.clone();
+                    nh.body = nb;
+                    new_handlers.push(nh);
+                }
+                if let (Some(b), Some(e)) = (bind, eff_decl) {
+                    locals.insert(b.clone(), e.ret.clone());
+                }
+                out.push(Stmt::Perform {
+                    label: label.clone(),
+                    bind: bind.clone(),
+                    effect: effect.clone(),
+                    args: args.clone(),
+                    handlers: new_handlers,
+                    span: *span,
+                });
+            }
+            Stmt::Quorum {
+                label,
+                required,
+                total,
+                branches,
+                handlers,
+                span,
+            } => {
+                let mut new_handlers = Vec::with_capacity(handlers.len());
+                for h in handlers {
+                    let mut hl = locals.clone();
+                    let nb = expand_for_inner(&h.body, env, &mut hl, counter, budget)?;
+                    let mut nh = h.clone();
+                    nh.body = nb;
+                    new_handlers.push(nh);
+                }
+                out.push(Stmt::Quorum {
+                    label: label.clone(),
+                    required: *required,
+                    total: *total,
+                    branches: branches.clone(),
+                    handlers: new_handlers,
+                    span: *span,
+                });
+            }
+            Stmt::For {
+                var,
+                domain,
+                body,
+                span,
+            } => {
+                // Determine whether domain is a pure enum universe or a runtime finite set/map expression.
+                let enum_name_opt = match domain {
+                    QuantifierDomain::EnumType(ename) => Some(ename.clone()),
+                    QuantifierDomain::Expr(dom_expr) => {
+                        if let Expr::Ident(name) = dom_expr.as_ref()
+                            && !locals.contains_key(name)
+                            && !env.fields.contains_key(name)
+                            && env.enums.contains_key(name)
+                        {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                if let Some(ename) = enum_name_opt {
+                    let variants = env.enums.get(&ename).ok_or_else(|| {
+                        Diagnostic::new(
+                            Some(*span),
+                            "E_UNKNOWN_TYPE",
+                            format!("unknown finite enum type '{ename}' in 'for' loop"),
+                        )
+                    })?;
+                    for v in variants {
+                        if *budget == 0 {
+                            return Err(Diagnostic::new(
+                                Some(*span),
+                                "E_FOR_UNROLL_LIMIT",
+                                format!(
+                                    "finite 'for' loop unrolling exceeded maximum of {MAX_FOR_UNROLL_ITERS} iterations"
+                                ),
+                            ));
+                        }
+                        *budget -= 1;
+                        let repl = Expr::EnumVariant {
+                            enum_name: ename.clone(),
+                            variant: v.clone(),
+                        };
+                        let subst_body = subst_var_in_stmts(body, var, &repl);
+                        let mut iter_locals = locals.clone();
+                        let mut expanded =
+                            expand_for_inner(&subst_body, env, &mut iter_locals, counter, budget)?;
+                        out.append(&mut expanded);
+                    }
+                } else if let QuantifierDomain::Expr(dom_expr) = domain {
+                    let dom_ty = infer_expr(dom_expr, env, locals, None, *span)?;
+                    let (elem_ty, check_method) = match &dom_ty {
+                        TypeExpr::Set(inner) => (inner.as_ref().clone(), "contains"),
+                        TypeExpr::Map(k, _) => (k.as_ref().clone(), "contains_key"),
+                        other => {
+                            return Err(Diagnostic::new(
+                                Some(*span),
+                                "E_FOR_DOMAIN",
+                                format!(
+                                    "finite 'for' loop domain must be an enum type, set<Enum|bool>, or map<Enum|bool, V>, got '{other}'"
+                                ),
+                            ));
+                        }
+                    };
+                    let Some(universe) = finite_domain_values(&elem_ty, env) else {
+                        return Err(Diagnostic::new(
+                            Some(*span),
+                            "E_FOR_DOMAIN",
+                            format!(
+                                "finite 'for' loop element type '{elem_ty}' is not finite (expected enum or bool)"
+                            ),
+                        ));
+                    };
+                    let loop_id = *counter;
+                    *counter += 1;
+                    // Snapshot membership of every finite universe element into immutable `bool`
+                    // locals BEFORE executing any iteration body. This guarantees exact
+                    // snapshot-on-entry semantics with zero collection aliasing and zero heap
+                    // allocations across Rust, TypeScript, Go, Java, Python, SMT, Lean 4, and TLA+.
+                    let mut snap_flags = Vec::with_capacity(universe.len());
+                    let mut snap_locals = locals.clone();
+                    for (elem_idx, elem_val) in universe.iter().enumerate() {
+                        let flag_name = format!("__for_has_{loop_id}_{elem_idx}");
+                        out.push(Stmt::Let {
+                            name: flag_name.clone(),
+                            expr: Expr::MethodCall {
+                                receiver: Box::new((**dom_expr).clone()),
+                                method: check_method.to_string(),
+                                args: vec![elem_val.clone()],
+                            },
+                            span: *span,
+                        });
+                        snap_locals.insert(flag_name.clone(), TypeExpr::Bool);
+                        snap_flags.push(flag_name);
+                    }
+
+                    for (elem_val, flag_name) in universe.into_iter().zip(snap_flags) {
+                        if *budget == 0 {
+                            return Err(Diagnostic::new(
+                                Some(*span),
+                                "E_FOR_UNROLL_LIMIT",
+                                format!(
+                                    "finite 'for' loop unrolling exceeded maximum of {MAX_FOR_UNROLL_ITERS} iterations"
+                                ),
+                            ));
+                        }
+                        *budget -= 1;
+                        let subst_body = subst_var_in_stmts(body, var, &elem_val);
+                        let mut iter_locals = snap_locals.clone();
+                        let expanded_then = expand_for_inner(
+                            &subst_body,
+                            env,
+                            &mut iter_locals,
+                            counter,
+                            budget,
+                        )?;
+                        out.push(Stmt::If {
+                            cond: Expr::Ident(flag_name),
+                            then_body: expanded_then,
+                            else_body: Vec::new(),
+                            span: *span,
+                        });
+                    }
+                }
+            }
+            _ => out.push(stmt.clone()),
+        }
+    }
+    Ok(out)
+}
+
+fn subst_var_in_expr(expr: &Expr, var: &str, repl: &Expr) -> Expr {
+    match expr {
+        Expr::Ident(name) if name == var => repl.clone(),
+        Expr::Bool(_)
+        | Expr::U64(_)
+        | Expr::Str(_)
+        | Expr::Unit
+        | Expr::None
+        | Expr::Opaque(_)
+        | Expr::Ident(_)
+        | Expr::EnumVariant { .. } => expr.clone(),
+        Expr::Some(inner) => Expr::Some(Box::new(subst_var_in_expr(inner, var, repl))),
+        Expr::Secret(inner) => Expr::Secret(Box::new(subst_var_in_expr(inner, var, repl))),
+        Expr::SetLit(xs) => Expr::SetLit(xs.iter().map(|x| subst_var_in_expr(x, var, repl)).collect()),
+        Expr::MapLit(entries) => Expr::MapLit(
+            entries
+                .iter()
+                .map(|(k, v)| (subst_var_in_expr(k, var, repl), subst_var_in_expr(v, var, repl)))
+                .collect(),
+        ),
+        Expr::StructLit {
+            struct_name,
+            fields,
+        } => Expr::StructLit {
+            struct_name: struct_name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), subst_var_in_expr(v, var, repl)))
+                .collect(),
+        },
+        Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
+            receiver: Box::new(subst_var_in_expr(receiver, var, repl)),
+            field: field.clone(),
+        },
+        Expr::FnCall { name, args } => Expr::FnCall {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_var_in_expr(a, var, repl)).collect(),
+        },
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr::IfExpr {
+            cond: Box::new(subst_var_in_expr(cond, var, repl)),
+            then_expr: Box::new(subst_var_in_expr(then_expr, var, repl)),
+            else_expr: Box::new(subst_var_in_expr(else_expr, var, repl)),
+        },
+        Expr::Quantifier {
+            kind,
+            var: qvar,
+            domain,
+            body,
+        } => {
+            let new_dom = match domain {
+                QuantifierDomain::EnumType(e) => QuantifierDomain::EnumType(e.clone()),
+                QuantifierDomain::Expr(de) => {
+                    QuantifierDomain::Expr(Box::new(subst_var_in_expr(de, var, repl)))
+                }
+            };
+            let new_body = if qvar == var {
+                (**body).clone()
+            } else {
+                subst_var_in_expr(body, var, repl)
+            };
+            Expr::Quantifier {
+                kind: *kind,
+                var: qvar.clone(),
+                domain: new_dom,
+                body: Box::new(new_body),
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(subst_var_in_expr(expr, var, repl)),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(subst_var_in_expr(left, var, repl)),
+            right: Box::new(subst_var_in_expr(right, var, repl)),
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => Expr::MethodCall {
+            receiver: Box::new(subst_var_in_expr(receiver, var, repl)),
+            method: method.clone(),
+            args: args.iter().map(|a| subst_var_in_expr(a, var, repl)).collect(),
+        },
+    }
+}
+
+fn subst_var_in_stmts(stmts: &[Stmt], var: &str, repl: &Expr) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    let mut shadowed = false;
+    for stmt in stmts {
+        if shadowed {
+            out.push(stmt.clone());
+            continue;
+        }
+        match stmt {
+            Stmt::Let { name, expr, span } => {
+                let new_expr = subst_var_in_expr(expr, var, repl);
+                out.push(Stmt::Let {
+                    name: name.clone(),
+                    expr: new_expr,
+                    span: *span,
+                });
+                if name == var {
+                    shadowed = true;
+                }
+            }
+            Stmt::Assign { field, expr, span } => out.push(Stmt::Assign {
+                field: field.clone(),
+                expr: subst_var_in_expr(expr, var, repl),
+                span: *span,
+            }),
+            Stmt::SetInsert { field, expr, span } => out.push(Stmt::SetInsert {
+                field: field.clone(),
+                expr: subst_var_in_expr(expr, var, repl),
+                span: *span,
+            }),
+            Stmt::MapInsert {
+                field,
+                key,
+                value,
+                span,
+            } => out.push(Stmt::MapInsert {
+                field: field.clone(),
+                key: subst_var_in_expr(key, var, repl),
+                value: subst_var_in_expr(value, var, repl),
+                span: *span,
+            }),
+            Stmt::SetRemove { field, expr, span } => out.push(Stmt::SetRemove {
+                field: field.clone(),
+                expr: subst_var_in_expr(expr, var, repl),
+                span: *span,
+            }),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => out.push(Stmt::If {
+                cond: subst_var_in_expr(cond, var, repl),
+                then_body: subst_var_in_stmts(then_body, var, repl),
+                else_body: subst_var_in_stmts(else_body, var, repl),
+                span: *span,
+            }),
+            Stmt::For {
+                var: inner_var,
+                domain,
+                body,
+                span,
+            } => {
+                let new_dom = match domain {
+                    QuantifierDomain::EnumType(e) => QuantifierDomain::EnumType(e.clone()),
+                    QuantifierDomain::Expr(de) => {
+                        QuantifierDomain::Expr(Box::new(subst_var_in_expr(de, var, repl)))
+                    }
+                };
+                let new_body = if inner_var == var {
+                    body.clone()
+                } else {
+                    subst_var_in_stmts(body, var, repl)
+                };
+                out.push(Stmt::For {
+                    var: inner_var.clone(),
+                    domain: new_dom,
+                    body: new_body,
+                    span: *span,
+                });
+            }
+            Stmt::Return { value, span } => {
+                let new_val = match value {
+                    ReturnValue::OkUnit => ReturnValue::OkUnit,
+                    ReturnValue::OkExpr(e) => ReturnValue::OkExpr(subst_var_in_expr(e, var, repl)),
+                    ReturnValue::ErrMsg(m) => ReturnValue::ErrMsg(m.clone()),
+                };
+                out.push(Stmt::Return {
+                    value: new_val,
+                    span: *span,
+                });
+            }
+            Stmt::Perform { .. } | Stmt::Quorum { .. } => out.push(stmt.clone()),
+        }
+    }
+    out
 }
 
 fn contains_perform_or_return(stmts: &[Stmt]) -> bool {
@@ -468,6 +929,9 @@ fn lower_seq(
                         else_actions,
                     });
                 }
+            }
+            Stmt::For { .. } => {
+                // Already statically unrolled by `expand_for_loops_in_stmts` prior to `lower_seq`.
             }
             Stmt::Perform {
                 label,

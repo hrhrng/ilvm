@@ -320,6 +320,8 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
+    cfg.materialize_states = emit_lean_dir.is_some();
+
     let check_res = if let Some(ref env) = env_spec {
         match compile_file_with_imports(path, &src) {
             Err(code) => return code,
