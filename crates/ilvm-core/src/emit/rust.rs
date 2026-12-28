@@ -1062,7 +1062,11 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         g_impl(m_op),
         g_arg(m_op)
     );
-    let _ = writeln!(out, "    fn default() -> Self {{ Self::new() }}");
+    if m_op {
+        let _ = writeln!(out, "    fn default() -> Self {{ Self::with_opaques() }}");
+    } else {
+        let _ = writeln!(out, "    fn default() -> Self {{ Self::new() }}");
+    }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -1180,6 +1184,16 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         let _ = writeln!(out);
     }
 
+    if m_op {
+        let _ = writeln!(out, "impl Machine<UnitOpaques> {{");
+        let _ = writeln!(out, "    pub fn new() -> Self {{");
+        let _ = writeln!(out, "        Self::with_opaques()");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    let ctor_name = if m_op { "with_opaques" } else { "new" };
     if !init_where.is_empty() {
         let _ = writeln!(
             out,
@@ -1187,7 +1201,7 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
             g_impl(m_op),
             g_arg(m_op)
         );
-        let _ = writeln!(out, "    pub fn new() -> Self {{");
+        let _ = writeln!(out, "    pub fn {ctor_name}() -> Self {{");
         let _ = writeln!(out, "        Self {{");
         let _ = writeln!(out, "            state: {}::initial(),", ir.state_name);
         let _ = writeln!(out, "            active_frame: None,");
@@ -1199,7 +1213,7 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
 
     let _ = writeln!(out, "impl{} Machine{} {{", g_impl(m_op), g_arg(m_op));
     if init_where.is_empty() {
-        let _ = writeln!(out, "    pub fn new() -> Self {{");
+        let _ = writeln!(out, "    pub fn {ctor_name}() -> Self {{");
         let _ = writeln!(out, "        Self {{");
         let _ = writeln!(out, "            state: {}::initial(),", ir.state_name);
         let _ = writeln!(out, "            active_frame: None,");
@@ -2131,14 +2145,19 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
         let _ = writeln!(out);
         if imp_op {
             let _ = writeln!(out, "impl<O: OpaqueTypes> Default for InMemoryPort<O> {{");
-            let _ = writeln!(out, "    fn default() -> Self {{ Self::new() }}");
+            let _ = writeln!(out, "    fn default() -> Self {{ Self::with_opaques() }}");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "impl InMemoryPort<UnitOpaques> {{");
+            let _ = writeln!(out, "    pub fn new() -> Self {{ Self::with_opaques() }}");
             let _ = writeln!(out, "}}");
             let _ = writeln!(out);
         }
+        let imp_ctor = if imp_op { "with_opaques" } else { "new" };
         let _ = writeln!(out, "impl{} InMemoryPort{} {{", g_impl(imp_op), g_arg(imp_op));
         let _ = writeln!(
             out,
-            "    pub fn new() -> Self {{ Self {{ scripted: Vec::new(), cursor: 0, executed: Vec::new() }} }}"
+            "    pub fn {imp_ctor}() -> Self {{ Self {{ scripted: Vec::new(), cursor: 0, executed: Vec::new() }} }}"
         );
         let _ = writeln!(
             out,

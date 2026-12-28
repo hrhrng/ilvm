@@ -92,8 +92,8 @@ impl CheckoutFlowPort<HostOpaques> for RealCheckoutPort {
 
 fn main() {
     // (a) Default UnitOpaques works with zero turbofish (backwards-compatible)
-    let mut unit_m: Machine = Machine::new();
-    let mut unit_port: InMemoryPort = InMemoryPort::new();
+    let mut unit_m = Machine::new();
+    let mut unit_port = InMemoryPort::new();
     let fin_unit = drive_with_port(
         &mut unit_m,
         Input::StartSubmitCheckout { submitted_cart: CartPayload },
@@ -105,7 +105,7 @@ fn main() {
     assert_eq!(unit_m.state.phase, CheckoutPhase::Succeeded);
 
     // (b) Strongly-typed non-Default, non-Copy host payloads flow end-to-end!
-    let mut host_m = Machine::<HostOpaques>::new();
+    let mut host_m = Machine::<HostOpaques>::with_opaques();
     let mut port = RealCheckoutPort { saw_sku: None };
     let cart = RealCart {
         sku: String::from("ergodox-ez"),
@@ -374,7 +374,7 @@ impl codex_agent_harness_v1_tokio::AgentTurnAsyncPort for AsyncCodexPort {
 
 fn main() {
     // 1. Opaque async drive + transition hooks (Persist-Before-Effect!)
-    let mut m = frontend_checkout_flow_v1::Machine::<MyOp>::new();
+    let mut m = frontend_checkout_flow_v1::Machine::<MyOp>::with_opaques();
     let port = AsyncCheckoutPort { calls: AtomicUsize::new(0) };
     let transitions = AtomicUsize::new(0);
     let out = block_on_send(frontend_checkout_flow_v1_tokio::drive_tokio_with_hooks(
@@ -398,7 +398,7 @@ fn main() {
 
     // 2. Persist-Before-Effect abort: if `on_transition` returns Err("fence_lost"),
     //    NO external effect is executed!
-    let mut m_abort = frontend_checkout_flow_v1::Machine::<MyOp>::new();
+    let mut m_abort = frontend_checkout_flow_v1::Machine::<MyOp>::with_opaques();
     let port_abort = AsyncCheckoutPort { calls: AtomicUsize::new(0) };
     let abort_res = block_on_send(frontend_checkout_flow_v1_tokio::drive_tokio_with_hooks(
         &mut m_abort,
@@ -414,7 +414,7 @@ fn main() {
     assert_eq!(port_abort.calls.load(Ordering::SeqCst), 0, "effect MUST NOT run when persist hook fails");
 
     // 3. Interruptible drive: pre-queued `UserCancel` fires immediately at `@validate_cart`!
-    let mut m_intr = frontend_checkout_flow_v1::Machine::<MyOp>::new();
+    let mut m_intr = frontend_checkout_flow_v1::Machine::<MyOp>::with_opaques();
     let port_intr = AsyncCheckoutPort { calls: AtomicUsize::new(0) };
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     tx.try_send(frontend_checkout_flow_v1_tokio::InterruptSignal::UserCancel).unwrap();
