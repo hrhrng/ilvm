@@ -6,7 +6,9 @@ use std::process::{Command, ExitCode};
 
 use ilvm_core::checker::{CheckConfig, check_module};
 use ilvm_core::emit::mermaid::emit_mermaid;
-use ilvm_core::emit::rust::{RustEmitOptions, emit_rust_fvdd_layout, emit_rust_with_options};
+use ilvm_core::emit::rust::{
+    RustAdapter, RustEmitOptions, emit_rust_adapter, emit_rust_fvdd_layout, emit_rust_with_options,
+};
 use ilvm_core::emit::test_harness::{HarnessLang, emit_test_harness_files};
 use ilvm_core::emit::tla::emit_tla_cfg;
 use ilvm_core::emit::typescript::{TsAdapter, emit_ts_adapter};
@@ -356,12 +358,15 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
 pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: ilvm build <file.ilvm> --emit rust,ts,python,go,java,quint,tla,lean,mermaid [--adapter react,effect] [--layout single|fvdd] [--no-std] [--out <dir>]"
+            "usage: ilvm build <file.ilvm> --emit rust,ts,python,go,java,quint,tla,lean,mermaid [--adapter react,effect,effect-v4,tokio] [--adapter-only] [--core-import <rust_mod_path>] [--layout single|fvdd] [--no-std] [--out <dir>]"
         );
         return ExitCode::FAILURE;
     };
     let mut targets = Vec::new();
     let mut ts_adapters = Vec::new();
+    let mut rust_adapters = Vec::new();
+    let mut adapter_only = false;
+    let mut core_import: Option<String> = None;
     let mut out_dir = PathBuf::from("out");
     let mut fvdd_layout = false;
     let mut no_std = false;
@@ -387,14 +392,29 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             && let Some(list) = args.get(i + 1)
         {
             for item in list.split(',') {
-                match TsAdapter::parse(item) {
-                    Some(a) => ts_adapters.push(a),
-                    None => {
-                        eprintln!("error: unknown --adapter '{item}' (expected react, effect, effect-v4)");
-                        return ExitCode::FAILURE;
-                    }
+                if let Some(a) = TsAdapter::parse(item) {
+                    ts_adapters.push(a);
+                } else if let Some(a) = RustAdapter::parse(item) {
+                    rust_adapters.push(a);
+                } else {
+                    eprintln!(
+                        "error: unknown --adapter '{item}' (expected react, effect, effect-v4, tokio)"
+                    );
+                    return ExitCode::FAILURE;
                 }
             }
+            i += 2;
+            continue;
+        }
+        if args[i] == "--adapter-only" {
+            adapter_only = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--core-import"
+            && let Some(imp) = args.get(i + 1)
+        {
+            core_import = Some(imp.clone());
             i += 2;
             continue;
         }
@@ -469,33 +489,63 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     };
     for target in targets {
         if target == Target::Rust && fvdd_layout {
-            let sub_dir = out_dir.join(format!("{}_v{}", ir.name, ir.version));
-            if let Err(e) = fs::create_dir_all(&sub_dir) {
-                eprintln!("error: cannot create FVDD output dir '{}': {e}", sub_dir.display());
-                return ExitCode::FAILURE;
-            }
-            for (fname, code) in emit_rust_fvdd_layout(&ir, rust_opts) {
-                let dest = sub_dir.join(&fname);
-                if let Err(e) = fs::write(&dest, code) {
-                    eprintln!("error: failed to write '{}': {e}", dest.display());
+            if !adapter_only {
+                let sub_dir = out_dir.join(format!("{}_v{}", ir.name, ir.version));
+                if let Err(e) = fs::create_dir_all(&sub_dir) {
+                    eprintln!("error: cannot create FVDD output dir '{}': {e}", sub_dir.display());
                     return ExitCode::FAILURE;
                 }
-                println!("emitted {}", dest.display());
+                for (fname, code) in emit_rust_fvdd_layout(&ir, rust_opts) {
+                    let dest = sub_dir.join(&fname);
+                    if let Err(e) = fs::write(&dest, code) {
+                        eprintln!("error: failed to write '{}': {e}", dest.display());
+                        return ExitCode::FAILURE;
+                    }
+                    println!("emitted {}", dest.display());
+                }
+            }
+            for adapter in &rust_adapters {
+                let ad_name = adapter.output_file_name(&ir);
+                let ad_dest = Path::new(&out_dir).join(&ad_name);
+                if let Err(e) = fs::write(
+                    &ad_dest,
+                    emit_rust_adapter(&ir, *adapter, core_import.as_deref()),
+                ) {
+                    eprintln!("error: failed to write '{}': {e}", ad_dest.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("emitted {}", ad_dest.display());
             }
             continue;
         }
-        let code = if target == Target::Rust {
-            emit_rust_with_options(&ir, rust_opts)
-        } else {
-            emit_target(&ir, target)
-        };
-        let file_name = target.output_file_name(&ir);
-        let dest = Path::new(&out_dir).join(&file_name);
-        if let Err(e) = fs::write(&dest, code) {
-            eprintln!("error: failed to write '{}': {e}", dest.display());
-            return ExitCode::FAILURE;
+        if !adapter_only {
+            let code = if target == Target::Rust {
+                emit_rust_with_options(&ir, rust_opts)
+            } else {
+                emit_target(&ir, target)
+            };
+            let file_name = target.output_file_name(&ir);
+            let dest = Path::new(&out_dir).join(&file_name);
+            if let Err(e) = fs::write(&dest, code) {
+                eprintln!("error: failed to write '{}': {e}", dest.display());
+                return ExitCode::FAILURE;
+            }
+            println!("emitted {}", dest.display());
         }
-        println!("emitted {}", dest.display());
+        if target == Target::Rust {
+            for adapter in &rust_adapters {
+                let ad_name = adapter.output_file_name(&ir);
+                let ad_dest = Path::new(&out_dir).join(&ad_name);
+                if let Err(e) = fs::write(
+                    &ad_dest,
+                    emit_rust_adapter(&ir, *adapter, core_import.as_deref()),
+                ) {
+                    eprintln!("error: failed to write '{}': {e}", ad_dest.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("emitted {}", ad_dest.display());
+            }
+        }
         if target == Target::TypeScript {
             for adapter in &ts_adapters {
                 let ad_name = adapter.output_file_name(&ir);
@@ -507,7 +557,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 println!("emitted {}", ad_dest.display());
             }
         }
-        if target == Target::Tla {
+        if target == Target::Tla && !adapter_only {
             let cfg_name = format!("{}_v{}.cfg", ir.name, ir.version);
             let cfg_dest = Path::new(&out_dir).join(&cfg_name);
             if let Err(e) = fs::write(&cfg_dest, emit_tla_cfg(&ir)) {

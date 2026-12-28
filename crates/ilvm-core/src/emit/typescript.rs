@@ -890,6 +890,147 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
+    let any_apply = ir.effects.values().any(|e| !e.apply.is_empty());
+    if any_apply {
+        let _ = writeln!(
+            out,
+            "function applyEffectOutcome{gdecl}(effect: Effect{garg}, outcome: EffectOutcome{garg}, state: {}{garg}): void {{",
+            ir.state_name
+        );
+        let _ = writeln!(out, "  switch (effect.kind) {{");
+        for eff in ir.effects.values() {
+            if eff.apply.is_empty() {
+                continue;
+            }
+            let vname = to_pascal_case(&eff.name);
+            let _ = writeln!(out, "    case \"{vname}\": {{");
+            let _ = writeln!(out, "      if (outcome.kind === \"{vname}Ok\") {{");
+            let mut apply_locals = BTreeMap::new();
+            for p in &eff.params {
+                apply_locals.insert(p.name.clone(), p.ty.clone());
+                let _ = writeln!(out, "        const {} = effect.{};", p.name, p.name);
+            }
+            emit_ts_apply_stmts(&mut out, &eff.apply, ir, &state_fields, &apply_locals, 8);
+            let _ = writeln!(out, "      }}");
+            let _ = writeln!(out, "      break;");
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(out, "    default: break;");
+        let _ = writeln!(out, "  }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    // Zero-dependency Stateless Async Driver (for Serverless / Cloudflare Workers / Vercel / Node one-shot flows)
+    let _ = writeln!(out, "export interface DriveAsyncOptions{gdecl} {{");
+    let _ = writeln!(out, "  maxSteps?: number;");
+    let _ = writeln!(out, "  policy?: OnViolation;");
+    let _ = writeln!(out, "  signal?: AbortSignal;");
+    let _ = writeln!(out, "  onViolation?: (ev: ViolationEvent) => void;");
+    let _ = writeln!(
+        out,
+        "  onTransition?: (input: Input{garg}, next: Machine{garg}, effects: Effect{garg}[]) => void | Promise<void>;"
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "export async function driveAsync{gdecl}(\n  initial: Machine{garg},\n  input: Input{garg},\n  port: {async_port_name}{garg},\n  options: DriveAsyncOptions{garg} = {{}},\n): Promise<{{ machine: Machine{garg}; finished?: FinishedResult; steps: number }}> {{"
+    );
+    let _ = writeln!(out, "  const maxSteps = options.maxSteps ?? 32;");
+    let _ = writeln!(out, "  const policy: OnViolation = options.policy ?? \"FailFast\";");
+    let _ = writeln!(
+        out,
+        "  const startRes = observe(initial, input, policy, options.onViolation);"
+    );
+    let _ = writeln!(out, "  if (!startRes.ok) throw new Error(`${{startRes.code}}: ${{startRes.message}}`);");
+    let _ = writeln!(out, "  let cur = startRes.machine;");
+    let _ = writeln!(out, "  let effects = startRes.effects;");
+    let _ = writeln!(out, "  let finished = startRes.finished;");
+    let _ = writeln!(out, "  await options.onTransition?.(input, cur, effects);");
+    let _ = writeln!(out, "  let steps = 0;");
+    let _ = writeln!(out, "  while (effects.length > 0 && cur.activeFrame !== null) {{");
+    let _ = writeln!(
+        out,
+        "    if (steps >= maxSteps) throw new Error(\"maxSteps exceeded\");"
+    );
+    let _ = writeln!(out, "    steps += 1;");
+    if has_q {
+        let _ = writeln!(out, "    if (\"quorumOkMask\" in cur.activeFrame) {{");
+        let _ = writeln!(out, "      const batch = [...effects];");
+        let _ = writeln!(out, "      const stateSnap = cur.state;");
+        let _ = writeln!(out, "      effects = [];");
+        let _ = writeln!(out, "      const qAc = new AbortController();");
+        let _ = writeln!(out, "      const onOuterAbort = (): void => qAc.abort();");
+        let _ = writeln!(out, "      if (options.signal) {{");
+        let _ = writeln!(out, "        if (options.signal.aborted) qAc.abort();");
+        let _ = writeln!(out, "        else options.signal.addEventListener(\"abort\", onOuterAbort, {{ once: true }});");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      let transitionErr: unknown = null;");
+        let _ = writeln!(out, "      let settledWave = false;");
+        let _ = writeln!(out, "      let nextEffects: Effect{garg}[] = [];");
+        let _ = writeln!(out, "      let queueChain = Promise.resolve();");
+        let _ = writeln!(out, "      await Promise.all(batch.map(async (eff, branch) => {{");
+        let _ = writeln!(out, "        let outcome: EffectOutcome{garg};");
+        let _ = writeln!(out, "        try {{");
+        let _ = writeln!(out, "          outcome = await port.execute(eff, stateSnap, qAc.signal);");
+        let _ = writeln!(out, "        }} catch (_err) {{");
+        let _ = writeln!(out, "          outcome = {{ kind: \"Ambiguous\" }};");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        queueChain = queueChain.then(async () => {{");
+        let _ = writeln!(out, "          if (transitionErr !== null || settledWave || cur.activeFrame === null || !(\"quorumOkMask\" in cur.activeFrame)) return;");
+        if any_apply {
+            let _ = writeln!(out, "          applyEffectOutcome(eff, outcome, cur.state);");
+        }
+        let _ = writeln!(out, "          const branchInput: Input{garg} = {{ kind: \"ResumeBranch\", branch, outcome }};");
+        let _ = writeln!(out, "          const next = observe(cur, branchInput, policy, options.onViolation);");
+        let _ = writeln!(out, "          if (!next.ok) {{ transitionErr = new Error(`${{next.code}}: ${{next.message}}`); qAc.abort(); return; }}");
+        let _ = writeln!(out, "          cur = next.machine;");
+        let _ = writeln!(out, "          finished = next.finished;");
+        let _ = writeln!(out, "          if (cur.activeFrame === null || !(\"quorumOkMask\" in cur.activeFrame)) {{");
+        let _ = writeln!(out, "            settledWave = true;");
+        let _ = writeln!(out, "            nextEffects = next.effects;");
+        let _ = writeln!(out, "            qAc.abort();");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "          try {{ await options.onTransition?.(branchInput, cur, next.effects); }} catch (e) {{ transitionErr = e; qAc.abort(); }}");
+        let _ = writeln!(out, "        }});");
+        let _ = writeln!(out, "        await queueChain;");
+        let _ = writeln!(out, "      }}));");
+        let _ = writeln!(out, "      await queueChain;");
+        let _ = writeln!(out, "      if (options.signal) options.signal.removeEventListener(\"abort\", onOuterAbort);");
+        let _ = writeln!(out, "      if (transitionErr !== null) throw transitionErr;");
+        let _ = writeln!(out, "      effects = nextEffects;");
+        let _ = writeln!(out, "      continue;");
+        let _ = writeln!(out, "    }}");
+    }
+    let _ = writeln!(out, "    const eff = effects[0];");
+    let _ = writeln!(out, "    let outcome: EffectOutcome{garg};");
+    let _ = writeln!(out, "    try {{");
+    let _ = writeln!(
+        out,
+        "      outcome = await port.execute(eff, cur.state, options.signal);"
+    );
+    let _ = writeln!(out, "    }} catch (_err) {{");
+    let _ = writeln!(out, "      outcome = {{ kind: \"Ambiguous\" }};");
+    let _ = writeln!(out, "    }}");
+    if any_apply {
+        let _ = writeln!(out, "    applyEffectOutcome(eff, outcome, cur.state);");
+    }
+    let _ = writeln!(out, "    const resumeInput: Input{garg} = {{ kind: \"Resume\", outcome }};");
+    let _ = writeln!(
+        out,
+        "    const next = observe(cur, resumeInput, policy, options.onViolation);"
+    );
+    let _ = writeln!(out, "    if (!next.ok) throw new Error(`${{next.code}}: ${{next.message}}`);");
+    let _ = writeln!(out, "    cur = next.machine;");
+    let _ = writeln!(out, "    effects = next.effects;");
+    let _ = writeln!(out, "    finished = next.finished;");
+    let _ = writeln!(out, "    await options.onTransition?.(resumeInput, cur, effects);");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  return {{ machine: cur, finished, steps }};");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
     // Zero-dependency Async Controller (`getSnapshot`/`subscribe` — natively compatible with React `useSyncExternalStore`, Vue, Node, Workers)
     let _ = writeln!(out, "export interface ControllerOptions{gdecl} {{");
     let _ = writeln!(out, "  initial?: Machine{garg};");
