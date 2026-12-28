@@ -26,6 +26,31 @@ pub struct RustEmitOptions {
     pub shadow_probe: bool,
 }
 
+/// Optional thin Rust runtime adapters generated alongside the zero-dependency Rust core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RustAdapter {
+    Tokio,
+}
+
+impl RustAdapter {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tokio" | "rust-tokio" => Some(Self::Tokio),
+            _ => None,
+        }
+    }
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Tokio => "tokio",
+        }
+    }
+
+    pub fn output_file_name(self, ir: &IrModule) -> String {
+        format!("{}_v{}_{}.rs", ir.name, ir.version, self.suffix())
+    }
+}
+
 pub fn emit_rust(ir: &IrModule) -> String {
     emit_rust_with_options(ir, RustEmitOptions::default())
 }
@@ -296,7 +321,170 @@ fn needs_btreeset(ir: &IrModule) -> bool {
         })
 }
 
+fn type_uses_opaque(ty: &TypeExpr, ir: &IrModule) -> bool {
+    if ir.opaques.is_empty() {
+        return false;
+    }
+    match ty {
+        TypeExpr::Set(i) | TypeExpr::Option(i) | TypeExpr::Secret(i) => type_uses_opaque(i, ir),
+        TypeExpr::Map(k, v) => type_uses_opaque(k, ir) || type_uses_opaque(v, ir),
+        TypeExpr::Named(name) => {
+            ir.opaques.contains(name)
+                || ir
+                    .structs
+                    .get(name)
+                    .is_some_and(|fs| fs.iter().any(|f| type_uses_opaque(&f.ty, ir)))
+        }
+        _ => false,
+    }
+}
+
+fn struct_uses_opaque(ir: &IrModule, sname: &str) -> bool {
+    ir.structs
+        .get(sname)
+        .is_some_and(|fs| fs.iter().any(|f| type_uses_opaque(&f.ty, ir)))
+}
+
+fn state_uses_opaque(ir: &IrModule) -> bool {
+    ir.fields.iter().any(|f| type_uses_opaque(&f.ty, ir))
+}
+
+fn checkpoints_use_opaque(ir: &IrModule) -> bool {
+    ir.all_checkpoints()
+        .iter()
+        .any(|(_, cp)| cp.live_locals.iter().any(|(_, t)| type_uses_opaque(t, ir)))
+}
+
+fn machine_uses_opaque(ir: &IrModule) -> bool {
+    state_uses_opaque(ir) || checkpoints_use_opaque(ir)
+}
+
+fn effects_use_opaque(ir: &IrModule) -> bool {
+    ir.effects
+        .values()
+        .any(|e| e.params.iter().any(|p| type_uses_opaque(&p.ty, ir)))
+}
+
+fn outcomes_use_opaque(ir: &IrModule) -> bool {
+    ir.effects.values().any(|e| {
+        type_uses_opaque(&e.ret, ir)
+            || e.rejects
+                .as_ref()
+                .is_some_and(|r| type_uses_opaque(r, ir))
+    })
+}
+
+fn inputs_use_opaque(ir: &IrModule) -> bool {
+    outcomes_use_opaque(ir)
+        || ir
+            .flows
+            .iter()
+            .any(|fl| fl.params.iter().any(|p| type_uses_opaque(&p.ty, ir)))
+}
+
+fn collect_opaque_expr_defaults(expr: &Expr, expected: Option<&TypeExpr>, ir: &IrModule, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Opaque(opt_name) => {
+            let resolved = opt_name.as_deref().or(match expected {
+                Some(TypeExpr::Named(n)) => Some(n.as_str()),
+                _ => None,
+            });
+            if let Some(n) = resolved
+                && ir.opaques.contains(n)
+            {
+                out.insert(n.to_string());
+            }
+        }
+        Expr::Some(inner) => {
+            let exp_i = match expected {
+                Some(TypeExpr::Option(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            collect_opaque_expr_defaults(inner, exp_i, ir, out);
+        }
+        Expr::Secret(inner) => {
+            let exp_i = match expected {
+                Some(TypeExpr::Secret(t)) => Some(t.as_ref()),
+                _ => None,
+            };
+            collect_opaque_expr_defaults(inner, exp_i, ir, out);
+        }
+        Expr::StructLit { struct_name, fields } => {
+            let decl = ir.structs.get(struct_name);
+            for (fname, fexpr) in fields {
+                let fty = decl
+                    .and_then(|ds| ds.iter().find(|p| p.name == *fname))
+                    .map(|p| &p.ty);
+                collect_opaque_expr_defaults(fexpr, fty, ir, out);
+            }
+        }
+        Expr::IfExpr { cond, then_expr, else_expr } => {
+            collect_opaque_expr_defaults(cond, Some(&TypeExpr::Bool), ir, out);
+            collect_opaque_expr_defaults(then_expr, expected, ir, out);
+            collect_opaque_expr_defaults(else_expr, expected, ir, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_type_opaque_defaults(ty: &TypeExpr, ir: &IrModule, out: &mut BTreeSet<String>) {
+    match ty {
+        TypeExpr::Option(_) | TypeExpr::Set(_) | TypeExpr::Map(_, _) => {}
+        TypeExpr::Secret(inner) => collect_type_opaque_defaults(inner, ir, out),
+        TypeExpr::Named(name) => {
+            if ir.opaques.contains(name) {
+                out.insert(name.clone());
+            } else if let Some(sfields) = ir.structs.get(name) {
+                for f in sfields {
+                    collect_type_opaque_defaults(&f.ty, ir, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn init_default_opaques(ir: &IrModule) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for f in &ir.fields {
+        collect_opaque_expr_defaults(&f.init, Some(&f.ty), ir, &mut out);
+    }
+    out
+}
+
+fn outcome_default_opaques(ir: &IrModule) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for eff in ir.effects.values() {
+        collect_type_opaque_defaults(&eff.ret, ir, &mut out);
+    }
+    out
+}
+
+fn opaque_default_where_clause(names: &BTreeSet<String>) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        let bounds: Vec<String> = names.iter().map(|n| format!("O::{n}: Default")).collect();
+        format!(" where {}", bounds.join(", "))
+    }
+}
+
+fn g_decl(uses: bool) -> &'static str {
+    if uses { "<O: OpaqueTypes = UnitOpaques>" } else { "" }
+}
+
+fn g_impl(uses: bool) -> &'static str {
+    if uses { "<O: OpaqueTypes>" } else { "" }
+}
+
+fn g_arg(uses: bool) -> &'static str {
+    if uses { "<O>" } else { "" }
+}
+
 fn is_rust_type_copy(ty: &TypeExpr, ir: &IrModule, opts: RustEmitOptions) -> bool {
+    if type_uses_opaque(ty, ir) {
+        return false;
+    }
     match ty {
         TypeExpr::Bool | TypeExpr::U64 | TypeExpr::Unit => true,
         TypeExpr::String => opts.no_std,
@@ -353,6 +541,14 @@ fn derive_line(is_copy: bool) -> &'static str {
     }
 }
 
+fn derive_line_for(is_copy: bool, has_opaque: bool) -> &'static str {
+    if has_opaque {
+        "#[derive(Debug, Clone)]"
+    } else {
+        derive_line(is_copy)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Section 1: State, Enums, Zero-Alloc u64 Bitmask Sets & CheckpointFrame
 // ---------------------------------------------------------------------------
@@ -387,17 +583,49 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
         let _ = writeln!(out);
     }
 
-    // 0b. Data-independent opaque payload carriers (erased to singleton during BFS)
-    for oname in &ir.opaques {
+    // 0b. Data-independent opaque payload carriers (erased to singleton during BFS;
+    // generic associated types via `OpaqueTypes` with zero-sized `UnitOpaques` default).
+    if !ir.opaques.is_empty() {
+        for oname in &ir.opaques {
+            let _ = writeln!(
+                out,
+                "/// Data-independent host payload carrier (`type {oname} = opaque`; erased in BFS)."
+            );
+            let _ = writeln!(
+                out,
+                "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]"
+            );
+            let _ = writeln!(out, "pub struct {oname};");
+            let _ = writeln!(out);
+        }
         let _ = writeln!(
             out,
-            "/// Data-independent host payload carrier (`type {oname} = opaque`; erased in BFS)."
+            "/// Associated host payload types for data-independent `opaque` declarations (Wolper erasure)."
+        );
+        let _ = writeln!(
+            out,
+            "pub trait OpaqueTypes: Sized + Clone + core::fmt::Debug {{"
+        );
+        for oname in &ir.opaques {
+            let _ = writeln!(out, "    type {oname}: Clone + core::fmt::Debug;");
+        }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "/// Default zero-sized opaque carrier matching the formal BFS abstraction."
         );
         let _ = writeln!(
             out,
             "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]"
         );
-        let _ = writeln!(out, "pub struct {oname};");
+        let _ = writeln!(out, "pub struct UnitOpaques;");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "impl OpaqueTypes for UnitOpaques {{");
+        for oname in &ir.opaques {
+            let _ = writeln!(out, "    type {oname} = {oname};");
+        }
+        let _ = writeln!(out, "}}");
         let _ = writeln!(out);
     }
 
@@ -424,9 +652,10 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
 
     // 1b. User value structs
     for (sname, sfields) in &ir.structs {
+        let s_op = struct_uses_opaque(ir, sname);
         let scopy = sfields.iter().all(|f| is_rust_type_copy(&f.ty, ir, opts));
-        let _ = writeln!(out, "{}", derive_line(scopy));
-        let _ = writeln!(out, "pub struct {sname} {{");
+        let _ = writeln!(out, "{}", derive_line_for(scopy, s_op));
+        let _ = writeln!(out, "pub struct {sname}{} {{", g_decl(s_op));
         for f in sfields {
             let _ = writeln!(out, "    pub {}: {},", f.name, rust_type(&f.ty, ir, opts));
         }
@@ -437,6 +666,8 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     // 1c. Pure module functions
     let empty_state_fields: BTreeMap<String, TypeExpr> = BTreeMap::new();
     for fd in ir.functions.values() {
+        let fn_op = fd.params.iter().any(|p| type_uses_opaque(&p.ty, ir))
+            || type_uses_opaque(&fd.ret, ir);
         let params: Vec<String> = fd
             .params
             .iter()
@@ -457,8 +688,9 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
         );
         let _ = writeln!(
             out,
-            "pub fn {}({}) -> {} {{",
+            "pub fn {}{}({}) -> {} {{",
             fd.name,
+            g_impl(fn_op),
             params.join(", "),
             rust_type(&fd.ret, ir, opts)
         );
@@ -468,8 +700,9 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     }
 
     // 2. Persistent State struct
-    let _ = writeln!(out, "{}", derive_line(state_is_copy(ir, opts)));
-    let _ = writeln!(out, "pub struct {} {{", ir.state_name);
+    let st_op = state_uses_opaque(ir);
+    let _ = writeln!(out, "{}", derive_line_for(state_is_copy(ir, opts), st_op));
+    let _ = writeln!(out, "pub struct {}{} {{", ir.state_name, g_decl(st_op));
     for f in &ir.fields {
         let mut tags = Vec::new();
         if f.monotonic {
@@ -492,8 +725,21 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
         .map(|f| (f.name.clone(), f.ty.clone()))
         .collect();
     let empty_locals = BTreeMap::new();
+    let init_defaults = if st_op {
+        init_default_opaques(ir)
+    } else {
+        BTreeSet::new()
+    };
+    let init_where = opaque_default_where_clause(&init_defaults);
 
-    let _ = writeln!(out, "impl {} {{", ir.state_name);
+    let _ = writeln!(
+        out,
+        "impl{} {}{}{} {{",
+        g_impl(st_op),
+        ir.state_name,
+        g_arg(st_op),
+        init_where
+    );
     let _ = writeln!(out, "    pub fn initial() -> Self {{");
     let _ = writeln!(out, "        Self {{");
     for f in &ir.fields {
@@ -514,13 +760,14 @@ fn emit_state_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     let _ = writeln!(out);
 
     // 3. Versioned durable CheckpointFrame enum
+    let cp_op = checkpoints_use_opaque(ir);
     let _ = writeln!(
         out,
         "/// Explicit durable suspension checkpoints (v{}).",
         ir.version
     );
-    let _ = writeln!(out, "{}", derive_line(checkpoints_are_copy(ir, opts)));
-    let _ = writeln!(out, "pub enum CheckpointFrame {{");
+    let _ = writeln!(out, "{}", derive_line_for(checkpoints_are_copy(ir, opts), cp_op));
+    let _ = writeln!(out, "pub enum CheckpointFrame{} {{", g_decl(cp_op));
     for (_, cp) in ir.all_checkpoints() {
         if cp.quorum.is_some() {
             let _ = writeln!(out, "    V{}_{} {{", ir.version, cp.variant_name);
@@ -612,10 +859,13 @@ fn emit_invariants_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         .collect();
     let empty_locals = BTreeMap::new();
 
+    let st_op = state_uses_opaque(ir);
     let _ = writeln!(
         out,
-        "pub fn check_state_invariants(state: &{}) -> Result<(), (&'static str, &'static str)> {{",
-        ir.state_name
+        "pub fn check_state_invariants{}(state: &{}{}) -> Result<(), (&'static str, &'static str)> {{",
+        g_impl(st_op),
+        ir.state_name,
+        g_arg(st_op)
     );
     for inv in &ir.invariants {
         let cond = emit_rust_expr(
@@ -639,7 +889,7 @@ fn emit_invariants_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "impl {} {{", ir.state_name);
+    let _ = writeln!(out, "impl{} {}{} {{", g_impl(st_op), ir.state_name, g_arg(st_op));
     let _ = writeln!(
         out,
         "    pub fn check_invariants(&self) -> Result<(), (&'static str, &'static str)> {{"
@@ -655,8 +905,12 @@ fn emit_invariants_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
 // ---------------------------------------------------------------------------
 
 fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
-    let _ = writeln!(out, "{}", derive_line(effects_are_copy(ir, opts)));
-    let _ = writeln!(out, "pub enum Effect {{");
+    let eff_op = effects_use_opaque(ir);
+    let out_op = outcomes_use_opaque(ir);
+    let in_op = inputs_use_opaque(ir);
+
+    let _ = writeln!(out, "{}", derive_line_for(effects_are_copy(ir, opts), eff_op));
+    let _ = writeln!(out, "pub enum Effect{} {{", g_decl(eff_op));
     for eff in ir.effects.values() {
         let vname = to_pascal_case(&eff.name);
         if eff.params.is_empty() {
@@ -672,8 +926,8 @@ fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "{}", derive_line(outcomes_are_copy(ir, opts)));
-    let _ = writeln!(out, "pub enum EffectOutcome {{");
+    let _ = writeln!(out, "{}", derive_line_for(outcomes_are_copy(ir, opts), out_op));
+    let _ = writeln!(out, "pub enum EffectOutcome{} {{", g_decl(out_op));
     for eff in ir.effects.values() {
         let vname = to_pascal_case(&eff.name);
         if eff.ret == TypeExpr::Unit {
@@ -690,8 +944,8 @@ fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "{}", derive_line(inputs_are_copy(ir, opts)));
-    let _ = writeln!(out, "pub enum Input {{");
+    let _ = writeln!(out, "{}", derive_line_for(inputs_are_copy(ir, opts), in_op));
+    let _ = writeln!(out, "pub enum Input{} {{", g_decl(in_op));
     for flow in &ir.flows {
         let vname = format!("Start{}", to_pascal_case(&flow.name));
         if flow.params.is_empty() {
@@ -704,11 +958,12 @@ fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
             let _ = writeln!(out, "    }},");
         }
     }
-    let _ = writeln!(out, "    Resume(EffectOutcome),");
+    let _ = writeln!(out, "    Resume(EffectOutcome{}),", g_arg(out_op));
     if has_quorum(ir) {
         let _ = writeln!(
             out,
-            "    ResumeBranch {{ branch: u8, outcome: EffectOutcome }},"
+            "    ResumeBranch {{ branch: u8, outcome: EffectOutcome{} }},",
+            g_arg(out_op)
         );
     }
     for sig in all_interrupt_names(ir) {
@@ -718,9 +973,13 @@ fn emit_input_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     let _ = writeln!(out);
 
     if !opts.no_std {
-        let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
-        let _ = writeln!(out, "pub struct StepOutput {{");
-        let _ = writeln!(out, "    pub effects: Vec<Effect>,");
+        if eff_op {
+            let _ = writeln!(out, "#[derive(Debug, Clone)]");
+        } else {
+            let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
+        }
+        let _ = writeln!(out, "pub struct StepOutput{} {{", g_decl(eff_op));
+        let _ = writeln!(out, "    pub effects: Vec<Effect{}>,", g_arg(eff_op));
         let _ = writeln!(out, "    pub finished: Option<Result<(), &'static str>>,");
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
@@ -761,25 +1020,65 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         .iter()
         .map(|f| (f.name.clone(), f.ty.clone()))
         .collect();
+    let st_op = state_uses_opaque(ir);
+    let cp_op = checkpoints_use_opaque(ir);
+    let m_op = machine_uses_opaque(ir);
+    let eff_op = effects_use_opaque(ir);
+    let out_op = outcomes_use_opaque(ir);
+    let in_op = inputs_use_opaque(ir);
+    let io_op = eff_op || in_op;
+    let method_o_prefix = if !m_op && io_op {
+        "O: OpaqueTypes, "
+    } else {
+        ""
+    };
+    let method_o_solo = if !m_op && io_op {
+        "<O: OpaqueTypes>"
+    } else {
+        ""
+    };
     let machine_copy = state_is_copy(ir, opts) && checkpoints_are_copy(ir, opts);
+    let init_defaults = if st_op {
+        init_default_opaques(ir)
+    } else {
+        BTreeSet::new()
+    };
+    let init_where = opaque_default_where_clause(&init_defaults);
 
-    let _ = writeln!(out, "{}", derive_line(machine_copy));
-    let _ = writeln!(out, "pub struct Machine {{");
-    let _ = writeln!(out, "    pub state: {},", ir.state_name);
-    let _ = writeln!(out, "    pub active_frame: Option<CheckpointFrame>,");
+    let _ = writeln!(out, "{}", derive_line_for(machine_copy, m_op));
+    let _ = writeln!(out, "pub struct Machine{} {{", g_decl(m_op));
+    let _ = writeln!(out, "    pub state: {}{},", ir.state_name, g_arg(st_op));
+    let _ = writeln!(
+        out,
+        "    pub active_frame: Option<CheckpointFrame{}>,",
+        g_arg(cp_op)
+    );
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    let _ = writeln!(out, "impl Default for Machine {{");
-    let _ = writeln!(out, "    fn default() -> Self {{ Self::new() }}");
+    let _ = writeln!(
+        out,
+        "impl{} Default for Machine{}{init_where} {{",
+        g_impl(m_op),
+        g_arg(m_op)
+    );
+    if m_op {
+        let _ = writeln!(out, "    fn default() -> Self {{ Self::with_opaques() }}");
+    } else {
+        let _ = writeln!(out, "    fn default() -> Self {{ Self::new() }}");
+    }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
     // Zero-alloc pre-validation of `(CheckpointFrame, EffectOutcome)` so invalid resumes
     // fail closed without cloning `self.state` or taking `self.active_frame`!
+    let omf_op = cp_op || out_op;
     let _ = writeln!(
         out,
-        "fn outcome_matches_frame(frame: &CheckpointFrame, outcome: &EffectOutcome) -> bool {{"
+        "fn outcome_matches_frame{}(frame: &CheckpointFrame{}, outcome: &EffectOutcome{}) -> bool {{",
+        g_impl(omf_op),
+        g_arg(cp_op),
+        g_arg(out_op)
     );
     let _ = writeln!(out, "    match (frame, outcome) {{");
     for (_, cp) in ir.all_checkpoints() {
@@ -819,7 +1118,9 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     if has_quorum(ir) {
         let _ = writeln!(
             out,
-            "pub fn is_quorum_frame(frame: &CheckpointFrame) -> bool {{"
+            "pub fn is_quorum_frame{}(frame: &CheckpointFrame{}) -> bool {{",
+            g_impl(cp_op),
+            g_arg(cp_op)
         );
         let _ = writeln!(out, "    match frame {{");
         for (_, cp) in ir.all_checkpoints() {
@@ -835,7 +1136,10 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
 
         let _ = writeln!(
             out,
-            "fn branch_outcome_matches_frame(frame: &CheckpointFrame, branch: u8, outcome: &EffectOutcome) -> bool {{"
+            "fn branch_outcome_matches_frame{}(frame: &CheckpointFrame{}, branch: u8, outcome: &EffectOutcome{}) -> bool {{",
+            g_impl(omf_op),
+            g_arg(cp_op),
+            g_arg(out_op)
         );
         let _ = writeln!(out, "    match frame {{");
         for (_, cp) in ir.all_checkpoints() {
@@ -880,14 +1184,57 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         let _ = writeln!(out);
     }
 
-    let _ = writeln!(out, "impl Machine {{");
-    let _ = writeln!(out, "    pub fn new() -> Self {{");
-    let _ = writeln!(out, "        Self {{");
-    let _ = writeln!(out, "            state: {}::initial(),", ir.state_name);
-    let _ = writeln!(out, "            active_frame: None,");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out);
+    if m_op {
+        let _ = writeln!(out, "impl Machine<UnitOpaques> {{");
+        let _ = writeln!(out, "    pub fn new() -> Self {{");
+        let _ = writeln!(out, "        Self::with_opaques()");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    let ctor_name = if m_op { "with_opaques" } else { "new" };
+    if !init_where.is_empty() {
+        let _ = writeln!(
+            out,
+            "impl{} Machine{}{init_where} {{",
+            g_impl(m_op),
+            g_arg(m_op)
+        );
+        let _ = writeln!(out, "    pub fn {ctor_name}() -> Self {{");
+        let _ = writeln!(out, "        Self {{");
+        let _ = writeln!(out, "            state: {}::initial(),", ir.state_name);
+        let _ = writeln!(out, "            active_frame: None,");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "impl{} Machine{} {{", g_impl(m_op), g_arg(m_op));
+    if init_where.is_empty() {
+        let _ = writeln!(out, "    pub fn {ctor_name}() -> Self {{");
+        let _ = writeln!(out, "        Self {{");
+        let _ = writeln!(out, "            state: {}::initial(),", ir.state_name);
+        let _ = writeln!(out, "            active_frame: None,");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+    }
+    if m_op {
+        let _ = writeln!(
+            out,
+            "    pub fn from_state(state: {}{}) -> Self {{",
+            ir.state_name,
+            g_arg(st_op)
+        );
+        let _ = writeln!(out, "        Self {{");
+        let _ = writeln!(out, "            state,");
+        let _ = writeln!(out, "            active_frame: None,");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+    }
     let _ = writeln!(
         out,
         "    pub fn check_invariants(&self) -> Result<(), (&'static str, &'static str)> {{"
@@ -907,7 +1254,9 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     );
     let _ = writeln!(
         out,
-        "    pub fn step_into<F: FnMut(Effect)>(&mut self, input: Input, mut emit: F) -> Result<Option<Result<(), &'static str>>, &'static str> {{"
+        "    pub fn step_into<{method_o_prefix}F: FnMut(Effect{})>(&mut self, input: Input{}, mut emit: F) -> Result<Option<Result<(), &'static str>>, &'static str> {{",
+        g_arg(eff_op),
+        g_arg(in_op)
     );
 
     // Save only monotonic scalar fields on stack for O(1) monotonicity verification (0 heap clone!)
@@ -1349,7 +1698,9 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     );
     let _ = writeln!(
         out,
-        "    pub fn step_batch<I: IntoIterator<Item = Input>, F: FnMut(Effect)>(&mut self, inputs: I, mut emit: F) -> Result<usize, &'static str> {{"
+        "    pub fn step_batch<{method_o_prefix}I: IntoIterator<Item = Input{}>, F: FnMut(Effect{})>(&mut self, inputs: I, mut emit: F) -> Result<usize, &'static str> {{",
+        g_arg(in_op),
+        g_arg(eff_op)
     );
     let _ = writeln!(out, "        let mut count = 0usize;");
     let _ = writeln!(out, "        for input in inputs {{");
@@ -1374,7 +1725,9 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
     );
     let _ = writeln!(
         out,
-        "    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, input: Input, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {{"
+        "    pub fn observe<{method_o_prefix}FE: FnMut(Effect{}), FV: FnMut(ViolationEvent)>(&mut self, input: Input{}, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {{",
+        g_arg(eff_op),
+        g_arg(in_op)
     );
     let _ = writeln!(out, "        let fin = self.step_into(input, &mut emit)?;");
     let _ = writeln!(
@@ -1401,7 +1754,9 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         );
         let _ = writeln!(
             out,
-            "    pub fn step(&mut self, input: Input) -> Result<StepOutput, &'static str> {{"
+            "    pub fn step{method_o_solo}(&mut self, input: Input{}) -> Result<StepOutput{}, &'static str> {{",
+            g_arg(in_op),
+            g_arg(eff_op)
         );
         let _ = writeln!(out, "        let mut effects = Vec::new();");
         let _ = writeln!(
@@ -1444,7 +1799,9 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
         );
         let _ = writeln!(
             out,
-            "    pub fn observe_shadow_jsonl<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, request_id: &str, features: &[&str], input: Input, policy: OnViolation, emit: FE, on_violation: FV) -> Result<String, &'static str> {{"
+            "    pub fn observe_shadow_jsonl<{method_o_prefix}FE: FnMut(Effect{}), FV: FnMut(ViolationEvent)>(&mut self, request_id: &str, features: &[&str], input: Input{}, policy: OnViolation, emit: FE, on_violation: FV) -> Result<String, &'static str> {{",
+            g_arg(eff_op),
+            g_arg(in_op)
         );
         let _ = writeln!(
             out,
@@ -1488,15 +1845,35 @@ fn emit_transition_section(out: &mut String, ir: &IrModule, opts: RustEmitOption
 
 fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptions) {
     let port_name = format!("{}Port", ir.state_name);
+    let has_op = !ir.opaques.is_empty();
+    let st_op = state_uses_opaque(ir);
+    let m_op = machine_uses_opaque(ir);
+    let eff_op = effects_use_opaque(ir);
+    let out_op = outcomes_use_opaque(ir);
+    let in_op = inputs_use_opaque(ir);
+    let port_op = has_op && (st_op || eff_op || out_op);
+    let drv_op = has_op && (m_op || eff_op || out_op || in_op || port_op);
+    let dho_op = eff_op || out_op;
+    let imp_op = if opts.no_std { out_op } else { eff_op || out_op };
+    let out_defaults = if out_op {
+        outcome_default_opaques(ir)
+    } else {
+        BTreeSet::new()
+    };
+    let out_where = opaque_default_where_clause(&out_defaults);
+
     let _ = writeln!(
         out,
         "/// Thin Port trait isolating impure host I/O from the verified pure core."
     );
-    let _ = writeln!(out, "pub trait {port_name} {{");
+    let _ = writeln!(out, "pub trait {port_name}{} {{", g_decl(port_op));
     let _ = writeln!(
         out,
-        "    fn execute(&mut self, effect: Effect, state: &mut {}) -> EffectOutcome;",
-        ir.state_name
+        "    fn execute(&mut self, effect: Effect{}, state: &mut {}{}) -> EffectOutcome{};",
+        g_arg(eff_op),
+        ir.state_name,
+        g_arg(st_op),
+        g_arg(out_op)
     );
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -1505,14 +1882,22 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
         out,
         "/// Drive a single flow to quiescence (or error) against any `{port_name}` implementation."
     );
+    let drv_generics = if drv_op {
+        format!("<O: OpaqueTypes, P: {port_name}{}>", g_arg(port_op))
+    } else {
+        format!("<P: {port_name}>")
+    };
     let _ = writeln!(
         out,
-        "pub fn drive_with_port<P: {port_name}>(machine: &mut Machine, start: Input, port: &mut P, max_steps: usize) -> Result<Option<Result<(), &'static str>>, &'static str> {{"
+        "pub fn drive_with_port{drv_generics}(machine: &mut Machine{}, start: Input{}, port: &mut P, max_steps: usize) -> Result<Option<Result<(), &'static str>>, &'static str> {{",
+        g_arg(m_op),
+        g_arg(in_op)
     );
     if has_quorum(ir) {
         let _ = writeln!(
             out,
-            "    let mut batch: [Option<Effect>; 64] = [const {{ None }}; 64];"
+            "    let mut batch: [Option<Effect{}>; 64] = [const {{ None }}; 64];",
+            g_arg(eff_op)
         );
         let _ = writeln!(out, "    let mut batch_len = 0usize;");
         let _ = writeln!(
@@ -1535,7 +1920,8 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
         let _ = writeln!(out, "        if is_q {{");
         let _ = writeln!(
             out,
-            "            let mut next_batch: [Option<Effect>; 64] = [const {{ None }}; 64];"
+            "            let mut next_batch: [Option<Effect{}>; 64] = [const {{ None }}; 64];",
+            g_arg(eff_op)
         );
         let _ = writeln!(out, "            let mut next_len = 0usize;");
         let _ = writeln!(out, "            for bi in 0..n {{");
@@ -1575,7 +1961,11 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    Ok(fin)");
     } else {
-        let _ = writeln!(out, "    let mut pending: Option<Effect> = None;");
+        let _ = writeln!(
+            out,
+            "    let mut pending: Option<Effect{}> = None;",
+            g_arg(eff_op)
+        );
         let _ = writeln!(
             out,
             "    let mut fin = machine.step_into(start, |e| pending = Some(e))?;"
@@ -1604,7 +1994,10 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
     // Default happy-path outcome generator for `InMemoryPort`
     let _ = writeln!(
         out,
-        "fn default_happy_outcome(effect: &Effect) -> EffectOutcome {{"
+        "fn default_happy_outcome{}(effect: &Effect{}) -> EffectOutcome{}{out_where} {{",
+        g_impl(dho_op),
+        g_arg(eff_op),
+        g_arg(out_op)
     );
     let _ = writeln!(out, "    match effect {{");
     for eff in ir.effects.values() {
@@ -1661,7 +2054,7 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
                         .collect();
                     format!("EffectOutcome::{vname}Ok({en} {{ {} }})", inits.join(", "))
                 } else if ir.opaques.contains(en) {
-                    format!("EffectOutcome::{vname}Ok({en})")
+                    format!("EffectOutcome::{vname}Ok(<O::{en} as Default>::default())")
                 } else {
                     format!("EffectOutcome::{vname}Ok({en}::Default)")
                 }
@@ -1679,13 +2072,33 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
             out,
             "/// Zero-allocation `#![no_std]` reference Port with scripted fault injection."
         );
-        let _ = writeln!(out, "pub struct InMemoryPort<const N: usize> {{");
-        let _ = writeln!(out, "    pub scripted: [Option<EffectOutcome>; N],");
+        let ns_decl = if imp_op {
+            "<const N: usize, O: OpaqueTypes = UnitOpaques>"
+        } else {
+            "<const N: usize>"
+        };
+        let ns_impl = if imp_op {
+            "<const N: usize, O: OpaqueTypes>"
+        } else {
+            "<const N: usize>"
+        };
+        let ns_arg = if imp_op { "<N, O>" } else { "<N>" };
+        let port_impl = if port_op || imp_op {
+            "<const N: usize, O: OpaqueTypes>"
+        } else {
+            "<const N: usize>"
+        };
+        let _ = writeln!(out, "pub struct InMemoryPort{ns_decl} {{");
+        let _ = writeln!(
+            out,
+            "    pub scripted: [Option<EffectOutcome{}>; N],",
+            g_arg(out_op)
+        );
         let _ = writeln!(out, "    pub cursor: usize,");
         let _ = writeln!(out, "    pub executed_count: usize,");
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
-        let _ = writeln!(out, "impl<const N: usize> InMemoryPort<N> {{");
+        let _ = writeln!(out, "impl{ns_impl} InMemoryPort{ns_arg} {{");
         let _ = writeln!(
             out,
             "    pub const fn new() -> Self {{ Self {{ scripted: [const {{ None }}; N], cursor: 0, executed_count: 0 }} }}"
@@ -1694,12 +2107,16 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "impl<const N: usize> {port_name} for InMemoryPort<N> {{"
+            "impl{port_impl} {port_name}{} for InMemoryPort{ns_arg}{out_where} {{",
+            g_arg(port_op)
         );
         let _ = writeln!(
             out,
-            "    fn execute(&mut self, effect: Effect, state: &mut {}) -> EffectOutcome {{",
-            ir.state_name
+            "    fn execute(&mut self, effect: Effect{}, state: &mut {}{}) -> EffectOutcome{} {{",
+            g_arg(eff_op),
+            ir.state_name,
+            g_arg(st_op),
+            g_arg(out_op)
         );
         let _ = writeln!(out, "        self.executed_count += 1;");
         let _ = writeln!(
@@ -1715,29 +2132,54 @@ fn emit_effect_port_section(out: &mut String, ir: &IrModule, opts: RustEmitOptio
             out,
             "/// Reference In-Memory Port (Differential Oracle TCK + deterministic fault injection)."
         );
-        let _ = writeln!(out, "#[derive(Debug, Default)]");
-        let _ = writeln!(out, "pub struct InMemoryPort {{");
-        let _ = writeln!(out, "    pub scripted: Vec<EffectOutcome>,");
+        if imp_op {
+            let _ = writeln!(out, "#[derive(Debug)]");
+        } else {
+            let _ = writeln!(out, "#[derive(Debug, Default)]");
+        }
+        let _ = writeln!(out, "pub struct InMemoryPort{} {{", g_decl(imp_op));
+        let _ = writeln!(out, "    pub scripted: Vec<EffectOutcome{}>,", g_arg(out_op));
         let _ = writeln!(out, "    pub cursor: usize,");
-        let _ = writeln!(out, "    pub executed: Vec<Effect>,");
+        let _ = writeln!(out, "    pub executed: Vec<Effect{}>,", g_arg(eff_op));
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
-        let _ = writeln!(out, "impl InMemoryPort {{");
+        if imp_op {
+            let _ = writeln!(out, "impl<O: OpaqueTypes> Default for InMemoryPort<O> {{");
+            let _ = writeln!(out, "    fn default() -> Self {{ Self::with_opaques() }}");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "impl InMemoryPort<UnitOpaques> {{");
+            let _ = writeln!(out, "    pub fn new() -> Self {{ Self::with_opaques() }}");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out);
+        }
+        let imp_ctor = if imp_op { "with_opaques" } else { "new" };
+        let _ = writeln!(out, "impl{} InMemoryPort{} {{", g_impl(imp_op), g_arg(imp_op));
         let _ = writeln!(
             out,
-            "    pub fn new() -> Self {{ Self {{ scripted: Vec::new(), cursor: 0, executed: Vec::new() }} }}"
+            "    pub fn {imp_ctor}() -> Self {{ Self {{ scripted: Vec::new(), cursor: 0, executed: Vec::new() }} }}"
         );
         let _ = writeln!(
             out,
-            "    pub fn with_outcomes(scripted: Vec<EffectOutcome>) -> Self {{ Self {{ scripted, cursor: 0, executed: Vec::new() }} }}"
+            "    pub fn with_outcomes(scripted: Vec<EffectOutcome{}>) -> Self {{ Self {{ scripted, cursor: 0, executed: Vec::new() }} }}",
+            g_arg(out_op)
         );
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
-        let _ = writeln!(out, "impl {port_name} for InMemoryPort {{");
+        let port_impl = g_impl(port_op || imp_op);
         let _ = writeln!(
             out,
-            "    fn execute(&mut self, effect: Effect, state: &mut {}) -> EffectOutcome {{",
-            ir.state_name
+            "impl{port_impl} {port_name}{} for InMemoryPort{}{out_where} {{",
+            g_arg(port_op),
+            g_arg(imp_op)
+        );
+        let _ = writeln!(
+            out,
+            "    fn execute(&mut self, effect: Effect{}, state: &mut {}{}) -> EffectOutcome{} {{",
+            g_arg(eff_op),
+            ir.state_name,
+            g_arg(st_op),
+            g_arg(out_op)
         );
         let _ = writeln!(
             out,
@@ -2166,7 +2608,15 @@ fn rust_type(ty: &TypeExpr, ir: &IrModule, opts: RustEmitOptions) -> String {
         ),
         TypeExpr::Option(inner) => format!("Option<{}>", rust_type(inner, ir, opts)),
         TypeExpr::Secret(inner) => format!("Secret<{}>", rust_type(inner, ir, opts)),
-        TypeExpr::Named(name) => name.clone(),
+        TypeExpr::Named(name) => {
+            if ir.opaques.contains(name) {
+                format!("O::{name}")
+            } else if struct_uses_opaque(ir, name) {
+                format!("{name}<O>")
+            } else {
+                name.clone()
+            }
+        }
     }
 }
 
@@ -2203,7 +2653,7 @@ fn default_rust_val(ty: &TypeExpr, ir: &IrModule, opts: RustEmitOptions) -> Stri
                     .collect();
                 format!("{en} {{ {} }}", inits.join(", "))
             } else if ir.opaques.contains(en) {
-                en.clone()
+                format!("<O::{en} as Default>::default()")
             } else {
                 format!("{en}::Default")
             }
@@ -2252,13 +2702,17 @@ fn emit_rust_expr(
                 emit_rust_expr(inner, ir, state_fields, locals, exp_i, state_prefix, opts)
             )
         }
-        Expr::Opaque(opt_name) => match opt_name {
-            Some(n) => n.clone(),
-            None => match expected {
-                Some(TypeExpr::Named(n)) => n.clone(),
-                _ => "()".to_string(),
-            },
-        },
+        Expr::Opaque(opt_name) => {
+            let resolved = opt_name.as_deref().or(match expected {
+                Some(TypeExpr::Named(n)) => Some(n.as_str()),
+                _ => None,
+            });
+            match resolved {
+                Some(n) if ir.opaques.contains(n) => format!("<O::{n} as Default>::default()"),
+                Some(n) => n.to_string(),
+                None => "()".to_string(),
+            }
+        }
         Expr::SetLit(elems) => {
             if elems.is_empty() && matches!(expected, Some(TypeExpr::Map(_, _))) {
                 return "BTreeMap::new()".to_string();
@@ -2531,6 +2985,39 @@ fn emit_rust_expr(
             )
         ),
         Expr::Binary { op, left, right } => {
+            if !ir.opaques.is_empty() && matches!(op, BinOp::Eq | BinOp::Ne) {
+                let other = if matches!(right.as_ref(), Expr::None) {
+                    Some(left.as_ref())
+                } else if matches!(left.as_ref(), Expr::None) {
+                    Some(right.as_ref())
+                } else {
+                    None
+                };
+                if let Some(opt_expr) = other {
+                    let target_code = match opt_expr {
+                        Expr::Ident(n)
+                            if state_fields.contains_key(n) && !locals.contains_key(n) =>
+                        {
+                            format!("{state_prefix}{n}")
+                        }
+                        Expr::Ident(n) if locals.contains_key(n) => n.clone(),
+                        _ => emit_rust_expr(
+                            opt_expr,
+                            ir,
+                            state_fields,
+                            locals,
+                            None,
+                            state_prefix,
+                            opts,
+                        ),
+                    };
+                    return match op {
+                        BinOp::Eq => format!("({target_code}.is_none())"),
+                        BinOp::Ne => format!("({target_code}.is_some())"),
+                        _ => unreachable!(),
+                    };
+                }
+            }
             let l_ty = infer_hint(left, ir, state_fields, locals);
             let l = emit_rust_expr(left, ir, state_fields, locals, None, state_prefix, opts);
             let r = emit_rust_expr(
@@ -2698,4 +3185,568 @@ fn infer_hint(
         }
         _ => None,
     }
+}
+
+/// Emit an optional thin Rust async runtime adapter (`--adapter tokio`) importing the zero-dep core.
+///
+/// The generated file (`{name}_v{version}_tokio.rs`) depends ONLY on `tokio` (zero `async-trait`,
+/// zero `futures` crate, zero `unsafe` code):
+/// - Native Rust 2024 RPITIT `<State>AsyncPort` (`impl Future<Output = EffectOutcome> + Send`)
+/// - `drive_tokio` + `drive_tokio_with_hooks` (async `on_transition` hook for Persist-Before-Effect & tracing)
+/// - Concurrent `quorum(k of n)` polling with immediate cancellation of remaining branches on settle
+/// - `drive_tokio_interruptible` using biased `tokio::select!` for `on <signal> while @checkpoint` interrupts
+pub fn emit_rust_adapter(
+    ir: &IrModule,
+    adapter: RustAdapter,
+    core_import: Option<&str>,
+) -> String {
+    match adapter {
+        RustAdapter::Tokio => emit_rust_tokio_adapter(ir, core_import),
+    }
+}
+
+fn emit_rust_tokio_adapter(ir: &IrModule, core_import: Option<&str>) -> String {
+    let mut out = String::new();
+    let default_import = format!("super::{}_v{}", ir.name, ir.version);
+    let import_path = core_import.unwrap_or(&default_import);
+    let has_op = !ir.opaques.is_empty();
+    let st_op = state_uses_opaque(ir);
+    let cp_op = checkpoints_use_opaque(ir);
+    let m_op = machine_uses_opaque(ir);
+    let eff_op = effects_use_opaque(ir);
+    let out_op = outcomes_use_opaque(ir);
+    let in_op = inputs_use_opaque(ir);
+    let port_op = has_op && (st_op || eff_op || out_op);
+    let drv_op = has_op && (m_op || eff_op || out_op || in_op || port_op);
+    let has_q = has_quorum(ir);
+    let interrupts = all_interrupt_names(ir);
+    let async_port_name = format!("{}AsyncPort", ir.state_name);
+
+    let send_sync_where = if drv_op {
+        let mut bounds = vec!["O: Send + Sync".to_string()];
+        for oname in &ir.opaques {
+            bounds.push(format!("O::{oname}: Send + Sync"));
+        }
+        format!("\nwhere\n    {},", bounds.join(",\n    "))
+    } else {
+        String::new()
+    };
+
+    let _ = writeln!(
+        out,
+        "// @generated by ILVM (`--adapter tokio`) — module `{}` v{}",
+        ir.name, ir.version
+    );
+    let _ = writeln!(
+        out,
+        "// Thin Tokio async runtime adapter over the verified zero-dep Rust core (zero `async-trait`, zero `futures`)."
+    );
+    let _ = writeln!(
+        out,
+        "#![allow(dead_code, unused_variables, unused_mut, unused_parens, unused_imports, unused_assignments, unreachable_patterns, non_camel_case_types, clippy::all)]"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "use {import_path}::*;");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "/// Async Port trait isolating impure host I/O from the verified pure core (native RPITIT, zero `async-trait`)."
+    );
+    let _ = writeln!(
+        out,
+        "pub trait {async_port_name}{}: Send + Sync {{",
+        g_decl(port_op)
+    );
+    let _ = writeln!(
+        out,
+        "    fn execute<'a>(\n        &'a self,\n        effect: Effect{},\n        state: &'a {}{},\n    ) -> impl core::future::Future<Output = EffectOutcome{}> + Send + 'a;",
+        g_arg(eff_op),
+        ir.state_name,
+        g_arg(st_op),
+        g_arg(out_op)
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct DriveTokioOutcome {{\n    pub finished: Option<Result<(), &'static str>>,\n    pub steps: usize,\n}}"
+    );
+    let _ = writeln!(out);
+
+    if has_q {
+        let _ = writeln!(
+            out,
+            "async fn poll_next_branch<T>(\n    pending: &mut [Option<core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + '_>>>],\n) -> Option<T> {{\n    core::future::poll_fn(|cx| {{\n        let mut any_pending = false;\n        for slot in pending.iter_mut() {{\n            if let Some(fut) = slot.as_mut() {{\n                any_pending = true;\n                if let core::task::Poll::Ready(out) = fut.as_mut().poll(cx) {{\n                    *slot = None;\n                    return core::task::Poll::Ready(Some(out));\n                }}\n            }}\n        }}\n        if any_pending {{\n            core::task::Poll::Pending\n        }} else {{\n            core::task::Poll::Ready(None)\n        }}\n    }})\n    .await\n}}"
+        );
+        let _ = writeln!(out);
+    }
+
+    let any_apply = ir.effects.values().any(|e| !e.apply.is_empty());
+    if any_apply {
+        let apply_op = st_op || eff_op || out_op;
+        let _ = writeln!(
+            out,
+            "fn apply_effect_outcome{}(effect: &Effect{}, outcome: &EffectOutcome{}, state: &mut {}{}) {{",
+            g_impl(apply_op),
+            g_arg(eff_op),
+            g_arg(out_op),
+            ir.state_name,
+            g_arg(st_op)
+        );
+        emit_in_memory_port_apply(&mut out, ir, RustEmitOptions::default());
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    if !interrupts.is_empty() {
+        let _ = writeln!(
+            out,
+            "/// Typed checkpoint interrupt signals declared via `on <signal> while @<checkpoint>`."
+        );
+        let _ = writeln!(
+            out,
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]"
+        );
+        let _ = writeln!(out, "pub enum InterruptSignal {{");
+        for sig in &interrupts {
+            let _ = writeln!(out, "    {},", to_pascal_case(sig));
+        }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+
+        let _ = writeln!(
+            out,
+            "pub fn interrupt_input{}(sig: InterruptSignal) -> Input{} {{",
+            g_impl(in_op),
+            g_arg(in_op)
+        );
+        let _ = writeln!(out, "    match sig {{");
+        for sig in &interrupts {
+            let v = to_pascal_case(sig);
+            let _ = writeln!(out, "        InterruptSignal::{v} => Input::Interrupt{v},");
+        }
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+
+        let _ = writeln!(
+            out,
+            "pub fn checkpoint_has_any_interrupt{}(frame: &CheckpointFrame{}) -> bool {{",
+            g_impl(cp_op),
+            g_arg(cp_op)
+        );
+        let _ = writeln!(out, "    match frame {{");
+        for (_, cp) in ir.all_checkpoints() {
+            if !cp.interrupts.is_empty() {
+                let fvar = format!("CheckpointFrame::V{}_{}", ir.version, cp.variant_name);
+                if cp.quorum.is_some() || !cp.live_locals.is_empty() {
+                    let _ = writeln!(out, "        {fvar} {{ .. }} => true,");
+                } else {
+                    let _ = writeln!(out, "        {fvar} => true,");
+                }
+            }
+        }
+        let _ = writeln!(out, "        _ => false,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+
+        let _ = writeln!(
+            out,
+            "pub fn checkpoint_accepts_interrupt{}(frame: &CheckpointFrame{}, sig: InterruptSignal) -> bool {{",
+            g_impl(cp_op),
+            g_arg(cp_op)
+        );
+        let _ = writeln!(out, "    match (frame, sig) {{");
+        for (_, cp) in ir.all_checkpoints() {
+            let fvar = format!("CheckpointFrame::V{}_{}", ir.version, cp.variant_name);
+            let fpat = if cp.quorum.is_some() || !cp.live_locals.is_empty() {
+                format!("{fvar} {{ .. }}")
+            } else {
+                fvar
+            };
+            for intr in &cp.interrupts {
+                let v = to_pascal_case(&intr.name);
+                let _ = writeln!(out, "        ({fpat}, InterruptSignal::{v}) => true,");
+            }
+        }
+        let _ = writeln!(out, "        _ => false,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    let drv_gen_simple = if drv_op {
+        format!("<O: OpaqueTypes, P: {async_port_name}{}>", g_arg(port_op))
+    } else {
+        format!("<P: {async_port_name}>")
+    };
+    let drv_gen_hooks = if drv_op {
+        format!(
+            "<O: OpaqueTypes, P: {async_port_name}{}, FH, HFut>",
+            g_arg(port_op)
+        )
+    } else {
+        format!("<P: {async_port_name}, FH, HFut>")
+    };
+    let hooks_where = {
+        let mut bounds = Vec::new();
+        if drv_op {
+            bounds.push("O: Send + Sync".to_string());
+            for oname in &ir.opaques {
+                bounds.push(format!("O::{oname}: Send + Sync"));
+            }
+        }
+        bounds.push(format!(
+            "FH: FnMut(&Machine{}, &[Effect{}]) -> HFut",
+            g_arg(m_op),
+            g_arg(eff_op)
+        ));
+        bounds.push("HFut: core::future::Future<Output = Result<(), &'static str>> + Send".to_string());
+        format!("\nwhere\n    {},", bounds.join(",\n    "))
+    };
+
+    // 1. Convenience `drive_tokio` (no hooks, no interrupt channel)
+    let _ = writeln!(
+        out,
+        "/// Drive a single flow to quiescence (or error) asynchronously against `{async_port_name}`."
+    );
+    let _ = writeln!(
+        out,
+        "pub async fn drive_tokio{drv_gen_simple}(\n    machine: &mut Machine{},\n    start: Input{},\n    port: &P,\n    max_steps: usize,\n    policy: OnViolation,\n) -> Result<DriveTokioOutcome, &'static str>{send_sync_where} {{",
+        g_arg(m_op),
+        g_arg(in_op)
+    );
+    let _ = writeln!(
+        out,
+        "    drive_tokio_with_hooks(machine, start, port, |_, _| async {{ Ok(()) }}, max_steps, policy).await"
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    // 2. `drive_tokio_with_hooks` (Persist-Before-Effect / Trace transition hook)
+    let _ = writeln!(
+        out,
+        "/// Drive a flow asynchronously with an async `on_transition` hook invoked after every verified"
+    );
+    let _ = writeln!(
+        out,
+        "/// `observe(...)` transition and BEFORE executing emitted effects (Persist-Before-Effect)."
+    );
+    let _ = writeln!(
+        out,
+        "pub async fn drive_tokio_with_hooks{drv_gen_hooks}(\n    machine: &mut Machine{},\n    start: Input{},\n    port: &P,\n    mut on_transition: FH,\n    max_steps: usize,\n    policy: OnViolation,\n) -> Result<DriveTokioOutcome, &'static str>{hooks_where} {{",
+        g_arg(m_op),
+        g_arg(in_op)
+    );
+    emit_tokio_drive_body(&mut out, ir, false);
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    // 3. `drive_tokio_interruptible` (only when module declares `on <signal> while @<checkpoint>`)
+    if !interrupts.is_empty() {
+        let _ = writeln!(
+            out,
+            "/// Drive a flow asynchronously with biased `tokio::select!` checkpoint interrupt routing."
+        );
+        let _ = writeln!(
+            out,
+            "/// Interrupts are polled ONLY while parked at an interruptible `@checkpoint` and immediately"
+        );
+        let _ = writeln!(
+            out,
+            "/// cancel/drop in-flight effect futures before applying `Input::Interrupt<Signal>`."
+        );
+        let _ = writeln!(
+            out,
+            "pub async fn drive_tokio_interruptible{drv_gen_hooks}(\n    machine: &mut Machine{},\n    start: Input{},\n    port: &P,\n    interrupt_rx: &mut tokio::sync::mpsc::Receiver<InterruptSignal>,\n    mut on_transition: FH,\n    max_steps: usize,\n    policy: OnViolation,\n) -> Result<DriveTokioOutcome, &'static str>{hooks_where} {{",
+            g_arg(m_op),
+            g_arg(in_op)
+        );
+        emit_tokio_drive_body(&mut out, ir, true);
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+
+    out
+}
+
+fn emit_tokio_drive_body(out: &mut String, ir: &IrModule, interruptible: bool) {
+    let eff_op = effects_use_opaque(ir);
+    let out_op = outcomes_use_opaque(ir);
+    let has_q = has_quorum(ir);
+    let any_apply = ir.effects.values().any(|e| !e.apply.is_empty());
+
+    let _ = writeln!(
+        out,
+        "    let mut effects: Vec<Effect{}> = Vec::new();",
+        g_arg(eff_op)
+    );
+    let _ = writeln!(
+        out,
+        "    let mut fin = machine.observe(start, policy, |e| effects.push(e), |_| {{}})?;"
+    );
+    let _ = writeln!(out, "    on_transition(&*machine, &effects).await?;");
+    let _ = writeln!(out, "    let mut steps = 0usize;");
+    let _ = writeln!(
+        out,
+        "    while !effects.is_empty() && machine.active_frame.is_some() {{"
+    );
+    let _ = writeln!(
+        out,
+        "        if steps >= max_steps {{ return Err(\"max_steps exceeded\"); }}"
+    );
+    let _ = writeln!(out, "        steps += 1;");
+    if has_q {
+        let _ = writeln!(
+            out,
+            "        if machine.active_frame.as_ref().is_some_and(is_quorum_frame) {{"
+        );
+        let _ = writeln!(out, "            let batch = core::mem::take(&mut effects);");
+        let _ = writeln!(out, "            let state_snap = machine.state.clone();");
+        if any_apply {
+            let _ = writeln!(
+                out,
+                "            let mut pending: Vec<Option<core::pin::Pin<Box<dyn core::future::Future<Output = (u8, Effect{}, EffectOutcome{})> + Send + '_>>>> = batch",
+                g_arg(eff_op),
+                g_arg(out_op)
+            );
+            let _ = writeln!(out, "                .into_iter()");
+            let _ = writeln!(out, "                .enumerate()");
+            let _ = writeln!(out, "                .map(|(bi, eff)| {{");
+            let _ = writeln!(out, "                    let snap_ref = &state_snap;");
+            let _ = writeln!(
+                out,
+                "                    Some(Box::pin(async move {{ let eff_copy = eff.clone(); let out = port.execute(eff, snap_ref).await; (bi as u8, eff_copy, out) }}) as core::pin::Pin<Box<dyn core::future::Future<Output = (u8, Effect{}, EffectOutcome{})> + Send + '_>>)",
+                g_arg(eff_op),
+                g_arg(out_op)
+            );
+            let _ = writeln!(out, "                }})");
+            let _ = writeln!(out, "                .collect();");
+        } else {
+            let _ = writeln!(
+                out,
+                "            let mut pending: Vec<Option<core::pin::Pin<Box<dyn core::future::Future<Output = (u8, EffectOutcome{})> + Send + '_>>>> = batch",
+                g_arg(out_op)
+            );
+            let _ = writeln!(out, "                .into_iter()");
+            let _ = writeln!(out, "                .enumerate()");
+            let _ = writeln!(out, "                .map(|(bi, eff)| {{");
+            let _ = writeln!(out, "                    let snap_ref = &state_snap;");
+            let _ = writeln!(
+                out,
+                "                    Some(Box::pin(async move {{ (bi as u8, port.execute(eff, snap_ref).await) }}) as core::pin::Pin<Box<dyn core::future::Future<Output = (u8, EffectOutcome{})> + Send + '_>>)",
+                g_arg(out_op)
+            );
+            let _ = writeln!(out, "                }})");
+            let _ = writeln!(out, "                .collect();");
+        }
+        let _ = writeln!(
+            out,
+            "            let mut next_effects: Vec<Effect{}> = Vec::new();",
+            g_arg(eff_op)
+        );
+        let _ = writeln!(
+            out,
+            "            while machine.active_frame.as_ref().is_some_and(is_quorum_frame) {{"
+        );
+        if interruptible {
+            let _ = writeln!(
+                out,
+                "                let can_intr = machine.active_frame.as_ref().is_some_and(checkpoint_has_any_interrupt);"
+            );
+            if any_apply {
+                let _ = writeln!(
+                    out,
+                    "                enum __QEvent<Ef, Eo> {{ Branch(u8, Ef, Eo), Interrupted(InterruptSignal), Exhausted }}"
+                );
+                let _ = writeln!(out, "                let qev = tokio::select! {{");
+                let _ = writeln!(out, "                    biased;");
+                let _ = writeln!(
+                    out,
+                    "                    Some(sig) = interrupt_rx.recv(), if can_intr => __QEvent::Interrupted(sig),"
+                );
+                let _ = writeln!(
+                    out,
+                    "                    res = poll_next_branch(&mut pending) => match res {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                        Some((bi, eff_done, outcome)) => __QEvent::Branch(bi, eff_done, outcome),"
+                );
+                let _ = writeln!(out, "                        None => __QEvent::Exhausted,");
+                let _ = writeln!(out, "                    }},");
+                let _ = writeln!(out, "                }};");
+                let _ = writeln!(out, "                match qev {{");
+                let _ = writeln!(
+                    out,
+                    "                    __QEvent::Branch(bi, eff_done, outcome) => {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                        apply_effect_outcome(&eff_done, &outcome, &mut machine.state);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                enum __QEvent<E> {{ Branch(u8, E), Interrupted(InterruptSignal), Exhausted }}"
+                );
+                let _ = writeln!(out, "                let qev = tokio::select! {{");
+                let _ = writeln!(out, "                    biased;");
+                let _ = writeln!(
+                    out,
+                    "                    Some(sig) = interrupt_rx.recv(), if can_intr => __QEvent::Interrupted(sig),"
+                );
+                let _ = writeln!(
+                    out,
+                    "                    res = poll_next_branch(&mut pending) => match res {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                        Some((bi, outcome)) => __QEvent::Branch(bi, outcome),"
+                );
+                let _ = writeln!(out, "                        None => __QEvent::Exhausted,");
+                let _ = writeln!(out, "                    }},");
+                let _ = writeln!(out, "                }};");
+                let _ = writeln!(out, "                match qev {{");
+                let _ = writeln!(out, "                    __QEvent::Branch(bi, outcome) => {{");
+            }
+            let _ = writeln!(
+                out,
+                "                        fin = machine.observe(Input::ResumeBranch {{ branch: bi, outcome }}, policy, |e| next_effects.push(e), |_| {{}})?;"
+            );
+            let _ = writeln!(
+                out,
+                "                        if !machine.active_frame.as_ref().is_some_and(is_quorum_frame) {{ pending.clear(); }}"
+            );
+            let _ = writeln!(
+                out,
+                "                        on_transition(&*machine, &next_effects).await?;"
+            );
+            let _ = writeln!(
+                out,
+                "                        if !next_effects.is_empty() || !machine.active_frame.as_ref().is_some_and(is_quorum_frame) {{ break; }}"
+            );
+            let _ = writeln!(out, "                    }}");
+            let _ = writeln!(out, "                    __QEvent::Interrupted(sig) => {{");
+            let _ = writeln!(out, "                        pending.clear();");
+            let _ = writeln!(
+                out,
+                "                        fin = machine.observe(interrupt_input(sig), policy, |e| next_effects.push(e), |_| {{}})?;"
+            );
+            let _ = writeln!(
+                out,
+                "                        on_transition(&*machine, &next_effects).await?;"
+            );
+            let _ = writeln!(out, "                        break;");
+            let _ = writeln!(out, "                    }}");
+            let _ = writeln!(out, "                    __QEvent::Exhausted => break,");
+            let _ = writeln!(out, "                }}");
+        } else {
+            if any_apply {
+                let _ = writeln!(
+                    out,
+                    "                let Some((bi, eff_done, outcome)) = poll_next_branch(&mut pending).await else {{ break; }};"
+                );
+                let _ = writeln!(
+                    out,
+                    "                apply_effect_outcome(&eff_done, &outcome, &mut machine.state);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                let Some((bi, outcome)) = poll_next_branch(&mut pending).await else {{ break; }};"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "                fin = machine.observe(Input::ResumeBranch {{ branch: bi, outcome }}, policy, |e| next_effects.push(e), |_| {{}})?;"
+            );
+            let _ = writeln!(
+                out,
+                "                if !machine.active_frame.as_ref().is_some_and(is_quorum_frame) {{ pending.clear(); }}"
+            );
+            let _ = writeln!(
+                out,
+                "                on_transition(&*machine, &next_effects).await?;"
+            );
+            let _ = writeln!(
+                out,
+                "                if !next_effects.is_empty() || !machine.active_frame.as_ref().is_some_and(is_quorum_frame) {{ break; }}"
+            );
+        }
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "            pending.clear();");
+        let _ = writeln!(out, "            effects = next_effects;");
+        let _ = writeln!(out, "            continue;");
+        let _ = writeln!(out, "        }}");
+    }
+
+    let _ = writeln!(out, "        let eff = effects.remove(0);");
+    let _ = writeln!(out, "        effects.clear();");
+    if any_apply {
+        let _ = writeln!(out, "        let eff_for_apply = eff.clone();");
+    }
+    if interruptible {
+        let _ = writeln!(
+            out,
+            "        let can_intr = machine.active_frame.as_ref().is_some_and(checkpoint_has_any_interrupt);"
+        );
+        let _ = writeln!(
+            out,
+            "        enum __StepEvent<E> {{ Outcome(E), Interrupted(InterruptSignal) }}"
+        );
+        let _ = writeln!(out, "        let ev = {{");
+        let _ = writeln!(out, "            let eff_fut = port.execute(eff, &machine.state);");
+        let _ = writeln!(out, "            tokio::select! {{");
+        let _ = writeln!(out, "                biased;");
+        let _ = writeln!(
+            out,
+            "                Some(sig) = interrupt_rx.recv(), if can_intr => __StepEvent::Interrupted(sig),"
+        );
+        let _ = writeln!(
+            out,
+            "                outcome = eff_fut => __StepEvent::Outcome(outcome),"
+        );
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }};");
+        let _ = writeln!(out, "        let next_input = match ev {{");
+        if any_apply {
+            let _ = writeln!(
+                out,
+                "            __StepEvent::Outcome(outcome) => {{ apply_effect_outcome(&eff_for_apply, &outcome, &mut machine.state); Input::Resume(outcome) }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "            __StepEvent::Outcome(outcome) => Input::Resume(outcome),"
+            );
+        }
+        let _ = writeln!(out, "            __StepEvent::Interrupted(sig) => interrupt_input(sig),");
+        let _ = writeln!(out, "        }};");
+        let _ = writeln!(
+            out,
+            "        fin = machine.observe(next_input, policy, |e| effects.push(e), |_| {{}})?;"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        let outcome = port.execute(eff, &machine.state).await;"
+        );
+        if any_apply {
+            let _ = writeln!(
+                out,
+                "        apply_effect_outcome(&eff_for_apply, &outcome, &mut machine.state);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        fin = machine.observe(Input::Resume(outcome), policy, |e| effects.push(e), |_| {{}})?;"
+        );
+    }
+    let _ = writeln!(out, "        on_transition(&*machine, &effects).await?;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    Ok(DriveTokioOutcome {{ finished: fin, steps }})");
 }
