@@ -1088,39 +1088,42 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     let _ = writeln!(out, "    inflightAbort = ac;");
     if has_q {
         let _ = writeln!(out, "    if (\"quorumOkMask\" in current.activeFrame) {{");
+        let _ = writeln!(out, "      try {{");
         let _ = writeln!(
             out,
-            "      await Promise.all(effects.map(async (eff, branch) => {{"
+            "        await Promise.all(effects.map(async (eff, branch) => {{"
         );
-        let _ = writeln!(out, "        let outcome: EffectOutcome{garg};");
-        let _ = writeln!(out, "        try {{");
+        let _ = writeln!(out, "          let outcome: EffectOutcome{garg};");
+        let _ = writeln!(out, "          try {{");
         let _ = writeln!(
             out,
-            "          outcome = await port.execute(eff, current.state, ac.signal);"
+            "            outcome = await port.execute(eff, current.state, ac.signal);"
         );
-        let _ = writeln!(out, "        }} catch (_err) {{");
-        let _ = writeln!(out, "          outcome = {{ kind: \"Ambiguous\" }};");
-        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "          }} catch (_err) {{");
+        let _ = writeln!(out, "            outcome = {{ kind: \"Ambiguous\" }};");
+        let _ = writeln!(out, "          }}");
         let _ = writeln!(
             out,
-            "        if (disposed || runEpoch !== epoch || current.activeFrame === null) return;"
+            "          if (disposed || runEpoch !== epoch || current.activeFrame === null) return;"
         );
         let _ = writeln!(
             out,
-            "        const next = observe(current, {{ kind: \"ResumeBranch\", branch, outcome }}, policy, options.onViolation);"
+            "          const next = observe(current, {{ kind: \"ResumeBranch\", branch, outcome }}, policy, options.onViolation);"
         );
-        let _ = writeln!(out, "        if (!next.ok) return;");
-        let _ = writeln!(out, "        current = next.machine;");
+        let _ = writeln!(out, "          if (!next.ok) return;");
+        let _ = writeln!(out, "          current = next.machine;");
         let _ = writeln!(
             out,
-            "        options.onTransition?.({{ kind: \"ResumeBranch\", branch, outcome }}, current, next.effects);"
+            "          options.onTransition?.({{ kind: \"ResumeBranch\", branch, outcome }}, current, next.effects);"
         );
-        let _ = writeln!(out, "        notify();");
-        let _ = writeln!(out, "        if (next.effects.length > 0) {{");
-        let _ = writeln!(out, "          await runEffects(next.effects, runEpoch);");
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "      }}));");
-        let _ = writeln!(out, "      if (inflightAbort === ac) inflightAbort = null;");
+        let _ = writeln!(out, "          notify();");
+        let _ = writeln!(out, "          if (next.effects.length > 0) {{");
+        let _ = writeln!(out, "            await runEffects(next.effects, runEpoch);");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "        }}));");
+        let _ = writeln!(out, "      }} finally {{");
+        let _ = writeln!(out, "        if (inflightAbort === ac) inflightAbort = null;");
+        let _ = writeln!(out, "      }}");
         let _ = writeln!(out, "      return;");
         let _ = writeln!(out, "    }}");
     }
@@ -1132,8 +1135,9 @@ pub fn emit_typescript(ir: &IrModule) -> String {
     );
     let _ = writeln!(out, "    }} catch (_err) {{");
     let _ = writeln!(out, "      outcome = {{ kind: \"Ambiguous\" }};");
+    let _ = writeln!(out, "    }} finally {{");
+    let _ = writeln!(out, "      if (inflightAbort === ac) inflightAbort = null;");
     let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    if (inflightAbort === ac) inflightAbort = null;");
     let _ = writeln!(
         out,
         "    if (disposed || runEpoch !== epoch || current.activeFrame === null) return;"
